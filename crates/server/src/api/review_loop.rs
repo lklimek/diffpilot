@@ -436,6 +436,9 @@ async fn request_assessment(
 ) -> ApiResult<Response> {
     match assess::request_pass_for(state, pr, reason, &session.user_id).await {
         Ok(assess::PassQueued::AlreadyRunning) => Err(LoopError::AssessmentRunning.into()),
+        Ok(assess::PassQueued::Skipped) if reason == PassReason::Opened => {
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
         Ok(assess::PassQueued::DailyLimit) => {
             let quota = state
                 .db

@@ -126,22 +126,16 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
   const { mutate: recordVisit, isPending: recordingVisit, error: visitError } = useVisitComments(pr);
   const [canRead, setCanRead] = useState(false);
   const [assessmentIssue, setAssessmentIssue] = useState<AssessmentStartIssue | null>(null);
-  const entryAssessment = useStartCommentAssessment(pr);
-  const startAssessment = entryAssessment.mutate;
+  const assessmentRequest = useStartCommentAssessment(pr);
   const entered = useRef(false);
   const visit = useCallback(() => {
-    const enter = () => {
-      if (canRead) return;
-      setCanRead(true);
-      startAssessment(undefined, { onSuccess: setAssessmentIssue });
-    };
     recordVisit(undefined, {
-      onSuccess: enter,
+      onSuccess: () => setCanRead(true),
       onError: (error) => {
-        if (visitUnconfirmed(error)) enter();
+        if (visitUnconfirmed(error)) setCanRead(true);
       },
     });
-  }, [canRead, recordVisit, startAssessment]);
+  }, [recordVisit]);
   useEffect(() => {
     if (entered.current) return;
     entered.current = true;
@@ -149,10 +143,9 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
   }, [visit]);
   const uncertain = visitUnconfirmed(visitError);
   const retryingVisit = canRead && recordingVisit;
-  const ready = canRead && entryAssessment.isSuccess;
-  const overview = useCommentsOverview(pr, ready);
+  const overview = useCommentsOverview(pr, canRead);
   // Load items after the initial overview identifies the stored PR.
-  const overviewRead = ready && overview.isFetchedAfterMount;
+  const overviewRead = canRead && overview.isFetchedAfterMount;
   const items = useCommentItems(pr, overviewRead);
   const showImports = search.get("imported_unseen") === "true";
   const imports = useImportedCommentItems(pr, overviewRead && showImports);
@@ -355,9 +348,10 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
           </StatusMessage>
         )}
         {assessmentIssue?.code === "busy" && (
-          <StatusMessage kind="empty">
-            A pass is still running. New comments can be assessed on your next visit.
-          </StatusMessage>
+          <StatusMessage kind="empty">An assessment was already queued or running.</StatusMessage>
+        )}
+        {assessmentIssue?.code === "skipped" && (
+          <StatusMessage kind="empty">No new comment assessment was queued.</StatusMessage>
         )}
         {assessmentIssue?.code === "failed" && (
           <StatusMessage kind="error">
@@ -399,6 +393,39 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
             onNavigate={go}
             activeTabRef={activeTab}
           />
+        )}
+        {o && !o.assessment.running && o.assessment.total > 0 && (
+          <div className="mb-3">
+            <Banner
+              tone="info"
+              title={
+                o.assessment.assessed < o.assessment.total
+                  ? "Some comments have no assessment at this commit."
+                  : "Comment assessment is available on request."
+              }
+              actions={
+                <Tooltip
+                  tip={busyTip(
+                    "Ask the LLM to assess comments that are new or have changed.",
+                    assessmentRequest.isPending,
+                  )}
+                >
+                  <button
+                    type="button"
+                    className={buttonClass("primary", true)}
+                    aria-disabled={assessmentRequest.isPending || undefined}
+                    onClick={() => {
+                      if (assessmentRequest.isPending) return;
+                      setAssessmentIssue(null);
+                      assessmentRequest.mutate(undefined, { onSuccess: setAssessmentIssue });
+                    }}
+                  >
+                    {assessmentRequest.isPending ? "Requesting assessment…" : "Assess comments"}
+                  </button>
+                </Tooltip>
+              }
+            />
+          </div>
         )}
         {o && (
           <AssessmentBanner

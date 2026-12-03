@@ -874,7 +874,7 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | RC5 | GET | `…/comments/items/{item}/context` | read | `ContextQuery` | `CodeContext` |
 | RC18 | GET | `…/comments/threads/{thread}` | session | GitHub review thread node ID | `GithubThreadDetail` with the original submitted comments and the exact mapped C-number when present |
 | RC6 | POST | `…/comments/items/{item}/assess` | session_csrf | – | 202; 409 `conflict` while a pass is live; 429 `AssessmentAdmissionFailure::AssessmentDailyLimit { resets_at }` at 80 admitted UTC daily passes; 409 `credential_missing` without a usable linked plan |
-| C20 | POST | `…/comments/assess` | session_csrf | – | 202; requests a pass for the PR's comments under the same admission rules as RC6 |
+| C20 | POST | `…/comments/assess` | session_csrf | – | 202 if a pass is queued, 204 if the request creates no pass. Uses the same admission rules as RC6. |
 | C11 | POST | `…/comments/visit` | session_csrf | – | 204; advances the visit cursor once on Comments entry |
 | CA1 | GET | `/api/v1/settings/comment-assessment` | read | – | `AssessmentSettings`: primary/A-B configuration and remaining/reset quota |
 | CA2 | PUT | `/api/v1/settings/comment-assessment` | session_csrf | `AssessmentSettingsUpdate` | `AssessmentSettings`; stale revision → 409; never schedules assessment; at most 100 distinct `owner/repo#number` selections |
@@ -911,11 +911,13 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
   reports an incomplete read if GitHub still has replies after 10 pages. A stored review card is matched by
   GitHub thread ID. Reading this detail does not refresh the stored Comments snapshot, record a visit or
   start assessment.
-- **Assessment:** RC1, RC2, RC3 and RC4 can refresh the stored GitHub read. They never start LLM work. Browser
-  clients call `startCommentAssessment` (C20) on entry to Comments and after a manual GitHub refresh that found new
-  items. Items in the live pass input show `running`; other eligible items waiting for a subsequent pass show
-  `queued`. An item title uses the first sentence of the host report's description, or the validated recommendation
-  reason from PromptV4 (its necessity reason when the recommendation has no public text). It uses at most
+- **Assessment.** RC1, RC2, RC3 and RC4 can refresh the stored GitHub read. They never start LLM work. Opening
+  Comments records a visit and loads the stored comments and assessments. The browser calls
+  `startCommentAssessment` (C20) when the reviewer clicks **Assess comments** or when a manual GitHub refresh finds
+  new items. Watch can still start its own passes. Items in the live pass input show `running`; other eligible items
+  waiting for a subsequent pass show `queued`. An item title uses the first sentence of the host report's
+  description, or the validated recommendation reason from PromptV4 (its necessity reason when the
+  recommendation has no public text). It uses at most
   90 characters including an ellipsis when shortened.
 - **Who decides (T22).** Decisions, batches, re-reads, re-assessments, watches and channel settings need a session
   with CSRF; a token gets 403 `token_not_accepted`. `RouteAuth::TokenOnly(TokenScope::ReviewLoopExecute)` (named

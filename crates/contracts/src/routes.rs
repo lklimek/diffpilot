@@ -583,7 +583,7 @@ pub const READ_COMMENTS: Route = route(
     "/api/v1/prs/{owner}/{name}/{number}/comments/read",
     SessionCsrf,
 );
-/// C20: requests a new assessment pass for the PR's comments (202).
+/// C20: requests a new assessment pass for the PR's comments (202 if queued, 204 if skipped).
 pub const START_COMMENT_ASSESSMENT: Route = route(
     "startCommentAssessment",
     Post,

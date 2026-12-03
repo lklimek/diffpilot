@@ -308,8 +308,18 @@ export function createApiClient(baseUrl = "") {
   }
 
   function call<T>(name: RouteName, options?: CallOptions): Promise<T>;
-  function call<T>(name: RouteName, options: CallOptions, allowAbsent: true): Promise<T | null>;
-  async function call<T>(name: RouteName, options: CallOptions = {}, allowAbsent = false): Promise<T | null> {
+  function call<T>(
+    name: RouteName,
+    options: CallOptions,
+    allowAbsent: true,
+    read?: (response: Response) => T,
+  ): Promise<T | null>;
+  async function call<T>(
+    name: RouteName,
+    options: CallOptions = {},
+    allowAbsent = false,
+    read?: (response: Response) => T,
+  ): Promise<T | null> {
     const route = routes[name];
     const needsCsrf = route.auth === "session_csrf";
     const scoped = options.sessionScope !== undefined;
@@ -335,6 +345,7 @@ export function createApiClient(baseUrl = "") {
     }
     if (allowAbsent && response.status === 501) return null;
     if (!response.ok) throw await errorOf(response);
+    if (read) return read(response);
     // 204, and the 202 of RC3 and RC6, carry no body.
     const body = await response.text();
     return (body ? JSON.parse(body) : undefined) as T;
@@ -509,7 +520,9 @@ export function createApiClient(baseUrl = "") {
     },
     visitComments: (pr: PrRef) => optional<void>("visitComments", { params: prParams(pr) }),
     startCommentAssessment: (pr: PrRef, signal?: AbortSignal) =>
-      optional<void>("startCommentAssessment", { params: prParams(pr), signal }),
+      call("startCommentAssessment", { params: prParams(pr), signal }, true, (response) =>
+        response.status === 204 ? "skipped" : "queued",
+      ),
     readComments: (pr: PrRef) => call<void>("readComments", { params: prParams(pr) }),
     listCommentItems: (pr: PrRef, query: ItemsQuery = { state: null, kind: null }) =>
       call<CommentItem[]>("listCommentItems", { params: prParams(pr), query: definedParams(query) }),
