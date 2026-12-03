@@ -49,9 +49,11 @@ pub fn select_model(
         },
         // `verify_comments` uses the analysis effort (plan §4.2; no own setting); at medium effort it misread
         // pre-existing code (spike S13-3).
-        JobKind::Plan | JobKind::PrContext | JobKind::AnalyseFlow | JobKind::VerifyComments => {
-            choice
-        }
+        JobKind::Plan
+        | JobKind::PrContext
+        | JobKind::AnalyseFlow
+        | JobKind::VerifyComments
+        | JobKind::ExplainLines => choice,
     }
 }
 

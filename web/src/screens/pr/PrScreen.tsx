@@ -7,18 +7,17 @@ import { usePrTabSubject } from "../../app/tabStatus";
 import { prGithubUrl } from "../../components/github/links";
 import type { AnalysisId, PrRef } from "../../api/generated/types";
 import { AppNav } from "../../components/app-shell/AppNav";
-import { buttonClass } from "../../components/button/button";
 import { CollapsibleSection } from "../../components/collapsible/CollapsibleSection";
 import { ProcessCommentsCard } from "../../components/comments/ProcessCommentsCard";
 import { OpenExternal } from "../../components/dashboard/common/OpenExternal";
 import { StatusPopover } from "../../components/status/StatusPopover";
 import { StatusMessage } from "../../components/status/StatusMessage";
-import { Tooltip } from "../../components/tooltip/Tooltip";
 import { ReviewTopBar } from "../shell/ReviewTopBar";
 import { APP_NAV_HREFS, MY_WORK_PATH } from "../shell/paths";
 import { PrWork } from "./PrWork";
 import { PrReviewPanel } from "./PrReviewPanel";
-import { commentsPath, prFilesPath, prOfParams } from "./paths";
+import { commentsPath, prOfParams } from "./paths";
+import { PrAnalysisTable } from "./PrAnalysisTable";
 
 /** V0 PR page (plan §3.1): header, "Review the code" and "Process PR comments". */
 export function PrScreen() {
@@ -107,13 +106,11 @@ export function PrScreen() {
               </div>
               {read.isError && <StatusMessage kind="error">{errorText(read.error)}</StatusMessage>}
               {watch.isError && <StatusMessage kind="error">{errorText(watch.error)}</StatusMessage>}
-              <div className="flex justify-end">
-                <Tooltip tip="Open the changed files for manual review. This does not start an analysis.">
-                  <Link to={prFilesPath(pr)} className={buttonClass("plain")}>
-                    Open Files
-                  </Link>
-                </Tooltip>
-              </div>
+              <PrAnalysisTable
+                page={data}
+                fallback={check.data?.analysis ?? data.analysis}
+                sizeWarning={check.data?.size_warning ?? undefined}
+              />
               <div className="grid items-start gap-3.5 lg:grid-cols-2">
                 <CollapsibleSection
                   title="Review the code"

@@ -26,7 +26,7 @@ macro_rules! judge_capacity_sql {
     ($payer:literal) => {
         concat!(
             "SELECT CASE
-                 WHEN COUNT(*) FILTER (WHERE j.kind = 'judge_work') > 0 THEN 'occupied'
+                 WHEN COUNT(*) FILTER (WHERE j.kind IN ('judge_work','explain_lines')) > 0 THEN 'occupied'
                  WHEN COUNT(j.id) < u.llm_job_slots THEN 'available'
                  WHEN COUNT(*) FILTER (WHERE j.kind NOT IN ('plan', 'pr_context', 'analyse_flow'))
                       < u.llm_job_slots THEN 'waiting_for_analysis'
@@ -103,6 +103,8 @@ pub enum JobStage {
     },
     /// The `verify_comments` job of an assessment pass (ADR-023).
     Verify(PassId),
+    /// An answer-only batch of changed lines of a PR revision.
+    LineAnnotations(u32),
 }
 
 impl JobStage {
@@ -116,6 +118,7 @@ impl JobStage {
             Self::Ask(question) => format!("ask:{question}"),
             Self::Judge { refresh, batch } => format!("judge:{refresh}:{batch}"),
             Self::Verify(pass) => format!("verify:{pass}"),
+            Self::LineAnnotations(batch) => format!("line_annotations:{batch}"),
         }
     }
 
@@ -128,6 +131,7 @@ impl JobStage {
         match prefix {
             "plan" => rest.parse().ok().map(|batch| Self::Plan { batch }),
             "flow" if !rest.is_empty() => Some(Self::Flow(FlowId(rest.to_owned()))),
+            "line_annotations" => rest.parse().ok().map(Self::LineAnnotations),
             "ask" => serde_json::from_value(serde_json::Value::String(rest.to_owned()))
                 .ok()
                 .map(Self::Ask),
@@ -155,6 +159,7 @@ impl JobStage {
             Self::Ask(_) => JobKind::Ask,
             Self::Judge { .. } => JobKind::JudgeWork,
             Self::Verify(_) => JobKind::VerifyComments,
+            Self::LineAnnotations(_) => JobKind::ExplainLines,
         }
     }
 }
@@ -737,7 +742,8 @@ impl Jobs<'_> {
             JobStage::Plan { .. }
             | JobStage::PrContext
             | JobStage::Judge { .. }
-            | JobStage::Verify(_) => (None, None),
+            | JobStage::Verify(_)
+            | JobStage::LineAnnotations(_) => (None, None),
         };
         let (sql, owner) = match &spec.target {
             JobTarget::PullRequest(target) => (
@@ -774,6 +780,8 @@ impl Jobs<'_> {
                  RETURNING tenant_id",
                 target.pass_id.to_string(),
             ),
+            // Written with the run, its requesters and its batches in one transaction.
+            JobTarget::LineAnnotations { .. } => return Err(DbError::Conflict),
         };
         let tenant: Option<String> = sqlx::query_scalar(sql)
             .bind(spec.job_id.to_string())
@@ -786,6 +794,9 @@ impl Jobs<'_> {
                 JobTarget::PullRequestComments(t) => Some(t.pull_request_id),
                 JobTarget::PullRequestAsk(t) => Some(t.pull_request_id),
                 JobTarget::Dashboard { .. } => None,
+                JobTarget::LineAnnotations {
+                    pull_request_id, ..
+                } => Some(*pull_request_id),
             })
             .bind(job.stage.key())
             .bind(job.generation)
@@ -851,7 +862,7 @@ impl Jobs<'_> {
         query.push(
             ") AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.state IN ('claimed', 'running')
                    AND r.payer_id = j.payer_id AND (r.pull_request_id = j.pull_request_id
-                       OR (r.kind = 'judge_work' AND j.kind = 'judge_work')))
+                       OR (r.kind IN ('judge_work','explain_lines') AND j.kind IN ('judge_work','explain_lines'))))
                AND (SELECT COUNT(*) FROM jobs r WHERE r.payer_id = j.payer_id AND r.state IN ('claimed', 'running'))
                    < (SELECT llm_job_slots FROM users WHERE id = j.payer_id)
                AND NOT EXISTS (SELECT 1 FROM llm_credentials c WHERE c.user_id = j.payer_id
@@ -1056,8 +1067,12 @@ impl Jobs<'_> {
         .await?;
         apply_credential_effects(&mut tx, &credential, result, now).await?;
         let tenant: String = row.try_get("tenant_id")?;
-        // A dashboard or `verify_comments` job has no session: nothing it reports touches one (ADR-018, ADR-023).
-        if judge || kind == JobKind::VerifyComments.as_str() {
+        let explain = kind == JobKind::ExplainLines.as_str();
+        if explain && let JobOutcome::Succeeded { output } = &stored.outcome {
+            super::line_annotations::accept(&mut tx, result.job_id, output).await?;
+        }
+        // These jobs have no persistent session to update.
+        if judge || explain || kind == JobKind::VerifyComments.as_str() {
             commit_job_transition(tx, result.job_id, judge, state, now).await?;
             self.changes.publish(&tenant);
             return Ok(Completion::Applied { state });

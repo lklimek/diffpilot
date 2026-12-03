@@ -58,8 +58,9 @@ pub const READ_INTERVAL: SignedDuration = SignedDuration::from_secs(60);
 pub const MIN_REREAD: SignedDuration = SignedDuration::from_secs(10);
 
 /// Reads of one pull request run one at a time.
-static READ_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
+type PrLocks = LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+static READ_LOCKS: PrLocks = LazyLock::new(Mutex::default);
+static WORK_LOCKS: PrLocks = LazyLock::new(Mutex::default);
 
 /// A review-loop request failed.
 #[derive(Debug, thiserror::Error)]
@@ -154,8 +155,17 @@ fn lock_key(tenant_id: &str, pr: &PrRef) -> String {
 }
 
 async fn read_lock(tenant_id: &str, pr: &PrRef) -> tokio::sync::OwnedMutexGuard<()> {
+    lock_pr(&READ_LOCKS, tenant_id, pr).await
+}
+
+/// Serializes explicit work requests and withdrawal across the PR's entry points.
+pub(crate) async fn lock_work(tenant_id: &str, pr: &PrRef) -> tokio::sync::OwnedMutexGuard<()> {
+    lock_pr(&WORK_LOCKS, tenant_id, pr).await
+}
+
+async fn lock_pr(locks: &PrLocks, tenant_id: &str, pr: &PrRef) -> tokio::sync::OwnedMutexGuard<()> {
     let lock = {
-        let mut locks = READ_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         Arc::clone(locks.entry(lock_key(tenant_id, pr)).or_default())
     };

@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 pub(super) async fn prepare(rpc: &mut rpc::Rpc, spec: &JobSpec) -> Result<(), ProviderError> {
-    if spec.kind == JobKind::JudgeWork {
+    if spec.kind.uses_tool_free_workspace() {
         return Ok(());
     }
     let repo = spec.target.checkout().ok_or_else(|| {
@@ -116,7 +116,7 @@ git_safe -C /work/repo cat-file -e "$3^{commit}"
 }
 
 pub(super) async fn hygiene(rpc: &mut rpc::Rpc, spec: &JobSpec) -> Result<(), ProviderError> {
-    if spec.kind == JobKind::JudgeWork {
+    if spec.kind.uses_tool_free_workspace() {
         let preset = include_str!("../../../../../deploy/worker/config.toml")
             .replace(
                 "sandbox_mode = \"danger-full-access\"",

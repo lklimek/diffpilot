@@ -36,6 +36,7 @@ import { CodeText, useTokens } from "./tokens";
 import { hiddenLines } from "./visibility";
 import { LineGithub, type LineGithubLink } from "./LineGithub";
 import { AskStatusMark, askStatusLabel } from "./AskStatusMark";
+import { LineExplanation } from "./LineExplanation";
 import type { AskLineStatus, AskStatusAtLine } from "../ask/lineStatus";
 
 /** A displayed line: its side and number on that side. */
@@ -46,6 +47,8 @@ export interface LineRef {
 
 /** Props of the code view; everything is optional except the lines. */
 export interface CodeViewProps {
+  /** Explanations for changed lines keyed by diff side and line of this file. */
+  lineAnnotations?: ReadonlyMap<string, string>;
   /** Lines of the range with their deterministic gutter facts (changed, deleted, moved). */
   lines: LinesResponse;
   hideContextChanges?: boolean;
@@ -157,6 +160,7 @@ function edgesOf(keys: readonly string[], hunkOf?: (side: LineSide, line: number
 }
 
 interface LineContext {
+  lineAnnotations?: ReadonlyMap<string, string>;
   path: string;
   threads: Map<string, GithubThread[]>;
   comments: Map<string, PendingComment[]>;
@@ -213,6 +217,7 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
   const askStatus = ctx.askStatus?.(side, line);
   const commenting = ctx.activeKey === key;
   const changed = !context && (row?.changed ?? false);
+  const explanation = changed || removed ? ctx.lineAnnotations?.get(key) : undefined;
   const removedLine = removed || (side === "base" && changed);
   const github = ctx.githubLine?.(side, line, changed || removed);
   // The classic diff's colours: green added, red removed. A moved line is added code there, so it gets the
@@ -290,6 +295,7 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
     );
   return (
     <>
+      {explanation && <LineExplanation text={explanation} />}
       <div
         data-line={line}
         data-side={side}
@@ -777,6 +783,7 @@ export function CodeView({
   remarkStartOnly = false,
   removedMarkerLine,
   askLineHint,
+  lineAnnotations,
 }: CodeViewProps) {
   const [dragging, setDragging] = useState(false);
   const [touchKey, setTouchKey] = useState<string | null>(null);
@@ -910,6 +917,7 @@ export function CodeView({
         : ([...byLine].find(([, cs]) => cs.some((c) => c.id === revealComment))?.[0] ?? null);
   const isOpen = (key: string) => toggled.get(key) ?? key === revealKey;
   const ctx: LineContext = {
+    lineAnnotations,
     path: lines.path,
     threads: new Map(),
     comments: byLine,

@@ -55,6 +55,7 @@ pub(super) async fn snapshot(state: &AppState, reader: &Session) -> Result<LlmAc
             JobKind::AnalyseFlow => LlmJobKind::FlowAnalysis,
             JobKind::JudgeWork => LlmJobKind::Ranking,
             JobKind::VerifyComments => LlmJobKind::CommentAssessment,
+            JobKind::ExplainLines => LlmJobKind::LineAnnotations,
             JobKind::Ask => LlmJobKind::Ask,
         };
         match job.own {
@@ -107,6 +108,7 @@ fn subject(kind: LlmJobKind, job: &OwnJob) -> Option<JobSubject> {
             format!("{}/progress", analysis_path(pr, analysis))
         }
         (LlmJobKind::CommentAssessment | LlmJobKind::Ask, _) => comments_path(pr),
+        (LlmJobKind::LineAnnotations, _) => format!("{}/files", pr_path(pr)),
         _ => pr_path(pr),
     };
     Some(JobSubject { label, href })

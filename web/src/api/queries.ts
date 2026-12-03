@@ -17,9 +17,11 @@ import type {
   FilesResponse,
   FlowId,
   LlmLanguage,
+  LineAnnotations,
   LlmSelection,
   PendingReview,
   PrRef,
+  SetPrAnalysisWork,
   QuestionId,
   RangeQuery,
   RepoRef,
@@ -59,6 +61,68 @@ export type CodeRevision = AnalysisId | ManualCodeRevision;
 export const manualFilesKey = (pr: PrRef, sessionScope: number | undefined) =>
   ["manual-files", sessionScope, pr.repo.owner, pr.repo.name, pr.number] as const;
 
+/** Whole-PR annotation status and an optional file's explanations. Only setDemand queues work. */
+export function useLineAnnotationWork(
+  pr: PrRef,
+  revision: ReviewRevision | undefined,
+  file: string | null = null,
+) {
+  const client = useQueryClient();
+  const me = useMe();
+  const scope = me.data?.user ? me.data.sessionScope : undefined;
+  const language = me.data?.user?.language;
+  const prefix = [
+    "line-annotations",
+    scope,
+    language,
+    pr.repo.owner.toLowerCase(),
+    pr.repo.name.toLowerCase(),
+    pr.number,
+    revision,
+  ];
+  const statusKey = [...prefix, "status"];
+  const status = useQuery({
+    queryKey: statusKey,
+    queryFn:
+      revision && scope !== undefined
+        ? ({ signal }) => api.getLineAnnotations(pr, { ...revision, path: null }, scope, signal)
+        : skipToken,
+    refetchOnWindowFocus: "always",
+    refetchInterval: ({ state }) => {
+      if (state.error instanceof ApiError && state.error.code === "pr_head_changed") return false;
+      switch (state.data?.state) {
+        case "ready":
+          return false;
+        case "queued":
+        case "running":
+          return 1800;
+        default:
+          return 8000;
+      }
+    },
+  });
+  const completed = status.data?.completed_lines ?? 0;
+  const lines = useQuery({
+    queryKey: [...prefix, file, completed],
+    queryFn:
+      revision && scope !== undefined && file && completed > 0 && !status.isError
+        ? ({ signal }) => api.getLineAnnotations(pr, { ...revision, path: file }, scope, signal)
+        : skipToken,
+  });
+  const setDemand = useMutation({
+    mutationFn: (requested: boolean) => {
+      if (!revision || scope === undefined)
+        throw new ApiError(403, "csrf_rejected", "Sign in and open the current revision first.");
+      return api.setLineAnnotations(pr, { revision, requested }, scope);
+    },
+    onSuccess: (value: LineAnnotations) => {
+      client.setQueryData(statusKey, value);
+      void client.invalidateQueries({ queryKey: prefix });
+    },
+  });
+  return { status, lines, setDemand };
+}
+
 function refreshManualFilesOnMoved<T>(client: QueryClient, id: ManualCodeRevision, read: Promise<T>) {
   return read.catch((error: unknown) => {
     if (error instanceof ApiError && error.code === "pr_head_changed")
@@ -78,8 +142,6 @@ export const linesQuery = (id: CodeRevision, query: RangeQuery) => ({
           id,
           api.getPrFileLines(id.pr, { ...query, ...id.revision }, id.sessionScope),
         ),
-  retry: (count: number, error: Error) =>
-    (typeof id === "string" || !(error instanceof ApiError && error.code === "pr_head_changed")) && count < 3,
   staleTime: Infinity,
 });
 
@@ -99,10 +161,6 @@ export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) =>
             id,
             api.getPrFileDiff(id.pr, { ...query!, ...id.revision }, id.sessionScope),
           ),
-    retry:
-      typeof id === "string"
-        ? undefined
-        : (count, error) => !(error instanceof ApiError && error.code === "pr_head_changed") && count < 3,
     enabled: query !== undefined,
     staleTime: Infinity,
   });
@@ -366,6 +424,46 @@ export const useResolvePr = (url: string, enabled: boolean) =>
 
 /** Requests a fresh analysis of a PR at the head the user saw. */
 export const useCreateAnalysis = () => useMutation({ mutationFn: api.createAnalysis });
+
+/** Reading the PR table only observes work requested by reviewers. */
+export function usePrAnalysisWork(pr: PrRef, checkUrl: string) {
+  const me = useMe();
+  const scope = me.data?.user ? me.data.sessionScope : undefined;
+  const language = me.data?.user?.language;
+  const key = ["pr-analysis-work", scope, language, pr.repo.owner, pr.repo.name, pr.number];
+  const client = useQueryClient();
+  const read = useQuery({
+    queryKey: key,
+    queryFn: scope === undefined ? skipToken : ({ signal }) => api.getPrAnalysisWork(pr, scope, signal),
+    refetchInterval: ({ state }) => {
+      const work = state.data;
+      return work &&
+        [work.initial, work.flows, work.comments, work.annotations].some(
+          ({ state }) => state === "queued" || state === "running" || state === "waiting",
+        )
+        ? 1800
+        : 8000;
+    },
+  });
+  const request = useMutation({
+    mutationFn: (body: SetPrAnalysisWork) => {
+      if (scope === undefined) throw new ApiError(403, "csrf_rejected", "Your sign-in changed.");
+      return api.setPrAnalysisWork(pr, body, scope);
+    },
+    onSuccess: (work) => {
+      client.setQueryData(key, work);
+      void client.invalidateQueries({ queryKey: prCheckKey(checkUrl) });
+      void client.invalidateQueries({ queryKey: ["pr-page", pr.repo.owner, pr.repo.name, pr.number] });
+      if (work.analysis_id) void client.invalidateQueries({ queryKey: ["tour", work.analysis_id] });
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && (error.code === "conflict" || error.code === "pr_head_changed")) {
+        void client.invalidateQueries({ queryKey: key });
+      }
+    },
+  });
+  return { read, request };
+}
 
 /** Cancels an analysis (partial results are discarded). */
 export const useCancelAnalysis = () => useMutation({ mutationFn: api.cancelAnalysis });

@@ -3,6 +3,8 @@
 pub use super::assessment_primary::{PrimaryCarry, PrimaryPoint};
 
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
+use super::pr_analysis_demand::{DemandKind, DemandSubject, record_request};
+use super::review_loop::PassCause;
 use super::{Db, read_tx, write_tx};
 use crate::error::DbError;
 use contracts::api::assessment::AssessmentComparison;
@@ -23,6 +25,9 @@ pub enum AssessmentError {
     /// A comment was marked while the pass input was being prepared.
     #[error("an assessment item is marked as not a review point")]
     MarkedItem,
+    /// The readers withdrew a previous explicit request or its head changed.
+    #[error("the comment assessment request no longer applies")]
+    Withdrawn,
     /// Storage or contract validation failed; the transaction is rolled back.
     #[error(transparent)]
     Database(#[from] DbError),
@@ -175,7 +180,8 @@ impl Assessments<'_> {
         request: &NewAssessmentPass,
         now: Timestamp,
     ) -> Result<AssessmentPass, AssessmentError> {
-        self.admit_inner(tenant, user, request, None, now).await
+        self.admit_inner(tenant, user, request, None, false, now)
+            .await
     }
 
     /// Admit the visible review pass, logical quota slot and all method jobs atomically.
@@ -187,7 +193,20 @@ impl Assessments<'_> {
         review: &super::review_loop::NewPass,
         now: Timestamp,
     ) -> Result<AssessmentPass, AssessmentError> {
-        self.admit_inner(tenant, user, request, Some(review), now)
+        self.admit_inner(tenant, user, request, Some(review), false, now)
+            .await
+    }
+
+    /// Admits more batches under existing demand without reselecting a checkbox.
+    pub async fn continue_review(
+        &self,
+        tenant: &str,
+        user: &UserId,
+        request: &NewAssessmentPass,
+        review: &super::review_loop::NewPass,
+        now: Timestamp,
+    ) -> Result<AssessmentPass, AssessmentError> {
+        self.admit_inner(tenant, user, request, Some(review), true, now)
             .await
     }
 
@@ -197,6 +216,7 @@ impl Assessments<'_> {
         user: &UserId,
         request: &NewAssessmentPass,
         review: Option<&super::review_loop::NewPass>,
+        continued: bool,
         now: Timestamp,
     ) -> Result<AssessmentPass, AssessmentError> {
         let mut tx = write_tx(self.pool).await?;
@@ -227,6 +247,23 @@ impl Assessments<'_> {
                 || review.question.is_some()
             {
                 return Err(DbError::Conflict.into());
+            }
+            if continued && review.cause == PassCause::Opened {
+                let active: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pr_analysis_demand d
+                        JOIN pull_requests p ON p.id=d.pull_request_id AND p.head_sha=d.head
+                        WHERE d.pull_request_id=? AND d.tenant_id=? AND d.head=?
+                          AND d.kind='comments' AND d.requested=1)",
+                )
+                .bind(input.pull_request_id)
+                .bind(tenant)
+                .bind(&input.head.0)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+                if !active {
+                    return Err(AssessmentError::Withdrawn);
+                }
             }
             if super::review_loop::active_in_pass(&mut tx, tenant, &review.sent).await? {
                 return Err(AssessmentError::MarkedItem);
@@ -275,6 +312,22 @@ impl Assessments<'_> {
                 .bind(wire_name(review.cause)?).bind(&input.head.0).bind(review.sent.len() as i64).bind(ts(now))
                 .bind(serde_json::to_string(&review.sent).map_err(DbError::from)?).bind(request.jobs[0].spec.job_id.to_string())
                 .execute(&mut *tx).await.map_err(DbError::from)?;
+            if !continued && review.cause == PassCause::Opened {
+                record_request(
+                    &mut tx,
+                    DemandSubject {
+                        tenant,
+                        pr_id: input.pull_request_id,
+                        head: &input.head,
+                        language: Default::default(),
+                    },
+                    &user.0,
+                    DemandKind::Comments,
+                    true,
+                    now,
+                )
+                .await?;
+            }
         }
         tx.commit().await.map_err(DbError::from)?;
         self.job_changes.publish(tenant);

@@ -4861,7 +4861,19 @@ export type JobTarget = { "type": "pull_request" } & PullRequestTarget | { "type
 /**
  * The refresh whose items are judged.
  */
-refresh_id: RefreshId, } | { "type": "pull_request_comments" } & PullRequestCommentsTarget | { "type": "pull_request_ask" } & PullRequestAskTarget;
+refresh_id: RefreshId, } | { "type": "pull_request_comments" } & PullRequestCommentsTarget | { "type": "pull_request_ask" } & PullRequestAskTarget | { "type": "line_annotations",
+/**
+ * PR owning the run.
+ */
+pull_request_id: number,
+/**
+ * Run receiving the validated explanations.
+ */
+run_id: LineAnnotationRunId,
+/**
+ * Batch index within the run.
+ */
+batch: number, };
 
 /**
  * Judgement state and its evidence.
@@ -4967,6 +4979,83 @@ reason: LeftOutReason, };
  * Why an undecided item is not part of "Decide the rest per recommendation". Open enum.
  */
 export type LeftOutReason = "gate" | "not_assessed" | "asked_again" | "incomplete";
+
+/**
+ * A checked LLM explanation of an added or removed line.
+ */
+export type LineAnnotation = {
+/**
+ * Path in the pinned tree of `side`; renamed files can have two paths.
+ */
+path: string,
+/**
+ * Head for an addition, base for a deletion.
+ */
+side: LineSide,
+/**
+ * One-based line number on that side.
+ */
+line: number,
+/**
+ * Explanation in the reader's selected language.
+ */
+text: string, };
+
+/**
+ * Identifier of a line annotation run at one PR revision and language.
+ */
+export type LineAnnotationRunId = string;
+
+/**
+ * Whole-PR progress plus the selected file's available annotations.
+ */
+export type LineAnnotations = {
+/**
+ * Progress of the shared request for this revision and language.
+ */
+state: LineAnnotationsState,
+/**
+ * Whether this reader requested the work.
+ */
+requested: boolean,
+/**
+ * Accepted explanations across the PR.
+ */
+completed_lines: number,
+/**
+ * Eligible changed lines across the PR.
+ */
+total_lines: number,
+/**
+ * Why queued work is waiting for its Codex payer, when known.
+ */
+detail: string | null,
+/**
+ * Explanations for the requested file.
+ */
+lines: Array<LineAnnotation>, };
+
+/**
+ * Exact revision and optional file whose text the screen displays.
+ */
+export type LineAnnotationsQuery = {
+/**
+ * Merge base of the diff.
+ */
+base_sha: CommitSha,
+/**
+ * Head commit of the diff.
+ */
+head_sha: CommitSha,
+/**
+ * Canonical path in the Files tree. Without it, only status and counts are returned.
+ */
+path: string | null, };
+
+/**
+ * State of the whole PR request.
+ */
+export type LineAnnotationsState = "idle" | "queued" | "running" | "partial" | "ready" | "failed";
 
 /**
  * A line ending other than LF.
@@ -5135,7 +5224,7 @@ kind: LlmJobKind, };
 /**
  * Kind of LLM work as shown in the activity list.
  */
-export type LlmJobKind = "analysis" | "flow_analysis" | "ranking" | "comment_assessment" | "ask";
+export type LlmJobKind = "analysis" | "flow_analysis" | "ranking" | "comment_assessment" | "line_annotations" | "ask";
 
 /**
  * Request and response of `PUT /api/v1/settings/llm/job-slots`.
@@ -6237,6 +6326,43 @@ repo: RepoRef,
 path: string, };
 
 /**
+ * The PR table's live status and its available analysis destinations.
+ */
+export type PrAnalysisWork = {
+/**
+ * Current head.
+ */
+head: CommitSha,
+/**
+ * Analysis of this head, if it exists.
+ */
+analysis_id: AnalysisId | null,
+/**
+ * Whether Flows and Dependencies can already open.
+ */
+review_ready: boolean,
+/**
+ * Plan and PR context.
+ */
+initial: PrWorkRow,
+/**
+ * Summary over all flows.
+ */
+flows: PrWorkRow,
+/**
+ * The accepted plan's flows, possibly while the PR context is still running.
+ */
+flow_rows: Array<PrFlowWorkRow>,
+/**
+ * Whole-PR comment assessment.
+ */
+comments: PrWorkRow,
+/**
+ * Whole-PR line annotations.
+ */
+annotations: PrWorkRow, };
+
+/**
  * PR state badge (plan §3.9 B1–B5); first match wins.
  */
 export type PrBadge = "blocked_failing" | "github_outdated" | "assessment_needed" | "assessing" | "questions_waiting" | "executing" | "waiting_for_bot_round" | "ready_to_merge";
@@ -6462,6 +6588,23 @@ viewed: FileViewedState | null,
  * Hunks (runs of changed lines without context) in file order.
  */
 hunks: Array<FileHunk>, };
+
+/**
+ * A named flow from the accepted plan.
+ */
+export type PrFlowWorkRow = {
+/**
+ * Stable plan id.
+ */
+id: FlowId,
+/**
+ * The accepted title.
+ */
+title: string,
+/**
+ * Selection state and shared progress.
+ */
+work: PrWorkRow, };
 
 /**
  * Page of pull requests the reader analysed, watched, or opened.
@@ -6692,6 +6835,41 @@ base_sha: CommitSha,
  * Head commit.
  */
 head_sha: CommitSha, };
+
+/**
+ * A selection and the shared state it controls.
+ */
+export type PrWorkRow = {
+/**
+ * Whether this reader selected it.
+ */
+selected: boolean,
+/**
+ * Whether this reader can withdraw their demand.
+ */
+can_withdraw: boolean,
+/**
+ * State of work on the current revision.
+ */
+state: PrWorkState,
+/**
+ * Optional human-readable reason or progress.
+ */
+detail: string | null, };
+
+/**
+ * One run's progress on the PR page.
+ */
+export type PrWorkState = "idle" | "waiting" | "queued" | "running" | "ready" | "partial" | "failed" | "stale";
+
+/**
+ * Target of a single selection change.
+ */
+export type PrWorkTarget = { "kind": "initial" } | { "kind": "all_flows" } | { "kind": "flow",
+/**
+ * Id from the accepted plan.
+ */
+flow_id: FlowId, } | { "kind": "comments" } | { "kind": "annotations" };
 
 /**
  * Durable first-Ask preflight state; pending is never interpreted as completed.
@@ -7902,6 +8080,36 @@ export type SetLanguageRequest = {
  * Language of LLM texts.
  */
 language: LlmLanguage, };
+
+/**
+ * Requests generation, or withdraws this reader's queued work.
+ */
+export type SetLineAnnotationsRequest = {
+/**
+ * Currently displayed diff.
+ */
+revision: ReviewRevision,
+/**
+ * True to request and retry any missing work.
+ */
+requested: boolean, };
+
+/**
+ * Changes only the reader's demand at the head they saw.
+ */
+export type SetPrAnalysisWork = {
+/**
+ * Displayed head.
+ */
+head: CommitSha,
+/**
+ * Row to change.
+ */
+target: PrWorkTarget,
+/**
+ * Whether the reader wants the work.
+ */
+selected: boolean, };
 
 /**
  * A Viewed write on the displayed manual review revision.

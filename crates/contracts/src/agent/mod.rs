@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub mod analyse_flow;
 pub mod ask;
+pub mod explain_lines;
 pub mod judge_work;
 pub mod plan;
 pub mod pr_context;
@@ -33,17 +34,20 @@ pub enum JobKind {
     JudgeWork,
     /// Assess a pull request's review comments, or answer a question about one (ADR-023).
     VerifyComments,
+    /// Explain a bounded batch of changed lines in Files.
+    ExplainLines,
 }
 
 impl JobKind {
     /// Every job kind, in pipeline order, then the dashboard's and the review loop's.
-    pub const ALL: [JobKind; 6] = [
+    pub const ALL: [JobKind; 7] = [
         Self::Plan,
         Self::PrContext,
         Self::AnalyseFlow,
         Self::Ask,
         Self::JudgeWork,
         Self::VerifyComments,
+        Self::ExplainLines,
     ];
 
     /// The claudius skills a job of this kind is given and needs (ADR-002); the runner gives only skills
@@ -52,8 +56,13 @@ impl JobKind {
     pub fn required_skills(self) -> &'static [&'static str] {
         match self {
             Self::Plan | Self::PrContext | Self::AnalyseFlow | Self::Ask => &ANALYSIS_SKILLS,
-            Self::JudgeWork | Self::VerifyComments => &[],
+            Self::JudgeWork | Self::VerifyComments | Self::ExplainLines => &[],
         }
+    }
+
+    /// Jobs that use an ephemeral workspace without model tools or credentials in the prompt.
+    pub const fn uses_tool_free_workspace(self) -> bool {
+        matches!(self, Self::JudgeWork | Self::ExplainLines)
     }
 
     /// The snake_case name used on the wire and in file names.
@@ -65,6 +74,7 @@ impl JobKind {
             Self::Ask => "ask",
             Self::JudgeWork => "judge_work",
             Self::VerifyComments => "verify_comments",
+            Self::ExplainLines => "explain_lines",
         }
     }
 }
@@ -95,6 +105,7 @@ pub fn output_schema(kind: JobKind) -> Result<Value, StrictSchemaError> {
         JobKind::VerifyComments => {
             strict::output_schema_for::<verify_comments::VerifyCommentsOutput>()
         }
+        JobKind::ExplainLines => strict::output_schema_for::<explain_lines::ExplainLinesOutput>(),
     }
 }
 

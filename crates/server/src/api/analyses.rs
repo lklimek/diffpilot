@@ -351,6 +351,7 @@ async fn create(
     body: Result<Json<CreateAnalysisRequest>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<AnalysisSummary>)> {
     let Json(request) = body.map_err(failure)?;
+    let _guard = crate::review_loop::lock_work(&session.tenant_id, &request.pr).await;
     let summary = ingest::create(&state, &session, &request)
         .await
         .map_err(failure)?;

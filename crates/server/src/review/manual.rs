@@ -9,7 +9,7 @@ use analysis::diff::FileDiff;
 use analysis::prepass::Prepass;
 use contracts::api::files::ReviewRevision;
 use contracts::api::pr::PrSummary;
-use contracts::common::PrRef;
+use contracts::common::{PrRef, RepoRef};
 use tokio::sync::{OnceCell, Semaphore};
 
 use crate::auth::Session;
@@ -88,6 +88,22 @@ struct ReaderPr {
     pr: PrRef,
 }
 
+impl ReaderPr {
+    fn new(session: &Session, pr: &PrRef) -> Self {
+        Self {
+            tenant: session.tenant_id.clone(),
+            user: session.user_id.clone(),
+            pr: PrRef {
+                repo: RepoRef {
+                    owner: pr.repo.owner.to_ascii_lowercase(),
+                    name: pr.repo.name.to_ascii_lowercase(),
+                },
+                number: pr.number,
+            },
+        }
+    }
+}
+
 struct Cached {
     prepared_at: Instant,
     review: Arc<Review>,
@@ -123,11 +139,7 @@ impl Default for Cache {
 
 impl Cache {
     pub(crate) fn forget(&self, session: &Session, pr: &PrRef, observed: &Review) {
-        let key = ReaderPr {
-            tenant: session.tenant_id.clone(),
-            user: session.user_id.clone(),
-            pr: pr.clone(),
-        };
+        let key = ReaderPr::new(session, pr);
         let mut entries = self
             .0
             .entries
@@ -143,11 +155,7 @@ impl Cache {
     }
 
     fn entry(&self, session: &Session, pr: &PrRef) -> Result<Entry, LoadError> {
-        let key = ReaderPr {
-            tenant: session.tenant_id.clone(),
-            user: session.user_id.clone(),
-            pr: pr.clone(),
-        };
+        let key = ReaderPr::new(session, pr);
         let mut entries = self
             .0
             .entries

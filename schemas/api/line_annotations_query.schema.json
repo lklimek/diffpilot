@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LineAnnotationsQuery",
+  "description": "Exact revision and optional file whose text the screen displays.",
+  "type": "object",
+  "properties": {
+    "base_sha": {
+      "description": "Merge base of the diff.",
+      "$ref": "#/$defs/CommitSha"
+    },
+    "head_sha": {
+      "description": "Head commit of the diff.",
+      "$ref": "#/$defs/CommitSha"
+    },
+    "path": {
+      "description": "Canonical path in the Files tree. Without it, only status and counts are returned.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "base_sha",
+    "head_sha"
+  ],
+  "$defs": {
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    }
+  }
+}

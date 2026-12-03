@@ -60,6 +60,10 @@ import { setControlledOwners } from "./set-controlled-owners";
 import { setFileViewed } from "./set-file-viewed";
 import { setLanguage } from "./set-language";
 import { updateComment } from "./update-comment";
+import { HttpResponse } from "msw";
+import { route } from "./common";
+import type { LineAnnotations, PrAnalysisWork, PrWorkRow } from "../../api/generated/types";
+import { prPage } from "../review-loop";
 
 /** Handlers of the mocked endpoints (fixtures/pr-482 seed and screen scenarios), one file per endpoint. */
 export const handlers = [
@@ -86,6 +90,30 @@ export const handlers = [
   askQuestion,
   askAnchored,
   getFiles,
+  route("getLineAnnotations", () =>
+    HttpResponse.json({
+      state: "idle",
+      requested: false,
+      completed_lines: 0,
+      total_lines: 0,
+      detail: null,
+      lines: [],
+    } satisfies LineAnnotations),
+  ),
+  route("getPrAnalysisWork", () => {
+    const empty: PrWorkRow = { selected: false, can_withdraw: false, state: "idle", detail: null };
+    const page = prPage();
+    return HttpResponse.json({
+      head: page.head,
+      analysis_id: null,
+      review_ready: false,
+      initial: empty,
+      flows: empty,
+      flow_rows: [],
+      comments: empty,
+      annotations: empty,
+    } satisfies PrAnalysisWork);
+  }),
   setFileViewed,
   getDependencies,
   listFeedback,

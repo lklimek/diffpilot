@@ -29,7 +29,9 @@ pub mod feedback;
 pub mod flow_work;
 pub mod github;
 pub mod jobs;
+pub mod line_annotations;
 pub mod llm_credentials;
+pub mod pr_analysis_demand;
 pub mod pull_requests;
 pub mod questions;
 pub mod repos;
@@ -155,7 +157,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The schema migrations in order, as `(version, description, SQL)`: the initial schema, then additive
 /// changes that upgrade an existing database in place.
-const MIGRATIONS: [(i64, &str, &str); 41] = [
+const MIGRATIONS: [(i64, &str, &str); 43] = [
     (1, "init", include_str!("../../migrations/0001_init.sql")),
     (
         2,
@@ -356,6 +358,16 @@ const MIGRATIONS: [(i64, &str, &str); 41] = [
         44,
         "manual_review_comment_requests",
         include_str!("../../migrations/0044_manual_review_comment_requests.sql"),
+    ),
+    (
+        45,
+        "line_annotation_jobs",
+        include_str!("../../migrations/0045_line_annotation_jobs.sql"),
+    ),
+    (
+        46,
+        "pr_analysis_demand",
+        include_str!("../../migrations/0046_pr_analysis_demand.sql"),
     ),
 ];
 

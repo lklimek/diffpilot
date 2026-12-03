@@ -18,10 +18,12 @@ use contracts::{
         analyses::{AnalysisState, AnalysisSummary, BackgroundAnalysisRequest},
         events::AnalysisEvent,
     },
+    common::PrRef,
     ids::{AnalysisId, FlowId},
     routes::{REQUEST_FLOW, SET_BACKGROUND_ANALYSIS},
 };
 use db::error::DbError;
+use db::repo::pr_analysis_demand::{DemandKind, DemandSubject};
 
 /// CSRF-protected scheduling routes.
 pub fn routes() -> Router<AppState> {
@@ -46,9 +48,27 @@ async fn request(
             action: "scheduled",
         }));
     }
+    let pr = PrRef {
+        repo: summary.pr.repo.clone(),
+        number: summary.pr.number,
+    };
+    let _guard = crate::review_loop::lock_work(&session.tenant_id, &pr).await;
     ingest::check_head(&state, &session, &summary)
         .await
         .map_err(failure)?;
+    state
+        .db
+        .flow_work()
+        .verify_planned_flow(id, &flow)
+        .await
+        .map_err(failure)?;
+    let record = state.db.analyses().get(id).await.map_err(failure)?;
+    let subject = DemandSubject {
+        tenant: &session.tenant_id,
+        pr_id: record.pull_request_id,
+        head: &record.head_sha,
+        language: record.language,
+    };
     // Verified outside the write; only the verified version is discarded (a newer result stays).
     let rejected = tour::rejected_stored_flows(&state, &summary)
         .await
@@ -67,9 +87,19 @@ async fn request(
             if discarded {
                 // Feedback on the discarded steps was removed: its MemCan memories are deleted.
                 crate::memcan::writer::nudge();
-            } else {
-                work.request(id, &flow, now).await?;
             }
+            state
+                .db
+                .pr_analysis_demand()
+                .set(
+                    subject,
+                    &session.user_id,
+                    DemandKind::Flow(Some(&flow)),
+                    true,
+                    Some(id),
+                    now,
+                )
+                .await?;
             Ok::<_, DbError>(AnalysisEvent::Analysis {
                 summary: state.db.analyses().summary(id).await?,
             })

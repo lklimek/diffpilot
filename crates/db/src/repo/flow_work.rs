@@ -110,6 +110,21 @@ impl FlowWork<'_> {
         }
         Ok(())
     }
+    /// Ensures a flow id belongs to the accepted plan.
+    pub async fn verify_planned_flow(&self, id: AnalysisId, flow: &FlowId) -> Result<(), DbError> {
+        let plan: PlanOutput = self
+            .db
+            .documents()
+            .get(id, DocumentKind::Plan, "")
+            .await?
+            .ok_or(DbError::NotFound)?;
+        if plan.flows.iter().any(|f| f.id == *flow) {
+            Ok(())
+        } else {
+            Err(DbError::NotFound)
+        }
+    }
+
     /// Request a planned flow, newest demand first. Claimed jobs are never interrupted.
     pub async fn request(
         &self,
@@ -117,15 +132,7 @@ impl FlowWork<'_> {
         flow: &FlowId,
         now: Timestamp,
     ) -> Result<(), DbError> {
-        let plan: PlanOutput = self
-            .db
-            .documents()
-            .get(id, DocumentKind::Plan, "")
-            .await?
-            .ok_or(DbError::NotFound)?;
-        if !plan.flows.iter().any(|f| f.id == *flow) {
-            return Err(DbError::NotFound);
-        }
+        self.verify_planned_flow(id, flow).await?;
         if self
             .db
             .documents()
@@ -136,7 +143,7 @@ impl FlowWork<'_> {
             return Ok(());
         }
         let mut tx = super::write_tx(&self.db.pool).await?;
-        sqlx::query("INSERT INTO flow_work (tenant_id,analysis_id,flow_id,requested_at) SELECT tenant_id,id,?,? FROM analyses WHERE id=? ON CONFLICT(analysis_id,flow_id) DO UPDATE SET requested_at=excluded.requested_at")
+        sqlx::query("INSERT INTO flow_work (tenant_id,analysis_id,flow_id,requested_at,legacy_request) SELECT tenant_id,id,?,?,1 FROM analyses WHERE id=? ON CONFLICT(analysis_id,flow_id) DO UPDATE SET requested_at=excluded.requested_at,legacy_request=1")
             .bind(&flow.0).bind(ts(now)).bind(id.to_string()).execute(&mut *tx).await?;
         demanded(&mut tx, id, flow, now).await?;
         self.commit_job_changes(tx, id).await?;
@@ -489,7 +496,7 @@ async fn demanded(
 }
 
 /// Withdraw only unclaimed work inside the same write transaction as the demand change.
-async fn withdraw(
+pub(super) async fn withdraw(
     tx: &mut sqlx::SqliteConnection,
     rows: Vec<sqlx::sqlite::SqliteRow>,
     now: Timestamp,

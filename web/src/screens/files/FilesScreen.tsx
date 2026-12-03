@@ -85,6 +85,7 @@ import { Workspace } from "../tour/Workspace";
 import { useAskChat, useAskLineStatuses, useAskPlace, type AnswerDraft } from "../review/askChat";
 import { rangeText } from "../../components/section/format";
 import { FileCode } from "./FileCode";
+import { LineAnnotationsControls, useFileLineAnnotations } from "./LineAnnotations";
 import { analysisPath, analysisProgressPath, commentsPath, prPath } from "../pr/paths";
 
 const short = (sha: string) => sha.slice(0, 7);
@@ -255,6 +256,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
   const known = fileOf(files.files, asked);
   // FilesScreen renders this view only for a pull request with files.
   const file = known ?? ordered[0]!;
+  const lineAnnotations = useFileLineAnnotations(tour.analysis.pr, file.path);
   const link: FilesLink = known
     ? { ...asked!, file: known.path }
     : { file: file.path, side: displaySide(file) };
@@ -916,6 +918,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
         headingRef={headingRef}
         oldCode={file.not_rendered ? undefined : { shown: oldCode, onToggle: () => setOldCode((s) => !s) }}
       />
+      <LineAnnotationsControls work={lineAnnotations} />
       {!file.not_rendered && (
         <p className="mt-1.5 mb-0 text-[12px] text-muted">
           Click a hunk for its flows. Click, Shift+click or drag line numbers to select lines as your own
@@ -939,6 +942,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
             file={file}
             ctx={ctx}
             revision={analysisId}
+            lineAnnotations={lineAnnotations.annotations}
             annotations={annotations}
             removedAnnotations={removedAnnotations}
             askLineHint="Selects the line and opens the Ask chat about it; the answer is LLM output."

@@ -125,6 +125,9 @@ enum Charge {
 /// A pass could not be requested or ingested.
 #[derive(Debug, thiserror::Error)]
 pub enum AssessError {
+    /// The caller selected the previous GitHub head.
+    #[error("the pull request changed before the assessment could be admitted")]
+    HeadMoved,
     /// A status comment cannot be assessed as a review point.
     #[error("status comments cannot be assessed")]
     StatusComment,
@@ -175,7 +178,7 @@ pub async fn request_pass(
     pr: i64,
     reason: PassReason,
 ) -> Result<PassQueued, AssessError> {
-    request(state, pr, reason, None, None).await
+    request(state, pr, reason, None, None, None).await
 }
 
 /// [`request_pass`] of an on-demand pass caused by `user`, who is charged with it: on-demand passes count toward
@@ -186,7 +189,18 @@ pub async fn request_pass_for(
     reason: PassReason,
     user: &str,
 ) -> Result<PassQueued, AssessError> {
-    request(state, pr, reason, None, Some(user)).await
+    request(state, pr, reason, None, Some(user), None).await
+}
+
+/// Requests work for the exact head seen by the reviewer.
+pub(crate) async fn request_pass_for_head(
+    state: &AppState,
+    pr: i64,
+    reason: PassReason,
+    user: &str,
+    head: &CommitSha,
+) -> Result<PassQueued, AssessError> {
+    request(state, pr, reason, None, Some(user), Some(head)).await
 }
 
 /// A continuation skips spacing, preserves the interrupted batch across questions and still counts toward the cap.
@@ -196,6 +210,7 @@ async fn request(
     reason: PassReason,
     continuation: Option<&PassRecord>,
     by: Option<&str>,
+    expected: Option<&CommitSha>,
 ) -> Result<PassQueued, AssessError> {
     let db = &state.db;
     if let PassReason::AssessAgain(item) = reason {
@@ -214,6 +229,10 @@ async fn request(
         );
         return Ok(PassQueued::Skipped);
     };
+    let record = db.pull_requests().get(pr).await?;
+    if expected.is_some_and(|head| head != &record.pr.head_sha) {
+        return Err(AssessError::HeadMoved);
+    }
     // Cheap check first; `start_pass` decides under its transaction.
     if db
         .review_loop()
@@ -224,7 +243,6 @@ async fn request(
     {
         return Ok(PassQueued::AlreadyRunning);
     }
-    let record = db.pull_requests().get(pr).await?;
     let now = Timestamp::now();
     let (user, question) = match reason {
         PassReason::Ask => match db.questions().next_unsent_for_pr(pr, now).await? {
@@ -426,12 +444,12 @@ async fn request(
     if reason != PassReason::Ask {
         return paired::admit(
             state,
-            &record.pr,
             &pass,
             &input,
             &items,
             snapshot.as_ref(),
             language,
+            continuation.is_some(),
         )
         .await;
     }
@@ -1202,10 +1220,23 @@ async fn advance(
     let rest =
         batch.and_then(|batch| continuation_reason(batch.cause).map(|reason| (batch, reason)));
     let handoff = rest.map(|(batch, _)| batch);
-    let ask = request(state, pr, PassReason::Ask, handoff, None).await?;
+    let ask = request(state, pr, PassReason::Ask, handoff, None, None).await?;
     match (ask, rest) {
         (PassQueued::Skipped, Some((batch, reason))) => {
-            request(state, pr, reason, Some(batch), batch.user_id.as_deref()).await
+            let head = (reason == PassReason::Opened).then_some(&batch.head);
+            match request(
+                state,
+                pr,
+                reason,
+                Some(batch),
+                batch.user_id.as_deref(),
+                head,
+            )
+            .await
+            {
+                Err(AssessError::HeadMoved) if head.is_some() => Ok(PassQueued::Skipped),
+                result => result,
+            }
         }
         _ => Ok(ask),
     }

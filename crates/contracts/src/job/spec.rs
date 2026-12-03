@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::JobKind;
-use crate::ids::{AnalysisId, CommitSha, JobId, PassId, RefreshId};
+use crate::ids::{AnalysisId, CommitSha, JobId, LineAnnotationRunId, PassId, RefreshId};
 use crate::job::access::AgentAccess;
 
 /// One agent job, self-contained (brief §5 item 1).
@@ -66,6 +66,16 @@ pub enum JobTarget {
     PullRequestComments(PullRequestCommentsTarget),
     /// Private comment Ask without an analysis or assessment pass; payer owns its Verify thread.
     PullRequestAsk(PullRequestAskTarget),
+    /// A batch of pinned code excerpts, without a checkout or agent credentials.
+    LineAnnotations {
+        /// PR owning the run.
+        #[ts(type = "number")]
+        pull_request_id: i64,
+        /// Run receiving the validated explanations.
+        run_id: LineAnnotationRunId,
+        /// Batch index within the run.
+        batch: u32,
+    },
 }
 
 impl JobTarget {
@@ -73,7 +83,10 @@ impl JobTarget {
     pub fn pull_request(&self) -> Option<&PullRequestTarget> {
         match self {
             Self::PullRequest(target) => Some(target),
-            Self::Dashboard { .. } | Self::PullRequestComments(_) | Self::PullRequestAsk(_) => None,
+            Self::Dashboard { .. }
+            | Self::PullRequestComments(_)
+            | Self::PullRequestAsk(_)
+            | Self::LineAnnotations { .. } => None,
         }
     }
 
@@ -83,7 +96,7 @@ impl JobTarget {
             Self::PullRequest(target) => Some(&target.repo),
             Self::PullRequestComments(target) => Some(&target.repo),
             Self::PullRequestAsk(target) => Some(&target.repo),
-            Self::Dashboard { .. } => None,
+            Self::Dashboard { .. } | Self::LineAnnotations { .. } => None,
         }
     }
 

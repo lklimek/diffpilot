@@ -130,13 +130,16 @@ fn container(spec: &JobSpec) -> Result<ContainerId, ProviderError> {
         ));
     }
     Ok(match (&spec.target, spec.kind) {
-        (JobTarget::Dashboard { .. }, JobKind::JudgeWork) => ContainerId::Judge {
+        (JobTarget::Dashboard { .. }, JobKind::JudgeWork)
+        | (JobTarget::LineAnnotations { .. }, JobKind::ExplainLines) => ContainerId::Judge {
             payer: spec.payer.clone(),
         },
-        (JobTarget::PullRequest(target), kind) if kind != JobKind::JudgeWork => ContainerId::Pr {
-            pull_request_id: target.pull_request_id,
-            payer: spec.payer.clone(),
-        },
+        (JobTarget::PullRequest(target), kind) if !kind.uses_tool_free_workspace() => {
+            ContainerId::Pr {
+                pull_request_id: target.pull_request_id,
+                payer: spec.payer.clone(),
+            }
+        }
         (JobTarget::PullRequestComments(target), JobKind::VerifyComments | JobKind::Ask) => {
             ContainerId::Pr {
                 pull_request_id: target.pull_request_id,
@@ -420,7 +423,7 @@ impl AppserverProvider {
         clean: &mut bool,
     ) -> Result<ProviderOutcome, ProviderError> {
         let session = match spec.kind {
-            JobKind::VerifyComments | JobKind::JudgeWork => None,
+            JobKind::VerifyComments | JobKind::JudgeWork | JobKind::ExplainLines => None,
             _ => spec
                 .working_session
                 .as_ref()
@@ -505,7 +508,7 @@ impl AppserverProvider {
                 spec,
                 LauncherAction::Ensure {
                     container: worker.clone(),
-                    memcan: if spec.kind == JobKind::JudgeWork {
+                    memcan: if spec.kind.uses_tool_free_workspace() {
                         None
                     } else {
                         spec.access.memcan.clone()
@@ -546,7 +549,7 @@ impl AppserverProvider {
             rpc.mkdir("/run/dp").await?;
             rpc.secret("/run/dp/model-key", minted.key.expose().as_bytes())
                 .await?;
-            if spec.kind != JobKind::JudgeWork {
+            if !spec.kind.uses_tool_free_workspace() {
                 rpc.secret(
                     "/run/dp/github-token",
                     spec.access
@@ -558,7 +561,7 @@ impl AppserverProvider {
                 .await?;
             }
             workspace::prepare(rpc, spec).await?;
-            if spec.kind != JobKind::JudgeWork {
+            if !spec.kind.uses_tool_free_workspace() {
                 // The first Ensure runs before a checkout exists; fetch again against the frozen tree.
                 self.fetch(spec, &worker, &events).await?;
             }
@@ -578,7 +581,7 @@ impl AppserverProvider {
             result = Err(ProviderError::Cancelled);
         }
         // Stop uncertain turns before any new work. Cleanup is bounded and never needs model commands.
-        let must_stop = result.is_err() || spec.kind == JobKind::JudgeWork;
+        let must_stop = result.is_err() || spec.kind.uses_tool_free_workspace();
         let mut cleanup = if must_stop {
             self.stop(spec, &worker).await
         } else {

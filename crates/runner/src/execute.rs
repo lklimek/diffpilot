@@ -387,17 +387,25 @@ impl Executor {
 fn misfit(spec: &JobSpec) -> Option<&'static str> {
     let dashboard = matches!(spec.target, JobTarget::Dashboard { .. });
     let comments = matches!(spec.target, JobTarget::PullRequestComments(_));
+    let annotations = matches!(spec.target, JobTarget::LineAnnotations { .. });
     if dashboard != (spec.kind == JobKind::JudgeWork)
         || comments != (spec.kind == JobKind::VerifyComments)
+        || annotations != (spec.kind == JobKind::ExplainLines)
     {
         return Some("the job kind does not match its target");
     }
     let holds_session =
         spec.flow_file.is_some() || spec.session.is_some() || spec.working_session.is_some();
-    if dashboard
-        && (holds_session || !spec.skills.is_empty() || spec.access != AgentAccess::default())
+    if spec.kind.uses_tool_free_workspace()
+        && (holds_session
+            || !spec.skills.is_empty()
+            || spec.access != AgentAccess::default()
+            || spec.pr_data.is_some()
+            || spec.context_pack.is_some())
     {
-        return Some("a dashboard job must not carry agent access, skills or a session");
+        return Some(
+            "an answer-only job must not carry agent access, skills, a checkout or a session",
+        );
     }
     let host = spec
         .assessment

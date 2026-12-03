@@ -16,6 +16,7 @@ type View = Pick<
 interface FileCodeProps extends View {
   file: PrFile;
   side?: LineSide;
+  lineAnnotations?: ReadonlyMap<string, string>;
   ctx: Omit<CodeContext, "analysisId">;
   revision: CodeRevision;
   /** LLM remarks of every analysed step on the file's side (one ◆ each). */
@@ -79,6 +80,7 @@ function RegionCode({
     revealLine,
     oldCode,
     onTotalLines,
+    lineAnnotations,
     ...view
   } = props;
   const query = { path: pathOn(file, side), side, from: range.start_line, to: range.end_line };
@@ -91,11 +93,12 @@ function RegionCode({
   return (
     <>
       {oldCode ? (
-        <DiffCode revision={revision} query={query} comments={ctx} />
+        <DiffCode revision={revision} query={query} comments={ctx} lineAnnotations={lineAnnotations} />
       ) : (
         <LinesCode
           ctx={ctx}
           revision={revision}
+          lineAnnotations={lineAnnotations}
           lines={lines}
           annotations={annotations.filter((a) => overlaps(a, range))}
           removedAnnotations={removedAnnotations}

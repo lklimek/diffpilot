@@ -46,6 +46,7 @@ import { loadLayout, saveLayout, showColumn } from "../tour/layout";
 import { isTyping, openGithubLine, pendingCountOf, useNoPageScroll } from "../tour/review";
 import { Workspace } from "../tour/Workspace";
 import { FileCode } from "./FileCode";
+import { LineAnnotationsControls, useFileLineAnnotations } from "./LineAnnotations";
 
 const revisionKey = ({ pr }: ManualFilesResponse) => JSON.stringify([pr.base_sha, pr.head_sha]);
 const MANUAL_SHORTCUTS = FILES_SHORTCUTS.filter(({ key }) => ["n", "p", "v", "d", "g", "?"].includes(key));
@@ -67,6 +68,7 @@ export function ManualFilesScreen() {
       <Admission
         key={`${scope}:${prFilesPath(pr)}`}
         reply={files.data}
+        checkFailed={files.isRefetchError}
         login={user.login}
         scope={scope}
         reload={async () => {
@@ -95,11 +97,13 @@ export function ManualFilesScreen() {
 
 function Admission({
   reply,
+  checkFailed,
   login,
   scope,
   reload,
 }: {
   reply: ManualFilesResponse;
+  checkFailed: boolean;
   login: string;
   scope: number;
   reload: () => Promise<ManualFilesResponse | undefined>;
@@ -119,6 +123,7 @@ function Admission({
       reply={stale ? opened : reply}
       login={login}
       scope={scope}
+      checkFailed={checkFailed}
       outdated={stale || Boolean(reply.files.current_head && reply.files.current_head !== opened.pr.head_sha)}
       onReload={async () => {
         const fresh = await reload();
@@ -135,12 +140,14 @@ function ManualReview({
   login,
   scope,
   outdated,
+  checkFailed,
   onReload,
 }: {
   reply: ManualFilesResponse;
   login: string;
   scope: number;
   outdated: boolean;
+  checkFailed: boolean;
   onReload: () => Promise<boolean>;
 }) {
   const { pr, files, threads, threads_status: threadsStatus, analysis_id: analysis } = reply;
@@ -162,7 +169,8 @@ function ManualReview({
   const [layout, setLayout] = useState(loadLayout);
   const [filter, setFilter] = useState("");
   const [oldCode, setOldCode] = useState(false);
-  const [comment, setComment] = useState<(CommentLine & { viewSide: LineSide }) | null>(null);
+  const [comment, setComment] = useState<CommentLine | null>(null);
+  const [inlineLink, setInlineLink] = useState<{ hash: string; side: LineSide } | null>(null);
   const [showPending, setShowPending] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [writeRejected, setWriteRejected] = useState(false);
@@ -171,6 +179,7 @@ function ManualReview({
     onSuccess: (loaded) => loaded && setWriteRejected(false),
   });
   const moved = outdated || writeRejected;
+  const writesBlocked = moved || checkFailed;
   const [hideContextChanges, changeContextVisibility] = useHideContextChanges(login);
   const mainRef = useRef<HTMLDivElement>(null);
   const draftScope = `pr:${prFilesPath(pr)}:${pr.head_sha}:${pr.base_sha}`;
@@ -184,19 +193,27 @@ function ManualReview({
       void client.invalidateQueries({ queryKey: key });
   };
   const actions = useCommentActions(source, writeError);
-  const link = parseFilesHash(location.hash);
-  const file =
-    files.files.find((f) => f.path === link?.file || (link?.side === "base" && f.old_path === link.file)) ??
-    treeOrder(files.files)[0];
+  const parsed = parseFilesHash(location.hash);
+  const linked =
+    parsed &&
+    files.files.find((f) => f.path === parsed.file || (parsed.side === "base" && f.old_path === parsed.file));
+  const link = linked ? parsed : undefined;
+  const file = linked ?? treeOrder(files.files)[0];
+  const lineAnnotations = useFileLineAnnotations(pr, file?.path, !writesBlocked);
   const active =
     file && comment && comment.target.path === pathOn(file, comment.target.side) ? comment : null;
   const side =
     file &&
-    (active?.viewSide ?? (link?.side === "base" && file.status !== "added" ? "base" : displaySide(file)));
+    (inlineLink?.hash === location.hash
+      ? inlineLink.side
+      : link?.side === "base" && file.status !== "added"
+        ? "base"
+        : displaySide(file));
   const open = (path: string) => {
     const next = files.files.find((f) => f.path === path);
     if (!next) return;
     setComment(null);
+    setInlineLink(null);
     setShowPending(false);
     void navigate({ hash: filesHash({ file: path, side: displaySide(next) }), search: location.search });
   };
@@ -226,8 +243,8 @@ function ManualReview({
     onError: writeError,
   });
   const disabled = (file: PrFile) =>
-    moved
-      ? "The pull request changed. Reload Files to mark the current revision."
+    writesBlocked
+      ? "Reload Files to verify the current revision before marking it."
       : file.viewed === null
         ? "GitHub did not report the Viewed mark for this file."
         : mark.isPending && mark.variables.file.path !== file.path
@@ -296,26 +313,25 @@ function ManualReview({
 
   const chooseLine = (target: CommentTarget, lines: LinesResponse, extend = false) => {
     if (!file || !side) return;
+    const path = pathOn(file, target.side);
     const previous = active?.target;
     const anchor =
-      extend && previous?.path === target.path && previous.side === target.side
+      extend && previous?.path === path && previous.side === target.side
         ? (previous.start_line ?? previous.line)
         : target.line;
     const start = Math.min(anchor, target.line);
     const end = Math.max(anchor, target.line);
-    const selection = { ...target, start_line: start === end ? null : start, line: end };
+    const selection = { ...target, path, start_line: start === end ? null : start, line: end };
+    const hash = filesHash({ file: file.path, side: target.side, line: start, end });
     setShowPending(false);
     setLayout((current) => showColumn(current, "inspector"));
     setComment({
       target: selection,
-      viewSide: side,
       placement: commentPlacement(lines, selection),
-      permalink: githubLineUrl(pr, { path: target.path, side: target.side, start, end }, false),
+      permalink: githubLineUrl(pr, { path, side: target.side, start, end }, false),
     });
-    void navigate(
-      { hash: filesHash({ file: file.path, side: target.side, line: start, end }), search: location.search },
-      { replace: true },
-    );
+    setInlineLink({ hash, side });
+    void navigate({ hash, search: location.search }, { replace: true });
   };
   const ctx: Omit<CodeContext, "analysisId"> = {
     hideContextChanges,
@@ -327,8 +343,8 @@ function ManualReview({
     onComment: chooseLine,
     onLineSelect: (target, how, lines) => chooseLine(target, lines, how.extend),
     revealComment: null,
-    onEditComment: moved ? undefined : actions.edit,
-    onDeleteComment: moved ? undefined : actions.remove,
+    onEditComment: writesBlocked ? undefined : actions.edit,
+    onDeleteComment: writesBlocked ? undefined : actions.remove,
   };
   let main: ReactNode = <StatusMessage kind="empty">This pull request has no files to show.</StatusMessage>;
   if (file && side) {
@@ -349,6 +365,7 @@ function ManualReview({
           viewed={{ ...viewedFor(file), onToggle: () => toggle(file, true) }}
           oldCode={file.not_rendered ? undefined : { shown: oldCode, onToggle: () => setOldCode(!oldCode) }}
         />
+        <LineAnnotationsControls work={lineAnnotations} />
         {file.not_rendered ? (
           <StatusMessage kind="empty">
             This file cannot be shown ({file.not_rendered.replaceAll("_", " ")}).
@@ -359,6 +376,7 @@ function ManualReview({
             file={file}
             side={side}
             revision={source}
+            lineAnnotations={lineAnnotations.annotations}
             ctx={ctx}
             annotations={[]}
             removedAnnotations={[]}
@@ -405,17 +423,19 @@ function ManualReview({
           onNavigate: (href) => void navigate(href),
         }}
       />
-      {moved && (
+      {writesBlocked && (
         <Banner
           tone="warn"
-          title="The pull request changed."
+          title={moved ? "The pull request changed." : "Could not check the current revision."}
           actions={
             <Tooltip tip="Reads the latest revision and disables writes to the old one.">
               <button
                 type="button"
                 className={buttonClass("plain", true)}
-                disabled={reload.isPending}
-                onClick={() => reload.mutate()}
+                aria-disabled={reload.isPending || undefined}
+                onClick={() => {
+                  if (!reload.isPending) reload.mutate();
+                }}
               >
                 {reload.isPending ? "Reloading Files…" : "Reload Files"}
               </button>
@@ -452,8 +472,8 @@ function ManualReview({
             <PendingReviewBlock
               review={pending.data}
               prUrl={pr.html_url}
-              onEdit={moved ? undefined : actions.edit}
-              onDelete={moved ? undefined : actions.remove}
+              onEdit={writesBlocked ? undefined : actions.edit}
+              onDelete={writesBlocked ? undefined : actions.remove}
             />
           ) : (
             <section aria-label="Manual review" className="grid gap-2">
@@ -461,19 +481,24 @@ function ManualReview({
                 <p className="m-0 text-xs text-muted">Some GitHub threads may be unavailable.</p>
               )}
               {pending.isError && <StatusMessage kind="error">{errorText(pending.error)}</StatusMessage>}
-              <CommentComposer
-                available={!moved && pending.data?.commenting_available === true}
-                line={active}
-                emptyHint="Select a line number to write a pending GitHub review comment."
-                comments={ctx.comments}
-                onCreate={actions.create}
-                onEdit={actions.edit}
-                onDelete={actions.remove}
-                onCancel={() => setComment(null)}
-                unresolved={unresolved}
-                onUnresolvedChange={setUnresolved}
-                drafts={drafts}
-              />
+              {pending.isPending && (
+                <StatusMessage kind="loading">Loading your pending review…</StatusMessage>
+              )}
+              {!writesBlocked && pending.data && (
+                <CommentComposer
+                  available={pending.data.commenting_available}
+                  line={active}
+                  emptyHint="Select a line number to write a pending GitHub review comment."
+                  comments={ctx.comments}
+                  onCreate={actions.create}
+                  onEdit={actions.edit}
+                  onDelete={actions.remove}
+                  onCancel={() => setComment(null)}
+                  unresolved={unresolved}
+                  onUnresolvedChange={setUnresolved}
+                  drafts={drafts}
+                />
+              )}
             </section>
           )
         }

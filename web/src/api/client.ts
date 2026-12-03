@@ -39,6 +39,8 @@ import type {
   NotificationChannel,
   NotificationSettings,
   PrPage,
+  PrAnalysisWork,
+  SetPrAnalysisWork,
   PrRef,
   PutChannelRequest,
   UserEvent,
@@ -71,6 +73,9 @@ import type {
   ItemPage,
   ItemQuery,
   LinesResponse,
+  LineAnnotations,
+  LineAnnotationsQuery,
+  SetLineAnnotationsRequest,
   ManualFilesResponse,
   ManualRangeQuery,
   LogoutRequest,
@@ -329,7 +334,7 @@ export function createApiClient(baseUrl = "") {
     const scoped = options.sessionScope !== undefined;
     const requestCsrf = () => {
       if (scoped && (options.sessionScope !== sessionScope || !csrfToken)) {
-        throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reopen Settings and try again.");
+        throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reload this page and try again.");
       }
       return needsCsrf || scoped ? (csrfToken ?? null) : null;
     };
@@ -421,6 +426,24 @@ export function createApiClient(baseUrl = "") {
       call<DiffResponse>("getPrFileDiff", { params: prParams(pr), query: { ...query }, sessionScope }),
     setPrFileViewed: (pr: PrRef, body: SetPrViewedRequest, sessionScope: number) =>
       call<void>("setPrFileViewed", { params: prParams(pr), body, sessionScope }),
+    getLineAnnotations: (
+      pr: PrRef,
+      query: LineAnnotationsQuery,
+      sessionScope: number,
+      signal?: AbortSignal,
+    ) =>
+      call<LineAnnotations>("getLineAnnotations", {
+        params: prParams(pr),
+        query: definedParams(query),
+        sessionScope,
+        signal,
+      }),
+    setLineAnnotations: (pr: PrRef, body: SetLineAnnotationsRequest, sessionScope: number) =>
+      call<LineAnnotations>("setLineAnnotations", { params: prParams(pr), body, sessionScope }),
+    getPrAnalysisWork: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
+      call<PrAnalysisWork>("getPrAnalysisWork", { params: prParams(pr), sessionScope, signal }),
+    setPrAnalysisWork: (pr: PrRef, body: SetPrAnalysisWork, sessionScope: number) =>
+      call<PrAnalysisWork>("setPrAnalysisWork", { params: prParams(pr), body, sessionScope }),
     setFileViewed: (id: AnalysisId, body: SetViewedRequest) =>
       call<void>("setFileViewed", { params: { id }, body }),
     getDependencies: (id: AnalysisId) => call<DependencyView>("getDependencies", { params: { id } }),

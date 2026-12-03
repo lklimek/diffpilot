@@ -588,6 +588,34 @@ pub const DELETE_PR_PENDING_COMMENT: Route = route(
     "/api/v1/prs/{owner}/{name}/{number}/files/pending-review/comments/{comment_id}",
     SessionCsrf,
 );
+/// Status and one file's accepted line annotations at a pinned revision.
+pub const GET_LINE_ANNOTATIONS: Route = route(
+    "getLineAnnotations",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/files/annotations",
+    READ,
+);
+/// Updates the reader's demand for whole-PR line annotations.
+pub const SET_LINE_ANNOTATIONS: Route = route(
+    "setLineAnnotations",
+    Put,
+    "/api/v1/prs/{owner}/{name}/{number}/files/annotations",
+    SessionCsrf,
+);
+/// Status and selected work on a pull request's landing page.
+pub const GET_PR_ANALYSIS_WORK: Route = route(
+    "getPrAnalysisWork",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/analysis-work",
+    READ,
+);
+/// Selects or withdraws analysis work at the displayed head.
+pub const SET_PR_ANALYSIS_WORK: Route = route(
+    "setPrAnalysisWork",
+    Put,
+    "/api/v1/prs/{owner}/{name}/{number}/analysis-work",
+    SessionCsrf,
+);
 /// R13: marks a file as viewed on GitHub, or removes the mark, as the user.
 pub const SET_FILE_VIEWED: Route = route(
     "setFileViewed",
@@ -913,6 +941,10 @@ pub const ROUTES: &[Route] = &[
     CREATE_PR_PENDING_COMMENT,
     UPDATE_PR_PENDING_COMMENT,
     DELETE_PR_PENDING_COMMENT,
+    GET_LINE_ANNOTATIONS,
+    SET_LINE_ANNOTATIONS,
+    GET_PR_ANALYSIS_WORK,
+    SET_PR_ANALYSIS_WORK,
     SET_FILE_VIEWED,
     GET_DEPENDENCIES,
     LIST_FEEDBACK,

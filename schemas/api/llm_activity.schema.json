@@ -161,6 +161,11 @@
           "const": "comment_assessment"
         },
         {
+          "description": "Explanations of changed lines in Files.",
+          "type": "string",
+          "const": "line_annotations"
+        },
+        {
           "description": "An Ask question.",
           "type": "string",
           "const": "ask"

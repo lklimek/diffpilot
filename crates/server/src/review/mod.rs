@@ -18,6 +18,7 @@ use crate::github::{checks, threads};
 use crate::state::AppState;
 
 pub mod comments;
+pub(crate) mod line_annotations;
 pub(crate) mod manual;
 pub mod viewed;
 

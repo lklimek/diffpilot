@@ -148,6 +148,21 @@ impl Documents<'_> {
         Ok(body.map(|body| serde_json::from_str(&body)).transpose()?)
     }
 
+    /// Keys of stored documents without decoding their bodies.
+    pub async fn keys(
+        &self,
+        analysis: AnalysisId,
+        kind: DocumentKind,
+    ) -> Result<Vec<String>, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT key FROM documents WHERE analysis_id=? AND kind=? ORDER BY key",
+        )
+        .bind(analysis.to_string())
+        .bind(kind.as_str())
+        .fetch_all(self.pool)
+        .await?)
+    }
+
     /// Every document of a kind, as `(key, body)` ordered by key.
     pub async fn list<T: DeserializeOwned>(
         &self,

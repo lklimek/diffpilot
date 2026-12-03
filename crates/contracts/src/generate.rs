@@ -29,8 +29,12 @@ use crate::api::feedback::{Feedback, FeedbackRequest};
 use crate::api::files::{
     FilesResponse, ManualFilesResponse, ManualRangeQuery, SetPrViewedRequest, SetViewedRequest,
 };
+use crate::api::line_annotations::{
+    LineAnnotations, LineAnnotationsQuery, SetLineAnnotationsRequest,
+};
 use crate::api::llm::LlmActivity;
 use crate::api::pr::{PrHistory, PrHistoryQuery, ResolvePrRequest, ResolvePrResponse};
+use crate::api::pr_analysis_work::{PrAnalysisWork, SetPrAnalysisWork};
 use crate::api::questions::{AnchoredAskRequest, AskQuestion, AskRequest};
 use crate::api::review::ReviewState;
 use crate::api::review_loop::{
@@ -102,6 +106,11 @@ pub const API_SCHEMAS: &[ApiSchema] = &[
         &[routes::GET_COMMENT_SOURCES],
     ),
     api_schema::<ApiError>("api_error", &[]),
+    api_schema::<LineAnnotations>("line_annotations", &[routes::GET_LINE_ANNOTATIONS]),
+    api_schema::<LineAnnotationsQuery>("line_annotations_query", &[]),
+    api_schema::<SetLineAnnotationsRequest>("set_line_annotations_request", &[]),
+    api_schema::<PrAnalysisWork>("pr_analysis_work", &[routes::GET_PR_ANALYSIS_WORK]),
+    api_schema::<SetPrAnalysisWork>("set_pr_analysis_work", &[]),
     api_schema::<MeResponse>("me_response", &[routes::GET_ME]),
     api_schema::<DashboardSummary>("dashboard_summary", &[routes::GET_DASHBOARD]),
     api_schema::<StartRefreshRequest>("start_refresh_request", &[]),
@@ -376,6 +385,11 @@ fn typescript_types() -> Result<String, GenerateError> {
     collector.visit::<AnalysisSummary>();
     collector.visit::<MyAnalysesQuery>();
     collector.visit::<MyAnalyses>();
+    collector.visit::<LineAnnotations>();
+    collector.visit::<LineAnnotationsQuery>();
+    collector.visit::<SetLineAnnotationsRequest>();
+    collector.visit::<PrAnalysisWork>();
+    collector.visit::<SetPrAnalysisWork>();
     collector.visit::<crate::api::analyses::BackgroundAnalysisRequest>();
     collector.visit::<AnalysisEvent>();
     collector.visit::<Tour>();

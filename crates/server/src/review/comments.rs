@@ -624,12 +624,11 @@ async fn own_pending_comment(
     token: &SecretString,
     pr: &PrSummary,
     comment_id: &str,
-    require_current_head: bool,
 ) -> Result<PendingComment, CommentError> {
     let pending = review::pending_comments(&state.config.github, token, &pr_of(pr))
         .await
         .map_err(github_error)?;
-    if require_current_head && pending.pull_request.head_oid != pr.head_sha.0 {
+    if pending.pull_request.head_oid != pr.head_sha.0 {
         return Err(CommentError::PrHeadChanged);
     }
     let incomplete = pending.incomplete;
@@ -659,7 +658,7 @@ pub async fn update(
     comment_id: &str,
     body: &str,
 ) -> Result<PendingComment, CommentError> {
-    update_for_pr(state, user_id, &summary.pr, comment_id, body, false).await
+    update_for_pr(state, user_id, &summary.pr, comment_id, body).await
 }
 
 pub(crate) async fn update_for_pr(
@@ -668,14 +667,13 @@ pub(crate) async fn update_for_pr(
     pr: &PrSummary,
     comment_id: &str,
     body: &str,
-    require_current_head: bool,
 ) -> Result<PendingComment, CommentError> {
     validate_body(body)?;
     let subject = pr_of(pr);
     let _write = lock_writes(user_id, &subject).await;
     require_commenting(state, &pr.repo).await?;
     let token = user_access_token(state, user_id).await?;
-    let comment = own_pending_comment(state, &token, pr, comment_id, require_current_head).await;
+    let comment = own_pending_comment(state, &token, pr, comment_id).await;
     let comment = note_rejected(state, user_id, &token, comment).await?;
     let updated = review::update_comment(&state.config.github, &token, &comment.id, body)
         .await
@@ -701,7 +699,7 @@ pub async fn delete(
     summary: &AnalysisSummary,
     comment_id: &str,
 ) -> Result<(), CommentError> {
-    delete_for_pr(state, user_id, &summary.pr, comment_id, false).await
+    delete_for_pr(state, user_id, &summary.pr, comment_id).await
 }
 
 pub(crate) async fn delete_for_pr(
@@ -709,13 +707,12 @@ pub(crate) async fn delete_for_pr(
     user_id: &str,
     pr: &PrSummary,
     comment_id: &str,
-    require_current_head: bool,
 ) -> Result<(), CommentError> {
     let subject = pr_of(pr);
     let _write = lock_writes(user_id, &subject).await;
     require_commenting(state, &pr.repo).await?;
     let token = user_access_token(state, user_id).await?;
-    let comment = own_pending_comment(state, &token, pr, comment_id, require_current_head).await;
+    let comment = own_pending_comment(state, &token, pr, comment_id).await;
     let comment = note_rejected(state, user_id, &token, comment).await?;
     let deleted = review::delete_comment(&state.config.github, &token, &comment.id)
         .await

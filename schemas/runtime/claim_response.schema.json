@@ -259,6 +259,11 @@
           "description": "Assess a pull request's review comments, or answer a question about one (ADR-023).",
           "type": "string",
           "const": "verify_comments"
+        },
+        {
+          "description": "Explain a bounded batch of changed lines in Files.",
+          "type": "string",
+          "const": "explain_lines"
         }
       ]
     },
@@ -334,6 +339,37 @@
             "type",
             "pull_request_id",
             "repo"
+          ]
+        },
+        {
+          "description": "A batch of pinned code excerpts, without a checkout or agent credentials.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "line_annotations"
+            },
+            "pull_request_id": {
+              "description": "PR owning the run.",
+              "type": "integer",
+              "format": "int64"
+            },
+            "run_id": {
+              "description": "Run receiving the validated explanations.",
+              "$ref": "#/$defs/LineAnnotationRunId"
+            },
+            "batch": {
+              "description": "Batch index within the run.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "pull_request_id",
+            "run_id",
+            "batch"
           ]
         }
       ]
@@ -422,6 +458,11 @@
         "repo",
         "pass_id"
       ]
+    },
+    "LineAnnotationRunId": {
+      "description": "Identifier of a line annotation run at one PR revision and language.",
+      "type": "string",
+      "format": "uuid"
     },
     "FlowFile": {
       "description": "Tagged flow output. Fixed paths are relative to the job directory, never model-controlled.",

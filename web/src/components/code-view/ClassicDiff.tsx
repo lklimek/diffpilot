@@ -15,6 +15,7 @@ import { CodeText, useTokens } from "./tokens";
 import { CHANGE_LOOK, changeLineText } from "./changeLook";
 import { AskLineButton, moveLineFocus, selectedTarget } from "./CodeView";
 import { LineGithub, type LineGithubLink } from "./LineGithub";
+import { LineExplanation } from "./LineExplanation";
 import { AskStatusMark } from "./AskStatusMark";
 import type { AskStatusAtLine } from "../ask/lineStatus";
 
@@ -34,6 +35,7 @@ export interface ClassicDiffProps {
   /** "Ask about this line": a new or unchanged line at the head, a removed line at the base; none without it. */
   onAskLine?: (target: CommentTarget) => void;
   askStatus?: AskStatusAtLine;
+  lineAnnotations?: ReadonlyMap<string, string>;
 }
 
 interface AskLines {
@@ -99,11 +101,13 @@ function Hunk({
   tokens,
   comments,
   ask,
+  lineAnnotations,
 }: {
   hunk: DiffHunk;
   tokens: Token[][] | undefined;
   comments: Comments;
   ask?: AskLines;
+  lineAnnotations?: ReadonlyMap<string, string>;
 }) {
   return (
     <>
@@ -114,6 +118,7 @@ function Hunk({
         const mine = lineComments(l, comments);
         const open = mine !== null && comments.open.has(mine[0]);
         const at = askRef(l);
+        const explanation = at && l.kind !== "context" ? lineAnnotations?.get(at.key) : undefined;
         const askStatus = at ? ask?.status?.(at.side, at.line) : undefined;
         const github = at && ask?.githubLine?.(at.side, at.line, l.kind !== "context");
         const number = (value: number | null, side: LineSide) => {
@@ -138,6 +143,7 @@ function Hunk({
         };
         return (
           <Fragment key={i}>
+            {explanation && <LineExplanation text={explanation} />}
             <div
               data-diff-line={l.kind}
               data-ask-side={at?.side}
@@ -221,6 +227,7 @@ export function ClassicDiff({
   onDeleteComment,
   onAskLine,
   askStatus,
+  lineAnnotations,
 }: ClassicDiffProps) {
   const id = useId();
   const [focusKey, setFocusKey] = useState<string | null>(null);
@@ -265,7 +272,14 @@ export function ClassicDiff({
       {diff.hunks.length === 0 && <p className="m-0 px-2 font-sans text-muted">No change in this range.</p>}
       <div className="w-max min-w-full">
         {diff.hunks.map((hunk, i) => (
-          <Hunk key={hunk.header} hunk={hunk} tokens={tokens?.[i] ?? undefined} comments={shared} ask={ask} />
+          <Hunk
+            key={hunk.header}
+            hunk={hunk}
+            tokens={tokens?.[i] ?? undefined}
+            comments={shared}
+            ask={ask}
+            lineAnnotations={lineAnnotations}
+          />
         ))}
       </div>
     </div>

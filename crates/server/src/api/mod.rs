@@ -33,6 +33,7 @@ mod manual_files;
 mod marks;
 pub mod notifications;
 pub mod pr;
+mod pr_analysis_work;
 pub mod questions;
 mod ranking_usage;
 pub mod review_loop;
@@ -68,6 +69,7 @@ pub fn router(state: AppState) -> Router {
         .merge(feedback::routes())
         .merge(files::routes())
         .merge(manual_files::routes())
+        .merge(pr_analysis_work::routes())
         .merge(health::routes())
         .merge(github_app::routes())
         .merge(lines::routes())

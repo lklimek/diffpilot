@@ -192,7 +192,7 @@ pub async fn create(
     let created = state
         .db
         .analyses()
-        .create(
+        .create_requested(
             NewAnalysis {
                 id: AnalysisId::new_random(),
                 tenant_id: session.tenant_id.clone(),

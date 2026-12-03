@@ -75,6 +75,10 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | POST | `…/files/pending-review/comments` | session_csrf | `ReviewRevision` query, `CreateCommentRequest` body | 201 `CreateCommentResponse` |
 | PATCH | `…/files/pending-review/comments/{comment_id}` | session_csrf | `ReviewRevision` query, `UpdateCommentRequest` body | `PendingComment` |
 | DELETE | `…/files/pending-review/comments/{comment_id}` | session_csrf | `ReviewRevision` query | 204 |
+| GET | `…/files/annotations` | read | `LineAnnotationsQuery` | `LineAnnotations` |
+| PUT | `…/files/annotations` | session_csrf | `SetLineAnnotationsRequest` | `LineAnnotations` |
+| GET | `/api/v1/prs/{owner}/{name}/{number}/analysis-work` | read | – | `PrAnalysisWork` |
+| PUT | `/api/v1/prs/{owner}/{name}/{number}/analysis-work` | session_csrf | `SetPrAnalysisWork` | `PrAnalysisWork` |
 | GET | `/api/v1/analyses/{id}/dependencies` | read | – | `DependencyView` (R15 `getDependencies`, v1.2; 409 `analysis_not_finished` until the analysis base is stored) |
 | GET / POST | `/api/v1/analyses/{id}/feedback` | read / session_csrf | – / `FeedbackRequest` | `Feedback[]` / `Feedback` |
 | DELETE | `…/feedback/{feedback_id}` | session_csrf | – | 204 |
@@ -95,6 +99,16 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   comment writes also require the SHA pair and verify the live PR before writing. A changed revision yields
   409 `pr_head_changed`. Pending comments are private to the GitHub user until they submit the review there.
   Creation preserves idempotency per user and request key across retries.
+- **Line annotations** are generated only on request. The linked Codex plan of the admitting reader pays
+  for bounded jobs that explain changed lines on each side of the diff. The worker receives source excerpts
+  and uses a workspace without model tools or repository access. Results are shared for the same PR, merge
+  base, head, and language. The server validates each line anchor against its batch. A retry preserves the
+  accepted explanations and queues incomplete batches. Reads and visibility changes only reuse stored results.
+  Requests exceeding 2,048 batches or 32 MiB of prompts return `range_too_large` before admitting any jobs.
+- **Analysis work** reports the current head and the reader's selections for the PR table. A flow selection
+  can wait for Initial analysis. A per-flow selection overrides that reader's all-flows choice. Withdrawing
+  a selection affects unclaimed jobs only after other readers' and Watch requests are checked. Starts and
+  withdrawals use the same runner queue and admission controls as their section actions.
 - **Ranges** (`lines`, `diff`): query `path`, `side` (`head` | `base`), `from`, `to`; `1 ≤ from ≤ to`,
   `to − from + 1 ≤ RangeQuery::MAX_LINES` (2000) else `range_too_large`; `to` is clamped to the file. The API
   never serves whole files (brief §7). `side=base` serves the base commit (deleted or emptied files, removed

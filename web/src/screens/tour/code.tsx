@@ -119,6 +119,7 @@ interface LinesCodeProps extends Pick<
   | "beforeControl"
   | "afterControl"
   | "leadingControl"
+  | "lineAnnotations"
 > {
   ctx: Omit<CodeContext, "analysisId">;
   revision: CodeRevision;
@@ -188,6 +189,7 @@ export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
             key={block.base_start}
             ctx={ctx}
             revision={revision}
+            lineAnnotations={view.lineAnnotations}
             path={ctx.files?.find((file) => pathOn(file, data.side) === data.path)?.old_path ?? data.path}
             side="base"
             ranges={[
@@ -250,12 +252,21 @@ function CodeRange({
   ctx,
   revision,
   query,
+  lineAnnotations,
 }: {
   ctx: Omit<CodeContext, "analysisId">;
   revision: CodeRevision;
   query: RangeQuery;
+  lineAnnotations?: ReadonlyMap<string, string>;
 }) {
-  return <LinesCode ctx={ctx} revision={revision} lines={useLines(revision, query)} />;
+  return (
+    <LinesCode
+      ctx={ctx}
+      revision={revision}
+      lines={useLines(revision, query)}
+      lineAnnotations={lineAnnotations}
+    />
+  );
 }
 
 interface Chunks {
@@ -275,14 +286,25 @@ function CodeChunks({
   path,
   side,
   ranges,
-}: Chunks & { ctx: Omit<CodeContext, "analysisId">; revision: CodeRevision }) {
+  lineAnnotations,
+}: Chunks & {
+  ctx: Omit<CodeContext, "analysisId">;
+  revision: CodeRevision;
+  lineAnnotations?: ReadonlyMap<string, string>;
+}) {
   const chunks = rangeChunks(path, side, ranges);
   const [shown, setShown] = useState(1);
   const next = chunks[shown];
   return (
     <div data-code-path={path} className="grid gap-1.5">
       {chunks.slice(0, shown).map((query) => (
-        <CodeRange key={`${query.from}-${query.to}`} ctx={ctx} revision={revision} query={query} />
+        <CodeRange
+          key={`${query.from}-${query.to}`}
+          ctx={ctx}
+          revision={revision}
+          query={query}
+          lineAnnotations={lineAnnotations}
+        />
       ))}
       {next && (
         <Tooltip
@@ -339,8 +361,10 @@ export function DiffCode({
   revision,
   query,
   comments,
+  lineAnnotations,
 }: {
   revision: CodeRevision;
+  lineAnnotations?: ReadonlyMap<string, string>;
   query: RangeQuery;
   /** The reviewer's pending comments with edit and delete, marked on their lines. */
   comments?: Pick<
@@ -360,6 +384,7 @@ export function DiffCode({
       githubLine={githubLine}
       highlight={highlight}
       comments={comments?.comments}
+      lineAnnotations={lineAnnotations}
       onEditComment={comments?.onEditComment}
       onDeleteComment={comments?.onDeleteComment}
       {...askLineActions(comments ?? {}, query.path, query.side)}

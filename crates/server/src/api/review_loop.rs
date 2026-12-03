@@ -70,6 +70,9 @@ fn item_list(nos: &[u32]) -> String {
 impl ApiErrorSource for ReviewLoopApiError {
     fn code(&self) -> ApiErrorCode {
         match self {
+            Self::Assess(error) if matches!(error.as_ref(), assess::AssessError::HeadMoved) => {
+                ApiErrorCode::PrHeadChanged
+            }
             Self::Assess(error)
                 if matches!(
                     error.as_ref(),
@@ -113,6 +116,11 @@ impl ApiErrorSource for ReviewLoopApiError {
 
     fn public_message(&self) -> Cow<'static, str> {
         match self {
+            Self::Assess(error) if matches!(error.as_ref(), assess::AssessError::HeadMoved) => {
+                Cow::Borrowed(
+                    "The pull request changed. Reload it before requesting an assessment.",
+                )
+            }
             Self::Assess(error) if matches!(error.as_ref(), assess::AssessError::StatusComment) => {
                 Cow::Borrowed("Status comments cannot be assessed.")
             }
@@ -336,7 +344,8 @@ async fn start_assessment(
     path: PrPath,
 ) -> ApiResult<Response> {
     let handle = handle_of(&state, &session, path).await?;
-    request_assessment(&state, &session, handle.id, PassReason::Opened).await
+    let _guard = review_loop::lock_work(&session.tenant_id, &handle.pr).await;
+    request_assessment(&state, &session, handle.id, PassReason::Opened, None).await
 }
 
 async fn read_again(
@@ -424,17 +433,49 @@ async fn assess_again(
         &session,
         handle.id,
         PassReason::AssessAgain(item.id),
+        None,
     )
     .await
 }
 
-async fn request_assessment(
+pub(super) async fn request_assessment(
     state: &AppState,
     session: &Session,
     pr: i64,
     reason: PassReason,
+    expected: Option<&contracts::ids::CommitSha>,
 ) -> ApiResult<Response> {
-    match assess::request_pass_for(state, pr, reason, &session.user_id).await {
+    let result = if reason == PassReason::Opened {
+        let record = state
+            .db
+            .pull_requests()
+            .get(pr)
+            .await
+            .map_err(LoopError::from)?;
+        let head = expected.unwrap_or(&record.pr.head_sha);
+        let result = assess::request_pass_for_head(state, pr, reason, &session.user_id, head).await;
+        if matches!(result, Ok(assess::PassQueued::AlreadyRunning)) {
+            let demand = db::repo::pr_analysis_demand::DemandSubject {
+                tenant: &session.tenant_id,
+                pr_id: pr,
+                head,
+                language: contracts::common::LlmLanguage::default(),
+            };
+            let joined = state
+                .db
+                .pr_analysis_demand()
+                .join_comments(demand, &session.user_id, Timestamp::now())
+                .await
+                .map_err(LoopError::from)?;
+            if joined && expected.is_some() {
+                return Ok(StatusCode::ACCEPTED.into_response());
+            }
+        }
+        result
+    } else {
+        assess::request_pass_for(state, pr, reason, &session.user_id).await
+    };
+    match result {
         Ok(assess::PassQueued::AlreadyRunning) => Err(LoopError::AssessmentRunning.into()),
         Ok(assess::PassQueued::Skipped) if reason == PassReason::Opened => {
             Ok(StatusCode::NO_CONTENT.into_response())

@@ -161,17 +161,18 @@ pub async fn claim(
         })
         .await?;
     let claim = match claimed {
-        Some(job) if matches!(job.spec.target, JobTarget::Dashboard { .. }) => {
+        Some(job) if job.spec.kind.uses_tool_free_workspace() => {
             tracing::info!(
                 job = %job.id,
                 attempt = job.attempt,
                 runner = %request.runner_id,
-                "runner claimed a dashboard job"
+                kind = job.spec.kind.as_str(),
+                "runner claimed an answer-only job"
             );
             Some(Claim {
                 job_token: token,
                 lease_expires_at,
-                spec: dashboard_spec(&job),
+                spec: tool_free_spec(&job),
             })
         }
         Some(job) => {
@@ -241,7 +242,7 @@ pub async fn claim(
 
 /// A dashboard job's spec as handed out: it holds nothing beyond its prompt and schema, whatever was stored (no
 /// session, context pack, skills, installation token or MemCan endpoint; ADR-018, threat model T17).
-fn dashboard_spec(job: &JobRecord) -> contracts::job::spec::JobSpec {
+fn tool_free_spec(job: &JobRecord) -> contracts::job::spec::JobSpec {
     contracts::job::spec::JobSpec {
         session: None,
         working_session: None,
@@ -288,7 +289,9 @@ async fn prepare_spec(
     let (analysis, pull_request_id) = match &spec.target {
         JobTarget::PullRequest(target) => (Some(target.analysis_id), target.pull_request_id),
         JobTarget::PullRequestAsk(target) => (None, target.pull_request_id),
-        JobTarget::Dashboard { .. } | JobTarget::PullRequestComments(_) => {
+        JobTarget::Dashboard { .. }
+        | JobTarget::LineAnnotations { .. }
+        | JobTarget::PullRequestComments(_) => {
             return Err(DbError::NotFound.into());
         }
     };
@@ -434,7 +437,9 @@ async fn github_access(
                 .pr
                 .repo
         }
-        JobTarget::Dashboard { .. } => return Err(DbError::NotFound.into()),
+        JobTarget::Dashboard { .. } | JobTarget::LineAnnotations { .. } => {
+            return Err(DbError::NotFound.into());
+        }
     };
     let runtime = SignedDuration::from_secs(i64::from(job.spec.limits.max_runtime_secs));
     let token = match app_token::mint_for_job(&config.github, &repo, now, runtime).await {
