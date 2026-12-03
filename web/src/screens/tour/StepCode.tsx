@@ -7,7 +7,7 @@ import { inApp } from "../../components/inApp";
 import { CONTEXT_ACTION, ContextFold } from "../../components/code-view/ContextFold";
 import { Tooltip } from "../../components/tooltip/Tooltip";
 import { StatusMessage } from "../../components/status/StatusMessage";
-import { LinesCode } from "./code";
+import { LinesCode, type CodeContext } from "./code";
 
 type Direction = "above" | "below";
 type Neighbour = { step: Step; label: string; href: string };
@@ -40,7 +40,7 @@ function present(range: LineRange) {
 }
 
 function useContextBatches(
-  { analysisId }: ComponentProps<typeof LinesCode>["ctx"],
+  { analysisId }: CodeContext,
   { file, side }: Step["facts"],
   direction: Direction,
   edge: number,
@@ -141,7 +141,8 @@ export function StepCode({
   lines,
   ctx,
   ...props
-}: ComponentProps<typeof LinesCode> & {
+}: Omit<ComponentProps<typeof LinesCode>, "ctx" | "revision"> & {
+  ctx: CodeContext;
   step: Step;
   siblings: readonly Neighbour[];
   onStep: (id: string) => void;
@@ -203,6 +204,7 @@ export function StepCode({
     <LinesCode
       {...props}
       ctx={ctx}
+      revision={ctx.analysisId}
       lines={lines}
       before={
         showLeading && docs.data ? [...before.rows, { lines: docs.data, kind: "leading" }] : before.rows

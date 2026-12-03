@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetPrViewedRequest",
+  "description": "A Viewed write on the displayed manual review revision.",
+  "type": "object",
+  "properties": {
+    "revision": {
+      "description": "The revision the reader viewed.",
+      "$ref": "#/$defs/ReviewRevision"
+    },
+    "change": {
+      "description": "The file and the mark to set.",
+      "$ref": "#/$defs/SetViewedRequest"
+    }
+  },
+  "required": [
+    "revision",
+    "change"
+  ],
+  "$defs": {
+    "ReviewRevision": {
+      "description": "The immutable revisions the browser opened in manual Files.",
+      "type": "object",
+      "properties": {
+        "base_sha": {
+          "description": "Merge base of the diff.",
+          "$ref": "#/$defs/CommitSha"
+        },
+        "head_sha": {
+          "description": "Head commit of the diff.",
+          "$ref": "#/$defs/CommitSha"
+        }
+      },
+      "required": [
+        "base_sha",
+        "head_sha"
+      ]
+    },
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    },
+    "SetViewedRequest": {
+      "description": "Body of `PUT /api/v1/analyses/{id}/files/viewed`.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "`PrFile::path` of a file of the analysis.",
+          "type": "string"
+        },
+        "viewed": {
+          "description": "True marks the file as viewed on GitHub, false removes the mark.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "viewed"
+      ]
+    }
+  }
+}

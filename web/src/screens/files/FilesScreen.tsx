@@ -33,7 +33,7 @@ import {
 import { useReviewStateStore } from "../../api/review-state";
 import { BlockNav } from "../../components/block-nav/BlockNav";
 import type { MarkerTarget } from "../../components/code-view/markers";
-import { FileHeader, type ViewedControl } from "../../components/files/FileHeader";
+import { FileHeader, type ViewedState } from "../../components/files/FileHeader";
 import { FileTree } from "../../components/files/FileTree";
 import {
   displaySide,
@@ -219,7 +219,18 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
     path: string;
     message: string;
     signedOut: boolean;
+    sidebar: boolean;
+    mark: boolean;
   } | null>(null);
+  if (
+    viewedError &&
+    files.files.some(
+      (at) =>
+        at.path === viewedError.path && at.viewed !== null && (at.viewed === "viewed") === viewedError.mark,
+    )
+  ) {
+    setViewedError(null);
+  }
   const [inspectorFlash, setInspectorFlash] = useState<(MarkerTarget & { nonce: number }) | null>(null);
   const openPath = useRef<string | null>(null);
   // Where Shift+click and drags extend from: the last line number pressed in this file.
@@ -479,8 +490,18 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
 
   // Viewed: the mark changes only after GitHub confirmed; a mark then opens the next file (Q6, A1).
   const headMoved = files.current_head !== null && files.current_head !== tour.analysis.pr.head_sha;
-  const toggleViewed = () => {
-    const at = file;
+  const viewedDisabledReason = (at: PrFile) =>
+    headMoved
+      ? `This analysis is for ${short(tour.analysis.pr.head_sha)}; the PR is now at ${short(files.current_head!)}. Marking Viewed would apply to newer code on GitHub.`
+      : at.viewed === null
+        ? files.viewed_status === "partial"
+          ? "Viewed state not read: GitHub lists only the first 3000 files of a pull request. Mark it on GitHub."
+          : "Viewed state not read from GitHub (GitHub did not answer); nothing is assumed. Mark it on GitHub."
+        : setViewed.isPending && setViewed.variables?.path !== at.path
+          ? `Saving the Viewed mark of ${fileName(setViewed.variables!.path)} to GitHub; this file can be marked once GitHub confirmed it.`
+          : null;
+  const toggleViewed = (at: PrFile, sidebar: boolean) => {
+    if (setViewed.isPending || viewedDisabledReason(at)) return;
     const mark = at.viewed !== "viewed";
     setViewedError(null);
     setViewed.mutate(
@@ -490,7 +511,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
           if (!mark) return say(`Removed the Viewed mark of ${fileName(at.path)} on GitHub.`);
           const next = nextFile(files.files, at.path);
           // The next file opens only while the reader is still on the file they marked.
-          if (!next || openPath.current !== at.path)
+          if (sidebar || !next || openPath.current !== at.path)
             return say(`Marked ${fileName(at.path)} as viewed on GitHub.`);
           open(next.path);
           setFocusNext({ heading: next.path });
@@ -500,7 +521,13 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
         },
         onError: (error) => {
           const code: ApiErrorCode | null = error instanceof ApiError ? error.code : null;
-          setViewedError({ path: at.path, message: errorText(error), signedOut: code === "unauthenticated" });
+          setViewedError({
+            path: at.path,
+            message: errorText(error),
+            signedOut: code === "unauthenticated",
+            sidebar,
+            mark,
+          });
           // The PR moved on, or the mark may have changed: read the list again (head, marks).
           if (code === "pr_head_changed" || code === "github_unavailable")
             void queryClient.invalidateQueries({ queryKey: ["files", analysisId] });
@@ -508,28 +535,19 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
       },
     );
   };
-  const viewed: ViewedControl = {
-    state: file.viewed,
-    saving: setViewed.isPending && setViewed.variables?.path === file.path,
-    disabledReason: headMoved
-      ? `This analysis is for ${short(tour.analysis.pr.head_sha)}; the PR is now at ${short(files.current_head!)}. Marking Viewed would apply to newer code on GitHub.`
-      : file.viewed === null
-        ? files.viewed_status === "partial"
-          ? "Viewed state not read: GitHub lists only the first 3000 files of a pull request. Mark it on GitHub."
-          : "Viewed state not read from GitHub (GitHub did not answer); nothing is assumed. Mark it on GitHub."
-        : setViewed.isPending && setViewed.variables?.path !== file.path
-          ? `Saving the Viewed mark of ${fileName(setViewed.variables!.path)} to GitHub; this file can be marked once GitHub confirmed it.`
-          : null,
+  const viewedFor = (at: PrFile, sidebar: boolean): ViewedState => ({
+    state: at.viewed,
+    saving: setViewed.isPending && setViewed.variables?.path === at.path,
+    disabledReason: viewedDisabledReason(at),
     error:
-      viewedError?.path === file.path
+      viewedError?.path === at.path && viewedError.sidebar === sidebar
         ? {
             message: viewedError.message,
-            retry: toggleViewed,
             signIn: viewedError.signedOut ? routes.authLogin.path : undefined,
           }
         : null,
-    onToggle: toggleViewed,
-  };
+  });
+  const viewed = { ...viewedFor(file, false), onToggle: () => toggleViewed(file, false) };
 
   // `c`: the open comment, else the selection's last line or the hunk's first line.
   const commentOnCurrentLine = () => {
@@ -570,7 +588,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
           return previous && open(previous.path);
         }
         case "toggle_viewed":
-          if (!viewed.saving && !viewed.disabledReason) toggleViewed();
+          if (!viewed.saving && !viewed.disabledReason) viewed.onToggle();
           return;
         case "toggle_old_code":
           if (!file.not_rendered) setOldCode((s) => !s);
@@ -696,7 +714,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
 
   const diff = lines && (
     <DiffCode
-      analysisId={analysisId}
+      revision={analysisId}
       query={{ path: pathOn(file, lines.side), side: lines.side, from: lines.from, to: lines.to }}
       comments={{
         comments: pending.data?.comments ?? [],
@@ -920,6 +938,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
             key={file.path}
             file={file}
             ctx={ctx}
+            revision={analysisId}
             annotations={annotations}
             removedAnnotations={removedAnnotations}
             askLineHint="Selects the line and opens the Ask chat about it; the answer is LLM output."
@@ -1028,6 +1047,8 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
             filter={filter}
             onFilter={setFilter}
             onSelect={open}
+            viewedFor={(at) => viewedFor(at, true)}
+            onToggleViewed={(at) => toggleViewed(at, true)}
           />
         }
         main={centre}

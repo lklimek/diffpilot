@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import { ApiError, errorText } from "../../api/client";
 import type { AnalysisId, AnalysisSummary, LlmLanguage, PrRef } from "../../api/generated/types";
-import { prCheckKey, useCreateAnalysis, useResolvePr } from "../../api/queries";
+import { prCheckKey, useCreateAnalysis, type useResolvePr } from "../../api/queries";
 import { useTabActivity } from "../../app/tabStatus";
 import { Banner } from "../../components/banner/Banner";
 import { busyTip, buttonClass } from "../../components/button/button";
@@ -19,18 +19,19 @@ import { analysisHref, openTip, reviewOutcome } from "./outcome";
 import { analysisProgressPath } from "./paths";
 
 export function PrReviewPanel({
+  check,
   pr,
   language,
   progressId,
   previous,
 }: {
+  check: ReturnType<typeof useResolvePr>;
   pr: PrRef;
   language?: LlmLanguage;
   progressId?: AnalysisId;
   previous: AnalysisSummary | null;
 }) {
   const url = prGithubUrl(pr);
-  const check = useResolvePr(url);
   const start = useCreateAnalysis();
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -62,7 +63,6 @@ export function PrReviewPanel({
     existing && existing.state.state !== "cancelled" && language && existing.language !== language
       ? language
       : null;
-  const warned = Boolean(result.size_warning) || !result.commenting_available;
   const analyze = () => {
     if (start.isPending) return;
     void client.cancelQueries({ queryKey: prCheckKey(url) });
@@ -101,11 +101,7 @@ export function PrReviewPanel({
       </button>
     </Tooltip>
   );
-  const newLabel = moved
-    ? `Start analysis of the new head${warned ? " anyway" : ""}`
-    : warned
-      ? "Start analysis anyway"
-      : "Start analysis";
+  const newLabel = moved ? "Start analysis of the new head" : "Start analysis";
 
   return (
     <PrCheckCard

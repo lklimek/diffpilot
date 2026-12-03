@@ -7,6 +7,9 @@ const seg = (value: string | number) => encodeURIComponent(String(value));
 /** V0 PR page: `/pr/:owner/:repo/:number`. */
 export const prPath = (pr: PrRef) => `/pr/${seg(pr.repo.owner)}/${seg(pr.repo.name)}/${seg(pr.number)}`;
 
+/** Files opened from the pull request itself, usable before an analysis. */
+export const prFilesPath = (pr: PrRef) => `${prPath(pr)}/files`;
+
 /** A browser link to an analysis or one of its views. */
 export const analysisPath = (pr: PrRef, id: AnalysisId, view?: "files" | "deps") =>
   `${prPath(pr)}/analyses/${seg(id)}${view ? `/${view}` : ""}`;

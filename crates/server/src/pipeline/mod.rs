@@ -404,15 +404,15 @@ pub async fn pr_diff(
     if mirror::merge_base(&mirror, &pr.base_sha, &pr.head_sha).await? != pr.base_sha {
         return Err(PrDiffError::NotPrepared);
     }
-    let files = diff_files(mirror.clone(), summary).await?;
+    let files = diff_files(mirror.clone(), &summary.pr).await?;
     Ok((mirror, files))
 }
 
-async fn diff_files(
+pub(crate) async fn diff_files(
     mirror: PathBuf,
-    summary: &AnalysisSummary,
+    pr: &contracts::api::pr::PrSummary,
 ) -> Result<Vec<FileDiff>, PrDiffError> {
-    let (base, head) = (summary.pr.base_sha.clone(), summary.pr.head_sha.clone());
+    let (base, head) = (pr.base_sha.clone(), pr.head_sha.clone());
     tokio::task::spawn_blocking(move || diff::diff(&mirror, &base, &head))
         .await
         .map_err(PrDiffError::Task)?

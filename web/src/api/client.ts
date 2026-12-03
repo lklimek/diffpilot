@@ -71,6 +71,8 @@ import type {
   ItemPage,
   ItemQuery,
   LinesResponse,
+  ManualFilesResponse,
+  ManualRangeQuery,
   LogoutRequest,
   MeResponse,
   PendingComment,
@@ -81,6 +83,7 @@ import type {
   RefreshStatus,
   ResolvePrRequest,
   ResolvePrResponse,
+  ReviewRevision,
   RepoRef,
   RepoSettings,
   ReviewState,
@@ -88,6 +91,7 @@ import type {
   SetLanguageRequest,
   SetTimeZoneRequest,
   SetViewedRequest,
+  SetPrViewedRequest,
   Settings,
   SnoozeRequest,
   StepId,
@@ -409,6 +413,14 @@ export function createApiClient(baseUrl = "") {
     askAnchored: (id: AnalysisId, body: AnchoredAskRequest) =>
       call<AskQuestion>("askAnchored", { params: { id }, body }),
     getFiles: (id: AnalysisId) => call<FilesResponse>("getFiles", { params: { id } }),
+    getPrFiles: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
+      call<ManualFilesResponse>("getPrFiles", { params: prParams(pr), sessionScope, signal }),
+    getPrFileLines: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>
+      call<LinesResponse>("getPrFileLines", { params: prParams(pr), query: { ...query }, sessionScope }),
+    getPrFileDiff: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>
+      call<DiffResponse>("getPrFileDiff", { params: prParams(pr), query: { ...query }, sessionScope }),
+    setPrFileViewed: (pr: PrRef, body: SetPrViewedRequest, sessionScope: number) =>
+      call<void>("setPrFileViewed", { params: prParams(pr), body, sessionScope }),
     setFileViewed: (id: AnalysisId, body: SetViewedRequest) =>
       call<void>("setFileViewed", { params: { id }, body }),
     getDependencies: (id: AnalysisId) => call<DependencyView>("getDependencies", { params: { id } }),
@@ -424,6 +436,39 @@ export function createApiClient(baseUrl = "") {
       call<PendingComment>("updateComment", { params: { id, comment_id: commentId }, body }),
     deleteComment: (id: AnalysisId, commentId: string) =>
       call<void>("deleteComment", { params: { id, comment_id: commentId } }),
+    getPrPendingReview: (pr: PrRef, sessionScope: number) =>
+      call<PendingReview>("getPrPendingReview", { params: prParams(pr), sessionScope }),
+    createPrPendingComment: (
+      pr: PrRef,
+      query: ReviewRevision,
+      body: CreateCommentRequest,
+      sessionScope: number,
+    ) =>
+      call<CreateCommentResponse>("createPrPendingComment", {
+        params: prParams(pr),
+        query: { ...query },
+        body,
+        sessionScope,
+      }),
+    updatePrPendingComment: (
+      pr: PrRef,
+      query: ReviewRevision,
+      commentId: string,
+      body: UpdateCommentRequest,
+      sessionScope: number,
+    ) =>
+      call<PendingComment>("updatePrPendingComment", {
+        params: { ...prParams(pr), comment_id: commentId },
+        query: { ...query },
+        body,
+        sessionScope,
+      }),
+    deletePrPendingComment: (pr: PrRef, query: ReviewRevision, commentId: string, sessionScope: number) =>
+      call<void>("deletePrPendingComment", {
+        params: { ...prParams(pr), comment_id: commentId },
+        query: { ...query },
+        sessionScope,
+      }),
     cancelAnalysis: (id: AnalysisId) => call<AnalysisSummary>("cancelAnalysis", { params: { id } }),
     retryAnalysis: (id: AnalysisId) => call<AnalysisSummary>("retryAnalysis", { params: { id } }),
     getCodex: () => call<CredentialStatus>("getCodex"),

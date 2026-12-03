@@ -68,6 +68,13 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | POST | `/api/v1/analyses/{id}/questions` | session_csrf | `AnchoredAskRequest` | 202 `AskQuestion` (R14 `askAnchored`, v1.2) |
 | GET | `/api/v1/analyses/{id}/files` | read | – | `FilesResponse` (R12 `getFiles`, v1.2; 409 `analysis_not_finished` until plan and PR context are accepted) |
 | PUT | `/api/v1/analyses/{id}/files/viewed` | session_csrf | `SetViewedRequest` | 204 (R13 `setFileViewed`, v1.2) |
+| GET | `/api/v1/prs/{owner}/{name}/{number}/files` | read | – | `ManualFilesResponse` |
+| GET | `…/files/lines` or `…/files/diff` | read | `ManualRangeQuery` | `LinesResponse` or `DiffResponse` |
+| PUT | `…/files/viewed` | session_csrf | `SetPrViewedRequest` | 204 |
+| GET | `…/files/pending-review` | read | – | `PendingReview` |
+| POST | `…/files/pending-review/comments` | session_csrf | `ReviewRevision` query, `CreateCommentRequest` body | 201 `CreateCommentResponse` |
+| PATCH | `…/files/pending-review/comments/{comment_id}` | session_csrf | `ReviewRevision` query, `UpdateCommentRequest` body | `PendingComment` |
+| DELETE | `…/files/pending-review/comments/{comment_id}` | session_csrf | `ReviewRevision` query | 204 |
 | GET | `/api/v1/analyses/{id}/dependencies` | read | – | `DependencyView` (R15 `getDependencies`, v1.2; 409 `analysis_not_finished` until the analysis base is stored) |
 | GET / POST | `/api/v1/analyses/{id}/feedback` | read / session_csrf | – / `FeedbackRequest` | `Feedback[]` / `Feedback` |
 | DELETE | `…/feedback/{feedback_id}` | session_csrf | – | 204 |
@@ -81,6 +88,13 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | GET | `/api/v1/repos/{owner}/{name}/settings` | read | – | `RepoSettings` (read-only; 409 `analysis_not_finished` while not known) |
 
 ## Rules
+- **Manual Files** uses the reader's GitHub access to admit a public PR and serves its three-dot diff. Opening
+  Files reads GitHub threads and Viewed marks without scheduling LLM work. The response includes the merge-base
+  and head SHAs under `pr`. It can include a review-ready `analysis_id` for the same pair. Code reads accept
+  the two SHAs plus the range query and restrict the path to the given side of the diff. Viewed and pending
+  comment writes also require the SHA pair and verify the live PR before writing. A changed revision yields
+  409 `pr_head_changed`. Pending comments are private to the GitHub user until they submit the review there.
+  Creation preserves idempotency per user and request key across retries.
 - **Ranges** (`lines`, `diff`): query `path`, `side` (`head` | `base`), `from`, `to`; `1 ≤ from ≤ to`,
   `to − from + 1 ≤ RangeQuery::MAX_LINES` (2000) else `range_too_large`; `to` is clamped to the file. The API
   never serves whole files (brief §7). `side=base` serves the base commit (deleted or emptied files, removed

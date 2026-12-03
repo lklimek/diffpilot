@@ -118,6 +118,19 @@ pub fn project(input: &FilesInput<'_>) -> Vec<PrFile> {
         .collect()
 }
 
+/// Projects the same file tree and hunks for a review with no analysis outputs.
+pub(crate) fn project_manual(files: &[FileDiff], prepass: &Prepass) -> Vec<PrFile> {
+    project(&FilesInput {
+        files,
+        prepass,
+        covered: &[],
+        incidentals: &[],
+        flows: &[],
+        unexplained: &[],
+        not_analysed: &prepass.not_analysed_with_binaries(),
+    })
+}
+
 fn count(lengths: impl Iterator<Item = usize>) -> u32 {
     u32::try_from(lengths.sum::<usize>()).unwrap_or(u32::MAX)
 }

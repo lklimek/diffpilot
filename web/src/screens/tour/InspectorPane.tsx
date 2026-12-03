@@ -143,7 +143,7 @@ export function InspectorPane(props: InspectorPaneProps) {
     files?.diff ??
     (step && (
       <DiffCode
-        analysisId={analysisId}
+        revision={analysisId}
         comments={{
           comments: pending.data?.comments ?? [],
           onEditComment: comments.edit,

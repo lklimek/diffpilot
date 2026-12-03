@@ -557,6 +557,36 @@ impl Analyses<'_> {
         row.as_ref().map(record_from_row).transpose()
     }
 
+    /// A review-ready analysis of the exact diff, preferring the reader's language.
+    pub async fn review_ready_for_revision(
+        &self,
+        tenant_id: &str,
+        pull_request_id: i64,
+        base: &CommitSha,
+        head: &CommitSha,
+        language: LlmLanguage,
+    ) -> Result<Option<AnalysisId>, DbError> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT a.id FROM analyses a WHERE a.tenant_id=? AND a.pull_request_id=?
+                 AND a.base_sha=? AND a.head_sha=? AND a.state <> 'cancelled'
+                 AND (a.state = 'finished' OR (
+                     EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=a.id AND d.kind='plan' AND d.key='')
+                     AND EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=a.id AND d.kind='pr_context' AND d.key='')
+                 ))
+             ORDER BY a.language = ? DESC, a.created_at DESC, a.rowid DESC LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(pull_request_id)
+        .bind(&base.0)
+        .bind(&head.0)
+        .bind(wire_name(language)?)
+        .fetch_optional(self.pool)
+        .await?;
+        id.as_deref()
+            .map(|id| parse_wire(id, "analyses.id"))
+            .transpose()
+    }
+
     /// Analyses still in `planning`, `running` or `paused`, oldest first: the pipeline resumes them at start.
     pub async fn unfinished(&self) -> Result<Vec<AnalysisRecord>, DbError> {
         sqlx::query(concat!(

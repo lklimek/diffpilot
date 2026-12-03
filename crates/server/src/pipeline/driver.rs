@@ -132,7 +132,7 @@ pub(super) async fn drive(
     }
     control::wait_for_resume(state, analysis).await?;
     let mirror = prepare(state, &mut summary).await?;
-    let files = diff_files(mirror.clone(), &summary).await?;
+    let files = diff_files(mirror.clone(), &summary.pr).await?;
     let snapshot = snapshot(state, &summary).await?;
     let prepass = prepass::ensure(state, &summary, &mirror, &files).await?;
     let dependencies = match deps::ensure(state, &summary, &mirror, &files).await {

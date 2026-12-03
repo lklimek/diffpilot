@@ -11,7 +11,7 @@ export function estimateText(estimate: AnalysisEstimate): string {
   return `Planning: about ${duration} (${estimate.rough ? "rough estimate" : "estimate"} from ${basis}).`;
 }
 
-/** A pre-start heads-up above "Start analysis anyway"; it never prevents starting. */
+/** A pre-start heads-up above "Start analysis"; it never prevents starting. */
 export function SizeWarning({ warning }: { warning: Warning }) {
   return (
     <p role="note" className="mt-2 text-sm text-muted">

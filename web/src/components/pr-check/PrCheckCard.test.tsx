@@ -12,14 +12,14 @@ it("describes the start action with the size, warning and estimate and ignores k
       estimate={{ remaining_seconds: 1500, basis: "recent_runs", rough: false }}
       actions={(id) => (
         <button type="button" aria-describedby={id} onClick={onStart}>
-          Start analysis anyway
+          Start analysis
         </button>
       )}
     >
       <p role="note">Large PR.</p>
     </PrCheckCard>,
   );
-  const start = screen.getByRole("button", { name: "Start analysis anyway" });
+  const start = screen.getByRole("button", { name: /^Start analysis$/ });
   expect(start).toHaveAccessibleDescription(
     "1 240 changed lines in 12 files. Planning: about 25 min (estimate from recent runs here). Large PR.",
   );

@@ -182,6 +182,103 @@ describe("Files view (brief §4.5)", () => {
     expect(screen.getByRole("button", { name: "Viewed" })).toHaveAttribute("aria-pressed", "false");
   });
 
+  it("marks and unmarks another file from the sidebar without opening it", async () => {
+    const router = await open("#lines?file=src%2Frpc%2Fclient.rs&side=head&line=100");
+    const mark = within(tree()).getByRole("checkbox", { name: "Viewed: src/lib.rs" });
+    const hash = hashOf(router);
+    expect(mark).not.toBeChecked();
+
+    await user().click(mark);
+    await waitFor(() => expect(mark).toBeChecked());
+    expect(tree()).toHaveTextContent("Viewed on GitHub: 4 / 13 files");
+    expect(fileHeading()).toHaveTextContent("src/rpc/client.rs");
+    expect(hashOf(router)).toBe(hash);
+
+    await waitFor(() => expect(mark).not.toHaveAttribute("aria-busy"));
+    mark.focus();
+    await user().keyboard(" ");
+    await waitFor(() => expect(mark).not.toBeChecked());
+    expect(tree()).toHaveTextContent("Viewed on GitHub: 3 / 13 files");
+    expect(fileHeading()).toHaveTextContent("src/rpc/client.rs");
+    expect(hashOf(router)).toBe(hash);
+  });
+
+  it("keeps the active file and synchronizes its header when marked in the sidebar", async () => {
+    const router = await open("#lines?file=src%2Flib.rs&side=head");
+    const mark = within(tree()).getByRole("checkbox", { name: "Viewed: src/lib.rs" });
+    const hash = hashOf(router);
+
+    await user().click(mark);
+
+    await waitFor(() => expect(mark).toBeChecked());
+    expect(await screen.findByRole("button", { name: "Viewed" })).toHaveAttribute("aria-pressed", "true");
+    expect(fileHeading()).toHaveTextContent("src/lib.rs");
+    expect(hashOf(router)).toBe(hash);
+  });
+
+  it("shows a refused sidebar Viewed save at that row", async () => {
+    setScenario("viewed-refused");
+    await open("#lines?file=src%2Frpc%2Fclient.rs&side=head");
+    const mark = within(tree()).getByRole("checkbox", { name: "Viewed: src/lib.rs" });
+
+    await user().click(mark);
+
+    const row = mark.closest("li")!;
+    expect(await within(row).findByRole("alert")).toHaveTextContent("GitHub refused the change");
+    expect(mark).not.toBeChecked();
+    expect(fileHeading()).toHaveTextContent("src/rpc/client.rs");
+  });
+
+  it("disables a sidebar retry when the refreshed Viewed state is unknown", async () => {
+    let refetch = false;
+    server.use(
+      http.put("/api/v1/analyses/:id/files/viewed", () => {
+        refetch = true;
+        return HttpResponse.json(
+          { code: "github_unavailable", message: "Confirmation missing." },
+          { status: 502 },
+        );
+      }),
+      http.get("/api/v1/analyses/:id/files", () => {
+        const files = structuredClone(seed) as FilesResponse;
+        if (refetch) files.files.find((file) => file.path === "src/lib.rs")!.viewed = null;
+        return HttpResponse.json(files);
+      }),
+    );
+    await open("#lines?file=src%2Frpc%2Fclient.rs&side=head");
+    const mark = within(tree()).getByRole("checkbox", { name: "Viewed: src/lib.rs" });
+    await user().click(mark);
+
+    const row = mark.closest("li")!;
+    expect(await within(row).findByRole("alert")).toHaveTextContent("Confirmation missing.");
+    await waitFor(() => expect(mark).toHaveAttribute("aria-disabled", "true"));
+    expect(within(row).queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("clears a sidebar error when GitHub confirms the requested Viewed mark on reread", async () => {
+    let refetch = false;
+    server.use(
+      http.put("/api/v1/analyses/:id/files/viewed", () => {
+        refetch = true;
+        return HttpResponse.json(
+          { code: "github_unavailable", message: "Confirmation missing." },
+          { status: 502 },
+        );
+      }),
+      http.get("/api/v1/analyses/:id/files", () => {
+        const files = structuredClone(seed) as FilesResponse;
+        if (refetch) files.files.find((file) => file.path === "src/lib.rs")!.viewed = "viewed";
+        return HttpResponse.json(files);
+      }),
+    );
+    await open("#lines?file=src%2Frpc%2Fclient.rs&side=head");
+    const mark = within(tree()).getByRole("checkbox", { name: "Viewed: src/lib.rs" });
+    await user().click(mark);
+
+    await waitFor(() => expect(mark).toBeChecked());
+    expect(within(mark.closest("li")!).queryByRole("alert")).toBeNull();
+  });
+
   it("a Viewed change still being saved elsewhere says so and offers Retry", async () => {
     setScenario("viewed-busy");
     await open("#lines?file=src%2Flib.rs&side=head");

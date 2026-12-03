@@ -29,6 +29,7 @@ pub mod lines;
 mod llm_activity;
 #[cfg(test)]
 mod llm_activity_tests;
+mod manual_files;
 mod marks;
 pub mod notifications;
 pub mod pr;
@@ -66,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .merge(events::routes())
         .merge(feedback::routes())
         .merge(files::routes())
+        .merge(manual_files::routes())
         .merge(health::routes())
         .merge(github_app::routes())
         .merge(lines::routes())

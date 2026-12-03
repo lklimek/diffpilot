@@ -26,7 +26,9 @@ use crate::api::deps::DependencyView;
 use crate::api::error::{ApiError, LoginError};
 use crate::api::events::AnalysisEvent;
 use crate::api::feedback::{Feedback, FeedbackRequest};
-use crate::api::files::{FilesResponse, SetViewedRequest};
+use crate::api::files::{
+    FilesResponse, ManualFilesResponse, ManualRangeQuery, SetPrViewedRequest, SetViewedRequest,
+};
 use crate::api::llm::LlmActivity;
 use crate::api::pr::{PrHistory, PrHistoryQuery, ResolvePrRequest, ResolvePrResponse};
 use crate::api::questions::{AnchoredAskRequest, AskQuestion, AskRequest};
@@ -127,17 +129,29 @@ pub const API_SCHEMAS: &[ApiSchema] = &[
     api_schema::<MyAnalyses>("my_analyses", &[routes::LIST_MY_ANALYSES]),
     api_schema::<AnalysisEvent>("analysis_event", &[routes::ANALYSIS_EVENTS]),
     api_schema::<Tour>("tour", &[routes::GET_TOUR]),
-    api_schema::<LinesResponse>("lines_response", &[routes::GET_LINES]),
-    api_schema::<DiffResponse>("diff_response", &[routes::GET_DIFF]),
+    api_schema::<LinesResponse>(
+        "lines_response",
+        &[routes::GET_LINES, routes::GET_PR_FILE_LINES],
+    ),
+    api_schema::<DiffResponse>(
+        "diff_response",
+        &[routes::GET_DIFF, routes::GET_PR_FILE_DIFF],
+    ),
     api_schema::<ReviewState>("review_state", &[routes::GET_REVIEW_STATE]),
     api_schema::<Vec<AskQuestion>>(
         "ask_question_list",
         &[routes::LIST_QUESTIONS, routes::LIST_PR_QUESTIONS],
     ),
     api_schema::<FilesResponse>("files_response", &[routes::GET_FILES]),
+    api_schema::<ManualFilesResponse>("manual_files_response", &[routes::GET_PR_FILES]),
+    api_schema::<ManualRangeQuery>("manual_range_query", &[]),
+    api_schema::<SetPrViewedRequest>("set_pr_viewed_request", &[]),
     api_schema::<DependencyView>("dependency_view", &[routes::GET_DEPENDENCIES]),
     api_schema::<Vec<Feedback>>("feedback_list", &[routes::LIST_FEEDBACK]),
-    api_schema::<PendingReview>("pending_review", &[routes::GET_PENDING_REVIEW]),
+    api_schema::<PendingReview>(
+        "pending_review",
+        &[routes::GET_PENDING_REVIEW, routes::GET_PR_PENDING_REVIEW],
+    ),
     api_schema::<Settings>("settings", &[routes::GET_SETTINGS]),
     api_schema::<LlmJobSlots>("llm_job_slots", &[]),
     api_schema::<RepoSettings>("repo_settings", &[routes::GET_REPO_SETTINGS]),
@@ -373,6 +387,9 @@ fn typescript_types() -> Result<String, GenerateError> {
     collector.visit::<AskQuestion>();
     collector.visit::<AnchoredAskRequest>();
     collector.visit::<FilesResponse>();
+    collector.visit::<ManualFilesResponse>();
+    collector.visit::<ManualRangeQuery>();
+    collector.visit::<SetPrViewedRequest>();
     collector.visit::<SetViewedRequest>();
     collector.visit::<DependencyView>();
     collector.visit::<FeedbackRequest>();

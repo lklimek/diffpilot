@@ -1,0 +1,484 @@
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Navigate, useLocation, useNavigate, useParams } from "react-router";
+import { ApiError, api, errorText } from "../../api/client";
+import { routes } from "../../api/generated/routes";
+import type {
+  CommentTarget,
+  LineSide,
+  LinesResponse,
+  ManualFilesResponse,
+  PrFile,
+} from "../../api/generated/types";
+import {
+  manualFilesKey,
+  useCommentActions,
+  useMe,
+  usePendingReview,
+  type ManualCodeRevision,
+} from "../../api/queries";
+import { usePrTabSubject } from "../../app/tabStatus";
+import { Banner } from "../../components/banner/Banner";
+import { buttonClass } from "../../components/button/button";
+import { CommentComposer, type CommentLine } from "../../components/comment/CommentComposer";
+import { commentPlacement } from "../../components/comment/placement";
+import { FileHeader, type ViewedState } from "../../components/files/FileHeader";
+import { FileTree } from "../../components/files/FileTree";
+import {
+  displaySide,
+  filesHash,
+  nextFile,
+  parseFilesHash,
+  pathOn,
+  treeOrder,
+} from "../../components/files/model";
+import { githubLineUrl } from "../../components/github/links";
+import { HelpDialog } from "../../components/help/HelpDialog";
+import { FILES_SHORTCUTS, shortcutAction } from "../../components/help/shortcuts";
+import { PendingReviewBlock } from "../../components/quiet/PendingReviewBlock";
+import { StatusMessage } from "../../components/status/StatusMessage";
+import { Tooltip } from "../../components/tooltip/Tooltip";
+import { analysisPath, commentsPath, prFilesPath, prOfParams, prPath } from "../pr/paths";
+import { ReviewTopBar } from "../shell/ReviewTopBar";
+import { useHideContextChanges, type CodeContext } from "../tour/code";
+import { useCommentDrafts, useUnresolvedPosts } from "../tour/drafts";
+import { loadLayout, saveLayout, showColumn } from "../tour/layout";
+import { isTyping, openGithubLine, pendingCountOf, useNoPageScroll } from "../tour/review";
+import { Workspace } from "../tour/Workspace";
+import { FileCode } from "./FileCode";
+
+const revisionKey = ({ pr }: ManualFilesResponse) => JSON.stringify([pr.base_sha, pr.head_sha]);
+const MANUAL_SHORTCUTS = FILES_SHORTCUTS.filter(({ key }) => ["n", "p", "v", "d", "g", "?"].includes(key));
+
+/** Files from the PR landing page, available while analysis is absent or not ready. */
+export function ManualFilesScreen() {
+  const pr = prOfParams(useParams());
+  const me = useMe();
+  const user = me.data?.user;
+  const scope = user ? me.data?.sessionScope : undefined;
+  usePrTabSubject(pr);
+  const files = useQuery({
+    queryKey: manualFilesKey(pr, scope),
+    queryFn: scope === undefined ? skipToken : ({ signal }) => api.getPrFiles(pr, scope, signal),
+    retry: false,
+  });
+  if (user && scope !== undefined && files.data) {
+    return (
+      <Admission
+        key={`${scope}:${prFilesPath(pr)}`}
+        reply={files.data}
+        login={user.login}
+        scope={scope}
+        reload={async () => {
+          const result = await files.refetch();
+          return result.isSuccess ? result.data : undefined;
+        }}
+      />
+    );
+  }
+  const error = files.error ?? me.error;
+  return (
+    <div className="flex min-h-screen flex-col">
+      <ReviewTopBar login={user?.login ?? null} />
+      <main id="main" className="px-5 py-4">
+        {error ? (
+          <StatusMessage kind="error">{errorText(error)}</StatusMessage>
+        ) : me.isPending || user ? (
+          <StatusMessage kind="loading">Loading the files…</StatusMessage>
+        ) : (
+          <a href={routes.authLogin.path}>Sign in to review the files</a>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function Admission({
+  reply,
+  login,
+  scope,
+  reload,
+}: {
+  reply: ManualFilesResponse;
+  login: string;
+  scope: number;
+  reload: () => Promise<ManualFilesResponse | undefined>;
+}) {
+  const location = useLocation();
+  const [analysed] = useState(reply.analysis_id);
+  const [opened, setOpened] = useState(reply);
+  if (analysed && !new URLSearchParams(location.search).has("manual")) {
+    return (
+      <Navigate to={{ pathname: analysisPath(reply.pr, analysed, "files"), hash: location.hash }} replace />
+    );
+  }
+  const stale = revisionKey(opened) !== revisionKey(reply);
+  return (
+    <ManualReview
+      key={revisionKey(opened)}
+      reply={stale ? opened : reply}
+      login={login}
+      scope={scope}
+      outdated={stale || Boolean(reply.files.current_head && reply.files.current_head !== opened.pr.head_sha)}
+      onReload={async () => {
+        const fresh = await reload();
+        if (!fresh) return false;
+        setOpened(fresh);
+        return true;
+      }}
+    />
+  );
+}
+
+function ManualReview({
+  reply,
+  login,
+  scope,
+  outdated,
+  onReload,
+}: {
+  reply: ManualFilesResponse;
+  login: string;
+  scope: number;
+  outdated: boolean;
+  onReload: () => Promise<boolean>;
+}) {
+  const { pr, files, threads, threads_status: threadsStatus, analysis_id: analysis } = reply;
+  const location = useLocation();
+  const subject = prOfParams(useParams());
+  const openHash = useRef(location.hash);
+  useEffect(() => {
+    openHash.current = location.hash;
+  }, [location.hash]);
+  const navigate = useNavigate();
+  const client = useQueryClient();
+  const key = manualFilesKey(subject, scope);
+  const revision = { base_sha: pr.base_sha, head_sha: pr.head_sha };
+  const source: ManualCodeRevision = {
+    pr: subject,
+    revision,
+    sessionScope: scope,
+  };
+  const [layout, setLayout] = useState(loadLayout);
+  const [filter, setFilter] = useState("");
+  const [oldCode, setOldCode] = useState(false);
+  const [comment, setComment] = useState<(CommentLine & { viewSide: LineSide }) | null>(null);
+  const [showPending, setShowPending] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [writeRejected, setWriteRejected] = useState(false);
+  const reload = useMutation({
+    mutationFn: onReload,
+    onSuccess: (loaded) => loaded && setWriteRejected(false),
+  });
+  const moved = outdated || writeRejected;
+  const [hideContextChanges, changeContextVisibility] = useHideContextChanges(login);
+  const mainRef = useRef<HTMLDivElement>(null);
+  const draftScope = `pr:${prFilesPath(pr)}:${pr.head_sha}:${pr.base_sha}`;
+  const drafts = useCommentDrafts(draftScope, login);
+  const [unresolved, setUnresolved] = useUnresolvedPosts(draftScope, login);
+  const pending = usePendingReview(source);
+  const writeError = (error: unknown) => {
+    if (!(error instanceof ApiError)) return;
+    if (error.code === "pr_head_changed") setWriteRejected(true);
+    if (error.code === "pr_head_changed" || error.code === "github_unavailable")
+      void client.invalidateQueries({ queryKey: key });
+  };
+  const actions = useCommentActions(source, writeError);
+  const link = parseFilesHash(location.hash);
+  const file =
+    files.files.find((f) => f.path === link?.file || (link?.side === "base" && f.old_path === link.file)) ??
+    treeOrder(files.files)[0];
+  const active =
+    file && comment && comment.target.path === pathOn(file, comment.target.side) ? comment : null;
+  const side =
+    file &&
+    (active?.viewSide ?? (link?.side === "base" && file.status !== "added" ? "base" : displaySide(file)));
+  const open = (path: string) => {
+    const next = files.files.find((f) => f.path === path);
+    if (!next) return;
+    setComment(null);
+    setShowPending(false);
+    void navigate({ hash: filesHash({ file: path, side: displaySide(next) }), search: location.search });
+  };
+  useNoPageScroll();
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [file?.path]);
+
+  const mark = useMutation({
+    mutationFn: ({ file, viewed }: { file: PrFile; viewed: boolean }) =>
+      api.setPrFileViewed(subject, { revision, change: { path: file.path, viewed } }, scope),
+    onSuccess: (_, { file, viewed }) => {
+      client.setQueryData<ManualFilesResponse>(key, (data) => {
+        if (!data || revisionKey(data) !== revisionKey(reply)) return data;
+        return {
+          ...data,
+          files: {
+            ...data.files,
+            files: data.files.files.map((current) =>
+              current.path === file.path ? { ...current, viewed: viewed ? "viewed" : "unviewed" } : current,
+            ),
+          },
+        };
+      });
+      return client.invalidateQueries({ queryKey: key });
+    },
+    onError: writeError,
+  });
+  const disabled = (file: PrFile) =>
+    moved
+      ? "The pull request changed. Reload Files to mark the current revision."
+      : file.viewed === null
+        ? "GitHub did not report the Viewed mark for this file."
+        : mark.isPending && mark.variables.file.path !== file.path
+          ? "Another Viewed change is being saved."
+          : null;
+  const viewedFor = (file: PrFile): ViewedState => ({
+    state: file.viewed,
+    saving: mark.isPending && mark.variables.file.path === file.path,
+    disabledReason: disabled(file),
+    error:
+      mark.isError &&
+      mark.variables?.file.path === file.path &&
+      (file.viewed === null || (file.viewed === "viewed") !== mark.variables.viewed)
+        ? {
+            message: errorText(mark.error),
+            signIn:
+              mark.error instanceof ApiError && mark.error.code === "unauthenticated"
+                ? routes.authLogin.path
+                : undefined,
+          }
+        : null,
+  });
+  const toggle = (file: PrFile, advance: boolean) => {
+    if (mark.isPending || disabled(file)) return;
+    const viewed = file.viewed !== "viewed";
+    const hash = location.hash;
+    mark.mutate(
+      { file, viewed },
+      {
+        onSuccess: () => {
+          const next = advance && viewed && hash === openHash.current && nextFile(files.files, file.path);
+          if (next) open(next.path);
+        },
+      },
+    );
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || helpOpen || isTyping(event)) return;
+      switch (shortcutAction(event.key, MANUAL_SHORTCUTS)) {
+        case "next_flow":
+        case "previous_flow": {
+          const next = file && nextFile(files.files, file.path, event.key === "n" ? 1 : -1);
+          if (next) open(next.path);
+          return;
+        }
+        case "toggle_viewed":
+          if (file) toggle(file, true);
+          return;
+        case "toggle_old_code":
+          if (file && !file.not_rendered) setOldCode((shown) => !shown);
+          return;
+        case "github_line":
+          event.preventDefault();
+          return openGithubLine(
+            mainRef.current,
+            link?.line === undefined ? undefined : { side: link.side, line: link.line },
+          );
+        case "help":
+          return setHelpOpen(true);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
+
+  const chooseLine = (target: CommentTarget, lines: LinesResponse, extend = false) => {
+    if (!file || !side) return;
+    const previous = active?.target;
+    const anchor =
+      extend && previous?.path === target.path && previous.side === target.side
+        ? (previous.start_line ?? previous.line)
+        : target.line;
+    const start = Math.min(anchor, target.line);
+    const end = Math.max(anchor, target.line);
+    const selection = { ...target, start_line: start === end ? null : start, line: end };
+    setShowPending(false);
+    setLayout((current) => showColumn(current, "inspector"));
+    setComment({
+      target: selection,
+      viewSide: side,
+      placement: commentPlacement(lines, selection),
+      permalink: githubLineUrl(pr, { path: target.path, side: target.side, start, end }, false),
+    });
+    void navigate(
+      { hash: filesHash({ file: file.path, side: target.side, line: start, end }), search: location.search },
+      { replace: true },
+    );
+  };
+  const ctx: Omit<CodeContext, "analysisId"> = {
+    hideContextChanges,
+    pr,
+    files: files.files,
+    threads,
+    comments: pending.data?.comments ?? [],
+    activeLine: active?.target ?? null,
+    onComment: chooseLine,
+    onLineSelect: (target, how, lines) => chooseLine(target, lines, how.extend),
+    revealComment: null,
+    onEditComment: moved ? undefined : actions.edit,
+    onDeleteComment: moved ? undefined : actions.remove,
+  };
+  let main: ReactNode = <StatusMessage kind="empty">This pull request has no files to show.</StatusMessage>;
+  if (file && side) {
+    const shown =
+      link && side === link.side && link.line !== undefined
+        ? {
+            start_line: Math.min(link.line, link.end ?? link.line),
+            end_line: Math.max(link.line, link.end ?? link.line),
+          }
+        : file.hunks.length === 0
+          ? { start_line: 1, end_line: 1 }
+          : undefined;
+    main = (
+      <div className="grid gap-2">
+        <FileHeader
+          file={file}
+          pr={pr}
+          viewed={{ ...viewedFor(file), onToggle: () => toggle(file, true) }}
+          oldCode={file.not_rendered ? undefined : { shown: oldCode, onToggle: () => setOldCode(!oldCode) }}
+        />
+        {file.not_rendered ? (
+          <StatusMessage kind="empty">
+            This file cannot be shown ({file.not_rendered.replaceAll("_", " ")}).
+          </StatusMessage>
+        ) : (
+          <FileCode
+            key={`${file.path}:${side}`}
+            file={file}
+            side={side}
+            revision={source}
+            ctx={ctx}
+            annotations={[]}
+            removedAnnotations={[]}
+            selection={
+              active
+                ? {
+                    side: active.target.side,
+                    from: active.target.start_line ?? active.target.line,
+                    to: active.target.line,
+                  }
+                : shown
+                  ? { side, from: shown.start_line, to: shown.end_line }
+                  : null
+            }
+            show={shown}
+            revealLine={shown?.start_line}
+            oldCode={oldCode}
+          />
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-dvh min-h-0 flex-col">
+      <ReviewTopBar
+        login={login}
+        onHelp={() => setHelpOpen(true)}
+        pr={pr}
+        currentPath={file?.path}
+        hideContextChanges={hideContextChanges}
+        onHideContextChanges={changeContextVisibility}
+        pendingCount={pendingCountOf(pending)}
+        onOpenPending={() => {
+          setShowPending(true);
+          setLayout((current) => showColumn(current, "inspector"));
+        }}
+        view={{
+          current: "files",
+          flowsHref: analysis ? analysisPath(pr, analysis) : null,
+          depsHref: analysis ? analysisPath(pr, analysis, "deps") : null,
+          filesHref: prFilesPath(pr),
+          commentsHref: commentsPath(pr),
+          prPageHref: prPath(pr),
+          onNavigate: (href) => void navigate(href),
+        }}
+      />
+      {moved && (
+        <Banner
+          tone="warn"
+          title="The pull request changed."
+          actions={
+            <Tooltip tip="Reads the latest revision and disables writes to the old one.">
+              <button
+                type="button"
+                className={buttonClass("plain", true)}
+                disabled={reload.isPending}
+                onClick={() => reload.mutate()}
+              >
+                {reload.isPending ? "Reloading Files…" : "Reload Files"}
+              </button>
+            </Tooltip>
+          }
+        >
+          {reload.data === false && <p>Could not load the current revision. Try again.</p>}
+        </Banner>
+      )}
+      <Workspace
+        layout={layout}
+        onChange={(next) => {
+          setLayout(next);
+          saveLayout(next);
+        }}
+        mainRef={mainRef}
+        titles={{ nav: "Files", main: "File" }}
+        navLabel="Files"
+        nav={
+          <FileTree
+            files={files.files}
+            current={file?.path ?? null}
+            viewedStatus={files.viewed_status}
+            filter={filter}
+            onFilter={setFilter}
+            onSelect={open}
+            viewedFor={viewedFor}
+            onToggleViewed={(file) => toggle(file, false)}
+          />
+        }
+        main={main}
+        inspector={
+          showPending && pending.data ? (
+            <PendingReviewBlock
+              review={pending.data}
+              prUrl={pr.html_url}
+              onEdit={moved ? undefined : actions.edit}
+              onDelete={moved ? undefined : actions.remove}
+            />
+          ) : (
+            <section aria-label="Manual review" className="grid gap-2">
+              {threadsStatus !== "checked" && (
+                <p className="m-0 text-xs text-muted">Some GitHub threads may be unavailable.</p>
+              )}
+              {pending.isError && <StatusMessage kind="error">{errorText(pending.error)}</StatusMessage>}
+              <CommentComposer
+                available={!moved && pending.data?.commenting_available === true}
+                line={active}
+                emptyHint="Select a line number to write a pending GitHub review comment."
+                comments={ctx.comments}
+                onCreate={actions.create}
+                onEdit={actions.edit}
+                onDelete={actions.remove}
+                onCancel={() => setComment(null)}
+                unresolved={unresolved}
+                onUnresolvedChange={setUnresolved}
+                drafts={drafts}
+              />
+            </section>
+          )
+        }
+      />
+      <HelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} shortcuts={MANUAL_SHORTCUTS} />
+    </div>
+  );
+}

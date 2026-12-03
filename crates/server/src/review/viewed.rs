@@ -8,8 +8,9 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 use contracts::api::analyses::AnalysisSummary;
 use contracts::api::files::{FileViewedState, ViewedStatus};
+use contracts::api::pr::PrSummary;
 use contracts::common::PrRef;
-use contracts::ids::{AnalysisId, CommitSha};
+use contracts::ids::CommitSha;
 use secrecy::SecretString;
 
 use crate::auth::{UserTokenError, user_access_token, user_token_rejected};
@@ -77,13 +78,6 @@ impl ViewedError {
     }
 }
 
-fn pr_of(summary: &AnalysisSummary) -> PrRef {
-    PrRef {
-        repo: summary.pr.repo.clone(),
-        number: summary.pr.number,
-    }
-}
-
 /// A refusal is an answer that proves the mark was not changed ([`GraphqlError::proves_not_applied`], the rule of
 /// pending-review writes); anything else leaves the outcome open.
 fn classify(error: GraphqlError) -> ViewedError {
@@ -101,6 +95,18 @@ pub async fn read(
     user_id: &str,
     summary: &AnalysisSummary,
 ) -> Result<ViewedRead, UserTokenError> {
+    read_for_pr(state, user_id, &summary.pr).await
+}
+
+pub(crate) async fn read_for_pr(
+    state: &AppState,
+    user_id: &str,
+    pr: &PrSummary,
+) -> Result<ViewedRead, UserTokenError> {
+    let subject = PrRef {
+        repo: pr.repo.clone(),
+        number: pr.number,
+    };
     let unread = ViewedRead {
         files: BTreeMap::new(),
         status: ViewedStatus::NotChecked,
@@ -110,12 +116,16 @@ pub async fn read(
         Ok(token) => token,
         Err(UserTokenError::SignInRequired) => return Err(UserTokenError::SignInRequired),
         Err(error) => {
-            tracing::debug!(analysis = %summary.id, ?error, "no user token; the Viewed marks are not read");
+            tracing::debug!(
+                ?subject,
+                ?error,
+                "no user token; the Viewed marks are not read"
+            );
             return Ok(unread);
         }
     };
     Ok(
-        match viewed::read(&state.config.github, &token, &pr_of(summary)).await {
+        match viewed::read(&state.config.github, &token, &subject).await {
             Ok(read) => ViewedRead {
                 files: read.files,
                 status: if read.incomplete {
@@ -127,16 +137,26 @@ pub async fn read(
             },
             Err(ViewedReadError::Graphql(GraphqlError::Unauthorized)) => {
                 user_token_rejected(state, user_id, &token).await;
-                tracing::debug!(analysis = %summary.id, "GitHub rejected the user token; the Viewed marks are not read");
+                tracing::debug!(
+                    ?subject,
+                    "GitHub rejected the user token; the Viewed marks are not read"
+                );
                 unread
             }
             Err(error) if read_refused(&error) => {
-                tracing::warn!(analysis = %summary.id, ?error,
-                "GitHub refused to read the Viewed marks; the file list shows them as not read");
+                tracing::warn!(
+                    ?subject,
+                    ?error,
+                    "GitHub refused to read the Viewed marks; the file list shows them as not read"
+                );
                 unread
             }
             Err(error) => {
-                tracing::debug!(analysis = %summary.id, ?error, "the Viewed marks could not be read from GitHub");
+                tracing::debug!(
+                    ?subject,
+                    ?error,
+                    "the Viewed marks could not be read from GitHub"
+                );
                 unread
             }
         },
@@ -156,15 +176,15 @@ fn read_refused(error: &ViewedReadError) -> bool {
     }
 }
 
-/// Viewed writes running, by (user, analysis).
-static WRITING: LazyLock<Mutex<HashSet<(String, AnalysisId)>>> = LazyLock::new(Mutex::default);
+/// Viewed writes running, by (user, PR), including writes from different review views.
+static WRITING: LazyLock<Mutex<HashSet<(String, PrRef)>>> = LazyLock::new(Mutex::default);
 
 /// A running Viewed write; dropping it lets the next one start.
-struct Writing((String, AnalysisId));
+struct Writing((String, PrRef));
 
 impl Writing {
-    fn start(user_id: &str, analysis: AnalysisId) -> Option<Self> {
-        let key = (user_id.to_owned(), analysis);
+    fn start(user_id: &str, pr: &PrRef) -> Option<Self> {
+        let key = (user_id.to_owned(), pr.clone());
         let started = WRITING
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -191,20 +211,39 @@ pub async fn set(
     path: &str,
     viewed: bool,
 ) -> Result<(), ViewedError> {
-    let _writing = Writing::start(user_id, summary.id).ok_or(ViewedError::Busy)?;
     let (_, files) = pr_diff(state, summary).await?;
+    set_for_pr(state, user_id, &summary.pr, &files, path, viewed).await
+}
+
+pub(crate) async fn set_for_pr(
+    state: &AppState,
+    user_id: &str,
+    pr: &PrSummary,
+    files: &[analysis::diff::FileDiff],
+    path: &str,
+    viewed: bool,
+) -> Result<(), ViewedError> {
+    let subject = PrRef {
+        repo: pr.repo.clone(),
+        number: pr.number,
+    };
+    let _writing = Writing::start(user_id, &subject).ok_or(ViewedError::Busy)?;
     if !files.iter().any(|file| file.path == path) {
         return Err(ViewedError::UnknownFile);
     }
     let token = user_access_token(state, user_id).await?;
-    let result = write(state, &token, user_id, summary, path, viewed).await;
+    let result = write(state, &token, user_id, pr, path, viewed).await;
     if let Err(error) = &result
         && error.unauthorized()
     {
         user_token_rejected(state, user_id, &token).await;
     }
     if let Err(error) = &result {
-        tracing::debug!(analysis = %summary.id, ?error, "the Viewed mark was not changed on GitHub");
+        tracing::debug!(
+            ?subject,
+            ?error,
+            "the Viewed mark was not changed on GitHub"
+        );
     }
     result
 }
@@ -213,22 +252,32 @@ async fn write(
     state: &AppState,
     token: &SecretString,
     user_id: &str,
-    summary: &AnalysisSummary,
+    pr: &PrSummary,
     path: &str,
     viewed: bool,
 ) -> Result<(), ViewedError> {
     let config = &state.config.github;
-    let pull = match review::pull_request_head(config, token, &pr_of(summary)).await {
+    let subject = PrRef {
+        repo: pr.repo.clone(),
+        number: pr.number,
+    };
+    let pull = match review::pull_request_head(config, token, &subject).await {
         Ok(pull) => pull,
         Err(PendingReviewError::Graphql(error)) => return Err(ViewedError::HeadUnread(error)),
         Err(_) => return Err(ViewedError::MissingPullRequest),
     };
-    if pull.head_oid != summary.pr.head_sha.0 {
+    if pull.head_oid != pr.head_sha.0 {
         return Err(ViewedError::PrHeadChanged);
     }
     match viewed::set(config, token, &pull.id, path, viewed).await {
         Ok(()) => {
-            tracing::info!(analysis = %summary.id, user_id, path, viewed, "Viewed mark changed on GitHub");
+            tracing::info!(
+                ?subject,
+                user_id,
+                path,
+                viewed,
+                "Viewed mark changed on GitHub"
+            );
             Ok(())
         }
         Err(ViewedWriteError::Graphql(error)) => Err(classify(error)),

@@ -765,7 +765,7 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
               />
             </div>
             {oldCode ? (
-              <DiffCode analysisId={analysisId} query={stepQuery(step)} comments={ctx} />
+              <DiffCode revision={analysisId} query={stepQuery(step)} comments={ctx} />
             ) : (
               <StepCode
                 key={location.key}
@@ -837,7 +837,7 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
               <FileDiffCode ctx={ctx} path={item.file} side={item.side} />
             ) : section.category === "tests" ? (
               <DiffCode
-                analysisId={analysisId}
+                revision={analysisId}
                 query={{ path: item.file, side: item.side, from: range.start_line, to: range.end_line }}
                 comments={ctx}
               />

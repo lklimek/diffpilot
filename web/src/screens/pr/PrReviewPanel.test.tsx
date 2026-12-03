@@ -142,7 +142,7 @@ describe("Pull requests and Review the code (U59–U61)", () => {
     );
   });
 
-  it("a large PR: the size warning above Start analysis anyway; nothing starts without it", async () => {
+  it("a large PR: the size warning above Start analysis; nothing starts without it", async () => {
     setScenario("large-pr");
     const router = renderRoute("/prs");
     await analyze();
@@ -150,7 +150,7 @@ describe("Pull requests and Review the code (U59–U61)", () => {
     expect(within(result).getByRole("note")).toHaveTextContent(
       "Large PR: 27 081 changed lines in 371 files.",
     );
-    const start = within(result).getByRole("button", { name: "Start analysis anyway" });
+    const start = within(result).getByRole("button", { name: /^Start analysis$/ });
     expect(
       within(result).getByRole("note").compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
@@ -246,7 +246,7 @@ describe("Pull requests and Review the code (U59–U61)", () => {
       "/settings/github-sync",
     );
     expect(router.state.location.pathname).toBe(PR);
-    await userEvent.click(within(await card()).getByRole("button", { name: "Start analysis anyway" }));
+    await userEvent.click(within(await card()).getByRole("button", { name: /^Start analysis$/ }));
     await within(await card()).findByText("Connecting…");
     expect(router.state.location.pathname).toBe(PR);
   });

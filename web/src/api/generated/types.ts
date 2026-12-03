@@ -5263,6 +5263,60 @@ maintainers: Array<string>,
 bots: Array<string>, };
 
 /**
+ * File tree and metadata of an admitted PR, without requiring an analysis.
+ */
+export type ManualFilesResponse = {
+/**
+ * The reviewed revisions; the base is the merge base.
+ */
+pr: PrSummary,
+/**
+ * Files and the reader's Viewed state.
+ */
+files: FilesResponse,
+/**
+ * A review-ready analysis of the same revisions, if any.
+ */
+analysis_id: AnalysisId | null,
+/**
+ * Submitted GitHub threads on the PR.
+ */
+threads: Array<GithubThread>,
+/**
+ * Whether GitHub returned all of the threads.
+ */
+threads_status: ThreadsStatus, };
+
+/**
+ * Query for a manual code read from the displayed diff.
+ */
+export type ManualRangeQuery = {
+/**
+ * Merge base of the displayed diff.
+ */
+base_sha: CommitSha,
+/**
+ * Head commit of the displayed diff.
+ */
+head_sha: CommitSha,
+/**
+ * Path in the tree of `side`.
+ */
+path: string,
+/**
+ * Which revision supplies the requested lines.
+ */
+side: LineSide,
+/**
+ * First requested line, inclusive.
+ */
+from: number,
+/**
+ * Last requested line, inclusive.
+ */
+to: number, };
+
+/**
  * An internal mark and any subsequent undo, as shown in the decision log.
  */
 export type MarkLogEntry = {
@@ -7533,6 +7587,19 @@ head_moved: boolean,
 has_my_state: boolean, };
 
 /**
+ * The immutable revisions the browser opened in manual Files.
+ */
+export type ReviewRevision = {
+/**
+ * Merge base of the diff.
+ */
+base_sha: CommitSha,
+/**
+ * Head commit of the diff.
+ */
+head_sha: CommitSha, };
+
+/**
  * What a pass may assess (10 points/threads and 5 new sources, with continuations).
  */
 export type ReviewScope = {
@@ -7835,6 +7902,19 @@ export type SetLanguageRequest = {
  * Language of LLM texts.
  */
 language: LlmLanguage, };
+
+/**
+ * A Viewed write on the displayed manual review revision.
+ */
+export type SetPrViewedRequest = {
+/**
+ * The revision the reader viewed.
+ */
+revision: ReviewRevision,
+/**
+ * The file and the mark to set.
+ */
+change: SetViewedRequest, };
 
 /**
  * Body of `PUT /api/v1/settings/dashboard/time-zone`.

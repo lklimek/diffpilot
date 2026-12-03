@@ -17,23 +17,28 @@ use contracts::api::comments::{
     CommentTarget, CreateCommentRequest, CreateCommentResponse, PendingComment, PendingReview,
 };
 use contracts::api::feedback::{FeedbackTarget, FeedbackValue};
+use contracts::api::files::ReviewRevision;
+use contracts::api::pr::PrSummary;
 use contracts::common::{LineSide, PrRef, RepoRef};
 use contracts::ids::FeedbackId;
 use contracts::time::Timestamp;
 use db::error::DbError;
-use db::repo::comments::{CommentRequestKey, CommentRequestStart};
+use db::repo::comments::{CommentRequestKey, CommentRequestScope, CommentRequestStart};
 use db::repo::documents::DocumentKind;
 use db::repo::feedback::NewFeedback;
 use secrecy::SecretString;
 use tokio::sync::OwnedMutexGuard;
 use url::Url;
 
-use crate::auth::{UserTokenError, user_access_token, user_token_rejected};
+use crate::api::analyses::AnalysisApiError;
+use crate::auth::{Session, UserTokenError, user_access_token, user_token_rejected};
 use crate::github::app_token::{self, AppTokenError, Installation};
 use crate::github::graphql::{GraphqlError, GraphqlErrorType};
 use crate::github::mirror::{MirrorError, is_tree_path, read_blob};
 use crate::github::review::{self, PendingReviewError, ReviewState, ThreadTarget};
+use crate::pipeline::ingest::IngestError;
 use crate::pipeline::{PrDiffError, pr_diff};
+use crate::review::manual;
 use crate::secrets::sha256;
 use crate::state::AppState;
 
@@ -55,6 +60,9 @@ pub enum CommentError {
     /// The pull request's head moved since the analysis; line numbers would point to other code.
     #[error("the pull request head moved since the analysis")]
     PrHeadChanged,
+    /// The manual review revision could not be verified before sending a comment to GitHub.
+    #[error(transparent)]
+    Revision(AnalysisApiError),
     /// The head moved while the comment was written and the misplaced comment could not be deleted again: it
     /// may remain in the pending review.
     #[error("the head moved during the write and the comment could not be removed")]
@@ -122,10 +130,10 @@ async fn lock_writes(user_id: &str, pr: &PrRef) -> OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
-fn pr_of(summary: &AnalysisSummary) -> PrRef {
+fn pr_of(pr: &PrSummary) -> PrRef {
     PrRef {
-        repo: summary.pr.repo.clone(),
-        number: summary.pr.number,
+        repo: pr.repo.clone(),
+        number: pr.number,
     }
 }
 
@@ -211,12 +219,12 @@ fn write_error(error: PendingReviewError) -> CommentError {
 }
 
 /// `https://github.com/<o>/<r>/blob/<sha of side>/<path>#L<a>[-L<b>]`.
-fn permalink(summary: &AnalysisSummary, target: &CommentTarget) -> String {
+fn permalink(pr: &PrSummary, target: &CommentTarget) -> String {
     let sha = match target.side {
-        LineSide::Head => &summary.pr.head_sha,
-        LineSide::Base => &summary.pr.base_sha,
+        LineSide::Head => &pr.head_sha,
+        LineSide::Base => &pr.base_sha,
     };
-    let repo = &summary.pr.repo;
+    let repo = &pr.repo;
     let raw = format!(
         "https://github.com/{}/{}/blob/{}",
         repo.owner, repo.name, sha.0
@@ -304,9 +312,17 @@ pub async fn list(
     user_id: &str,
     summary: &AnalysisSummary,
 ) -> Result<PendingReview, CommentError> {
-    let commenting_available = commenting_available(state, &summary.pr.repo).await?;
+    list_for_pr(state, user_id, &summary.pr).await
+}
+
+pub(crate) async fn list_for_pr(
+    state: &AppState,
+    user_id: &str,
+    pr: &PrSummary,
+) -> Result<PendingReview, CommentError> {
+    let commenting_available = commenting_available(state, &pr.repo).await?;
     let token = user_access_token(state, user_id).await?;
-    let pending = review::pending_comments(&state.config.github, &token, &pr_of(summary))
+    let pending = review::pending_comments(&state.config.github, &token, &pr_of(pr))
         .await
         .map_err(github_error);
     let pending = note_rejected(state, user_id, &token, pending).await?;
@@ -317,12 +333,63 @@ pub async fn list(
     })
 }
 
+#[derive(Clone, Copy)]
+enum ReviewTarget<'a> {
+    Analysis(&'a AnalysisSummary),
+    Manual {
+        review: &'a manual::Review,
+        subject: &'a PrRef,
+        session: &'a Session,
+        revision: &'a ReviewRevision,
+    },
+}
+
+impl<'a> ReviewTarget<'a> {
+    fn pr(self) -> &'a PrSummary {
+        match self {
+            Self::Analysis(summary) => &summary.pr,
+            Self::Manual { review, .. } => &review.pr,
+        }
+    }
+}
+
 /// Adds the comment to the user's pending review. The same idempotency key with the same request returns the
 /// first response without writing again.
 pub async fn create(
     state: &AppState,
     user_id: &str,
     summary: &AnalysisSummary,
+    request: &CreateCommentRequest,
+) -> Result<CreateCommentResponse, CommentError> {
+    create_at(state, user_id, ReviewTarget::Analysis(summary), request).await
+}
+
+pub(crate) async fn create_for_pr(
+    state: &AppState,
+    session: &Session,
+    subject: &PrRef,
+    review: &manual::Review,
+    revision: &ReviewRevision,
+    request: &CreateCommentRequest,
+) -> Result<CreateCommentResponse, CommentError> {
+    create_at(
+        state,
+        &session.user_id,
+        ReviewTarget::Manual {
+            review,
+            subject,
+            session,
+            revision,
+        },
+        request,
+    )
+    .await
+}
+
+async fn create_at(
+    state: &AppState,
+    user_id: &str,
+    review: ReviewTarget<'_>,
     request: &CreateCommentRequest,
 ) -> Result<CreateCommentResponse, CommentError> {
     validate_body(&request.body)?;
@@ -335,17 +402,40 @@ pub async fn create(
     {
         return Err(CommentError::Invalid("target lines"));
     }
-    let request_hash =
-        sha256(&serde_json::to_vec(&(target, &request.body)).map_err(DbError::from)?);
+    let (scope, data) = match review {
+        ReviewTarget::Analysis(summary) => (
+            CommentRequestScope::Analysis(summary.id),
+            serde_json::to_vec(&(target, &request.body)),
+        ),
+        ReviewTarget::Manual {
+            review,
+            session,
+            revision,
+            ..
+        } => (
+            CommentRequestScope::Manual {
+                pr_id: review.pr_id,
+                tenant_id: &session.tenant_id,
+            },
+            serde_json::to_vec(&(
+                &revision.base_sha,
+                &revision.head_sha,
+                target,
+                &request.body,
+            )),
+        ),
+    };
+    let request_hash = sha256(&data.map_err(DbError::from)?);
     let idempotency_key = request.idempotency_key.to_string();
     let key = CommentRequestKey {
         user_id,
         idempotency_key: &idempotency_key,
     };
-    let _write = lock_writes(user_id, &pr_of(summary)).await;
+    let pr = pr_of(review.pr());
+    let _write = lock_writes(user_id, &pr).await;
     let requests = state.db.comment_requests();
     match requests
-        .begin(key, summary.id, &request_hash, Timestamp::now())
+        .begin_scoped(key, scope, &request_hash, Timestamp::now())
         .await?
     {
         CommentRequestStart::Started => {}
@@ -354,11 +444,14 @@ pub async fn create(
             return Err(CommentError::KeyConflict);
         }
     }
-    match add_comment(state, user_id, summary, request).await {
+    match add_comment(state, user_id, review, request).await {
         Ok(response) => {
             if let Err(error) = requests.complete(key, &response).await {
-                tracing::error!(analysis = %summary.id, ?error,
-                    "the comment was added but its idempotency record could not be completed");
+                tracing::error!(
+                    ?pr,
+                    ?error,
+                    "the comment was added but its idempotency record could not be completed"
+                );
             }
             Ok(response)
         }
@@ -368,7 +461,7 @@ pub async fn create(
         }
         Err(error) => {
             if let Err(db_error) = requests.fail(key).await {
-                tracing::error!(analysis = %summary.id, error = ?db_error,
+                tracing::error!(?pr, error = ?db_error,
                     "a failed comment request could not be released for a retry");
             }
             Err(error)
@@ -379,22 +472,51 @@ pub async fn create(
 async fn add_comment(
     state: &AppState,
     user_id: &str,
-    summary: &AnalysisSummary,
+    review: ReviewTarget<'_>,
     request: &CreateCommentRequest,
 ) -> Result<CreateCommentResponse, CommentError> {
     let target = &request.target;
-    require_commenting(state, &summary.pr.repo).await?;
+    let pr = review.pr();
+    if let ReviewTarget::Manual {
+        review,
+        subject,
+        session,
+        revision,
+    } = review
+    {
+        review
+            .check_write(state, session, subject, revision)
+            .await
+            .map_err(|error| match error {
+                IngestError::HeadMoved => CommentError::PrHeadChanged,
+                error => CommentError::Revision(error.into()),
+            })?;
+    }
+    require_commenting(state, &pr.repo).await?;
     let token = user_access_token(state, user_id).await?;
-    let (mirror, files) = pr_diff(state, summary).await?;
-    let commit = match target.side {
-        LineSide::Head => &summary.pr.head_sha,
-        LineSide::Base => &summary.pr.base_sha,
+    let analysis_diff;
+    let (mirror, files) = match review {
+        ReviewTarget::Analysis(summary) => {
+            analysis_diff = pr_diff(state, summary).await?;
+            (analysis_diff.0.as_path(), analysis_diff.1.as_slice())
+        }
+        ReviewTarget::Manual { review, .. } => {
+            let source = review.source();
+            if source.prepass.is_not_rendered(target.side, &target.path) {
+                return Err(CommentError::PositionRejected);
+            }
+            (source.mirror, source.files)
+        }
     };
-    let total_lines = match read_blob(&mirror, commit, &target.path).await? {
+    let commit = match target.side {
+        LineSide::Head => &pr.head_sha,
+        LineSide::Base => &pr.base_sha,
+    };
+    let total_lines = match read_blob(mirror, commit, &target.path).await? {
         Some(bytes) => line_window(&bytes, 1, 1).total_lines,
         None => 0,
     };
-    let (thread, body) = match comment_position(&files, target, total_lines) {
+    let (thread, body) = match comment_position(files, target, total_lines) {
         CommentPosition::NotCommentable => return Err(CommentError::PositionRejected),
         CommentPosition::Line {
             path,
@@ -411,34 +533,42 @@ async fn add_comment(
         ),
         CommentPosition::File { path } => (
             ThreadTarget::File { path },
-            format!(
-                "{}\n\n{}",
-                request.body.trim_end(),
-                permalink(summary, target)
-            ),
+            format!("{}\n\n{}", request.body.trim_end(), permalink(pr, target)),
         ),
     };
     validate_body(&body)?;
-    let pr = pr_of(summary);
+    let subject = pr_of(pr);
     let pull = note_rejected(
         state,
         user_id,
         &token,
-        head_checked(state, &token, summary).await,
+        head_checked(state, &token, pr).await,
     )
     .await?;
-    let added = review::add_thread(&state.config.github, &token, &pr, &pull, &thread, &body)
-        .await
-        .map_err(write_error);
+    let added = review::add_thread(
+        &state.config.github,
+        &token,
+        &subject,
+        &pull,
+        &thread,
+        &body,
+    )
+    .await
+    .map_err(write_error);
     let added = note_rejected(state, user_id, &token, added).await?;
-    let head = &summary.pr.head_sha.0;
+    let head = &pr.head_sha.0;
     if added.commits.is_empty() || added.commits.iter().any(|oid| oid != head) {
-        return Err(remove_misplaced(state, &token, summary, &added.comment.id).await);
+        return Err(remove_misplaced(state, &token, pr, &added.comment.id).await);
     }
     let comment = added.comment;
-    tracing::info!(analysis = %summary.id, user_id, kind = ?comment.kind,
+    tracing::info!(?subject, user_id, kind = ?comment.kind,
         "comment added to the pending review");
-    let missed_by_llm_recorded = record_missed(state, user_id, summary, &files, target).await;
+    let missed_by_llm_recorded = match review {
+        ReviewTarget::Analysis(summary) => {
+            record_missed(state, user_id, summary, files, target).await
+        }
+        ReviewTarget::Manual { .. } => false,
+    };
     Ok(CreateCommentResponse {
         comment,
         missed_by_llm_recorded,
@@ -449,12 +579,12 @@ async fn add_comment(
 async fn head_checked(
     state: &AppState,
     token: &SecretString,
-    summary: &AnalysisSummary,
+    pr: &PrSummary,
 ) -> Result<String, CommentError> {
-    let pull = review::pull_request_head(&state.config.github, token, &pr_of(summary))
+    let pull = review::pull_request_head(&state.config.github, token, &pr_of(pr))
         .await
         .map_err(github_error)?;
-    if pull.head_oid != summary.pr.head_sha.0 {
+    if pull.head_oid != pr.head_sha.0 {
         return Err(CommentError::PrHeadChanged);
     }
     Ok(pull.id)
@@ -465,40 +595,41 @@ async fn head_checked(
 async fn remove_misplaced(
     state: &AppState,
     token: &SecretString,
-    summary: &AnalysisSummary,
+    pr: &PrSummary,
     comment_id: &str,
 ) -> CommentError {
     match review::delete_comment(&state.config.github, token, comment_id).await {
         Ok(ReviewState::Pending) => {
-            tracing::warn!(analysis = %summary.id,
+            tracing::warn!(repo = ?pr.repo, pr = pr.number,
                 "the head moved during the comment write; the misplaced comment was deleted again");
             CommentError::PrHeadChanged
         }
         Ok(ReviewState::Published) => {
-            tracing::warn!(analysis = %summary.id,
+            tracing::warn!(repo = ?pr.repo, pr = pr.number,
                 "the head moved during the comment write and the review was published meanwhile; the misplaced published comment was deleted");
             CommentError::MisplacedPublishedRemoved
         }
         Err(error) => {
-            tracing::error!(analysis = %summary.id, ?error,
+            tracing::error!(repo = ?pr.repo, pr = pr.number, ?error,
                 "the head moved during the comment write and the misplaced comment could not be deleted");
             CommentError::MisplacedCommentLeft(error)
         }
     }
 }
 
-/// The user's pending comment `comment_id` on the analysed pull request, after the head check. A list cut at the
+/// The user's pending comment `comment_id` on the pull request. A list cut at the
 /// read cap is no proof of absence: the comment is then looked up by id.
 async fn own_pending_comment(
     state: &AppState,
     token: &SecretString,
-    summary: &AnalysisSummary,
+    pr: &PrSummary,
     comment_id: &str,
+    require_current_head: bool,
 ) -> Result<PendingComment, CommentError> {
-    let pending = review::pending_comments(&state.config.github, token, &pr_of(summary))
+    let pending = review::pending_comments(&state.config.github, token, &pr_of(pr))
         .await
         .map_err(github_error)?;
-    if pending.pull_request.head_oid != summary.pr.head_sha.0 {
+    if require_current_head && pending.pull_request.head_oid != pr.head_sha.0 {
         return Err(CommentError::PrHeadChanged);
     }
     let incomplete = pending.incomplete;
@@ -512,7 +643,7 @@ async fn own_pending_comment(
     if !incomplete {
         return Err(CommentError::NotFound);
     }
-    review::pending_comment_by_id(&state.config.github, token, &pr_of(summary), comment_id)
+    review::pending_comment_by_id(&state.config.github, token, &pr_of(pr), comment_id)
         .await
         .map_err(github_error)?
         .ok_or(CommentError::NotFound)
@@ -528,22 +659,37 @@ pub async fn update(
     comment_id: &str,
     body: &str,
 ) -> Result<PendingComment, CommentError> {
+    update_for_pr(state, user_id, &summary.pr, comment_id, body, false).await
+}
+
+pub(crate) async fn update_for_pr(
+    state: &AppState,
+    user_id: &str,
+    pr: &PrSummary,
+    comment_id: &str,
+    body: &str,
+    require_current_head: bool,
+) -> Result<PendingComment, CommentError> {
     validate_body(body)?;
-    let _write = lock_writes(user_id, &pr_of(summary)).await;
-    require_commenting(state, &summary.pr.repo).await?;
+    let subject = pr_of(pr);
+    let _write = lock_writes(user_id, &subject).await;
+    require_commenting(state, &pr.repo).await?;
     let token = user_access_token(state, user_id).await?;
-    let comment = own_pending_comment(state, &token, summary, comment_id).await;
+    let comment = own_pending_comment(state, &token, pr, comment_id, require_current_head).await;
     let comment = note_rejected(state, user_id, &token, comment).await?;
     let updated = review::update_comment(&state.config.github, &token, &comment.id, body)
         .await
         .map_err(github_error);
     let (body, review_state) = note_rejected(state, user_id, &token, updated).await?;
     if review_state == ReviewState::Published {
-        tracing::warn!(analysis = %summary.id, user_id,
-            "the review was published meanwhile; the edit applied to the published comment");
+        tracing::warn!(
+            ?subject,
+            user_id,
+            "the review was published meanwhile; the edit applied to the published comment"
+        );
         return Err(CommentError::PublishedMeanwhile { deleted: false });
     }
-    tracing::info!(analysis = %summary.id, user_id, "pending comment edited");
+    tracing::info!(?subject, user_id, "pending comment edited");
     Ok(PendingComment { body, ..comment })
 }
 
@@ -555,21 +701,35 @@ pub async fn delete(
     summary: &AnalysisSummary,
     comment_id: &str,
 ) -> Result<(), CommentError> {
-    let _write = lock_writes(user_id, &pr_of(summary)).await;
-    require_commenting(state, &summary.pr.repo).await?;
+    delete_for_pr(state, user_id, &summary.pr, comment_id, false).await
+}
+
+pub(crate) async fn delete_for_pr(
+    state: &AppState,
+    user_id: &str,
+    pr: &PrSummary,
+    comment_id: &str,
+    require_current_head: bool,
+) -> Result<(), CommentError> {
+    let subject = pr_of(pr);
+    let _write = lock_writes(user_id, &subject).await;
+    require_commenting(state, &pr.repo).await?;
     let token = user_access_token(state, user_id).await?;
-    let comment = own_pending_comment(state, &token, summary, comment_id).await;
+    let comment = own_pending_comment(state, &token, pr, comment_id, require_current_head).await;
     let comment = note_rejected(state, user_id, &token, comment).await?;
     let deleted = review::delete_comment(&state.config.github, &token, &comment.id)
         .await
         .map_err(github_error);
     let review_state = note_rejected(state, user_id, &token, deleted).await?;
     if review_state == ReviewState::Published {
-        tracing::warn!(analysis = %summary.id, user_id,
-            "the review was published meanwhile; the deletion applied to the published comment");
+        tracing::warn!(
+            ?subject,
+            user_id,
+            "the review was published meanwhile; the deletion applied to the published comment"
+        );
         return Err(CommentError::PublishedMeanwhile { deleted: true });
     }
-    tracing::info!(analysis = %summary.id, user_id, "pending comment deleted");
+    tracing::info!(?subject, user_id, "pending comment deleted");
     Ok(())
 }
 

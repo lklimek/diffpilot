@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use contracts::api::analyses::AnalysisState;
-use contracts::api::files::{FilesResponse, PartOwner, ViewedStatus};
+use contracts::api::files::{FilesResponse, ManualFilesResponse, PartOwner, ViewedStatus};
 use contracts::api::pr::PrSummary;
 use contracts::api::review::{BlockRef, QuietRowRef, ReviewState};
 use contracts::api::tour::Tour;
@@ -1084,6 +1084,130 @@ async fn files_own_every_changed_line_once_and_agree_with_the_tour() {
             assert!(owners.contains(&step.id), "{} owns no line", step.id);
         }
     }
+}
+
+#[tokio::test]
+async fn manual_files_reads_the_diff_without_queuing_llm_work() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let remote = MockServer::start().await;
+    let mut h = Harness::new().await;
+    std::sync::Arc::get_mut(&mut h.state.config)
+        .expect("private test configuration")
+        .github
+        .api_url = format!("{}/api", remote.uri())
+        .parse()
+        .expect("fixture API URL");
+    h.github_tokens(ALICE.1).await;
+    let pull = read_json(&fixtures().join("github/rest/pull.json"));
+    Mock::given(method("GET"))
+        .and(path("/api/repos/acme/node-client/pulls/482"))
+        .and(header("authorization", "Bearer ghu_test_u-alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
+        .expect(1)
+        .mount(&remote)
+        .await;
+
+    let url = "/api/v1/prs/acme/node-client/482/files";
+    let (status, result) = h.get(url).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let result: ManualFilesResponse = serde_json::from_value(result).expect("manual files");
+    assert!(result.analysis_id.is_none());
+    assert!(
+        result
+            .files
+            .files
+            .iter()
+            .any(|file| file.path == "src/rpc/client.rs" && !file.hunks.is_empty())
+    );
+    let query = format!(
+        "base_sha={}&head_sha={}&path=src%2Frpc%2Fclient.rs&side=head&from=96&to=103",
+        result.pr.base_sha.0, result.pr.head_sha.0
+    );
+    let (status, code) = h.get(&format!("{url}/lines?{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{code}");
+    assert_eq!(code["lines"].as_array().expect("lines").len(), 8);
+    let (status, diff) = h.get(&format!("{url}/diff?{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{diff}");
+    assert!(!diff["hunks"].as_array().expect("hunks").is_empty());
+    let stale = query.replace(&result.pr.head_sha.0, &"0".repeat(40));
+    let (status, error) = h.get(&format!("{url}/lines?{stale}")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "pr_head_changed");
+    let (status, error) = h
+        .send(
+            "PUT",
+            &format!("{url}/viewed"),
+            Some(ALICE),
+            true,
+            Some(json!({
+                "revision": {"base_sha": result.pr.base_sha, "head_sha": "0".repeat(40)},
+                "change": {"path": "src/rpc/client.rs", "viewed": true},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "pr_head_changed");
+
+    let (status, _) = h.send("GET", url, Some(BOB), false, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let pr = h
+        .state
+        .db
+        .pull_requests()
+        .find(DEFAULT_TENANT, &result.pr.repo, result.pr.number)
+        .await
+        .expect("PR lookup")
+        .expect("PR admitted");
+    assert!(
+        h.state
+            .db
+            .analyses()
+            .latest_for_pr(pr, LlmLanguage::En)
+            .await
+            .expect("latest analysis")
+            .is_none()
+    );
+    assert!(
+        h.state
+            .db
+            .review_loop()
+            .live_passes()
+            .await
+            .expect("assessment passes")
+            .is_empty()
+    );
+
+    h.stored(&result.pr, LlmLanguage::En).await;
+    let (status, manual) = h.get(url).await;
+    assert_eq!(status, StatusCode::OK, "{manual}");
+    assert!(
+        manual["analysis_id"].is_null(),
+        "shallow planning keeps manual Files available"
+    );
+
+    let ready = h.stored(&result.pr, LlmLanguage::Pl).await;
+    for (kind, file) in [
+        (DocumentKind::Plan, "plan.json"),
+        (DocumentKind::PrContext, "pr_context.json"),
+    ] {
+        h.state
+            .db
+            .documents()
+            .put(
+                ready,
+                kind,
+                "",
+                &read_json(&fixtures().join("agent").join(file)),
+                Timestamp::now(),
+            )
+            .await
+            .expect("ready document");
+    }
+    let (status, manual) = h.get(url).await;
+    assert_eq!(status, StatusCode::OK, "{manual}");
+    assert_eq!(manual["analysis_id"], json!(ready));
 }
 
 #[tokio::test]
