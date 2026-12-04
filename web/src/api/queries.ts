@@ -1,6 +1,6 @@
 // TanStack Query hooks over the API client; used by screens only (components get props).
 import { QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type {
   AnalysisEvent,
   AnalysisId,
@@ -22,7 +22,6 @@ import type {
   PendingReview,
   PrRef,
   SetPrAnalysisWork,
-  QuestionId,
   RangeQuery,
   RepoRef,
   ReviewRevision,
@@ -165,74 +164,63 @@ export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) =>
     staleTime: Infinity,
   });
 
-// Questions: GET /questions, POST responses and `question` stream events write one cache entry. Arrival order
-// decides (the contract allows answered → answering on a retry, so states have no ranking): a stream snapshot
-// received after a GET started wins over that GET's copy; a POST response never replaces a snapshot.
-const questionArrivals = new Map<AnalysisId, { seq: number; at: Map<QuestionId, number> }>();
-const arrivals = (id: AnalysisId) => {
-  let a = questionArrivals.get(id);
-  if (!a) questionArrivals.set(id, (a = { seq: 0, at: new Map() }));
-  return a;
-};
-
-/** The GET result reconciled with the cache: questions that arrived after `since` keep their cached copy. */
-export function mergeFetchedQuestions(
-  fetched: readonly AskQuestion[],
-  cached: readonly AskQuestion[],
-  arrivedAfter: (id: QuestionId) => boolean,
-): AskQuestion[] {
-  const newer = cached.filter((q) => arrivedAfter(q.id));
-  return [
-    ...fetched.map((q) => newer.find((n) => n.id === q.id) ?? q),
-    ...newer.filter((n) => !fetched.some((q) => q.id === n.id)),
-  ];
+/** The private reader, including session changes learned by a CSRF retry outside the me query. */
+export function useReviewSession() {
+  const me = useMe();
+  const client = useQueryClient();
+  const current = useSyncExternalStore(api.subscribeSession, api.currentSessionScope);
+  const scope = me.data?.sessionScope;
+  useEffect(() => {
+    if (scope !== undefined && scope !== current)
+      void client.refetchQueries({ queryKey: ["me"], exact: true }, { cancelRefetch: false });
+  }, [client, current, scope]);
+  const reader =
+    me.data?.user && scope === current ? { login: me.data.user.login, sessionScope: current } : undefined;
+  return { reader, isPending: me.isPending || (scope !== current && me.isFetching), error: me.error };
 }
+
+const questionsKey = (id: AnalysisId, scope: number | undefined) => ["questions", id, scope] as const;
 
 /** Private Ask history of this review. Standalone comments have no analysis stream. */
 export const useQuestions = (id: AnalysisId) => {
   const client = useQueryClient();
+  const scope = useReviewSession().reader?.sessionScope;
+  const queryKey = questionsKey(id, scope);
   return useQuery({
-    queryKey: ["questions", id],
-    queryFn: async () => {
-      const a = arrivals(id);
-      const since = a.seq;
-      const fetched = await api.listQuestions(id);
-      const cached = client.getQueryData<AskQuestion[]>(["questions", id]) ?? [];
-      return mergeFetchedQuestions(fetched, cached, (q) => (a.at.get(q) ?? -1) > since);
-    },
+    queryKey,
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : async ({ signal }) => {
+            const known = new Set(client.getQueryData<AskQuestion[]>(queryKey)?.map((q) => q.id));
+            const fetched = await api.listQuestions(id, scope, signal);
+            const cached = client.getQueryData<AskQuestion[]>(queryKey) ?? [];
+            // POST may have added a pending question after this GET started.
+            for (const q of fetched) known.add(q.id);
+            return [...fetched, ...cached.filter((q) => !known.has(q.id))];
+          },
     // Every view (chat, Inspector copy, menu counts) shows a failed question asked again once.
     select: withoutRetried,
-    refetchInterval: (query) =>
-      query.state.data?.some((q) => q.anchor.kind === "comment_item" && awaitsFinalAnswer(q))
-        ? QUESTIONS_POLL_MS
-        : false,
+    refetchInterval: (query) => (query.state.data?.some(awaitsFinalAnswer) ? QUESTIONS_POLL_MS : false),
   });
 };
 
-/** Records a question that arrived; `replace` false keeps an existing snapshot (POST responses). */
-function arrive(client: QueryClient, id: AnalysisId, question: AskQuestion, replace: boolean): void {
-  client.setQueryData<AskQuestion[]>(["questions", id], (all = []) => {
-    if (!replace && all.some((q) => q.id === question.id)) return all;
-    const a = arrivals(id);
-    a.seq += 1;
-    a.at.set(question.id, a.seq);
-    return [...all.filter((q) => q.id !== question.id), question];
-  });
-}
-
-/**
- * Asks in the Ask chat: a new thread about `anchor`, or a follow-up (`parent_id`) that keeps its thread's anchor.
- * The pending question joins the list; its answer arrives on the event stream.
- */
+/** Sends under the session that supplied the draft and keeps a newer fetched answer. */
 export const useAskInChat = (id: AnalysisId, pr?: PrRef) => {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: (body: AnchoredAskRequest) =>
+  const scope = useReviewSession().reader?.sessionScope;
+  return async (body: AnchoredAskRequest) => {
+    const session = api.requireSessionScope(scope);
+    const question =
       pr && body.parent_id && body.anchor.kind === "comment_item"
-        ? api.askPrQuestion(pr, body)
-        : api.askAnchored(id, body),
-    onSuccess: (question) => arrive(client, id, question, false),
-  });
+        ? await api.askPrQuestion(pr, body, session)
+        : await api.askAnchored(id, body, session);
+    api.requireSessionScope(session);
+    client.setQueryData<AskQuestion[]>(questionsKey(id, session), (all = []) =>
+      all.some((q) => q.id === question.id) ? all : [...all, question],
+    );
+    return question;
+  };
 };
 
 /** The PR's files with their hunks and the user's GitHub Viewed marks; read again when the tab regains focus. */
@@ -274,49 +262,61 @@ export const useSetFileViewed = (id: AnalysisId) => {
  */
 export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
   const client = useQueryClient();
+  const scope = useReviewSession().reader?.sessionScope;
   const [lost, setLost] = useState(false);
-  useEffect(
-    () =>
-      followAnalysisEvents(id, {
-        onEvent: (event) => {
-          setLost(false);
-          if (
-            event.event === "analysis" &&
-            event.summary.id === id &&
-            event.summary.review_ready !== undefined
-          ) {
-            // A flow accepted meanwhile changes who explains the lines of the Files view too.
-            void client.invalidateQueries({ queryKey: ["tour", id] });
-            void client.invalidateQueries({ queryKey: ["files", id] });
-          }
-          if (event.event === "question") arrive(client, id, event.question, true);
-          if (event.event === "analysis" && event.summary.id === id && event.summary.usage !== undefined) {
-            client.setQueryData<Tour>(
-              ["tour", id],
-              (tour) =>
-                tour && {
-                  ...tour,
-                  analysis: {
-                    ...tour.analysis,
-                    usage: event.summary.usage,
-                    models_used: event.summary.models_used ?? tour.analysis.models_used,
-                  },
+  useEffect(() => {
+    let active = true;
+    const refresh = async () => {
+      if (scope === undefined || scope !== api.currentSessionScope()) return;
+      const filter = { queryKey: questionsKey(id, scope), exact: true, type: "active" as const };
+      // A GET already in flight may predate this event. Read again once that GET settles.
+      if (client.isFetching(filter)) await client.refetchQueries(filter, { cancelRefetch: false });
+      if (active && scope === api.currentSessionScope())
+        await client.refetchQueries(filter, { cancelRefetch: false });
+    };
+    const close = followAnalysisEvents(id, {
+      onEvent: (event) => {
+        setLost(false);
+        if (
+          event.event === "analysis" &&
+          event.summary.id === id &&
+          event.summary.review_ready !== undefined
+        ) {
+          // A flow accepted meanwhile changes who explains the lines of the Files view too.
+          void client.invalidateQueries({ queryKey: ["tour", id] });
+          void client.invalidateQueries({ queryKey: ["files", id] });
+        }
+        // Native EventSource reconnects with the current cookie and cannot carry our scope header.
+        if (event.event === "question") void refresh();
+        if (event.event === "analysis" && event.summary.id === id && event.summary.usage !== undefined) {
+          client.setQueryData<Tour>(
+            ["tour", id],
+            (tour) =>
+              tour && {
+                ...tour,
+                analysis: {
+                  ...tour.analysis,
+                  usage: event.summary.usage,
+                  models_used: event.summary.models_used ?? tour.analysis.models_used,
                 },
-            );
-          }
-        },
-        // The stream ended and could not reopen: re-read the tour too, so a refusal (session over, analysis
-        // gone) leads to its normal page instead of stale data.
-        onClosed: () => {
-          setLost(true);
-          return client
-            .refetchQueries({ queryKey: ["questions", id] })
-            .then(() => client.refetchQueries({ queryKey: ["tour", id] }))
-            .catch(() => {});
-        },
-      }),
-    [client, id],
-  );
+              },
+          );
+        }
+      },
+      // The stream ended and could not reopen: re-read the tour too, so a refusal (session over, analysis
+      // gone) leads to its normal page instead of stale data.
+      onClosed: () => {
+        setLost(true);
+        return refresh()
+          .then(() => client.refetchQueries({ queryKey: ["tour", id] }))
+          .catch(() => {});
+      },
+    });
+    return () => {
+      active = false;
+      close();
+    };
+  }, [client, id, scope]);
   return { lost };
 }
 
@@ -362,20 +362,38 @@ export const useDeleteFeedback = (id: AnalysisId) => {
   });
 };
 
+function usePendingReviewScope(id: CodeRevision) {
+  const scope = useReviewSession().reader?.sessionScope;
+  return typeof id === "string" || id.sessionScope === scope ? scope : undefined;
+}
+
+const pendingReviewKey = (id: CodeRevision, scope: number | undefined) =>
+  ["pending-review", id, scope] as const;
+
 /** The user's GitHub pending review of the PR. */
-export const usePendingReview = (id: CodeRevision) =>
-  useQuery({
-    queryKey: ["pending-review", id],
-    queryFn: () =>
-      typeof id === "string" ? api.getPendingReview(id) : api.getPrPendingReview(id.pr, id.sessionScope),
+export const usePendingReview = (id: CodeRevision) => {
+  const scope = usePendingReviewScope(id);
+  return useQuery({
+    queryKey: pendingReviewKey(id, scope),
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : ({ signal }) =>
+            typeof id === "string"
+              ? api.getPendingReview(id, scope, signal)
+              : api.getPrPendingReview(id.pr, scope),
   });
+};
 
 /** Comment writes into the pending review; each refreshes the review, a new comment also the feedback. */
 export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) => void) => {
   const client = useQueryClient();
-  const refresh = () => client.invalidateQueries({ queryKey: ["pending-review", id] });
+  const scope = usePendingReviewScope(id);
+  const key = pendingReviewKey(id, scope);
+  const session = () => api.requireSessionScope(scope);
+  const refresh = () => client.invalidateQueries({ queryKey: key });
   const setComments = (change: (review: PendingReview) => PendingReview) =>
-    client.setQueryData<PendingReview>(["pending-review", id], (review) => review && change(review));
+    client.setQueryData<PendingReview>(key, (review) => review && change(review));
   const write = <T>(request: Promise<T>) =>
     request.catch((error: unknown) => {
       onError?.(error);
@@ -385,22 +403,23 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
     create: async (request: CreateCommentRequest) => {
       const response = await write(
         typeof id === "string"
-          ? api.createComment(id, request)
-          : api.createPrPendingComment(id.pr, id.revision, request, id.sessionScope),
+          ? api.createComment(id, request, session())
+          : api.createPrPendingComment(id.pr, id.revision, request, session()),
       );
       setComments((r) => ({
         ...r,
         comments: [...r.comments.filter((c) => c.id !== response.comment.id), response.comment],
       }));
-      if (response.missed_by_llm_recorded) void client.invalidateQueries({ queryKey: ["feedback", id] });
+      if (response.missed_by_llm_recorded && api.currentSessionScope() === scope)
+        void client.invalidateQueries({ queryKey: ["feedback", id] });
       void refresh();
       return response;
     },
     edit: async (commentId: string, body: string) => {
       const comment = await write(
         typeof id === "string"
-          ? api.updateComment(id, commentId, { body })
-          : api.updatePrPendingComment(id.pr, id.revision, commentId, { body }, id.sessionScope),
+          ? api.updateComment(id, commentId, { body }, session())
+          : api.updatePrPendingComment(id.pr, id.revision, commentId, { body }, session()),
       );
       setComments((r) => ({ ...r, comments: r.comments.map((c) => (c.id === comment.id ? comment : c)) }));
       void refresh();
@@ -408,8 +427,8 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
     remove: async (commentId: string) => {
       await write(
         typeof id === "string"
-          ? api.deleteComment(id, commentId)
-          : api.deletePrPendingComment(id.pr, id.revision, commentId, id.sessionScope),
+          ? api.deleteComment(id, commentId, session())
+          : api.deletePrPendingComment(id.pr, id.revision, commentId, session()),
       );
       setComments((r) => ({ ...r, comments: r.comments.filter((c) => c.id !== commentId) }));
       void refresh();
@@ -608,10 +627,12 @@ export function followAnalysisEvents(
     watch();
     close = api.subscribeAnalysis(id, {
       onEvent: (event) => {
+        if (!active) return;
         watch();
         handlers.onEvent(event);
       },
       onError: (closed) => {
+        if (!active) return;
         if (!closed) {
           handlers.onDrop?.();
           return;

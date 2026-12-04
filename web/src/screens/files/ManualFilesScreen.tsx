@@ -13,7 +13,7 @@ import type {
 import {
   manualFilesKey,
   useCommentActions,
-  useMe,
+  useReviewSession,
   usePendingReview,
   type ManualCodeRevision,
 } from "../../api/queries";
@@ -54,22 +54,21 @@ const MANUAL_SHORTCUTS = FILES_SHORTCUTS.filter(({ key }) => ["n", "p", "v", "d"
 /** Files from the PR landing page, available while analysis is absent or not ready. */
 export function ManualFilesScreen() {
   const pr = prOfParams(useParams());
-  const me = useMe();
-  const user = me.data?.user;
-  const scope = user ? me.data?.sessionScope : undefined;
+  const { reader, error: sessionError, isPending } = useReviewSession();
+  const scope = reader?.sessionScope;
   usePrTabSubject(pr);
   const files = useQuery({
     queryKey: manualFilesKey(pr, scope),
     queryFn: scope === undefined ? skipToken : ({ signal }) => api.getPrFiles(pr, scope, signal),
     retry: false,
   });
-  if (user && scope !== undefined && files.data) {
+  if (reader && scope !== undefined && files.data) {
     return (
       <Admission
         key={`${scope}:${prFilesPath(pr)}`}
         reply={files.data}
         checkFailed={files.isRefetchError}
-        login={user.login}
+        login={reader.login}
         scope={scope}
         reload={async () => {
           const result = await files.refetch();
@@ -78,14 +77,14 @@ export function ManualFilesScreen() {
       />
     );
   }
-  const error = files.error ?? me.error;
+  const error = files.error ?? sessionError;
   return (
     <div className="flex min-h-screen flex-col">
-      <ReviewTopBar login={user?.login ?? null} />
+      <ReviewTopBar login={reader?.login ?? null} />
       <main id="main" className="px-5 py-4">
         {error ? (
           <StatusMessage kind="error">{errorText(error)}</StatusMessage>
-        ) : me.isPending || user ? (
+        ) : isPending || reader ? (
           <StatusMessage kind="loading">Loading the files…</StatusMessage>
         ) : (
           <a href={routes.authLogin.path}>Sign in to review the files</a>

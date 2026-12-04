@@ -181,6 +181,137 @@ describe("api client", () => {
     },
   );
 
+  it("uses the initiating session for analysis pending-review reads and writes", async () => {
+    const seen: [string, string | null][] = [];
+    server.use(
+      http.get(`${BASE}/api/v1/me`, () =>
+        HttpResponse.json({ user: { login: "alice" }, csrf_token: "synthetic-session" }),
+      ),
+      http.all(`${BASE}/api/v1/analyses/a1/pending-review*`, ({ request }) => {
+        seen.push([request.method, request.headers.get("X-CSRF-Token")]);
+        return HttpResponse.json({});
+      }),
+    );
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    await api.getPendingReview("a1", sessionScope);
+    await api.createComment(
+      "a1",
+      {
+        idempotency_key: "synthetic",
+        target: { path: "a.ts", side: "head", start_line: null, line: 1 },
+        body: "Review",
+      },
+      sessionScope,
+    );
+    await api.updateComment("a1", "comment", { body: "Edited" }, sessionScope);
+    await api.deleteComment("a1", "comment", sessionScope);
+    expect(seen).toEqual(["GET", "POST", "PATCH", "DELETE"].map((method) => [method, "synthetic-session"]));
+  });
+
+  it.each(["analysis", "pr"] as const)("keeps %s Ask submissions bound across CSRF refresh", async (kind) => {
+    const pr = { repo: { owner: "acme", name: "node-client" }, number: 482 };
+    let token = "first-session";
+    const posted: (string | null)[] = [];
+    server.use(
+      http.get(`${BASE}/api/v1/me`, () => HttpResponse.json({ csrf_token: token, user: { login: token } })),
+      http.post(`${BASE}/api/v1/*/questions`, ({ request }) => {
+        posted.push(request.headers.get("X-CSRF-Token"));
+        return HttpResponse.json({ code: "csrf_rejected", message: "Reload." }, { status: 403 });
+      }),
+    );
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    token = "second-session";
+    const body = { anchor: { kind: "pr" as const }, text: "Question", context: "First draft" };
+    const send = () =>
+      kind === "analysis"
+        ? api.askAnchored("a1", body, sessionScope)
+        : api.askPrQuestion(pr, body, sessionScope);
+    await expect(send()).rejects.toMatchObject({ code: "csrf_rejected" });
+    await expect(send()).rejects.toMatchObject({ code: "csrf_rejected" });
+    expect(posted).toEqual(["first-session"]);
+  });
+
+  it("discards a successful Ask response that finishes after the session changes", async () => {
+    let token = "first-session";
+    let received!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>((resolve) => {
+      received = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    server.use(
+      http.get(`${BASE}/api/v1/me`, () => HttpResponse.json({ csrf_token: token, user: { login: token } })),
+      http.post(`${BASE}/api/v1/analyses/a1/questions`, async () => {
+        received();
+        await waiting;
+        return HttpResponse.json({ id: "old-question" });
+      }),
+    );
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    const pending = api.askAnchored("a1", { anchor: { kind: "pr" }, text: "Question" }, sessionScope);
+    await started;
+    token = "second-session";
+    await api.getBrowserSession();
+    finish();
+    await expect(pending).rejects.toMatchObject({ code: "csrf_rejected" });
+  });
+
+  it("keeps the newer browser session when concurrent identity reads finish out of order", async () => {
+    let calls = 0;
+    let received!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>((resolve) => {
+      received = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    server.use(
+      http.get(`${BASE}/api/v1/me`, async () => {
+        const first = calls++ === 0;
+        if (first) {
+          received();
+          await waiting;
+        }
+        const login = first ? "alice" : "bob";
+        return HttpResponse.json({ csrf_token: login + "-session", user: { login } });
+      }),
+    );
+    const api = createApiClient(BASE);
+    const earlier = api.getBrowserSession();
+    await started;
+    const current = await api.getBrowserSession();
+    finish();
+    await expect(earlier).rejects.toMatchObject({ code: "csrf_rejected" });
+    expect(api.currentSessionScope()).toBe(current.sessionScope);
+  });
+
+  it("refreshes the identity after a private read reports an expired browser session", async () => {
+    let signedIn = true;
+    server.use(
+      http.get(`${BASE}/api/v1/me`, () =>
+        HttpResponse.json(
+          signedIn
+            ? { csrf_token: "first-session", user: { login: "alice" } }
+            : { csrf_token: null, user: null },
+        ),
+      ),
+      http.get(`${BASE}/api/v1/analyses/a1/questions`, () =>
+        HttpResponse.json({ code: "unauthenticated", message: "Sign in." }, { status: 401 }),
+      ),
+    );
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    signedIn = false;
+    await expect(api.listQuestions("a1", sessionScope)).rejects.toMatchObject({ code: "unauthenticated" });
+    expect(api.currentSessionScope()).not.toBe(sessionScope);
+  });
+
   it("passes query parameters of range routes", async () => {
     let url = "";
     server.use(

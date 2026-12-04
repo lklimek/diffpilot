@@ -22,7 +22,7 @@ use contracts::time::Timestamp;
 use crate::api::analyses::{AnalysisApiError, visible_analysis};
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::ask::{self, AskError, MAX_QUESTIONS_PER_ANALYSIS, MAX_QUESTIONS_PER_USER_PER_HOUR};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, SessionCsrf};
 use crate::pipeline::PrDiffError;
 use crate::review_loop::assess::{self, ItemAskError};
 use crate::state::AppState;
@@ -191,7 +191,7 @@ type PrPath = Path<(String, String, u32)>;
 
 async fn list_on_pr(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: Result<PrPath, PathRejection>,
 ) -> QuestionsResult<Json<Vec<AskQuestion>>> {
     let Path((owner, name, number)) = path.map_err(failure)?;
@@ -219,7 +219,7 @@ async fn create_on_pr(
 
 async fn list(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> QuestionsResult<Json<Vec<AskQuestion>>> {
     let Path(id) = id.map_err(failure)?;

@@ -35,7 +35,7 @@ import {
   useCommentActions,
   useFiles,
   useLines,
-  useMe,
+  useReviewSession,
   usePendingReview,
   useTour,
   useFeedback,
@@ -87,7 +87,7 @@ import { analysisPath, analysisProgressPath, commentsPath, githubThreadPath, prP
 import { useNow } from "../../app/now";
 import { FlowsMenu } from "./FlowsMenu";
 import { Workspace } from "./Workspace";
-import { useAskChat, useAskLineStatuses, useAskPlace, type AnswerDraft } from "../review/askChat";
+import { useAskChat, useAskLineStatuses, useAskPlace } from "../review/askChat";
 import { StepCode } from "./StepCode";
 import {
   checksHref,
@@ -113,10 +113,10 @@ export function TourScreen() {
   const { analysisId = "" } = useParams();
   const pr = useOutletContext<PrRef>();
   const location = useLocation();
-  const me = useMe();
+  const { reader } = useReviewSession();
   const tour = useTour(analysisId);
   const review = useReviewStateStore(analysisId);
-  const login = me.data?.user?.login ?? null;
+  const login = reader?.login ?? null;
 
   if (tour.error instanceof ApiError && tour.error.code === "analysis_not_finished") {
     return (
@@ -143,10 +143,10 @@ export function TourScreen() {
       </Shell>
     );
   }
-  // Session state (block, comment line, unconfirmed posts) belongs to one analysis.
+  // The open comment and other local review controls belong to this reader and analysis.
   return (
     <TourView
-      key={analysisId}
+      key={JSON.stringify([analysisId, reader?.sessionScope])}
       analysisId={analysisId}
       tour={tour.data}
       review={review}
@@ -551,13 +551,13 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
     chat.setActions({
       onEvidence: showEvidence,
       onUseAsComment: (anchor, text) => {
+        if (chat.sessionScope !== api.currentSessionScope()) return;
         // Lines of a file: Files drafts (and says so) once it has their lines.
         if (anchor.kind === "lines" && anchor.range) {
           const { path, side, range } = anchor;
           const hash = filesHash({ file: path, side, line: range.start_line, end: range.end_line });
-          return void navigate(`${filesPath}${hash}`, {
-            state: { commentDraft: { path, side, range, text } satisfies AnswerDraft },
-          });
+          chat.handOffAnswer({ path, side, range, text });
+          return void navigate(`${filesPath}${hash}`, { state: { takeAnswerDraft: true } });
         }
         if (anchor.kind !== "step") return;
         const found = findStep(tour, anchor.step_id);
@@ -579,6 +579,7 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
         go({ block: "step", step_id: target.id });
         queryClient.fetchQuery(linesQuery(analysisId, stepQuery(target))).then(
           (lines) => {
+            if (chat.sessionScope !== api.currentSessionScope()) return;
             draftOn(lines, lines.changed[0] ?? lines.from);
             chat.announce(
               `Opened flow ${found.flow.position} · step ${target.number} to comment on its lines; the draft is in the Comment composer.`,
@@ -597,6 +598,7 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
       .find((s) => s.llm.annotations.some((annotation) => annotation.id === remark.id));
     if (owner) chat.open({ anchor: { kind: "step", step_id: owner.id, lines: remark.range }, remark });
   };
+  const relocations = tour.pr_context.llm.relocation_assessment?.recommendations;
   const threadActions: NonNullable<CodeContext["threadActions"]> = {
     loadBody: async (id) => {
       try {
@@ -607,11 +609,16 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
         return { error: errorText(error) };
       }
     },
-    href: (id) => githubThreadPath(tour.analysis.pr, id),
+    href: (id) =>
+      githubThreadPath(
+        tour.analysis.pr,
+        id,
+        relocations?.some((move) => move.review_threads.includes(id)) ? analysisId : undefined,
+      ),
     navigate: (href) => void navigate(href),
   };
   const ctx: CodeContext = {
-    relocations: tour.pr_context.llm.relocation_assessment?.recommendations,
+    relocations,
     askStatus,
     hideContextChanges,
     analysisId,

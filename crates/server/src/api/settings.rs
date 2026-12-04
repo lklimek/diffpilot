@@ -28,9 +28,7 @@ use db::repo::settings::{AnalysedRepo, CallFailure, LastCall, LlmSelectionUpdate
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::auth::access_tokens::github_read;
-use crate::auth::{
-    AuthError, CSRF_HEADER, Session, SessionCsrf, user_access_token, user_token_rejected,
-};
+use crate::auth::{AuthError, Session, SessionCsrf, user_access_token, user_token_rejected};
 use crate::github::rest::{self, GithubError, is_valid_repo};
 use crate::memcan::profile;
 use crate::pipeline;
@@ -142,9 +140,7 @@ async fn read(
     session: Session,
     headers: HeaderMap,
 ) -> SettingsResult<Json<Settings>> {
-    if headers.contains_key(CSRF_HEADER) && !session.is_access_token() {
-        session.check_csrf(&headers).map_err(failure)?;
-    }
+    session.check_read_scope(&headers).map_err(failure)?;
     Ok(Json(settings(&state, &session).await.map_err(failure)?))
 }
 
@@ -1231,7 +1227,7 @@ pub(super) mod tests {
         ] {
             let request = Request::get(GET_SETTINGS.path)
                 .header("cookie", &h.cookie)
-                .header(CSRF_HEADER, token)
+                .header(crate::auth::CSRF_HEADER, token)
                 .body(Body::empty())
                 .unwrap();
             let response = api::router(h.state.clone()).oneshot(request).await.unwrap();

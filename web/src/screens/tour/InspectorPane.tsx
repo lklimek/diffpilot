@@ -20,7 +20,7 @@ import {
   useFeedback,
   useDeleteFeedback,
   usePostFeedback,
-  useMe,
+  useReviewSession,
   useQuestions,
   type useCommentActions,
 } from "../../api/queries";
@@ -117,7 +117,7 @@ const permalink = (tour: Tour, target: CommentTarget): string =>
 export function InspectorPane(props: InspectorPaneProps) {
   const { analysisId, tour, block, step, annotationId, pending, comments, commentLine } = props;
   const questions = useQuestions(analysisId);
-  const scope = useMe().data?.sessionScope;
+  const scope = useReviewSession().reader?.sessionScope;
   const chat = useAskChat();
   const files = props.files;
   const feedback = useFeedback(analysisId);

@@ -91,12 +91,17 @@ export function githubLineUrl(pr: PrLinkBase, span: LineSpan, inDiff: boolean): 
   return githubLineUrls(pr, span.path, span.side, inDiff)(span.start, span.end);
 }
 
+/** Base URL for a file at a specific commit. */
+export function githubBlobUrl(repo: RepoRef, revision: string, path: string) {
+  return `${repoUrl({ repo })}/blob/${revision}/${path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
 /** Builds line links for one GitHub file without rehashing its path for every line. */
 export function githubLineUrls(pr: PrLinkBase, path: string, side: LineSide, inDiff: boolean) {
   const prefix = inDiff && side === "head" ? "R" : "L";
   const base = inDiff
     ? fileDiffUrl(pr, path)
-    : `${repoUrl(pr)}/blob/${side === "base" ? pr.base_sha : pr.head_sha}/${path.split("/").map(encodeURIComponent).join("/")}#`;
+    : `${githubBlobUrl(pr.repo, side === "base" ? pr.base_sha : pr.head_sha, path)}#`;
   return (start: number, end = start) => `${base}${prefix}${start}${end > start ? `-${prefix}${end}` : ""}`;
 }
 

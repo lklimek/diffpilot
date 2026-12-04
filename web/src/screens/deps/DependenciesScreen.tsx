@@ -1,6 +1,6 @@
 import type { PrRef } from "../../api/generated/types";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useOutletContext, Navigate, useLocation, useNavigate, useParams } from "react-router";
+import { useOutletContext, Link, Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiError, errorText } from "../../api/client";
 import { routes } from "../../api/generated/routes";
@@ -141,7 +141,9 @@ function PendingDependencies({
       ) : (
         <StatusMessage kind="loading">Loading the dependencies…</StatusMessage>
       )}
-      <a href={analysisProgressPath(pr, analysisId)}>Analysis progress</a>
+      <Tooltip tip="View the stages and current status of this analysis.">
+        <Link to={analysisProgressPath(pr, analysisId)}>Analysis progress</Link>
+      </Tooltip>
     </Shell>
   );
 }

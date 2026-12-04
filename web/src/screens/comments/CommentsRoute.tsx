@@ -17,8 +17,9 @@ import {
 } from "react-router";
 import { ApiError, errorText } from "../../api/client";
 import type { AnalysisId, CommentItem, PrRef, CommentsOverview } from "../../api/generated/types";
-import { useMe } from "../../api/queries";
+import { useFiles, useMe } from "../../api/queries";
 import {
+  useAnalysisOnce,
   useCommentItems,
   useCommentsOverview,
   useImportedCommentItems,
@@ -46,7 +47,7 @@ import { clockText, dateTimeText } from "../../components/format/time";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { prGithubUrl } from "../../components/github/links";
 import { ReviewTopBar } from "../shell/ReviewTopBar";
-import { AnalysisPathLinks } from "../review/AnalysisPathLinks";
+import { FilePathLinks } from "../review/AnalysisPathLinks";
 import { PrAskChatProvider } from "../review/askChat";
 import { LLM_USAGE_PATH } from "../shell/paths";
 import { analysisPath, commentsPath, prOfParams, prPath } from "../pr/paths";
@@ -188,6 +189,20 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
   if (showImports) importSearch.delete("imported_unseen");
   else importSearch.set("imported_unseen", "true");
   const analysis = o?.analysis ?? null;
+  const pageAnalysis = page.data?.analysis;
+  const missingSummary = useAnalysisOnce(
+    analysis ?? "",
+    analysis !== null && page.isFetched && pageAnalysis?.id !== analysis,
+  );
+  const summary = pageAnalysis?.id === analysis ? pageAnalysis : missingSummary.data;
+  const reviewedPr =
+    summary &&
+    (summary.review_ready || summary.state.state === "finished") &&
+    summary.id === analysis &&
+    summary.pr.head_sha === o?.head
+      ? summary.pr
+      : undefined;
+  const files = useFiles(analysis ?? "", reviewedPr !== undefined);
   const base = o && analysis ? analysisPath(o.pr, analysis) : null;
   const display = `${pr.repo.owner}/${pr.repo.name} #${pr.number}`;
 
@@ -453,11 +468,16 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
             onNavigate={go}
           />
         )}
-        <AnalysisPathLinks analysisId={analysis} pr={pr} head={o?.head ?? null}>
+        <FilePathLinks
+          analysisId={analysis}
+          pr={pr}
+          files={reviewedPr && files.data?.files}
+          githubPr={reviewedPr}
+        >
           <WithAsk pr={pr} analysisId={o ? (o.ask_analysis ?? null) : undefined} items={items.data}>
             {body}
           </WithAsk>
-        </AnalysisPathLinks>
+        </FilePathLinks>
       </main>
     </div>
   );

@@ -38,6 +38,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   srp_<id>_<secret>`; `RouteAuth::SessionOrToken(TokenScope::Read)`, named `read` in `routes.ts`). Only `GET` routes
   of the public listener are `read` (contract test); a token never lists or mints tokens (R8 is `session`). Rules
   of the token check: "Dashboard (v1.1)" below.
+- For private Ask history and pending-review reads, both on analyses and directly on PRs, a browser may
+  send `X-CSRF-Token` to bind the response to the session that opened the view. A mismatch returns
+  403 `csrf_rejected`. Cookie requests without the header and personal access tokens use normal read authentication.
 
 ## Routes
 | Method | Path | Auth | Request | Response |
@@ -86,6 +89,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | POST | `/api/v1/analyses/{id}/pending-review/comments` | session_csrf | `CreateCommentRequest` | 201 `CreateCommentResponse` |
 | PATCH | `…/pending-review/comments/{comment_id}` | session_csrf | `UpdateCommentRequest` | `PendingComment` |
 | DELETE | `…/pending-review/comments/{comment_id}` | session_csrf | – | 204 |
+| POST | `/api/v1/comment-translation` | session_csrf | `TranslateCommentRequest` | `TranslateCommentResponse` |
 | GET | `/api/v1/settings` | read | – | `Settings` |
 | PUT | `/api/v1/settings/language` | session_csrf | `SetLanguageRequest` | 204 |
 | PUT | `/api/v1/settings/controlled-owners` | session_csrf | `SetControlledOwnersRequest` | `ControlledOwners` (R16 `setControlledOwners`, v1.2; 400 `invalid_request` for an owner that is not a GitHub login, more than 50 owners) |
@@ -99,6 +103,18 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   comment writes also require the SHA pair and verify the live PR before writing. A changed revision yields
   409 `pr_head_changed`. Pending comments are private to the GitHub user until they submit the review there.
   Creation preserves idempotency per user and request key across retries.
+- **Draft translation** takes `{"text":"…"}` and returns the English draft in the same shape. An
+  already-English draft comes back byte-for-byte. The signed-in reader's linked Codex plan pays for
+  sending the draft to the model provider via the gateway. The tool-free worker uses an ephemeral thread.
+  The server holds the draft and answer in memory for the request. SQLite retains job and usage metadata.
+  Translation does not post a GitHub comment.
+  - 400 for malformed JSON, a blank draft, or more than 65,536 Unicode scalar values.
+  - 401 for a missing session and 403 for a failed CSRF check.
+  - 409 for a missing or unusable linked plan or another translation awaiting admission, execution or cancellation for the same payer.
+  - 429 when the payer's plan is paused by a usage limit. The request ends with any reported usage counted. A new translation may be requested after reset.
+  - 503 when the 55-second request budget, including queue time, or the 45-second run limit expires.
+    A disconnect or timeout cancels pending work. A claimed attempt holds its slot until it ends or its lease expires.
+  - 500 when translation fails, including a response that changes protected Markdown or references.
 - **Line annotations** are generated only on request. The linked Codex plan of the admitting reader pays
   for bounded jobs that explain changed lines on each side of the diff. The worker receives source excerpts
   and uses a workspace without model tools or repository access. Results are shared for the same PR, merge
@@ -520,7 +536,8 @@ questions or answers. Review-state and feedback routes also select by the authen
 foreign feedback id answers 404. Draft comment text, and a create request whose outcome is unknown (with its
 idempotency key), stay in the browser (sessionStorage of the tab, keyed by user login and analysis) until the
 comment is added, its text is cleared, or that user explicitly signs out; an expired session or a 401 keeps
-them for the same user. The server never stores drafts. Published GitHub review comments are public PR data.
+them for the same user. Draft translation uses request-lifetime server memory and sends the text to the
+reader’s model provider. Published GitHub review comments are public PR data.
 
 ### Provider-reported usage
 
@@ -944,6 +961,10 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | RF5 | PUT / DELETE | `/api/v1/decision-feed/push-target` | token: review_loop_execute | `PutPushTargetRequest` / – | `PushTarget` / 204; the calling token's own target only; as RN2 for the URL, and 422 `secret_required` when a kept secret would follow a changed kind or URL origin, 409 `conflict` when the target changed meanwhile |
 
 ### Rules
+- **Comment context (RC5).** Optional `relocations` contains saved recommendations citing the selected item’s
+  GitHub thread in a review-ready analysis of the snapshot’s `head`. The selection prefers the reader’s language.
+  RC2 includes its opaque `relocation_revision` when the selected PR context exists. Refresh the selected
+  card’s context when this value changes, including when a new assessment completes on the same head.
 - **GitHub thread detail (RC18).** The server reads the exact node with the reader's GitHub token and checks its
   pull request. Submitted comments retain their original bodies and appear in conversation order. The response
   reports an incomplete read if GitHub still has replies after 10 pages. A stored review card is matched by

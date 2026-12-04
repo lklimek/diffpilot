@@ -646,6 +646,31 @@ fn event(seq: u32) -> JobUpdate {
 // --- Acceptance 1: routes -------------------------------------------------------------------------------
 
 #[tokio::test]
+async fn ask_history_reads_check_the_expected_browser_session() {
+    let f = fixture(false).await;
+    for path in [
+        LIST_QUESTIONS.path.replace("{id}", &f.analysis.to_string()),
+        pr_questions_path(),
+    ] {
+        for (csrf, expected) in [
+            ("csrf", StatusCode::OK),
+            ("old-session", StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::get(&path)
+                .header(header::COOKIE, &f.cookie)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())
+                .expect("request");
+            let response = router(f.state.clone())
+                .oneshot(request)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn ask_question_is_accepted_pending_and_listed_after_reload() {
     let f = fixture(false).await;
     let (status, body) = f.ask("f1.5", &format!("  {QUESTION}\n")).await;

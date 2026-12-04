@@ -1603,6 +1603,10 @@ analysis_head: CommitSha | null,
  */
 in_flows: Array<FlowStepRef>,
 /**
+ * Saved moves citing this thread in a review-ready analysis of `head`.
+ */
+relocations?: Array<RelocationRecommendation>,
+/**
  * Notes elsewhere.
  */
 notes: Array<NoteElsewhere>, };
@@ -2156,6 +2160,10 @@ badge: PrBadgeView,
  * Latest analysis of this PR, if any (the view menu needs one for Flows, Files and Dependencies).
  */
 analysis: AnalysisId | null,
+/**
+ * Opaque version of the review-ready context supplying this head's relocation recommendations.
+ */
+relocation_revision?: string,
 /**
  * Review-ready analysis of the current head used by Ask, absent if only standalone questions are available.
  */

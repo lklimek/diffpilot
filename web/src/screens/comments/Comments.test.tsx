@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -5,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
 import { expectTrustWording } from "../../__tests__/wording";
-import { listItems, overview, prPage } from "../../mocks/review-loop";
+import { context, listItems, overview, prPage } from "../../mocks/review-loop";
 import { setScenario } from "../../mocks/scenarios";
 
 const server = startMockServer();
@@ -244,6 +245,161 @@ describe("V1 Questions (US3, US4, US11)", () => {
     expect(queue.queryByRole("button", { name: /^P24/ })).toBeNull();
     fireEvent.keyDown(document.body, { key: "j" });
     await waitFor(() => expect(router.state.location.search).toBe("?item=C12"));
+  });
+
+  it("shows a saved relocation only for the selected thread at the current Comments head", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const data = context(14, null, null)!;
+    let head = data.head;
+    let revision: string | null = null;
+    let movesAvailable = false;
+    const getTour = vi.fn();
+    const contextRead = vi.fn();
+    let finishRerun!: () => void;
+    const rerunning = new Promise<void>((resolve) => {
+      finishRerun = resolve;
+    });
+    server.use(
+      http.get("/api/v1/prs/acme/node-client/482/questions", () => HttpResponse.json([])),
+      http.get("/api/v1/analyses/:id/tour", () => {
+        getTour();
+        return new HttpResponse(null, { status: 404 });
+      }),
+      http.get("/api/v1/prs/acme/node-client/482/comments", () =>
+        HttpResponse.json({ ...overview(), head, relocation_revision: revision }),
+      ),
+      http.get("/api/v1/prs/acme/node-client/482/comments/items/C14/context", async () => {
+        contextRead();
+        const showMoves = movesAvailable;
+        if (revision === "analysis-a:rerun") await rerunning;
+        return HttpResponse.json({
+          ...data,
+          relocations: showMoves
+            ? [
+                {
+                  source: { file: "src/rpc/client.rs", side: "head", line: 99 },
+                  destination: { evidence: { file: "src/rpc/transport.rs", side: "head", line: 40 } },
+                  review_threads: ["T14"],
+                  responsibility: "Timeout handling",
+                  reason: "Transport owns timeouts.",
+                },
+              ]
+            : [],
+        });
+      }),
+    );
+    renderRoute(`${PR}/comments?item=C14`, client);
+    const marker = { name: "LLM relocation recommendation for Timeout handling" };
+    await waitFor(() => expect(contextRead).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", marker)).toBeNull();
+    movesAvailable = true;
+    revision = "analysis-a:ready";
+    await act(() => client.invalidateQueries({ queryKey: ["comments"] }));
+    await userEvent.click(await screen.findByRole("button", marker));
+    const evidence = within(screen.getByRole("dialog", marker)).getByRole("link", {
+      name: "src/rpc/client.rs:99",
+    });
+    expect(evidence).toHaveAttribute(
+      "href",
+      `https://github.com/acme/node-client/blob/${head}/src/rpc/client.rs#L99`,
+    );
+    await userEvent.keyboard("{Escape}");
+    await act(() => client.invalidateQueries({ queryKey: ["comments"] }));
+    expect(contextRead).toHaveBeenCalledTimes(2);
+    movesAvailable = false;
+    revision = "analysis-a:rerun";
+    await act(() => client.invalidateQueries({ queryKey: ["comments"] }));
+    try {
+      await waitFor(() => expect(contextRead).toHaveBeenCalledTimes(3));
+      expect(screen.queryByRole("button", marker)).toBeNull();
+    } finally {
+      finishRerun();
+    }
+    movesAvailable = true;
+    revision = "analysis-b:ready";
+    await act(() => client.invalidateQueries({ queryKey: ["comments"] }));
+    expect(await screen.findByRole("button", marker)).toBeVisible();
+    head = "b".repeat(40);
+    await act(() => client.invalidateQueries({ queryKey: ["comments"] }));
+    await waitFor(() => expect(screen.queryByRole("button", marker)).toBeNull());
+    expect(contextRead).toHaveBeenCalledTimes(5);
+    expect(getTour).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the mounted bot card when its finding is reattached to a replacement thread", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const data = context(14, null, null)!;
+    const card = listItems().find((i) => i.no === 14)!;
+    const firstThread = {
+      id: "T14",
+      responsibility: "Timeout handling",
+      url: card.url,
+      revision: card.revision,
+    };
+    const nextThread = {
+      id: "T91",
+      responsibility: "Retry policy",
+      url: "https://github.com/acme/node-client/pull/482#discussion_r91",
+      revision: card.revision + 1,
+    };
+    let thread = firstThread;
+    let finishRead!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finishRead = resolve;
+    });
+    const contextRead = vi.fn();
+    const getTour = vi.fn();
+    server.use(
+      http.get("/api/v1/prs/acme/node-client/482/questions", () => HttpResponse.json([])),
+      http.get("/api/v1/analyses/:id/tour", () => {
+        getTour();
+        return new HttpResponse(null, { status: 404 });
+      }),
+      http.get("/api/v1/prs/acme/node-client/482/comments", () =>
+        HttpResponse.json({ ...overview(), head: data.head, relocation_revision: "analysis-a:ready" }),
+      ),
+      http.get("/api/v1/prs/acme/node-client/482/comments/items", () =>
+        HttpResponse.json(
+          listItems().map((item) =>
+            item.no === card.no
+              ? { ...item, stable_key: "rpc-retry-resend", revision: thread.revision, url: thread.url }
+              : item,
+          ),
+        ),
+      ),
+      http.get("/api/v1/prs/acme/node-client/482/comments/items/C14/context", async () => {
+        contextRead(thread.id);
+        if (thread === nextThread) await pending;
+        return HttpResponse.json({
+          ...data,
+          relocations: [
+            {
+              source: { file: "src/rpc/client.rs", side: "head", line: 91 },
+              destination: { evidence: { file: "src/rpc/transport.rs", side: "head", line: 40 } },
+              review_threads: [thread.id],
+              responsibility: thread.responsibility,
+              reason: "Transport owns retries.",
+            },
+          ],
+        });
+      }),
+    );
+    renderRoute(`${PR}/comments?item=C14`, client);
+    const original = { name: "LLM relocation recommendation for Timeout handling" };
+    expect(await screen.findByRole("button", original)).toBeVisible();
+    thread = nextThread;
+    await act(() => client.invalidateQueries({ queryKey: ["comment-items"] }));
+    try {
+      await waitFor(() => expect(contextRead).toHaveBeenCalledWith("T91"));
+      expect(screen.queryByRole("button", original)).toBeNull();
+    } finally {
+      finishRead();
+    }
+    expect(
+      await screen.findByRole("button", { name: "LLM relocation recommendation for Retry policy" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", original)).toBeNull();
+    expect(getTour).not.toHaveBeenCalled();
   });
 
   it("?item=C14 opens it; a decision is stored and the next question opens with an announcement", async () => {

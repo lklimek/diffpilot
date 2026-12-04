@@ -78,6 +78,15 @@ pub mod testing {
         Db::open_with(&dir.join("diffpilot.sqlite"), busy_timeout).await
     }
 
+    /// Takes the online SQLite snapshot used by the deployment backup script.
+    pub async fn backup(db: &Db, path: &Path) -> Result<(), DbError> {
+        sqlx::query("VACUUM INTO ?")
+            .bind(path.to_string_lossy())
+            .execute(&db.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Creates a populated pre-0030 database with synthetic auth, for migration/startup tests only.
     pub async fn pre_container_database(path: &Path) -> Result<(), DbError> {
         let options = super::SqliteConnectOptions::new()
@@ -157,7 +166,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The schema migrations in order, as `(version, description, SQL)`: the initial schema, then additive
 /// changes that upgrade an existing database in place.
-const MIGRATIONS: [(i64, &str, &str); 45] = [
+const MIGRATIONS: [(i64, &str, &str); 46] = [
     (1, "init", include_str!("../../migrations/0001_init.sql")),
     (
         2,
@@ -378,6 +387,11 @@ const MIGRATIONS: [(i64, &str, &str); 45] = [
         49,
         "comment_translation_jobs",
         include_str!("../../migrations/0049_comment_translation_jobs.sql"),
+    ),
+    (
+        50,
+        "private_translation_payloads",
+        include_str!("../../migrations/0050_private_translation_payloads.sql"),
     ),
 ];
 

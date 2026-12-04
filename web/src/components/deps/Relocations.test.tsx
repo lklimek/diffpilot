@@ -38,13 +38,18 @@ it("names the external repository and links its own pinned revision", async () =
   const {
     analysis: { pr },
   } = seedFor("default", "tour") as Tour;
-  const revision = "8".repeat(40);
+  const revision = "a".repeat(40);
   const move: RelocationRecommendation = {
     source: { file: "src/rpc/client.rs", side: "head", line: 99 },
     destination: {
       evidence: null,
       proposed: null,
-      external: { repo: { owner: "acme", name: "node-sdk" }, revision, file: "src/policy.rs", line: 2 },
+      external: {
+        repo: { owner: "AcMe", name: "Node-SDK" },
+        revision: revision.toUpperCase(),
+        file: "src/Policy.rs",
+        line: 2,
+      },
     },
     responsibility: "Retry policy",
     reason: "The SDK owns retry policy for every consumer.",
@@ -53,10 +58,10 @@ it("names the external repository and links its own pinned revision", async () =
   render(<RelocationMarker pr={pr} move={move} />);
   await userEvent.click(screen.getByRole("button", { name: /LLM relocation recommendation/ }));
   const popover = await screen.findByRole("dialog", { name: /Retry policy/ });
-  expect(popover).toHaveTextContent("Destination acme/node-sdk");
-  expect(within(popover).getByRole("link", { name: "src/policy.rs:2" })).toHaveAttribute(
+  expect(popover).toHaveTextContent("Destination AcMe/Node-SDK");
+  expect(within(popover).getByRole("link", { name: "src/Policy.rs:2" })).toHaveAttribute(
     "href",
-    `https://github.com/acme/node-sdk/blob/${revision}/src/policy.rs#L2`,
+    `https://github.com/AcMe/Node-SDK/blob/${revision}/src/Policy.rs#L2`,
   );
 });
 

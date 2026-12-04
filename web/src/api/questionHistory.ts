@@ -12,7 +12,7 @@ const createdOrder = (a: FirstAsk, b: FirstAsk) =>
 
 export const askOrder = (a: FirstAsk, b: FirstAsk): number => createdOrder(a, b) || a.id.localeCompare(b.id);
 
-/** Polling interval for questions whose updates do not arrive on an analysis stream. */
+/** Polling interval while a private question awaits its final answer. */
 export const QUESTIONS_POLL_MS = 3_000;
 
 export const awaitsFinalAnswer = (q: AskQuestion) =>

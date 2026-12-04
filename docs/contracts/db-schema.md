@@ -75,6 +75,17 @@ parent. User-wide assessment configuration and quota and installation-wide infra
 | 0037 | Adds the previous Comments entry, linked-account ID pins and `comment_effects.after_primary_effect`. | Visits are per tenant member and PR. A pin preserves the original account ID until the member removes the link. A follower's GitHub effects wait for the primary artefact. |
 | 0038 | Creates `comment_item_marks` for internal comment dispositions. `follows_mark_id` links a duplicate’s mark to the primary mark. | A partial unique index allows one active mark per item. An append-only trigger permits a single update setting `undone_at` and `undone_by`. |
 
+## Comment translation
+
+Migration 0049 admits `translate_comment` jobs with their tenant and payer, one pending translation per
+payer, and the same tool-free execution slot used by ranking and annotations. Migration 0050 removes
+legacy translation payloads, including runner events, and indexes terminal rows by finish time. Existing
+backups taken by an older version follow the deployment's backup retention policy.
+
+The durable job spec has an empty prompt. Results retain the typed outcome, usage, and fixed call status.
+The maintenance sweep deletes terminal translation rows older than 32 days, covering the current
+calendar month's usage and runner retries. Active leases are preserved.
+
 ## Feedback → MemCan
 The single writer (`server::memcan::writer`) takes the entries due at `now` (`pending_memcan(now, limit)`: not
 `written`, `next_attempt_at` unset or reached; fewest attempts first, then oldest) with their `revision`, writes

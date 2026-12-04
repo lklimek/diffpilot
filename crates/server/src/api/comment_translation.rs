@@ -14,7 +14,6 @@ use contracts::ids::{JobId, UserId};
 use contracts::job::result::{JobFailureKind, JobOutcome};
 use contracts::job::spec::{JobLimits, JobPriority, JobSpec, JobTarget};
 use contracts::routes::TRANSLATE_COMMENT;
-use contracts::time::Timestamp;
 use db::error::DbError;
 use db::repo::jobs::JobStage;
 use futures::StreamExt;
@@ -47,7 +46,7 @@ and put the complete translated draft in text.\n\nDraft JSON string:\n";
 #[derive(Debug, thiserror::Error)]
 enum TranslationError {
     #[error("invalid translation request")]
-    Request(#[from] JsonRejection),
+    Request,
     #[error("empty or oversized draft")]
     Size,
     #[error("unlinked translation payer")]
@@ -83,7 +82,7 @@ impl From<ExecutorError> for TranslationError {
 impl ApiErrorSource for TranslationError {
     fn code(&self) -> ApiErrorCode {
         match self {
-            Self::Request(_) | Self::Size => ApiErrorCode::InvalidRequest,
+            Self::Request | Self::Size => ApiErrorCode::InvalidRequest,
             Self::Credential | Self::Busy => ApiErrorCode::Conflict,
             Self::Paused => ApiErrorCode::RateLimited,
             Self::Timeout => ApiErrorCode::Unavailable,
@@ -95,7 +94,7 @@ impl ApiErrorSource for TranslationError {
 
     fn public_message(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
-            Self::Request(_) | Self::Size => "Write a draft of 1–65,536 characters to translate.",
+            Self::Request | Self::Size => "Write a draft of 1–65,536 characters to translate.",
             Self::Credential => "Link or reconnect your Codex account in Settings, then try again.",
             Self::Busy => {
                 "A previous translation is still in the queue or finishing. Try again in a moment."
@@ -123,46 +122,64 @@ async fn translate(
     SessionCsrf(session): SessionCsrf,
     request: Result<Json<TranslateCommentRequest>, JsonRejection>,
 ) -> Result<Json<TranslateCommentResponse>, ApiFailure<TranslationError>> {
-    let Json(request) = request.map_err(TranslationError::from)?;
+    let Json(request) = request.map_err(|_| TranslationError::Request)?;
     if request.text.trim().is_empty() || request.text.chars().count() > MAX_CHARS {
         return Err(TranslationError::Size.into());
     }
-    // The browser may leave the line or disconnect before a claim. Always cancel and scrub the queued draft.
+    let admission = state
+        .translations
+        .reserve(&session.user_id)
+        .ok_or(TranslationError::Busy)?;
+    let (draft, output) = admission.open(format!(
+        "{INSTRUCTIONS}{}",
+        Value::String(request.text.clone())
+    ));
+    let job = draft.job;
+    // Finish admission even if the HTTP future is dropped during the SQLite commit.
     let (mut send, receive) = oneshot::channel();
     tokio::spawn(async move {
-        let handle = match submit(&state, session, &request.text).await {
+        if send.is_closed() {
+            return;
+        }
+        let handle = match submit(&state, session, job).await {
             Ok(handle) => handle,
             Err(error) => {
+                drop(admission);
                 let _ = send.send(Err(error));
                 return;
             }
         };
         let result = tokio::select! {
             () = send.closed() => None,
-            waited = tokio::time::timeout(REQUEST_BUDGET, follow(&state, &handle, &request.text)) => {
-                Some(waited.unwrap_or(Err(TranslationError::Timeout)))
-            }
+            result = follow(&state, &handle) => Some(result),
         };
-        if let Err(error) = state
-            .db
-            .jobs()
-            .discard_comment_translation(Some(handle.job_id), Timestamp::now())
-            .await
+        if !matches!(result, Some(Ok(_)))
+            && let Err(error) = state.executor.cancel(&handle).await
         {
-            tracing::warn!(job = %handle.job_id, %error, "could not discard translation draft");
+            tracing::warn!(%job, %error, "could not cancel translation job");
         }
+        drop(admission);
         if let Some(result) = result {
             let _ = send.send(result);
         }
     });
-    let text = receive.await.map_err(|_| TranslationError::Failed)??;
+    let text = tokio::time::timeout(REQUEST_BUDGET, async {
+        let outcome = receive.await.map_err(|_| TranslationError::Failed)??;
+        check_outcome(outcome)?;
+        validated(
+            &request.text,
+            output.await.map_err(|_| TranslationError::Failed)?,
+        )
+    })
+    .await
+    .map_err(|_| TranslationError::Timeout)??;
     Ok(Json(TranslateCommentResponse { text }))
 }
 
 async fn submit(
     state: &AppState,
     session: Session,
-    source: &str,
+    job: JobId,
 ) -> Result<JobHandle, TranslationError> {
     let payer = UserId(session.user_id);
     let model = select_model_for_payer(&state.db, &payer, KIND, &ModelContext::default()).await?;
@@ -170,13 +187,13 @@ async fn submit(
         .executor
         .submit(JobRequest {
             spec: JobSpec {
-                job_id: JobId::new_random(),
+                job_id: job,
                 attempt: 0,
                 kind: KIND,
                 target: JobTarget::CommentTranslation {
                     tenant_id: session.tenant_id,
                 },
-                prompt: format!("{INSTRUCTIONS}{}", Value::String(source.to_owned())),
+                prompt: String::new(),
                 output_schema: agent::output_schema(KIND)?,
                 flow_file: None,
                 assessment: None,
@@ -200,36 +217,35 @@ async fn submit(
         .await?)
 }
 
-async fn follow(
-    state: &AppState,
-    handle: &JobHandle,
-    source: &str,
-) -> Result<String, TranslationError> {
+async fn follow(state: &AppState, handle: &JobHandle) -> Result<JobOutcome, TranslationError> {
     let mut updates = state.executor.events(handle);
     while let Some(update) = updates.next().await {
         match update? {
-            JobUpdate::Finished { result, .. } => {
-                return match result.outcome {
-                    JobOutcome::Succeeded { output } => validated(source, output),
-                    JobOutcome::Failed {
-                        kind:
-                            JobFailureKind::CredentialMissing
-                            | JobFailureKind::CredentialRelink
-                            | JobFailureKind::CredentialUnusable,
-                        ..
-                    } => Err(TranslationError::Credential),
-                    JobOutcome::Failed {
-                        kind: JobFailureKind::Timeout,
-                        ..
-                    } => Err(TranslationError::Timeout),
-                    _ => Err(TranslationError::Failed),
-                };
-            }
+            JobUpdate::Finished { result, .. } => return Ok(result.outcome),
             JobUpdate::Paused { .. } => return Err(TranslationError::Paused),
             _ => {}
         }
     }
     Err(TranslationError::Failed)
+}
+
+fn check_outcome(outcome: JobOutcome) -> Result<(), TranslationError> {
+    match outcome {
+        JobOutcome::Succeeded { .. } => Ok(()),
+        JobOutcome::UsageLimited { .. } => Err(TranslationError::Paused),
+        JobOutcome::Failed {
+            kind:
+                JobFailureKind::CredentialMissing
+                | JobFailureKind::CredentialRelink
+                | JobFailureKind::CredentialUnusable,
+            ..
+        } => Err(TranslationError::Credential),
+        JobOutcome::Failed {
+            kind: JobFailureKind::Timeout,
+            ..
+        } => Err(TranslationError::Timeout),
+        JobOutcome::Failed { .. } | JobOutcome::Cancelled => Err(TranslationError::Failed),
+    }
 }
 
 fn validated(source: &str, output: Value) -> Result<String, TranslationError> {
@@ -297,6 +313,8 @@ fn protected_literals(text: &str) -> Result<Vec<&str>, TranslationError> {
             | \b(?:[A-Za-z_][A-Za-z0-9_]*::)+[A-Za-z_][A-Za-z0-9_]*\b
             | \b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b
             | \b[a-z][a-z0-9]+[A-Z][A-Za-z0-9]*\b
+            | \b[A-Z][A-Za-z0-9]*[A-Z][a-z][A-Za-z0-9]*\b
+            | \b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b
             | \b[0-9a-f]{7,40}\b
         "#,
         )
@@ -315,7 +333,31 @@ fn protected_literals(text: &str) -> Result<Vec<&str>, TranslationError> {
             let alternatives = ["and/or", "i/lub"]
                 .iter()
                 .any(|word| literal.eq_ignore_ascii_case(word));
-            if abbreviation || alternatives {
+            // In prose an uppercase acronym can take an English plural or a Polish case ending.
+            let suffix = literal.trim_start_matches(|ch: char| ch.is_ascii_uppercase());
+            let inflected_acronym = literal.len() - suffix.len() >= 2
+                && matches!(
+                    suffix,
+                    "s" | "a"
+                        | "ach"
+                        | "ami"
+                        | "e"
+                        | "em"
+                        | "ie"
+                        | "ka"
+                        | "kach"
+                        | "kami"
+                        | "ki"
+                        | "kiem"
+                        | "kom"
+                        | "ku"
+                        | "om"
+                        | "owi"
+                        | "u"
+                        | "y"
+                        | "ze"
+                );
+            if abbreviation || alternatives || inflected_acronym {
                 return None;
             }
             // A final sentence period after a directory slash can be part of the match.

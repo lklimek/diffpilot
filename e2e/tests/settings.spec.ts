@@ -55,7 +55,7 @@ test("after a failed LLM call the status is a plain sentence with its time; Retr
   await checkScreen(page);
 
   await page.goto(`/analyses/${id}/progress`);
-  await page.getByRole("button", { name: "Retry" }).click();
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
   await analyseAllRemainingFlows(page);
   await waitForState(page, id, "finished");
   await page.goto("/settings/llm");

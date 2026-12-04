@@ -20,7 +20,7 @@ use contracts::routes::{CREATE_COMMENT, DELETE_COMMENT, GET_PENDING_REVIEW, UPDA
 use crate::api::analyses::{AnalysisApiError, visible_analysis};
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::auth::access_tokens::github_read;
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::github::graphql::GraphqlError;
 use crate::github::review::PendingReviewError;
 use crate::pipeline::PrDiffError;
@@ -169,7 +169,7 @@ async fn visible(
 
 async fn list(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> CommentsResult<Json<PendingReview>> {
     let Path(id) = id.map_err(failure)?;
@@ -321,6 +321,27 @@ mod tests {
         seed_tenant(&state.db, "other").await.expect("tenant");
         let other = session_cookie(&state, "other").await;
         let own = session_cookie(&state, DEFAULT_TENANT).await;
+        for uri in [
+            GET_PENDING_REVIEW
+                .path
+                .replace("{id}", &analysis.to_string()),
+            contracts::routes::GET_PR_PENDING_REVIEW
+                .path
+                .replace("{owner}", "acme")
+                .replace("{name}", "node-client")
+                .replace("{number}", "482"),
+        ] {
+            let request = Request::get(uri)
+                .header("cookie", &own)
+                .header(crate::auth::CSRF_HEADER, "stale-session")
+                .body(Body::empty())
+                .expect("request");
+            let response = router(state.clone())
+                .oneshot(request)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
         for route in routes(analysis) {
             let (status, body) = send(&state, &route, None, true).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{}: {body}", route.1);

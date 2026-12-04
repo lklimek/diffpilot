@@ -5,7 +5,14 @@ import { Planned, type Plan } from "../../__tests__/planned";
 import { expectTagsWithTips } from "../../__tests__/provenance";
 import { expectTrustWording } from "../../__tests__/wording";
 import type { CommentItem, DecisionBatchRow, PlannedEffect } from "../../api/generated/types";
-import { addLegacyMergeQuestion, decideRestList, listItems, resetReviewLoop } from "../../mocks/review-loop";
+import {
+  addStaleDismissalQuestion,
+  BOT_CHANGE_REQUESTS,
+  decideRestList,
+  listItems,
+  resetReviewLoop,
+} from "../../mocks/review-loop";
+import { dismissBody } from "../../mocks/effects-plan";
 import type { EffectsPreviewState } from "./decisions";
 import { CommentsTable } from "./CommentsTable";
 import { DecideRestCard, EmptyQueueCard, GroupCard, PrQuestionCard } from "./QueueCards";
@@ -387,17 +394,13 @@ describe("DecideRestCard (US7)", () => {
   });
 });
 
-describe("PrQuestionCard (US11, US12)", () => {
-  beforeEach(addLegacyMergeQuestion);
+describe("PrQuestionCard (US12)", () => {
+  let dismissal: CommentItem;
+  beforeEach(() => {
+    dismissal = addStaleDismissalQuestion(dismissBody(BOT_CHANGE_REQUESTS));
+  });
   const card = (item: CommentItem, handlers: { onDecide: () => void; onSkip: () => void }, plan: Plan) => (
-    <PrQuestionCard
-      item={item}
-      prUrl="https://github.com/acme/node-client/pull/482"
-      busy={false}
-      error={null}
-      {...handlers}
-      {...plan}
-    />
+    <PrQuestionCard item={item} busy={false} error={null} {...handlers} {...plan} />
   );
   /** The card planned by the mocks' server model, or with `preview` for whatever it drafts. */
   const showQuestion = (item: CommentItem, preview?: EffectsPreviewState) => {
@@ -440,20 +443,9 @@ describe("PrQuestionCard (US11, US12)", () => {
     params: { text: null, thread_id: null, review_id: null, title: null, url: null, item_nos: [], ...params },
   });
 
-  it("round-3 merge question: two options, no recommendation, merge stays on GitHub", async () => {
-    const { onDecide } = showQuestion(byNo(24));
-    const options = within(screen.getByRole("radiogroup")).getAllByRole("radio");
-    expect(options).toHaveLength(2);
-    expect(options[1]).toHaveAccessibleName(/Another round/);
-    expect(screen.getByText(/No recommendation: this is a PR-level choice/)).toBeVisible();
-    expect(screen.getByRole("link", { name: /Merge on GitHub/ })).toHaveAttribute("target", "_blank");
-    await userEvent.click(screen.getByRole("button", { name: "Decide" }));
-    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ kind: "merge_with_follow_ups" }));
-  });
-
   it("formats a question body without interpreting its markup or links", () => {
     showQuestion({
-      ...byNo(24),
+      ...dismissal,
       body: "**Finding**: `nonce` [docs](https://example.com). <img src=x><!-- hidden -->",
     });
     const finding = screen.getByText(/Finding:/);
@@ -463,12 +455,12 @@ describe("PrQuestionCard (US11, US12)", () => {
     expect(finding).not.toHaveTextContent("hidden");
   });
 
-  it("keys: 2 chooses Another round, Enter decides, s skips", () => {
-    const { onDecide, onSkip } = showQuestion(byNo(24));
+  it("keys: 2 chooses Keep them, Enter decides, s skips", () => {
+    const { onDecide, onSkip } = showQuestion(dismissal);
     fireEvent.keyDown(document.body, { key: "2" });
-    expect(screen.getByRole("radio", { name: /Another round/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Keep them/ })).toBeChecked();
     fireEvent.keyDown(document.body, { key: "Enter" });
-    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ kind: "another_round" }));
+    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ kind: "keep_reviews" }));
     fireEvent.keyDown(document.body, { key: "s" });
     expect(onSkip).toHaveBeenCalledTimes(1);
   });
@@ -476,7 +468,7 @@ describe("PrQuestionCard (US11, US12)", () => {
   it.each(UNFIT)(
     "%s: neither the button nor Enter decides; the reason is announced",
     async (_, preview, reason) => {
-      const { onDecide } = showQuestion(byNo(24), preview);
+      const { onDecide } = showQuestion(dismissal, preview);
       const decide = screen.getByRole("button", { name: "Decide" });
       expect(decide).toHaveAttribute("aria-disabled", "true");
       expect(decide).toHaveAccessibleDescription(expect.stringContaining(reason));
@@ -488,10 +480,11 @@ describe("PrQuestionCard (US11, US12)", () => {
   );
 
   it("a plan whose scope changed while it was open is decided only after the owner confirms it", async () => {
-    const { onDecide, plan } = showDrafted(byNo(24));
-    plan([effect("follow_up_pr", { item_nos: [11, 22] })]);
-    expect(screen.getByText(/listing C11, C22 /)).toBeVisible();
-    plan([effect("follow_up_pr", { item_nos: [11, 22, 30] })]);
+    const { onDecide, plan } = showDrafted(dismissal);
+    const firstReview = effect("dismiss_review", { review_id: "PRR_1" });
+    plan([firstReview]);
+    expect(screen.getByText("dismisses the stale review with the message above.")).toBeVisible();
+    plan([firstReview, effect("dismiss_review", { review_id: "PRR_2" })]);
     const notice = screen.getByText(/What this decision acts on changed since you looked/);
     expect(notice).toHaveAttribute("role", "status");
     const decide = screen.getByRole("button", { name: "Decide" });
@@ -502,19 +495,19 @@ describe("PrQuestionCard (US11, US12)", () => {
     await userEvent.click(screen.getByRole("button", { name: "Use the new plan" }));
     expect(screen.queryByText(/What this decision acts on changed since you looked/)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Decide" }));
-    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ kind: "merge_with_follow_ups" }));
+    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ kind: "dismiss_stale_reviews" }));
   });
 
   it("Decide sends the digest of the plan the owner confirmed; a changed digest needs confirming again", async () => {
-    const { onDecide, plan } = showDrafted(byNo(24));
-    const followUp = [effect("follow_up_pr", { item_nos: [11, 22] })];
-    plan(followUp, "d1");
+    const { onDecide, plan } = showDrafted(dismissal);
+    const reviews = [effect("dismiss_review", { review_id: "PRR_1" })];
+    plan(reviews, "d1");
     await userEvent.click(screen.getByRole("button", { name: "Decide" }));
     expect(onDecide).toHaveBeenLastCalledWith(
-      expect.objectContaining({ kind: "merge_with_follow_ups", plan_digest: "d1" }),
+      expect.objectContaining({ kind: "dismiss_stale_reviews", plan_digest: "d1" }),
     );
-    // Same effects, but what they rest on changed (an item's revision): the owner confirms again.
-    plan(followUp, "d2");
+    // Same effects, but what they rest on changed (the review state): the owner confirms again.
+    plan(reviews, "d2");
     expect(screen.getByText(/What this decision acts on changed since you looked/)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Decide" }));
     expect(onDecide).toHaveBeenCalledTimes(1);
@@ -523,18 +516,18 @@ describe("PrQuestionCard (US11, US12)", () => {
     expect(onDecide).toHaveBeenLastCalledWith(expect.objectContaining({ plan_digest: "d2" }));
   });
 
-  it("a plan without a digest (Another round) sends none", async () => {
-    const { onDecide, plan } = showDrafted(byNo(24));
+  it("a plan without a digest (Keep them) sends none", async () => {
+    const { onDecide, plan } = showDrafted(dismissal);
     fireEvent.keyDown(document.body, { key: "2" });
     plan([]);
     fireEvent.keyDown(document.body, { key: "Enter" });
-    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ kind: "another_round" }));
+    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ kind: "keep_reviews" }));
     expect(onDecide.mock.calls[0]![0]).not.toHaveProperty("plan_digest");
   });
 
   it("dismissal: the field shows the server's default message, which is posted when left as is", async () => {
-    const item = { ...byNo(24), stable_key: "pr:3:dismiss", title: "Dismiss stale bot reviews?" };
-    const { onDecide, plan } = showDrafted(item);
+    const { onDecide, plan } = showDrafted(dismissal);
+    expect(screen.queryByText(/Merging stays your own action/)).toBeNull();
     plan([effect("dismiss_review", { text: "Server default.", review_id: "PRR_1" })]);
     expect(screen.getByLabelText("Dismissal message (posted)")).toHaveValue("Server default.");
     expect(screen.getByText("dismisses the stale review with the message above.")).toBeVisible();

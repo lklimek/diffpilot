@@ -277,8 +277,22 @@ export interface AnalysisStreamHandlers {
 /** Creates a client for the API at `baseUrl` (empty = same origin); holds the session's CSRF token. */
 export function createApiClient(baseUrl = "") {
   let csrfToken: string | null | undefined;
-  // Settings forms and cache keys use this local identifier instead of the session token.
+  // Private forms and cache keys use this local identifier instead of the session token.
   let sessionScope = 0;
+  let sessionRead = 0;
+  let lastSessionRead = 0;
+  const sessionListeners = new Set<() => void>();
+  const changeSession = (token: string | null | undefined) => {
+    csrfToken = token;
+    sessionScope++;
+    for (const listener of sessionListeners) listener();
+  };
+
+  function requireSessionScope(scope: number | undefined): number {
+    if (scope !== sessionScope || !csrfToken)
+      throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reload this page and try again.");
+    return scope;
+  }
 
   async function send(name: RouteName, options: CallOptions, csrf: string | null): Promise<Response> {
     const route = routes[name];
@@ -335,9 +349,7 @@ export function createApiClient(baseUrl = "") {
     const needsCsrf = route.auth === "session_csrf";
     const scoped = options.sessionScope !== undefined;
     const requestCsrf = () => {
-      if (scoped && (options.sessionScope !== sessionScope || !csrfToken)) {
-        throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reload this page and try again.");
-      }
+      if (scoped) requireSessionScope(options.sessionScope);
       return needsCsrf || scoped ? (csrfToken ?? null) : null;
     };
     if (!scoped && needsCsrf && csrfToken === undefined) await getMe();
@@ -354,11 +366,17 @@ export function createApiClient(baseUrl = "") {
       await new Promise((resolve) => setTimeout(resolve, retryAfterMs(response)));
       response = await send(name, options, requestCsrf());
     }
+    if (scoped) requestCsrf();
     if (allowAbsent && response.status === 501) return null;
-    if (!response.ok) throw await errorOf(response);
+    if (!response.ok) {
+      const error = await errorOf(response);
+      if (scoped && response.status === 401 && error.code === "unauthenticated") await getMe();
+      throw error;
+    }
     if (read) return read(response);
     // 204, and the 202 of RC3 and RC6, carry no body.
     const body = await response.text();
+    if (scoped) requestCsrf();
     return (body ? JSON.parse(body) : undefined) as T;
   }
 
@@ -378,10 +396,13 @@ export function createApiClient(baseUrl = "") {
   }
 
   async function getBrowserSession(signal?: AbortSignal) {
+    const read = ++sessionRead;
     const me = await call<MeResponse>("getMe", { signal });
     signal?.throwIfAborted();
-    if (csrfToken !== me.csrf_token) sessionScope++;
-    csrfToken = me.csrf_token;
+    if (read < lastSessionRead && csrfToken !== me.csrf_token)
+      throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reload this page and try again.");
+    lastSessionRead = Math.max(lastSessionRead, read);
+    if (csrfToken !== me.csrf_token) changeSession(me.csrf_token);
     return { ...me, sessionScope };
   }
 
@@ -393,13 +414,21 @@ export function createApiClient(baseUrl = "") {
   return {
     getMe,
     getBrowserSession,
+    currentSessionScope: () => sessionScope,
+    requireSessionScope,
+    subscribeSession(listener: () => void) {
+      sessionListeners.add(listener);
+      return () => {
+        sessionListeners.delete(listener);
+      };
+    },
     listMyPrs: (query: PrHistoryQuery, signal?: AbortSignal) =>
       optional<PrHistory>("listMyPrs", { query: definedParams(query), signal }),
     /** Ends the session (`POST /auth/logout`); the CSRF token of the old session is dropped. */
     logout: async (body: LogoutRequest) => {
       await call<void>("authLogout", { body });
-      csrfToken = undefined;
-      sessionScope++;
+      lastSessionRead = ++sessionRead;
+      changeSession(undefined);
     },
     resolvePr: (body: ResolvePrRequest) => call<ResolvePrResponse>("resolvePr", { body }),
     createAnalysis: (body: CreateAnalysisRequest) => call<AnalysisSummary>("createAnalysis", { body }),
@@ -414,11 +443,12 @@ export function createApiClient(baseUrl = "") {
     getReviewState: (id: AnalysisId) => call<ReviewState>("getReviewState", { params: { id } }),
     putReviewState: (id: AnalysisId, body: ReviewState) =>
       call<void>("putReviewState", { params: { id }, body }),
-    listQuestions: (id: AnalysisId) => call<AskQuestion[]>("listQuestions", { params: { id } }),
-    askQuestion: (id: AnalysisId, stepId: StepId, body: AskRequest) =>
-      call<AskQuestion>("askQuestion", { params: { id, step_id: stepId }, body }),
-    askAnchored: (id: AnalysisId, body: AnchoredAskRequest) =>
-      call<AskQuestion>("askAnchored", { params: { id }, body }),
+    listQuestions: (id: AnalysisId, sessionScope: number, signal?: AbortSignal) =>
+      call<AskQuestion[]>("listQuestions", { params: { id }, sessionScope, signal }),
+    askQuestion: (id: AnalysisId, stepId: StepId, body: AskRequest, sessionScope: number) =>
+      call<AskQuestion>("askQuestion", { params: { id, step_id: stepId }, body, sessionScope }),
+    askAnchored: (id: AnalysisId, body: AnchoredAskRequest, sessionScope: number) =>
+      call<AskQuestion>("askAnchored", { params: { id }, body, sessionScope }),
     getFiles: (id: AnalysisId) => call<FilesResponse>("getFiles", { params: { id } }),
     getPrFiles: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
       call<ManualFilesResponse>("getPrFiles", { params: prParams(pr), sessionScope, signal }),
@@ -454,7 +484,8 @@ export function createApiClient(baseUrl = "") {
       call<Feedback>("postFeedback", { params: { id }, body }),
     deleteFeedback: (id: AnalysisId, feedbackId: FeedbackId) =>
       call<void>("deleteFeedback", { params: { id, feedback_id: feedbackId } }),
-    getPendingReview: (id: AnalysisId) => call<PendingReview>("getPendingReview", { params: { id } }),
+    getPendingReview: (id: AnalysisId, sessionScope: number, signal?: AbortSignal) =>
+      call<PendingReview>("getPendingReview", { params: { id }, sessionScope, signal }),
     translateComment: async (text: string, signal: AbortSignal, sessionScope: number) =>
       (
         await call<TranslateCommentResponse>("translateComment", {
@@ -463,12 +494,12 @@ export function createApiClient(baseUrl = "") {
           sessionScope,
         })
       ).text,
-    createComment: (id: AnalysisId, body: CreateCommentRequest) =>
-      call<CreateCommentResponse>("createComment", { params: { id }, body }),
-    updateComment: (id: AnalysisId, commentId: string, body: UpdateCommentRequest) =>
-      call<PendingComment>("updateComment", { params: { id, comment_id: commentId }, body }),
-    deleteComment: (id: AnalysisId, commentId: string) =>
-      call<void>("deleteComment", { params: { id, comment_id: commentId } }),
+    createComment: (id: AnalysisId, body: CreateCommentRequest, sessionScope: number) =>
+      call<CreateCommentResponse>("createComment", { params: { id }, body, sessionScope }),
+    updateComment: (id: AnalysisId, commentId: string, body: UpdateCommentRequest, sessionScope: number) =>
+      call<PendingComment>("updateComment", { params: { id, comment_id: commentId }, body, sessionScope }),
+    deleteComment: (id: AnalysisId, commentId: string, sessionScope: number) =>
+      call<void>("deleteComment", { params: { id, comment_id: commentId }, sessionScope }),
     getPrPendingReview: (pr: PrRef, sessionScope: number) =>
       call<PendingReview>("getPrPendingReview", { params: prParams(pr), sessionScope }),
     createPrPendingComment: (
@@ -618,10 +649,11 @@ export function createApiClient(baseUrl = "") {
     markCommentGate: (pr: PrRef, no: number, body: GateMarkRequest) =>
       call<CommentItem>("markCommentGate", { params: itemParams(pr, no), body }),
     /** Asks about a review-comment item; with an analysis of the head its Ask session answers, else a question pass. */
-    askPrQuestion: (pr: PrRef, body: AnchoredAskRequest) =>
-      call<AskQuestion>("askPrQuestion", { params: prParams(pr), body }),
+    askPrQuestion: (pr: PrRef, body: AnchoredAskRequest, sessionScope: number) =>
+      call<AskQuestion>("askPrQuestion", { params: prParams(pr), body, sessionScope }),
     /** The reader's own questions about the PR's review-comment items, oldest first. */
-    listPrQuestions: (pr: PrRef) => call<AskQuestion[]>("listPrQuestions", { params: prParams(pr) }),
+    listPrQuestions: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
+      call<AskQuestion[]>("listPrQuestions", { params: prParams(pr), sessionScope, signal }),
     decideCommentBatch: (pr: PrRef, body: DecisionBatchRequest) =>
       call<Decision[]>("decideCommentBatch", { params: prParams(pr), body }),
     /** The effects the server plans for the rows, with the reply texts it would post; nothing is stored (RC16). */

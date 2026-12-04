@@ -249,7 +249,9 @@ describe("AskChat (proposal AC3–AC10)", () => {
     await user.type(within(older).getByRole("textbox", { name: /^Follow-up to Q1/ }), "kept on Q1");
     await user.click(within(thread).getByRole("button", { name: "Follow up on Q2" }));
     expect(within(older).queryByRole("textbox")).toBeNull();
-    expect(within(thread).getByRole("button", { name: "Send follow-up" })).toBeVisible();
+    expect(within(thread).getByRole("button", { name: "Send follow-up" })).toAppearAfter(
+      within(thread).getByRole("button", { name: "Cancel" }),
+    );
     expect(field()).toBeVisible();
     const reply = within(thread).getByRole("textbox", { name: /^Follow-up to Q2/ });
     expect(reply).toHaveFocus();

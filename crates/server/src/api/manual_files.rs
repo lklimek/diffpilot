@@ -38,7 +38,9 @@ use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::api::files::ViewedApiError;
 use crate::api::lines::check_range;
 use crate::auth::access_tokens::github_read;
-use crate::auth::{Session, SessionCsrf, user_access_token, user_token_rejected};
+use crate::auth::{
+    ScopedReadSession, Session, SessionCsrf, user_access_token, user_token_rejected,
+};
 use crate::github::{graphql::GraphqlError, threads};
 use crate::pipeline::ingest::IngestError;
 use crate::pipeline::{files, lines};
@@ -367,7 +369,7 @@ fn revision(query: Result<Query<ReviewRevision>, QueryRejection>) -> ResultApi<R
 
 async fn pending(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ResultApi<Json<PendingReview>> {
     let pr = subject(path)?;
@@ -456,11 +458,12 @@ async fn matching_analysis(
             .review_ready_for_revision(
                 &session.tenant_id,
                 review.pr_id,
-                &review.pr.base_sha,
+                Some(&review.pr.base_sha),
                 &review.pr.head_sha,
                 reader.language,
             )
             .await
+            .map(|found| found.map(|analysis| analysis.id))
     }
     .await
     .map_err(|error: db::error::DbError| failure(AnalysisApiError::from(error)))

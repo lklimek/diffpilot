@@ -125,6 +125,8 @@ const KIND = { line: "a line comment", file: "a file comment that links to the l
 
 /** A create request whose outcome is not known yet: in flight (`error` null) or failed. */
 export interface UnresolvedPost {
+  /** Browser-only suggestion ranges in the submitted body, restored if it becomes editable again. */
+  suggestions?: DraftSuggestion[];
   /** The exact request; Retry sends it again with the same idempotency key. */
   request: CreateCommentRequest;
   /** Why the last attempt failed; null while it is in flight. */
@@ -134,12 +136,28 @@ export interface UnresolvedPost {
 /** Unresolved posts by comment target (path, side, start line, line). */
 export type UnresolvedPosts = Readonly<Record<string, UnresolvedPost>>;
 
+/** An intact suggestion at a known position in the editable draft. */
+export interface DraftSuggestion {
+  start: number;
+  pending?: true;
+  source: string;
+  contribution: string;
+}
+
 /** Unsent comment texts by comment target (path, side, start line, line), kept outside React state. */
 export interface CommentDrafts {
   /** The kept text of a target; "" when there is none. */
   get: (key: string) => string;
   /** Keeps the text of a target; "" removes it. */
-  set: (key: string, text: string) => void;
+  set: (key: string, text: string, ...suggestions: DraftSuggestion[]) => void;
+  /** The source and position of each intact suggestion in this target. */
+  suggestions: (key: string) => readonly DraftSuggestion[];
+}
+
+function restorePost(drafts: CommentDrafts, key: string, post: UnresolvedPost): string {
+  const text = appendDraft(post.request.body, drafts.get(key));
+  drafts.set(key, text, ...(post.suggestions ?? []));
+  return text;
 }
 
 function without(all: UnresolvedPosts, key: string): UnresolvedPosts {
@@ -301,8 +319,16 @@ export function CommentComposer(props: CommentComposerProps) {
       inFlight.current.add(key);
       // While the outcome is unknown no draft is stored: a reload must not offer the text for a second Add. A retry
       // keeps what arrived meanwhile (a prefill).
-      if (!unresolved[key]) drafts.set(key, "");
-      setUnresolved((all) => ({ ...all, [key]: { request, error: null } }));
+      const retry = unresolved[key];
+      let suggestions = retry?.suggestions ?? [];
+      if (!retry) {
+        const draft = drafts.get(key);
+        const trim = draft.length - draft.trimStart().length;
+        suggestions = drafts.suggestions(key).map((s) => ({ ...s, start: s.start - trim }));
+        drafts.set(key, "");
+      }
+      const pending = { request, error: null, suggestions };
+      setUnresolved((all) => ({ ...all, [key]: pending }));
       try {
         const response = await onCreate(request);
         setUnresolved((all) => without(all, key));
@@ -312,10 +338,10 @@ export function CommentComposer(props: CommentComposerProps) {
         const code = codeOf(error) ?? "";
         if (DEFINITE_REFUSALS.has(code)) {
           setUnresolved((all) => without(all, key));
-          drafts.set(key, appendDraft(request.body, drafts.get(key)));
+          restorePost(drafts, key, pending);
           return { settled: messageOf(error), headMoved: code === "pr_head_changed" };
         }
-        setUnresolved((all) => ({ ...all, [key]: { request, error: messageOf(error) } }));
+        setUnresolved((all) => ({ ...all, [key]: { ...pending, error: messageOf(error) } }));
         return null;
       } finally {
         inFlight.current.delete(key);
@@ -330,7 +356,7 @@ export function CommentComposer(props: CommentComposerProps) {
         line={line}
         post={unresolved[key] ?? null}
         draft={drafts.get(key)}
-        draftScope={drafts}
+        draftKey={key}
         consumePrefill={(input) => {
           const pending = prefillTarget.current;
           if (
@@ -344,8 +370,6 @@ export function CommentComposer(props: CommentComposerProps) {
           pending.consumed = true;
           return true;
         }}
-        kept={() => drafts.get(key)}
-        onDraft={(text) => drafts.set(key, text)}
         send={send}
         discard={discard}
       />
@@ -362,19 +386,16 @@ export function CommentComposer(props: CommentComposerProps) {
 /** Outcome of a send: the response, a definite failure with the server's sentence, or unknown (null). */
 type SendResult = CreateCommentResponse | { settled: string; headMoved: boolean } | null;
 
-interface DraftProps extends Omit<CommentComposerProps, "unresolved" | "drafts"> {
+interface DraftProps extends Omit<CommentComposerProps, "unresolved"> {
   line: CommentLine;
   /** The unresolved post of this target. */
   post: UnresolvedPost | null;
   /** The kept unsent text of this target. */
   draft: string;
-  /** Identity of the draft store for the current review and user. */
-  draftScope: CommentDrafts;
+  /** The target within this review and user's draft store. */
+  draftKey: string;
   /** Consumes the prefill once, at the target assigned when it arrived. */
   consumePrefill: (input: CommentPrefill) => boolean;
-  /** The kept text now (a prefill may arrive while a post is unsettled). */
-  kept: () => string;
-  onDraft: (text: string) => void;
   send: (request: CreateCommentRequest) => Promise<SendResult>;
   discard: () => void;
 }
@@ -389,10 +410,9 @@ function Draft({
   reanalyseHref,
   post: unresolved,
   draft,
-  draftScope,
+  drafts,
+  draftKey,
   consumePrefill,
-  kept,
-  onDraft,
   send,
   discard,
   prefill,
@@ -402,16 +422,17 @@ function Draft({
   const id = useId();
   const field = useRef<HTMLTextAreaElement | null>(null);
   const [text, setTextState] = useState(draft);
-  const [scope, setScope] = useState(draftScope);
+  const [scope, setScope] = useState(drafts);
   const [translation, setTranslation] = useState<{ busy: boolean; error?: string }>();
-  if (scope !== draftScope) {
-    setScope(draftScope);
+  if (scope !== drafts) {
+    setScope(drafts);
     setTextState(draft);
     setTranslation(undefined);
   }
-  const setText = (value: string) => {
+  const kept = () => drafts.get(draftKey);
+  const setText = (value: string, ...suggestions: DraftSuggestion[]) => {
     setTextState(value);
-    onDraft(value);
+    drafts.set(draftKey, value, ...suggestions);
   };
   const [empty, setEmpty] = useState(false);
   const [done, setDone] = useState<CreateCommentResponse | null>(null);
@@ -424,7 +445,7 @@ function Draft({
       active.current?.request.abort();
       active.current = null;
     };
-  }, [draftScope]);
+  }, [drafts]);
 
   const stopTranslation = () => {
     active.current?.request.abort();
@@ -432,7 +453,7 @@ function Draft({
     setTranslation(undefined);
   };
 
-  const translateDraft = async (input: string, expected: string, apply: (text: string) => string) => {
+  const translateDraft = async (input: string, expected: string, apply: (text: string) => void) => {
     if (!onTranslate || !input.trim()) return;
     if (active.current?.input === input && active.current.expected === expected) return;
     active.current?.request.abort();
@@ -443,7 +464,7 @@ function Draft({
       const translated = await onTranslate(input, request.signal);
       if (request.signal.aborted) return;
       if (kept() === expected) {
-        setText(apply(translated));
+        apply(translated);
         requestAnimationFrame(() => growField(field.current));
       }
       setTranslation(undefined);
@@ -463,27 +484,42 @@ function Draft({
 
   const applyPrefill = useEffectEvent((incoming: CommentPrefill) => {
     if (!consumePrefill(incoming)) return;
-    const previous = kept();
-    const next = appendSuggestion(previous, incoming.text);
     onPrefilled?.();
     if (!incoming.text.trim()) return;
-    if (next !== previous) {
-      stopTranslation();
-      setText(next);
+    if (line.placement !== "not_in_diff") {
+      setEmpty(false);
+      field.current?.focus();
+    }
+    const suggestions = drafts.suggestions(draftKey);
+    const existing = suggestions.find((s) => s.source === incoming.text);
+    if (existing && !existing.pending) return;
+    const previous = kept();
+    const source = incoming.text.trimEnd();
+    let next = existing ? previous : appendSuggestion(previous, incoming.text);
+    if (!existing && next === previous) {
+      const tail = previous.trimEnd().length - source.length;
+      if (suggestions.some((s) => s.start < tail && tail < s.start + s.contribution.length)) {
+        next = previous + "\n\n" + incoming.text;
+      }
+    }
+    const start = existing?.start ?? next.trimEnd().length - source.length;
+    if (!existing) {
+      if (next !== previous) stopTranslation();
+      setText(next, { source: incoming.text, contribution: source, start, pending: true });
     }
     if (line.placement === "not_in_diff") return;
-    setEmpty(false);
-    field.current?.focus();
-    const input = suggestionBody(incoming.text);
-    // On retry the source suggestion is already at the end of the draft.
-    const end = next.trimEnd().length;
-    const before = next.slice(0, end - incoming.text.trimEnd().length).replace(/\n\n$/, "");
-    const trailing = next.slice(end);
-    void translateDraft(
-      input,
-      next,
-      (translated) => appendSuggestion(before, answerComment(translated)) + trailing,
-    );
+    void translateDraft(suggestionBody(incoming.text), next, (translated) => {
+      const contribution = answerComment(translated);
+      const before = next.slice(0, start);
+      const replaced = before.endsWith("\n\n")
+        ? appendSuggestion(before.slice(0, -2), contribution)
+        : before + contribution;
+      setText(replaced + next.slice(start + source.length), {
+        source: incoming.text,
+        contribution,
+        start: replaced.trimEnd().length - contribution.length,
+      });
+    });
   });
   useEffect(() => {
     if (!prefill) return;
@@ -494,7 +530,7 @@ function Draft({
     return () => {
       current = false;
     };
-  }, [prefill, draftScope, line.placement]);
+  }, [prefill, drafts, line.placement]);
 
   // A newly chosen line takes the focus (click on a line number, or `c`).
   useEffect(() => field.current?.focus(), []);
@@ -660,7 +696,7 @@ function Draft({
                   type="button"
                   onClick={() => {
                     stopTranslation();
-                    setText(appendDraft(unresolved.request.body, kept()));
+                    setTextState(restorePost(drafts, draftKey, unresolved));
                     discard();
                   }}
                   className={BUTTON}
@@ -692,7 +728,7 @@ function Draft({
                     type="button"
                     aria-disabled={translation?.busy || !text.trim() || undefined}
                     onClick={() => {
-                      if (!translation?.busy) void translateDraft(text, text, (value) => value);
+                      if (!translation?.busy) void translateDraft(text, text, setText);
                     }}
                     className={`${buttonClass("secondary", true)} min-h-6`}
                   >

@@ -25,6 +25,22 @@ use crate::state::AppState;
 
 const MAX_BODY_CHARS: usize = 6000;
 
+/// GitHub thread identity for a live, observed item, including bot items keyed by a finding marker.
+pub(super) fn item_thread<'a>(
+    loaded: &'a Loaded,
+    item: &db::repo::review_loop::ItemRecord,
+) -> Option<&'a str> {
+    if item.kind != CommentItemKind::Thread || item.gone_at.is_some() || item.from_api {
+        return None;
+    }
+    loaded
+        .snapshot
+        .as_ref()?
+        .thread_ids
+        .get(&item.stable_key)
+        .map(String::as_str)
+}
+
 /// All cards derived from the exact GitHub destination, in ascending item number order.
 pub(super) fn item_nos<'a>(
     loaded: &'a Loaded,
@@ -37,12 +53,7 @@ pub(super) fn item_nos<'a>(
             return None;
         }
         let matches = match item.kind {
-            CommentItemKind::Thread => loaded.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot
-                    .thread_ids
-                    .get(&item.stable_key)
-                    .is_some_and(|id| id == conversation)
-            }),
+            CommentItemKind::Thread => item_thread(loaded, item) == Some(conversation),
             CommentItemKind::PrComment | CommentItemKind::ReviewBody => {
                 (conversation.starts_with("issue:") || conversation.starts_with("review:"))
                     && url

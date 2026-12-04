@@ -26,6 +26,46 @@ it("keeps drafts per user and analysis in sessionStorage; a new page reads them 
   expect(renderHook(() => useCommentDrafts("a1", "alice")).result.current.get("k96")).toBe("");
 });
 
+it("recovers a translated contribution from a draft saved without positions", () => {
+  const contribution = "LLM-suggested — review before posting\n\nCheck.";
+  window.sessionStorage.setItem(
+    "diffpilot.comment-drafts.alice.a1",
+    JSON.stringify({
+      k: { text: "Note.\n\n" + contribution, suggestions: [{ source: "Sprawdź.", contribution }] },
+    }),
+  );
+  const { result } = renderHook(() => useCommentDrafts("a1", "alice"));
+  expect(result.current.suggestions("k")).toEqual([{ source: "Sprawdź.", contribution, start: 7 }]);
+});
+
+it("keeps the draft text when stored suggestion metadata is stale or damaged", () => {
+  window.sessionStorage.setItem(
+    "diffpilot.comment-drafts.alice.a1",
+    JSON.stringify({
+      k: { text: "Still here.", suggestions: [null, { source: "stale", contribution: "Gone." }] },
+    }),
+  );
+  const { result } = renderHook(() => useCommentDrafts("a1", "alice"));
+  expect(result.current.get("k")).toBe("Still here.");
+  expect(result.current.suggestions("k")).toEqual([]);
+});
+
+it("forgets an ambiguous or partial suggestion after both surrounding paragraphs change", () => {
+  const { result } = renderHook(() => useCommentDrafts("a1", null));
+  const contribution = "LLM-suggested — review before posting\n\nCheck.";
+  const before = "Opening.\n\n";
+  const suggestion = { source: "Sprawdź.", contribution, start: before.length };
+  for (const replacement of [
+    contribution + "\n\n" + contribution,
+    "A quote: " + contribution,
+    contribution + " More.",
+  ]) {
+    act(() => result.current.set("k", before + contribution + "\n\nClosing.", suggestion));
+    act(() => result.current.set("k", "New opening.\n\n" + replacement + "\n\nNew closing."));
+    expect(result.current.suggestions("k")).toEqual([]);
+  }
+});
+
 it("writes the storage once after typing pauses, not on every key press", () => {
   const write = vi.spyOn(Storage.prototype, "setItem");
   const { result } = renderHook(() => useCommentDrafts("a1", "alice"));
@@ -83,6 +123,58 @@ it("keeps unconfirmed posts per user and analysis; one still in flight comes bac
   act(() => again.result.current[1](() => ({})));
   again.unmount();
   expect(renderHook(() => useUnresolvedPosts("a1", "alice")).result.current[0]).toEqual({});
+});
+
+it.each([
+  ["alice", "other-review"],
+  ["bob", "a1"],
+])("a completion belongs to the original owner when the mounted scope becomes %s/%s", (login, id) => {
+  const view = renderHook(({ login, id }) => useUnresolvedPosts(id, login), {
+    initialProps: { login: "alice", id: "a1" },
+  });
+  const updateOriginal = view.result.current[1];
+  const original = {
+    request,
+    error: null,
+    suggestions: [{ source: "Source", contribution: request.body, start: 0 }],
+  };
+  act(() => updateOriginal(() => ({ line: original })));
+  view.rerender({ login, id });
+  const own = { request: { ...request, body: "Current draft" }, error: "Unconfirmed" };
+  act(() => view.result.current[1](() => ({ line: own })));
+  act(() => updateOriginal(() => ({ line: { ...original, error: "Original response" } })));
+  expect(view.result.current[0]).toEqual({ line: own });
+  act(() => updateOriginal(() => ({})));
+  expect(view.result.current[0]).toEqual({ line: own });
+  expect(JSON.parse(window.sessionStorage.getItem(`diffpilot.comment-posts.${login}.${id}`)!)).toEqual({
+    line: own,
+  });
+  view.rerender({ login: "alice", id: "a1" });
+  expect(view.result.current[0].line?.request).toEqual(request);
+  expect(view.result.current[0].line?.suggestions).toEqual(original.suggestions);
+  expect(view.result.current[0].line?.error).toMatch(/left before GitHub answered/);
+});
+
+it("an outstanding completion cannot recreate records after explicit sign-out", () => {
+  const { result } = renderHook(() => useUnresolvedPosts("a1", "alice"));
+  const update = result.current[1];
+  act(() => update(() => ({ k: { request, error: null } })));
+  clearCommentDrafts("alice");
+  act(() => update(() => ({ k: { request, error: "Unconfirmed" } })));
+  expect(window.sessionStorage.getItem("diffpilot.comment-posts.alice.a1")).toBeNull();
+});
+
+it("keeps the active account's draft and pending writes usable when clearing another account", () => {
+  const drafts = renderHook(() => useCommentDrafts("a1", "bob"));
+  const posts = renderHook(() => useUnresolvedPosts("a1", "bob"));
+  clearCommentDrafts("alice");
+  act(() => {
+    drafts.result.current.set("line", "Own draft");
+    posts.result.current[1](() => ({ line: { request, error: "Unconfirmed" } }));
+  });
+  drafts.unmount();
+  expect(window.sessionStorage.getItem("diffpilot.comment-drafts.bob.a1")).toContain("Own draft");
+  expect(posts.result.current[0].line?.request).toEqual(request);
 });
 
 it("ignores damaged stored posts", () => {

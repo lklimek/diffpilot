@@ -79,6 +79,13 @@
         }
       ]
     },
+    "relocation_revision": {
+      "description": "Opaque version of the review-ready context supplying this head's relocation recommendations.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "ask_analysis": {
       "description": "Review-ready analysis of the current head used by Ask, absent if only standalone questions are available.",
       "anyOf": [
