@@ -273,9 +273,12 @@ it.each([
   expect(screen.queryByText(/LLM notes on what changed/)).not.toBeInTheDocument();
 });
 
-it("shows relocation progress while the Tour and Files endpoints are still preparing", async () => {
-  setScenario("running");
+it.each([
+  ["running", "Relocation assessment is in progress."],
+  ["paused-unknown", "Relocation assessment is waiting for the analysis to resume."],
+] as const)("shows relocation status while analysis is %s", async (scenario, message) => {
+  setScenario(scenario);
   const router = renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
-  expect(await screen.findByText("Relocation assessment is in progress.")).toBeVisible();
+  expect(await screen.findByText(message)).toBeVisible();
   expect(router.state.location.pathname).toBe(`/pr/acme/node-client/482/analyses/${ID}/deps`);
 });

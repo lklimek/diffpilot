@@ -9,6 +9,7 @@ import type {
 import { githubLineUrl } from "../github/links";
 import { CodeText } from "../section/CodeText";
 import { ProvenanceTag } from "../section/ProvenanceTag";
+import { Tooltip } from "../tooltip/Tooltip";
 
 const OUTCOME = { ok: "OK", needs_changes: "Needs changes", uncertain: "Uncertain" };
 const CARD = "rounded-md border border-border bg-surface-2 px-2 py-1.5 text-[12.5px]";
@@ -110,15 +111,16 @@ export function FitAssessment({
                 <div className="flex flex-wrap items-baseline gap-x-2">
                   {code.map((line) =>
                     !results && onLegacyEvidence ? (
-                      <button
-                        key={`${line.side}:${cite(line)}`}
-                        type="button"
-                        className="cursor-pointer font-mono text-accent underline"
-                        aria-label={`Show ${cite(line)}`}
-                        onClick={() => onLegacyEvidence(line)}
-                      >
-                        {cite(line)}
-                      </button>
+                      <Tooltip key={`${line.side}:${cite(line)}`} tip="Open the cited line in the review.">
+                        <button
+                          type="button"
+                          className="min-h-6 min-w-6 cursor-pointer font-mono text-accent underline"
+                          aria-label={`Show ${cite(line)}`}
+                          onClick={() => onLegacyEvidence(line)}
+                        >
+                          {cite(line)}
+                        </button>
+                      </Tooltip>
                     ) : (
                       <a
                         key={`${line.side}:${cite(line)}`}
@@ -142,14 +144,16 @@ export function FitAssessment({
                   )}
                 </div>
                 {onAsk && (
-                  <button
-                    type="button"
-                    className="mt-1 cursor-pointer text-accent underline"
-                    aria-label={`Ask about ${title}`}
-                    onClick={() => onAsk(draft)}
-                  >
-                    Ask
-                  </button>
+                  <Tooltip tip="Open a private question with this finding and its evidence.">
+                    <button
+                      type="button"
+                      className="mt-1 min-h-6 min-w-6 cursor-pointer text-accent underline"
+                      aria-label={`Ask about ${title}`}
+                      onClick={() => onAsk(draft)}
+                    >
+                      Ask
+                    </button>
+                  </Tooltip>
                 )}
               </li>
             );

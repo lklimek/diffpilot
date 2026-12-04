@@ -12,8 +12,16 @@ const STATUS = {
 };
 
 export const relocationKey = ({ source, destination, responsibility }: RelocationRecommendation) => {
-  const target = destination.evidence ?? destination.external;
-  return `${source.file}:${source.line}:${target?.file}:${target?.line}:${responsibility}`;
+  const { evidence, external, proposed } = destination;
+  return JSON.stringify([
+    source.side,
+    source.file,
+    source.line,
+    evidence && [evidence.side, evidence.file, evidence.line],
+    external && [external.repo.owner, external.repo.name, external.revision, external.file, external.line],
+    proposed,
+    responsibility,
+  ]);
 };
 
 type CodeLink = (line: Evidence) => ReactNode;
@@ -59,16 +67,22 @@ function Move({ move, codeLink }: { move: RelocationRecommendation; codeLink: Co
 /** Project-scale LLM relocation recommendations and the coverage behind their results. */
 export function Relocations({
   view,
+  paused = false,
   codeLink,
   threadLink,
 }: {
   view?: RelocationsView | null;
+  paused?: boolean;
   codeLink: CodeLink;
   threadLink: (id: string) => ReactNode;
 }) {
   const heading = useId();
   const recommendations = view?.recommendations ?? [];
   const state = view?.state ?? "not_assessed";
+  const message =
+    state === "in_progress" && paused
+      ? "Relocation assessment is waiting for the analysis to resume."
+      : STATUS[state];
   return (
     <section
       aria-labelledby={heading}
@@ -80,7 +94,7 @@ export function Relocations({
         </h2>
         <ProvenanceTag source="llm" />
       </div>
-      {(state !== "assessed" || recommendations.length === 0) && <p className="m-0">{STATUS[state]}</p>}
+      {(state !== "assessed" || recommendations.length === 0) && <p className="m-0">{message}</p>}
       {!!view?.limits.length && (
         <ul className="m-0 list-disc pl-5 text-muted">
           {view.limits.map((limit, index) => (

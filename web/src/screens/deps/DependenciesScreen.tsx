@@ -134,6 +134,7 @@ function PendingDependencies({
       ) : data ? (
         <Relocations
           view={{ state, limits: [], recommendations: [] }}
+          paused={data.state.state === "paused"}
           codeLink={() => null}
           threadLink={() => null}
         />
@@ -262,6 +263,7 @@ function DependenciesView({
       <>
         <Relocations
           view={deps.data.relocations}
+          paused={tour.analysis.state.state === "paused"}
           codeLink={(line) => <LineLinkTo target={line} links={links} />}
           threadLink={(id) => {
             const href = githubThreadPath(pr, id, analysisId);
@@ -277,17 +279,25 @@ function DependenciesView({
             );
           }}
         />
-        <button
-          type="button"
-          className={`${buttonClass("plain")} w-fit`}
-          aria-expanded={showTree}
-          onClick={() => {
-            if (target) void navigate({ ...location, hash: "" }, { replace: true });
-            setInspectTree(!showTree);
-          }}
+        <Tooltip
+          tip={
+            showTree
+              ? "Collapse the repository and crate details."
+              : "Browse repositories, crates, and dependencies."
+          }
         >
-          {showTree ? "Hide dependency tree" : "Inspect dependency tree"}
-        </button>
+          <button
+            type="button"
+            className={`${buttonClass("plain")} min-h-6 w-fit`}
+            aria-expanded={showTree}
+            onClick={() => {
+              if (target) void navigate({ ...location, hash: "" }, { replace: true });
+              setInspectTree(!showTree);
+            }}
+          >
+            {showTree ? "Hide dependency tree" : "Inspect dependency tree"}
+          </button>
+        </Tooltip>
         {showTree && <DependencyNotices view={deps.data} prOwner={pr.repo.owner} links={links} />}
         {showTree && deps.data.status === "available" && (
           <>

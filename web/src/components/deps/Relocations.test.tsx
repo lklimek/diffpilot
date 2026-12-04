@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, it } from "vitest";
 import type { RelocationRecommendation, Tour } from "../../api/generated/types";
 import { seedFor } from "../../mocks/fixtures";
-import { RelocationMarker } from "./Relocations";
+import { RelocationMarker, relocationKey } from "./Relocations";
 
 it("opens the recommendation and its reviewed source and proposed parent for a marker", async () => {
   const {
@@ -58,4 +58,27 @@ it("names the external repository and links its own pinned revision", async () =
     "href",
     `https://github.com/acme/node-sdk/blob/${revision}/src/policy.rs#L2`,
   );
+});
+
+it("keeps moves to distinct repositories, revisions, and proposed components separate", () => {
+  const external = {
+    repo: { owner: "acme", name: "node-sdk" },
+    revision: "8".repeat(40),
+    file: "src/policy.rs",
+    line: 2,
+  };
+  const move: RelocationRecommendation = {
+    source: { file: "src/rpc/client.rs", side: "head", line: 99 },
+    destination: { evidence: null, proposed: null, external },
+    responsibility: "Retry policy",
+    reason: "The SDK owns retry policy for every consumer.",
+    review_threads: [],
+  };
+  const targets = [
+    move.destination,
+    { ...move.destination, external: { ...external, repo: { owner: "acme", name: "rpc" } } },
+    { ...move.destination, external: { ...external, revision: "9".repeat(40) } },
+    { ...move.destination, proposed: "Transport policy" },
+  ];
+  expect(new Set(targets.map((destination) => relocationKey({ ...move, destination }))).size).toBe(4);
 });
