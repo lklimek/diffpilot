@@ -74,7 +74,7 @@ const linesWord = (a: Annotation) =>
   `${a.range.start_line === a.range.end_line ? "line" : "lines"} ${rangeText(a.range)}`;
 
 /**
- * `◆` of one LLM remark, on the remark's first displayed line (two remarks there, two markers): its popover holds
+ * Marker of one LLM remark, on the remark's first displayed line (two remarks there, two markers): its popover holds
  * the remark's full text; `owner` names the remark's step when the code mixes steps ("flow 1 · step 2").
  */
 export function RemarkMarker({
@@ -161,9 +161,9 @@ export function RemarkMarker({
         data-mark="remark"
         data-annotation={a.id}
         aria-label={name}
-        className={`${MARKER} text-[15px] text-llm hover:text-text`}
+        className={`${MARKER} text-[15px] ${level ? FLAG_LOOK[level].text : "text-llm"} hover:brightness-125`}
       >
-        <span aria-hidden>◆</span>
+        <span aria-hidden>{level ? "⚑" : a.type === "note" ? "▤" : "◆"}</span>
       </button>
     </Popover>
   );

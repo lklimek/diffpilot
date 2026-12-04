@@ -532,11 +532,6 @@ function Draft({
               because posting it again may add it twice.
             </p>
             <p className="flex flex-wrap items-center gap-2">
-              <Tooltip tip={TIP.retry}>
-                <button type="button" onClick={() => void retry()} className={PRIMARY}>
-                  Retry
-                </button>
-              </Tooltip>
               <Tooltip tip={TIP.discard}>
                 <button
                   type="button"
@@ -549,18 +544,23 @@ function Draft({
                   Discard
                 </button>
               </Tooltip>
+              <Tooltip className="ml-auto" tip={TIP.retry}>
+                <button type="button" onClick={() => void retry()} className={PRIMARY}>
+                  Retry
+                </button>
+              </Tooltip>
             </p>
           </>
         ) : (
           <p className="flex flex-wrap items-center gap-2">
-            <Tooltip tip={busyTip(TIP.add, pending)}>
+            <span className="text-[11.5px] text-muted">
+              The first comment creates the pending review; you submit it on GitHub.
+            </span>
+            <Tooltip className="ml-auto" tip={busyTip(TIP.add, pending)}>
               <button type="submit" aria-disabled={pending || undefined} className={PRIMARY}>
                 {pending ? "Adding…" : "Add to GitHub pending review"}
               </button>
             </Tooltip>
-            <span className="text-[11.5px] text-muted">
-              The first comment creates the pending review; you submit it on GitHub.
-            </span>
           </p>
         )}
         {done && (

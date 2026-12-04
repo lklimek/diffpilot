@@ -417,7 +417,13 @@ export function CommentsTable(props: CommentsTableProps) {
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        <Tooltip tip="Stores one decision per undecided row. Available once every gate row has an explicit choice and every needed reason or target is filled.">
+        <span id={missingId} className="text-xs text-muted">
+          {missing.length ? `Still needed: ${missing.join(", ")}` : ""}
+        </span>
+        <Tooltip
+          className="ml-auto"
+          tip="Stores one decision per undecided row. Available once every gate row has an explicit choice and every needed reason or target is filled."
+        >
           <button
             type="button"
             aria-disabled={props.busy || missing.length > 0 || total === 0 || undefined}
@@ -428,9 +434,6 @@ export function CommentsTable(props: CommentsTableProps) {
             Record {total} decisions
           </button>
         </Tooltip>
-        <span id={missingId} className="text-xs text-muted">
-          {missing.length ? `Still needed: ${missing.join(", ")}` : ""}
-        </span>
       </div>
     </div>
   );

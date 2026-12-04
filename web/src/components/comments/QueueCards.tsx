@@ -339,17 +339,6 @@ export function GroupCard({
       )}
       <DecideNote id={`${id}-blocked`} reason={blocked} preview={preview} />
       <div className="mt-2 flex flex-wrap gap-2">
-        <Tooltip tip="Stores one decision per item of this group, each with its own record (Enter).">
-          <button
-            type="submit"
-            aria-disabled={busy || blocked !== null || undefined}
-            aria-describedby={blocked ? `${id}-blocked` : undefined}
-            className={buttonClass("primary")}
-          >
-            {mixed ? `Decide ${items.length} items` : `${label} all ${items.length}`}{" "}
-            <Kbd decorative>Enter</Kbd>
-          </button>
-        </Tooltip>
         {items.every((item) => canMark(item) && !item.gates.length) && (
           <Tooltip tip="Marks every item in this group in diffpilot.">
             <button
@@ -381,6 +370,20 @@ export function GroupCard({
             </button>
           </Tooltip>
         )}
+        <Tooltip
+          className="ml-auto"
+          tip="Stores one decision per item of this group, each with its own record (Enter)."
+        >
+          <button
+            type="submit"
+            aria-disabled={busy || blocked !== null || undefined}
+            aria-describedby={blocked ? `${id}-blocked` : undefined}
+            className={buttonClass("primary")}
+          >
+            {mixed ? `Decide ${items.length} items` : `${label} all ${items.length}`}{" "}
+            <Kbd decorative>Enter</Kbd>
+          </button>
+        </Tooltip>
       </div>
     </form>
   );
@@ -583,7 +586,12 @@ export function DecideRestCard({
       )}
       <DecideNote id={`${id}-blocked`} reason={blocked} preview={preview} />
       <div className="flex flex-wrap gap-2">
-        <Tooltip tip="Stores one decision per included row, marked via decide the rest.">
+        <Tooltip tip="Closes the list without storing anything.">
+          <button type="button" onClick={onCancel} className={buttonClass("plain")}>
+            Cancel
+          </button>
+        </Tooltip>
+        <Tooltip className="ml-auto" tip="Stores one decision per included row, marked via decide the rest.">
           <button
             type="button"
             aria-disabled={busy || chosen.length === 0 || blocked !== null || undefined}
@@ -597,11 +605,6 @@ export function DecideRestCard({
             className={buttonClass("primary")}
           >
             Apply {chosen.length} decisions
-          </button>
-        </Tooltip>
-        <Tooltip tip="Closes the list without storing anything.">
-          <button type="button" onClick={onCancel} className={buttonClass("plain")}>
-            Cancel
           </button>
         </Tooltip>
       </div>
@@ -795,16 +798,6 @@ export function PrQuestionCard({
       )}
       <DecideNote id={`${id}-blocked`} reason={blocked} preview={preview} />
       <div className="flex flex-wrap gap-2">
-        <Tooltip tip="Stores the decision on this PR-level question (Enter).">
-          <button
-            type="submit"
-            aria-disabled={busy || blocked !== null || undefined}
-            aria-describedby={blocked ? `${id}-blocked` : undefined}
-            className={buttonClass("primary")}
-          >
-            Decide <Kbd decorative>Enter</Kbd>
-          </button>
-        </Tooltip>
         {!dismiss && (
           <Tooltip tip="Opens the pull request on GitHub, where you merge it yourself (new tab).">
             <a href={prUrl} target="_blank" rel="noopener noreferrer" className={buttonClass("plain")}>
@@ -819,6 +812,16 @@ export function PrQuestionCard({
             </button>
           </Tooltip>
         )}
+        <Tooltip className="ml-auto" tip="Stores the decision on this PR-level question (Enter).">
+          <button
+            type="submit"
+            aria-disabled={busy || blocked !== null || undefined}
+            aria-describedby={blocked ? `${id}-blocked` : undefined}
+            className={buttonClass("primary")}
+          >
+            Decide <Kbd decorative>Enter</Kbd>
+          </button>
+        </Tooltip>
       </div>
     </form>
   );

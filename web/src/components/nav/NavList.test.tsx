@@ -53,6 +53,21 @@ describe("NavList", () => {
     expect(screen.getByRole("button", { name: /^Flow 1/ })).not.toHaveAttribute("aria-current");
   });
 
+  it("toggles the current flow's steps without leaving the selected step on collapse", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    renderNav({ current: { block: "step", step_id: "f1.5" }, onSelect });
+    const header = screen.getByRole("button", { name: /^Flow 1:/ });
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    await user.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: /^Step / })).toBeNull();
+    expect(onSelect).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    expect(onSelect).toHaveBeenLastCalledWith({ block: "flow_intro", flow_id: "f1" });
+  });
+
   it("shows each flow's LLM risk label and selects blocks through the callback", async () => {
     const onSelect = vi.fn();
     renderNav({ current: { block: "flow_intro", flow_id: "f1" }, onSelect });

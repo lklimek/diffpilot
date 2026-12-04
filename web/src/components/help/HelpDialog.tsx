@@ -72,7 +72,8 @@ const LEGEND: ReactNode[] = [
     outside the diff, unchanged
   </>,
   <>
-    <b className="text-llm">◆</b> LLM remark: opens its text
+    <b className="text-high">⚑</b> LLM flag · <b className="text-llm">▤</b> LLM note ·{" "}
+    <b className="text-llm">◆</b> LLM behaviour or consequence. Each marker opens the remark.
   </>,
   <>
     <Bubble look="text-accent" /> your pending comment (accent bubble) · <Bubble look="text-thread" /> GitHub

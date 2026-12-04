@@ -49,7 +49,8 @@ async function open(state?: Parameters<typeof setFixtureState>[0]) {
 }
 
 async function openStep(flow: string, step: string) {
-  await user().click(within(nav()).getByRole("button", { name: new RegExp(`^Flow ${flow}:`) }));
+  const header = within(nav()).getByRole("button", { name: new RegExp(`^Flow ${flow}`) });
+  if (header.getAttribute("aria-expanded") !== "true") await user().click(header);
   await user().click(within(nav()).getByRole("button", { name: new RegExp(`^Step ${step}:`) }));
 }
 
@@ -116,7 +117,11 @@ describe("Tour screen (brief §4.3)", () => {
         name: /^Why this flow/,
       }),
     ).toHaveAttribute("aria-expanded", "false");
-    await user().click(within(nav()).getByRole("button", { name: /^Flow 1:/ }));
+    const header = within(nav()).getByRole("button", { name: /^Flow 1:/ });
+    await user().click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(within(main()).getByRole("region", { name: "Why this flow" })).toBeVisible();
+    await user().click(header);
     expect(within(main()).queryByRole("region", { name: "Why this flow" })).toBeNull();
   });
 

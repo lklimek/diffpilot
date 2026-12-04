@@ -48,7 +48,7 @@ can judge the PR at project scale, not only line by line.
   not evidence of no defects."
 - **Verdict after evidence.** Evidence (behaviour, why, consequences, call hierarchy) comes before
   assessment; assessment is collapsed until clicked. LLM suspicions are phrased as questions to check, not
-  verdicts. The ◆ icon popup of a remark (opens on hover or focus of the icon; a click pins it) states only the was → is fact of a behaviour remark (Was and Is as separate blocks): no risk, no verdict; a highlight has no hover tooltip.
+  verdicts. The code marker popup for a remark (opens on hover or focus of the icon; a click pins it) states only the was → is fact of a behaviour remark (Was and Is as separate blocks): no risk, no verdict; a highlight has no hover tooltip.
 - **No numeric confidence** anywhere (no decimals, no percentages). Observed facts carry a line reference;
   inferences are marked as inferences; hedges survive shortening.
   Review ticks must not become points or a percentage score.
@@ -332,10 +332,11 @@ clicking anywhere on the strip restores it.
   (LLM tag) and links to the introduction; its collapsed state is remembered.
 
 **Code view.** Own line renderer. Gutter: neutral mark on every changed line; LLM colouring only on annotated
-ranges; markers for LLM remark, deleted site, GitHub thread, own comment. No hover popups over code text. One ◆
-per LLM remark in the gutter (overlapping remarks keep one bar and one label). Every icon in the code (◆, ?, ❝,
+ranges; markers for LLM remark, deleted site, GitHub thread, own comment. No hover popups over code text. The gutter has one marker per LLM remark: a severity-coloured ⚑ for a flag,
+▤ for a note, and ◆ for behaviour or consequence. Overlapping remarks keep one bar and one label. Every icon in
+the code (⚑, ▤, ◆, ?, ❝,
 ▣, Show rows) has a popup: hover or focus shows it, moving away hides it, a click pins it until the next click,
-Esc closes it; its action is a button inside. The ◆ popup shows Was and Is as separate blocks. Selecting line
+Esc closes it; its action is a button inside. The behaviour marker popup shows Was and Is as separate blocks. Selecting line
 numbers writes a permalink (`#lines?file&side&line[&end]`) into the URL. A folded row ("N more
 deleted lines", the comment/import fold) acts on one click, Enter or Space; hover or focus only shows its
 explaining popup, with no pin step and no second button.
@@ -410,7 +411,7 @@ returning to an interrupted review.
 ### 4.5 Files view (v1.2)
 
 File tree by path classification, with step ticks per file; one file in the centre with the shared code view
-(no owner column; one ◆ per LLM remark in the gutter); the diff hunk is the selectable unit; any line or range can
+(no owner column; one marker per LLM remark in the gutter); the diff hunk is the selectable unit; any line or range can
 be selected (click, Shift+click, drag, Enter/Shift+Enter on line numbers) as its own block. Inspector: file
 summary, a hunk (every flow and step in it, Explained in / Also shown in / In no flow, tick state read-only,
 Details per step), a step inside a hunk, or the user's line selection with Ask about these lines; dock with Ask

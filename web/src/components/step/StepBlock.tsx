@@ -73,7 +73,7 @@ function Markers({
   const items: [string, string][] = [];
   if (remarks > 0) {
     items.push([
-      `◆ ${remarks} LLM ${remarks === 1 ? "remark" : "remarks"}`,
+      `${remarks} LLM ${remarks === 1 ? "remark" : "remarks"}`,
       "LLM annotations in this step; their lines are highlighted in the code. LLM analysis.",
     ]);
   }

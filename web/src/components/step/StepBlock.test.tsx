@@ -171,10 +171,10 @@ describe("StepBlock", () => {
     render(<StepBlock step={stepOf(tour, "f1.5")} code={null} ownComments={2} />);
     const markers = screen.getByRole("list", { name: "Markers in this step" });
     expect(within(markers).getAllByRole("listitem")).toHaveLength(3);
-    for (const text of ["◆ 3 LLM remarks", "1 GitHub thread", "▣ 2 your comments"]) {
+    for (const text of ["3 LLM remarks", "1 GitHub thread", "▣ 2 your comments"]) {
       expect(within(markers).getByText(text)).toHaveAttribute("aria-describedby");
     }
-    expect(within(markers).getByText("◆ 3 LLM remarks")).toHaveAccessibleDescription(/LLM/);
+    expect(within(markers).getByText("3 LLM remarks")).toHaveAccessibleDescription(/LLM/);
   });
 
   it("never lets a partial or unchecked thread list read as complete", () => {

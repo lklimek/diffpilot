@@ -203,17 +203,7 @@ export function CreateTokenDialog({ names, onCreate, onClose }: CreateTokenDialo
                 Not created: {message}
               </p>
             )}
-            <div className="flex gap-2">
-              <Tooltip tip={busyTip("Creates the token and shows it once.", action.busy)}>
-                <button
-                  type="button"
-                  aria-disabled={action.busy || undefined}
-                  className={buttonClass("primary")}
-                  onClick={() => void create()}
-                >
-                  {action.busy ? "Creating…" : "Create token"}
-                </button>
-              </Tooltip>
+            <div className="flex flex-wrap gap-2">
               <Tooltip tip={busyTip("Closes this dialog without creating a token.", action.busy)}>
                 <button
                   type="button"
@@ -222,6 +212,16 @@ export function CreateTokenDialog({ names, onCreate, onClose }: CreateTokenDialo
                   onClick={close}
                 >
                   Cancel
+                </button>
+              </Tooltip>
+              <Tooltip className="ml-auto" tip={busyTip("Creates the token and shows it once.", action.busy)}>
+                <button
+                  type="button"
+                  aria-disabled={action.busy || undefined}
+                  className={buttonClass("primary")}
+                  onClick={() => void create()}
+                >
+                  {action.busy ? "Creating…" : "Create token"}
                 </button>
               </Tooltip>
             </div>

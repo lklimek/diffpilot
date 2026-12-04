@@ -106,7 +106,10 @@ test("a tab in the background notifies of an analysed flow and an Ask answer; a 
   await expect
     .poll(shown)
     .toContainEqual(["Answer ready — NC#482", "LLM answer to your question on flow 1, step 5."]);
-  await nav.getByRole("button", { name: /^Flow 1:/ }).click();
+  const flow = nav.getByRole("button", { name: /^Flow 1:/ });
+  await flow.click();
+  await expect(flow).toHaveAttribute("aria-expanded", "false");
+  await flow.click();
   await expect(page).toHaveURL(/#f1$/);
   await page.evaluate(() => window.__notifications.at(-1)!.onclick!(new Event("click")));
   await expect(page).toHaveURL(/#f1\.5$/);
