@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type SetStateAction } from "react";
-import type { AskAnchor, AskQuestion } from "../../../api/generated/types";
+import type { AskAnchor, AskOptions, AskQuestion } from "../../../api/generated/types";
 import { busyTip } from "../../button/button";
 import { clockText, dateTimeText } from "../../format/time";
 import { growField, useAction } from "../../inspector/action";
 import { Tooltip } from "../../tooltip/Tooltip";
 import { Answer } from "../Answer";
+import { AskOptionsControl } from "./AskOptions";
 import type { AskChatProps } from "./AskChat";
 import { hasLines, remarkLines, remarkQuote, type ChatThread } from "./model";
 
@@ -45,6 +46,7 @@ function Reply({
   root,
   number,
   draft,
+  options,
   onDraft,
   onReply,
   onClose,
@@ -53,6 +55,7 @@ function Reply({
   root: AskQuestion;
   number: string;
   draft: string;
+  options?: AskOptions;
   onDraft: (text: SetStateAction<string>) => void;
   onReply: AskChatProps["onReply"];
   onClose: () => void;
@@ -62,13 +65,14 @@ function Reply({
   const action = useAction();
   const field = useRef<HTMLTextAreaElement>(null);
   const [empty, setEmpty] = useState(false);
+  const [editedOptions, setEditedOptions] = useState<AskOptions>();
   useEffect(() => {
     field.current?.focus();
     growField(field.current);
   }, []);
   const send = async () => {
     if (!draft.trim()) return setEmpty(true);
-    if (await action.run(() => onReply(root, draft.trim()))) {
+    if (await action.run(() => onReply(root, draft.trim(), editedOptions))) {
       onDraft((current) => (current === draft ? "" : current));
       onClose();
     }
@@ -87,6 +91,7 @@ function Reply({
       <label htmlFor={id} className="text-[12px] font-semibold">
         Follow-up to {number} <span className="font-normal text-muted">— the LLM gets this thread</span>
       </label>
+      <AskOptionsControl value={editedOptions ?? options} onChange={setEditedOptions} />
       <div className="flex items-end gap-1.5">
         <textarea
           id={id}
@@ -219,7 +224,7 @@ export function AskThread(props: ThreadProps) {
   const answerActions = { onEvidence, onAskAgain, onUseAsComment };
   const body = useId();
   const subject = describe(root.anchor);
-  const remark = remarkLines(root.text, root.anchor);
+  const remark = remarkLines(root.context ?? root.text, root.anchor);
   const summary = root.text.replace(remarkQuote, "").trim() || root.text;
   const questions = [root, ...followUps];
   const active =
@@ -278,6 +283,7 @@ export function AskThread(props: ThreadProps) {
       <div id={body} hidden={!expanded}>
         {expanded && (
           <div className="grid min-w-0 gap-1.5 p-2">
+            <QuestionContext question={root} />
             <p data-question className={QUESTION}>
               {root.text}
             </p>
@@ -298,6 +304,7 @@ export function AskThread(props: ThreadProps) {
                       </span>
                       {state(q)}
                     </div>
+                    <QuestionContext question={q} />
                     <p data-question className={QUESTION}>
                       {q.text}
                     </p>
@@ -311,6 +318,7 @@ export function AskThread(props: ThreadProps) {
                 root={root}
                 number={number}
                 draft={props.replyDraft}
+                options={questions.at(-1)?.options}
                 onDraft={props.onReplyDraft}
                 onReply={props.onReply}
                 onClose={props.onCloseReply}
@@ -332,6 +340,16 @@ export function AskThread(props: ThreadProps) {
     </li>
   );
 }
+
+function QuestionContext({ question }: { question: AskQuestion }) {
+  return question.context ? (
+    <details className="text-[12px] text-muted">
+      <summary className="cursor-pointer">Attached context</summary>
+      <p className={QUESTION}>{question.context}</p>
+    </details>
+  ) : null;
+}
+
 /** The state or answer of a question; follow-ups take the thread's subject for "Use as review comment". */
 function ChatAnswer({
   question,

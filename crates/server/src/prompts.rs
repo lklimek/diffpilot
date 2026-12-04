@@ -267,6 +267,8 @@ pub struct AskInput<'a> {
     pub lines: Option<LineRange>,
     /// The reviewer's question.
     pub question: &'a str,
+    /// Editable context, supplied by the current question or inherited from the thread's first question.
+    pub draft_context: Option<&'a str>,
     /// Earlier questions of its thread, oldest first; empty for a first question.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -294,6 +296,8 @@ pub struct AskFlowInput<'a> {
     pub flow: &'a FlowAnalysisOutput,
     /// The reviewer's question.
     pub question: &'a str,
+    /// Editable context, supplied by the current question or inherited from the thread's first question.
+    pub draft_context: Option<&'a str>,
     /// Earlier questions of its thread, oldest first.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -313,6 +317,8 @@ pub struct AskPrInput<'a> {
     pub item: Option<&'a VerifyItem>,
     /// The reviewer's question.
     pub question: &'a str,
+    /// Editable context, supplied by the current question or inherited from the thread's first question.
+    pub draft_context: Option<&'a str>,
     /// Earlier questions of its thread, oldest first.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -390,6 +396,8 @@ pub struct AskLinesInput<'a> {
     pub steps: &'a [TouchedStep<'a>],
     /// The reviewer's question.
     pub question: &'a str,
+    /// Editable context, supplied by the current question or inherited from the thread's first question.
+    pub draft_context: Option<&'a str>,
     /// Earlier questions of its thread, oldest first.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -582,6 +590,10 @@ pub fn analyse_flow(input: &FlowInput<'_>) -> Result<String, PromptError> {
     within_budget("analyse_flow", prompt, PROMPT_BUDGET_BYTES)
 }
 
+fn ask_draft_context(context: Option<&str>) -> String {
+    context.map_or_else(String::new, |text| data("attached review context", text))
+}
+
 /// The `ask` prompt.
 pub fn ask(input: &AskInput<'_>) -> Result<String, PromptError> {
     let step = serde_json::to_string(&AskedStep {
@@ -596,11 +608,13 @@ pub fn ask(input: &AskInput<'_>) -> Result<String, PromptError> {
             lines.start_line, lines.end_line
         ));
     }
+    let attached = ask_draft_context(input.draft_context);
     let task = fill(
         ASK,
         &[
             ("step_id", &about),
             ("ask_rules", part("ask_rules")?),
+            ("draft_context", &attached),
             ("lenses", part("lenses")?),
             ("profile", &profile(input.profile)?),
             ("step", &data("step", &step)),
@@ -609,7 +623,7 @@ pub fn ask(input: &AskInput<'_>) -> Result<String, PromptError> {
         ],
     )?;
     let prompt = frame("ask", input.job, &task)?;
-    within_budget("ask", prompt, PROMPT_BUDGET_BYTES)
+    within_budget("ask", prompt, PROMPT_BUDGET_BYTES + attached.len())
 }
 
 /// The review comment a question is about with an introduction, or nothing for a question about the whole PR.
@@ -642,11 +656,13 @@ pub fn ask_lines(input: &AskLinesInput<'_>) -> Result<String, PromptError> {
         ),
     };
     let question = clipped_data("question", input.question, MAX_QUESTION_CHARS)?;
+    let attached = ask_draft_context(input.draft_context);
     let task = fill(
         ASK_LINES,
         &[
             ("place", &place),
             ("ask_rules", part("ask_rules")?),
+            ("draft_context", &attached),
             ("lenses", part("lenses")?),
             ("profile", &profile(input.profile)?),
             ("lines", &data("lines", &serde_json::to_string(lines)?)),
@@ -679,7 +695,7 @@ pub fn ask_lines(input: &AskLinesInput<'_>) -> Result<String, PromptError> {
         ],
     )?;
     let prompt = frame("ask", input.job, &task)?;
-    within_budget("ask", prompt, PROMPT_BUDGET_BYTES)
+    within_budget("ask", prompt, PROMPT_BUDGET_BYTES + attached.len())
 }
 
 /// The `ask` prompt about an analysed flow as a whole: its introduction and its steps in summary, with server ids.
@@ -699,11 +715,13 @@ pub fn ask_flow(input: &AskFlowInput<'_>) -> Result<String, PromptError> {
             .collect(),
     };
     let question = clipped_data("question", input.question, MAX_QUESTION_CHARS)?;
+    let attached = ask_draft_context(input.draft_context);
     let task = fill(
         ASK_FLOW,
         &[
             ("flow_id", &plain(&flow.flow_id.0)),
             ("ask_rules", part("ask_rules")?),
+            ("draft_context", &attached),
             ("lenses", part("lenses")?),
             ("profile", &profile(input.profile)?),
             (
@@ -719,7 +737,7 @@ pub fn ask_flow(input: &AskFlowInput<'_>) -> Result<String, PromptError> {
         ],
     )?;
     let prompt = frame("ask", input.job, &task)?;
-    within_budget("ask", prompt, PROMPT_BUDGET_BYTES)
+    within_budget("ask", prompt, PROMPT_BUDGET_BYTES + attached.len())
 }
 
 /// The `ask` prompt about the whole pull request: the plan's flows and the PR context, each bounded.
@@ -740,10 +758,12 @@ pub fn ask_pr(input: &AskPrInput<'_>) -> Result<String, PromptError> {
         .transpose()?
         .unwrap_or_default();
     let question = clipped_data("question", input.question, MAX_QUESTION_CHARS)?;
+    let attached = ask_draft_context(input.draft_context);
     let task = fill(
         ASK_PR,
         &[
             ("ask_rules", part("ask_rules")?),
+            ("draft_context", &attached),
             ("lenses", part("lenses")?),
             ("profile", &profile(input.profile)?),
             (
@@ -760,7 +780,7 @@ pub fn ask_pr(input: &AskPrInput<'_>) -> Result<String, PromptError> {
         ],
     )?;
     let prompt = frame("ask", input.job, &task)?;
-    within_budget("ask", prompt, PROMPT_BUDGET_BYTES)
+    within_budget("ask", prompt, PROMPT_BUDGET_BYTES + attached.len())
 }
 
 /// A comment Ask without an analysis uses the same answer rules and data fences, with no MemCan profile.
@@ -769,12 +789,15 @@ pub fn ask_comment(
     language: LlmLanguage,
     item: &VerifyItem,
     question: &str,
+    draft_context: Option<&str>,
     thread: &[ThreadQuestion<'_>],
 ) -> Result<String, PromptError> {
+    let attached = ask_draft_context(draft_context);
     let task = fill(
         ASK_PR,
         &[
             ("ask_rules", part("ask_rules")?),
+            ("draft_context", &attached),
             ("lenses", part("lenses")?),
             (
                 "profile",
@@ -800,7 +823,7 @@ pub fn ask_comment(
         ],
     )?;
     let prompt = frame_inner("ask", pr, language, SUB_AGENTS_DEFAULT, None, &task)?;
-    within_budget("ask", prompt, PROMPT_BUDGET_BYTES)
+    within_budget("ask", prompt, PROMPT_BUDGET_BYTES + attached.len())
 }
 
 /// Private recovery pack: public PR/comment context and only the payer's earlier final answers.
@@ -1472,6 +1495,7 @@ pub(crate) fn read_only_rules() -> Result<String, PromptError> {
         RULES,
         &[
             ("language", ""),
+            ("ask_question_permission", ""),
             ("sub_agents", ""),
             ("file_permission", ""),
             ("output_instruction", ""),
@@ -1530,17 +1554,35 @@ fn frame_inner(
             ("head", &plain(&pr.head_sha.0)),
         ],
     )?;
-    let language = fill(
-        match language {
-            LlmLanguage::En => part("language_en")?,
-            LlmLanguage::Pl => part("language_pl")?,
-            LlmLanguage::Ru => part("language_ru")?,
-        },
-        &[(
-            "translated_technical_terms",
-            &translated_technical_terms(language)?,
-        )],
-    )?;
+    let language = if job == "ask" {
+        let preferred = match language {
+            LlmLanguage::En => "English",
+            LlmLanguage::Pl => "Polish (polski)",
+            LlmLanguage::Ru => "Russian (русский)",
+        };
+        fill(
+            part("ask_language")?,
+            &[
+                ("preferred", preferred),
+                (
+                    "translated_technical_terms",
+                    part("translated_technical_terms")?,
+                ),
+            ],
+        )?
+    } else {
+        fill(
+            match language {
+                LlmLanguage::En => part("language_en")?,
+                LlmLanguage::Pl => part("language_pl")?,
+                LlmLanguage::Ru => part("language_ru")?,
+            },
+            &[(
+                "translated_technical_terms",
+                &translated_technical_terms(language)?,
+            )],
+        )?
+    };
     let sub_agents = if sub_agents {
         part("sub_agents_on")?
     } else {
@@ -1569,6 +1611,14 @@ fn frame_inner(
         RULES,
         &[
             ("language", &language),
+            (
+                "ask_question_permission",
+                if job == "ask" {
+                    part("ask_question_permission")?
+                } else {
+                    ""
+                },
+            ),
             ("sub_agents", sub_agents),
             ("file_permission", file_permission),
             ("output_instruction", output_instruction),

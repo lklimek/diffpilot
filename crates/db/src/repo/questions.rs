@@ -2,7 +2,7 @@
 //! request (with or without an analysis), and their LLM answers.
 
 use contracts::agent::ask::AskOutput;
-use contracts::api::questions::{AskAnchor, AskQuestion, AskState};
+use contracts::api::questions::{AskAnchor, AskOptions, AskQuestion, AskState};
 use contracts::common::LineRange;
 use contracts::ids::{AnalysisId, CommentItemId, FlowId, JobId, QuestionId, StepId};
 use contracts::time::Timestamp;
@@ -41,6 +41,10 @@ pub struct NewQuestion {
     pub user_id: String,
     /// The question text (user input, stored as given).
     pub text: String,
+    /// Separately supplied, editable context.
+    pub context: Option<String>,
+    /// New thread preferences; absent on a follow-up to inherit its thread's current preferences.
+    pub options: Option<AskOptions>,
 }
 
 /// Limits checked in the same statement as the insert, so concurrent requests cannot exceed them.
@@ -80,6 +84,10 @@ pub struct NewPrQuestion {
     pub user_id: String,
     /// The question text (user input, stored as given).
     pub text: String,
+    /// Separately supplied, editable context.
+    pub context: Option<String>,
+    /// New thread preferences; absent on a follow-up to inherit its thread's current preferences.
+    pub options: Option<AskOptions>,
 }
 
 /// Limits of [`Questions::create_for_pr`], checked in the insert statement.
@@ -129,7 +137,7 @@ pub enum QuestionUpdate {
 /// job's paused credential, if still ahead (`?1` = now).
 macro_rules! question_select {
     () => {
-        "SELECT q.id, q.analysis_id, q.pull_request_id, q.item_id, q.step_id, q.path, q.side, q.start_line, q.end_line, q.user_id, q.text, q.state, q.answer, q.failure, q.job_id,
+        "SELECT q.id, q.analysis_id, q.pull_request_id, q.item_id, q.step_id, q.path, q.side, q.start_line, q.end_line, q.user_id, q.text, q.context, q.options, q.state, q.answer, q.failure, q.job_id,
              q.created_at, q.answered_at, q.touched_steps, q.kind, q.flow_id, q.parent_id, u.login AS asked_by,
              CASE WHEN q.state = 'pending' THEN
                  CASE WHEN j.state = 'paused' AND j.resumes_at > ?1 THEN j.resumes_at
@@ -169,6 +177,11 @@ fn record_from_row(row: &SqliteRow) -> Result<QuestionRecord, DbError> {
                 .transpose()?,
             anchor,
             text: row.try_get("text")?,
+            context: row.try_get("context")?,
+            options: row
+                .try_get::<Option<String>, _>("options")?
+                .map(|options| serde_json::from_str(&options))
+                .transpose()?,
             state: parse_wire(&state, "questions.state")?,
             answer: answer.map(|text| serde_json::from_str(&text)).transpose()?,
             failure: row.try_get("failure")?,
@@ -293,6 +306,30 @@ fn anchor_columns(anchor: &AskAnchor) -> Result<AnchorColumns<'_>, DbError> {
     })
 }
 
+// The latest admitted turn is the thread preference. Read it under the same write transaction as the insert.
+async fn effective_options(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user: &str,
+    parent: Option<QuestionId>,
+    submitted: Option<AskOptions>,
+) -> Result<Option<String>, DbError> {
+    if let Some(options) = submitted {
+        return Ok(Some(serde_json::to_string(&options)?));
+    }
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT options FROM questions WHERE user_id = ?1 AND (id = ?2 OR parent_id = ?2)
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(user)
+    .bind(parent.to_string())
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten())
+}
+
 impl Questions<'_> {
     /// Stores `question` as `pending` unless a limit is reached; `NotFound` for an unknown analysis.
     pub async fn create(
@@ -302,11 +339,19 @@ impl Questions<'_> {
         now: Timestamp,
     ) -> Result<Asked, DbError> {
         let anchor = anchor_columns(&question.anchor)?;
+        let mut tx = super::write_tx(self.pool).await?;
+        let options = effective_options(
+            &mut tx,
+            &question.user_id,
+            question.parent_id,
+            question.options,
+        )
+        .await?;
         let inserted = sqlx::query(
             "INSERT INTO questions (id, tenant_id, analysis_id, pull_request_id, step_id, path, side, start_line,
-                 end_line, user_id, text, state, created_at, kind, flow_id, parent_id, item_id)
+                 end_line, user_id, text, state, created_at, kind, flow_id, parent_id, item_id, context, options)
              SELECT ?1, a.tenant_id, a.id, a.pull_request_id, ?2, ?10, ?11, ?12, ?13, ?3, ?4, 'pending', ?5, ?14, ?15,
-                 ?16, ?17
+                 ?16, ?17, ?18, ?19
              FROM analyses a WHERE a.id = ?6
                  AND (SELECT COUNT(*) FROM questions WHERE analysis_id = a.id AND user_id = ?3) < ?7
                  AND (SELECT COUNT(*) FROM questions WHERE user_id = ?3 AND created_at >= ?8) < ?9",
@@ -328,9 +373,12 @@ impl Questions<'_> {
         .bind(anchor.flow)
         .bind(question.parent_id.map(|parent| parent.to_string()))
         .bind(anchor.item)
-        .execute(self.pool)
+        .bind(&question.context)
+        .bind(options)
+        .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
+            tx.commit().await?;
             return Ok(Asked::Stored(Box::new(self.get(question.id, now).await?)));
         }
         let held: Option<u32> = sqlx::query_scalar(
@@ -338,8 +386,9 @@ impl Questions<'_> {
         )
         .bind(question.analysis_id.to_string())
         .bind(&question.user_id)
-        .fetch_optional(self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         match held {
             None => Err(DbError::NotFound),
             Some(held) if held >= limits.per_analysis => Ok(Asked::AnalysisLimit),
@@ -539,10 +588,18 @@ impl Questions<'_> {
         private: bool,
     ) -> Result<Asked, DbError> {
         let mut tx = super::write_tx(self.pool).await?;
+        let options = effective_options(
+            &mut tx,
+            &question.user_id,
+            question.parent_id,
+            question.options,
+        )
+        .await?;
         let inserted = sqlx::query(
             "INSERT INTO questions (id, tenant_id, analysis_id, pull_request_id, user_id, text, state, created_at, kind,
-                 parent_id, item_id, private_ask)
-             SELECT ?1, i.tenant_id, NULL, i.pull_request_id, ?2, ?3, 'pending', ?4, 'comment_item', ?5, i.id, ?11
+                 parent_id, item_id, private_ask, context, options)
+             SELECT ?1, i.tenant_id, NULL, i.pull_request_id, ?2, ?3, 'pending', ?4, 'comment_item', ?5, i.id, ?11,
+                    ?12, ?13
              FROM comment_items i WHERE i.id = ?6 AND i.pull_request_id = ?7
                  AND (SELECT COUNT(*) FROM questions WHERE pull_request_id = ?7 AND user_id = ?2
                       AND kind = 'comment_item') < ?8
@@ -559,6 +616,8 @@ impl Questions<'_> {
         .bind(ts(limits.user_window_start))
         .bind(limits.per_user)
         .bind(private)
+        .bind(&question.context)
+        .bind(options)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -789,6 +848,8 @@ mod tests {
             parent_id: None,
             user_id: "u1".to_owned(),
             text: text.to_owned(),
+            context: None,
+            options: None,
         }
     }
 

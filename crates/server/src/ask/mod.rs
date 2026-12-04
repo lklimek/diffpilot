@@ -62,6 +62,9 @@ pub enum AskError {
     /// The question is longer than [`AskRequest::MAX_TEXT_CHARS`].
     #[error("the question is too long")]
     TooLong,
+    /// The separately supplied context exceeds [`AskRequest::MAX_CONTEXT_BYTES`].
+    #[error("the question context is too long")]
+    ContextTooLong,
     /// Ask requires accepted planning and PR context.
     #[error("the analysis has not finished")]
     NotFinished,
@@ -129,6 +132,7 @@ pub async fn ask(
     request: AnchoredAskRequest,
 ) -> Result<AskQuestion, AskError> {
     let text = question_text(&request.text)?;
+    let context = question_context(request.context)?;
     if analysis.review_ready != Some(true)
         && !matches!(analysis.state, AnalysisState::Finished { .. })
     {
@@ -169,6 +173,8 @@ pub async fn ask(
         parent_id,
         user_id: user_id.to_owned(),
         text: text.to_owned(),
+        context,
+        options: request.options,
     };
     let db = &state.db;
     let event = state
@@ -204,6 +210,17 @@ pub(crate) fn question_text(text: &str) -> Result<&str, AskError> {
         return Err(AskError::TooLong);
     }
     Ok(text)
+}
+
+/// Retains the full attached context, with a separate limit from the question.
+pub(crate) fn question_context(context: Option<String>) -> Result<Option<String>, AskError> {
+    if context
+        .as_ref()
+        .is_some_and(|text| text.len() > AskRequest::MAX_CONTEXT_BYTES)
+    {
+        return Err(AskError::ContextTooLong);
+    }
+    Ok(context.filter(|text| !text.trim().is_empty()))
 }
 
 /// The first question of `parent`'s thread (one level: a follow-up's parent is its thread's first question); not

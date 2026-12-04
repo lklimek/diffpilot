@@ -22,6 +22,7 @@ import type {
   Annotation,
   AnchoredAskRequest,
   AskAnchor,
+  AskOptions,
   AskQuestion,
   Evidence,
   QuestionId,
@@ -76,11 +77,13 @@ export interface AnswerDraft {
   text: string;
 }
 
-interface OpenAsk {
+export interface OpenAsk {
   anchor?: AskAnchor;
   thread?: QuestionId;
   /** The remark to quote in the draft, using the supplied anchor. */
   remark?: Annotation;
+  /** Context to prefill in the new question, replacing the previous attachment. */
+  context?: string;
 }
 
 /** The chat as screens see it. */
@@ -141,9 +144,19 @@ const session = () => window.sessionStorage;
 const GEOMETRY_KEY = "diffpilot.ask.geometry";
 interface QuestionDraft {
   text: string;
-  remarkAnchor?: AskAnchor;
+  context?: string;
+  contextAnchor?: AskAnchor;
+  options?: AskOptions;
 }
 const EMPTY_DRAFT: QuestionDraft = { text: "" };
+
+function readDraft(key: string): QuestionDraft {
+  const stored = read<QuestionDraft & { remarkAnchor?: AskAnchor }>(session, key, EMPTY_DRAFT);
+  const quote = stored.remarkAnchor && stored.text.match(remarkQuote)?.[0];
+  return quote
+    ? { text: stored.text.slice(quote.length), context: quote.trim(), contextAnchor: stored.remarkAnchor }
+    : stored;
+}
 
 interface Remembered extends ChatSize {
   open: boolean;
@@ -201,6 +214,7 @@ interface ChatSource {
   describe: ((anchor: AskAnchor) => Subject) | null;
   /** In-app link of a subject. */
   linkOf: (anchor: AskAnchor) => string;
+  linesOf?: (anchor: AskAnchor) => ReturnType<typeof linesOf>;
   /** "Use as review comment" is offered (the user's pending review accepts comments). */
   commenting: boolean;
   about: string;
@@ -236,6 +250,7 @@ export function AskChatProvider({ analysisId, children }: { analysisId: Analysis
     ask: (body) => ask.mutateAsync(body),
     describe: theTour ? (anchor) => subjectOf(anchor, theTour, numbers) : null,
     linkOf: (anchor) => (theTour ? linkOf(analysisId, anchor, theTour, numbers) : ""),
+    linesOf: (anchor) => (theTour ? linesOf(anchor, theTour) : null),
     commenting: pending.data?.commenting_available === true,
     about: theTour ? `your private chat about PR #${theTour.analysis.pr.number}` : "",
     notice: stream.lost
@@ -324,8 +339,8 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
   const repliesKey = `diffpilot.askChat.replies.${login}.${source.key}`;
   const [remembered, setRemembered] = useState(() => read(local, layoutKey, FIRST));
   const [geometry, setGeometry] = useState(() => readGeometry(remembered));
-  const [draftState, setDraft] = useState(() => read(session, draftKey, EMPTY_DRAFT));
-  const { text: draft, remarkAnchor } = draftState;
+  const [draftState, setDraft] = useState(() => readDraft(draftKey));
+  const { text: draft, context: draftContext, contextAnchor, options: draftOptions } = draftState;
   const [replies, setReplies] = useState(() => read<Record<QuestionId, string>>(session, repliesKey, {}));
   // The subject: the place, unless × chose the whole PR; an Ask button's own subject until the place changes.
   const [wholePr, setWholePr] = useState(false);
@@ -348,7 +363,7 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
     const layout = read(local, layoutKey, FIRST);
     setRemembered(layout);
     setGeometry(readGeometry(layout));
-    setDraft(read(session, draftKey, EMPTY_DRAFT));
+    setDraft(readDraft(draftKey));
     setReplies(read<Record<QuestionId, string>>(session, repliesKey, {}));
     const stored = read<{ ids: QuestionId[] | null }>(local, seenKey, { ids: null }).ids;
     setSeen(stored ? new Set(stored) : null);
@@ -383,8 +398,8 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
     if (seen) write(local, seenKey, { ids: [...seen] });
   }, [seen, seenKey]);
   useEffect(() => {
-    write(session, draftKey, draft ? draftState : null);
-  }, [draftState, draft, draftKey]);
+    write(session, draftKey, draft || draftContext !== undefined || draftOptions ? draftState : null);
+  }, [draftState, draft, draftContext, draftOptions, draftKey]);
   useEffect(() => {
     write(session, repliesKey, Object.keys(replies).length ? replies : null);
   }, [replies, repliesKey]);
@@ -424,17 +439,27 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
     );
   };
 
+  const clearContext = () =>
+    setDraft((current) => ({ ...current, context: undefined, contextAnchor: undefined }));
+
   // `a`, an Ask button or Open in chat: the place (or the button's own subject) becomes the subject again.
   const open = (options: OpenAsk = {}) => {
     setWholePr(false);
     setChosen(options.anchor ? { anchor: options.anchor, at: placeKey } : null);
-    if (options.remark && options.anchor) {
-      const quote = quoteRemark(options.remark);
-      const text = draft.replace(remarkQuote, "");
-      setDraft({ text: quote + text, remarkAnchor: options.anchor });
-      show(undefined, quote.length);
+    const remarkLines = options.remark && options.anchor && source.linesOf?.(options.anchor);
+    const context =
+      remarkLines && options.remark
+        ? quoteRemark(options.remark, { file: remarkLines.path, side: remarkLines.side })
+        : options.context;
+    if (context !== undefined) {
+      setDraft((current) => ({
+        ...current,
+        context,
+        contextAnchor: options.anchor ?? place ?? { kind: "pr" },
+      }));
+      show(undefined, 0);
     } else {
-      if (options.anchor && remarkAnchor) setDraft({ text: draft });
+      if (options.anchor && contextAnchor) clearContext();
       show(options.thread);
     }
   };
@@ -462,7 +487,7 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
 
   const subject: AskAnchor = wholePr
     ? { kind: "pr" }
-    : (remarkAnchor ?? (chosen && chosen.at === placeKey ? chosen.anchor : (place ?? { kind: "pr" })));
+    : (contextAnchor ?? (chosen && chosen.at === placeKey ? chosen.anchor : (place ?? { kind: "pr" })));
 
   // Where the chat is drawn: measured from the columns, again on resize and when the dock grows.
   const [box, setBox] = useState(() =>
@@ -562,10 +587,18 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
           draft={draft}
           onDraft={(edit) =>
             setDraft((current) => {
-              const text = typeof edit === "string" ? edit : edit(current.text);
+              if (typeof edit === "string") return { ...current, text: edit };
+              // A send may finish after the reader opens or edits another draft.
+              if (current !== draftState) return current;
+              const text = edit(current.text);
               return text ? { ...current, text } : EMPTY_DRAFT;
             })
           }
+          draftContext={draftContext}
+          onDraftContext={(context) => setDraft((current) => ({ ...current, context }))}
+          onRemoveContext={clearContext}
+          draftOptions={draftOptions}
+          onDraftOptions={(options) => setDraft((current) => ({ ...current, options }))}
           replyDrafts={replies}
           onReplyDraft={(root, edit) =>
             setReplies((current) => {
@@ -577,15 +610,20 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
           }
           signInHref={routes.authLogin.path}
           status={status?.text ?? null}
-          onSend={(text) => send({ text, anchor: subject })}
-          onReply={(root, text) => send({ text, anchor: root.anchor, parent_id: root.id })}
+          onSend={(text) => send({ text, anchor: subject, context: draftContext, options: draftOptions })}
+          onReply={(root, text, options) => send({ text, anchor: root.anchor, parent_id: root.id, options })}
           // The same question again in the same place: a first question as a first question, a follow-up in its
           // thread; the retry then replaces the failed entry (`withoutRetried` in the questions query).
           onAskAgain={(q) =>
-            send({ text: q.text, anchor: q.anchor, ...(q.parent_id ? { parent_id: q.parent_id } : {}) })
+            send({
+              text: q.text,
+              anchor: q.anchor,
+              context: q.context,
+              ...(q.parent_id ? { parent_id: q.parent_id } : { options: q.options }),
+            })
           }
           onUnanchor={() => {
-            if (remarkAnchor) setDraft({ text: draft });
+            if (contextAnchor) clearContext();
             setWholePr(true);
           }}
           wholePrUnavailable={source.wholePrUnavailable}

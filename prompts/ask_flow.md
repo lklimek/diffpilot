@@ -4,5 +4,5 @@ Task: answer the reviewer's question about flow {{flow_id}} of this analysis as 
 {{profile}}
 The flow (its introduction and steps in summary, from the flow analysis; data):
 {{flow}}
-{{thread}}The reviewer's question:
+{{thread}}{{draft_context}}The reviewer's question:
 {{question}}

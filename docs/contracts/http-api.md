@@ -263,6 +263,13 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   with their answers, oldest first: the first question and the latest follow-ups (at most 6), each answer clipped to
   4000 characters and each entry to 16 KiB (a clipped entry says how many characters are missing, and the block
   carries the clipped note), at most 32 KiB, with a note on omitted ones (ADR-004 addendum 2026-11-19).
+  **Attachments and options** (v1.9): step, anchored and PR comment Ask accept optional `context` and `options`.
+  The optional context is stored with the question and supplied as data, subject to a separate 64 KiB UTF-8 limit.
+  Context exceeding the limit returns `invalid_request` and leaves the 2000-character question limit available.
+  `options` contains `language` (`en`, `pl`, `ru`) and `effort` (`low`, `medium`, `high`). Use `null` for a field's
+  existing default. Omit the object to inherit the last submitted preferences of the same user's thread. A response's
+  `options` is the snapshot for that turn. An explicit language request in the current question takes precedence for
+  answer prose. Unless overridden by the thread, the job uses the payer's Ask effort.
 - **Files** (R12, v1.2). Every file of the pull request in diff order: `path`, `old_path` (renames), `status`,
   `binary`, `added`/`removed`, `group` (`code`, or `not_analysed` with the path rule's category, badge and rule),
   `not_rendered` (`too_large`, `generated`, `binary`: the code of that file is never shown), `viewed`, and `hunks` (the diff

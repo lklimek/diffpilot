@@ -119,6 +119,8 @@ pub async fn ask_about_item(
         parent_id,
         user_id: session.user_id.clone(),
         text: text.to_owned(),
+        context: ask::question_context(request.context)?,
+        options: request.options,
     };
     let mut stored = match db
         .questions()

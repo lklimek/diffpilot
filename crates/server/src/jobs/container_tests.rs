@@ -35,6 +35,8 @@ async fn ask_job(db: &Db, user: &str) -> JobRecord {
                 parent_id: None,
                 user_id: user.into(),
                 text: "What changed?".into(),
+                context: None,
+                options: None,
             },
             QuestionLimits {
                 per_analysis: 100,

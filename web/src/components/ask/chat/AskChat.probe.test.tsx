@@ -28,6 +28,7 @@ function chat(questions: AskQuestion[]) {
     following: true,
     placeWhat: "this step",
     draft: "",
+    onDraftOptions: vi.fn(),
     onDraft: vi.fn(),
     replyDrafts: {},
     onReplyDraft: vi.fn(),

@@ -1842,6 +1842,8 @@ async fn comment_item_question_without_an_analysis() {
         parent_id: None,
         user_id: user.into(),
         text: "Is this still true?".into(),
+        context: None,
+        options: None,
     };
     assert!(matches!(
         db.questions()

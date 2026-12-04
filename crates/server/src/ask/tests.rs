@@ -733,6 +733,95 @@ async fn ask_rejects_blank_and_too_long_questions() {
     );
 }
 
+#[tokio::test]
+async fn ask_snapshots_thread_options_and_keeps_context_out_of_the_question_limit() {
+    let f = fixture(false).await;
+    let anchor = json!({"kind": "step", "step_id": "f1.5", "lines": null});
+    let context = format!("{}\nEnd of annotation evidence.", "é".repeat(3_000));
+    let question = "Answer in English. Draft a GitHub review comment.";
+    let oversized = "x".repeat(AskRequest::MAX_CONTEXT_BYTES + 1);
+    let (status, error) = f
+        .ask_body(json!({"anchor": anchor, "text": question, "context": oversized}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("attached context"))
+    );
+    let first = json!({"language": "pl", "effort": "high"});
+    let second = json!({"language": "ru", "effort": "low"});
+    let (status, root) = f
+        .ask_body(json!({
+            "anchor": anchor, "text": question, "context": context, "options": first
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{root}");
+    assert!(root["context"].as_str() == Some(context.as_str()));
+    assert_eq!(root["text"], question);
+    assert_eq!(root["options"], first);
+    let root_id = serde_json::from_value(root["id"].clone()).expect("root");
+    let (status, changed) = f.ask_body(json!({
+        "anchor": anchor, "text": "Check the next line.", "parent_id": root_id, "options": second
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{changed}");
+    let (status, inherited) = f
+        .ask_body(json!({
+            "anchor": anchor, "text": "What about teardown?", "parent_id": root_id
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{inherited}");
+    assert_eq!(inherited["options"], second);
+    let (_, reloaded) = f.list().await;
+    assert_eq!(reloaded[0]["options"], first);
+    let (_, independent) = f
+        .ask_body(json!({"anchor": anchor, "text": "A different thread"}))
+        .await;
+    assert!(independent["options"].is_null());
+    let request = f.scripted_job(root_id).await;
+    assert_eq!(
+        request.spec.model.reasoning_effort,
+        contracts::job::spec::ReasoningEffort::High
+    );
+    assert!(request.spec.prompt.contains(&context));
+    assert!(request.spec.prompt.contains(question));
+    assert!(request.spec.prompt.contains("default is Polish"));
+    assert!(
+        request
+            .spec
+            .prompt
+            .contains("explicit language request in the current question")
+    );
+    let next = f.scripted_job(id_of(&inherited)).await;
+    assert_eq!(
+        next.spec.model.reasoning_effort,
+        contracts::job::spec::ReasoningEffort::Low
+    );
+    assert!(next.spec.prompt.contains("default is Russian"));
+    assert!(
+        next.spec
+            .prompt
+            .contains("earlier questions of this thread")
+    );
+    assert!(next.spec.prompt.contains(&context));
+    let reset = json!({"language": null, "effort": null});
+    let (status, body) = f
+        .ask_body(json!({
+            "anchor": anchor, "text": "Use defaults here.", "parent_id": root_id, "options": reset
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["options"], reset);
+    assert_eq!(
+        f.scripted_job(id_of(&body))
+            .await
+            .spec
+            .model
+            .reasoning_effort,
+        contracts::job::spec::ReasoningEffort::Medium
+    );
+}
+
 // --- Acceptance 6: limits -------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -754,6 +843,8 @@ async fn ask_limits_questions_per_user_and_hour() {
                     parent_id: None,
                     user_id: "u1".to_owned(),
                     text: "earlier".to_owned(),
+                    context: None,
+                    options: None,
                 },
                 QuestionLimits {
                     per_analysis: u32::MAX,
@@ -1080,6 +1171,8 @@ async fn restart_follows_open_questions_to_their_end() {
                 parent_id: None,
                 user_id: "u1".to_owned(),
                 text: QUESTION.to_owned(),
+                context: None,
+                options: None,
             },
             QuestionLimits {
                 per_analysis: 10,
@@ -1129,6 +1222,8 @@ impl Fixture {
                     parent_id: None,
                     user_id: "u1".to_owned(),
                     text: QUESTION.to_owned(),
+                    context: None,
+                    options: None,
                 },
                 QuestionLimits {
                     per_analysis: 10,
@@ -1600,6 +1695,8 @@ async fn private_questions_never_expose_another_asker() {
                 parent_id: None,
                 user_id: "u2".to_owned(),
                 text: "Another user's question".to_owned(),
+                context: None,
+                options: None,
             },
             QuestionLimits {
                 per_analysis: 100,
@@ -2206,6 +2303,8 @@ async fn the_question_limit_is_checked_before_the_anchor() {
             parent_id: None,
             user_id: "u1".to_owned(),
             text: format!("q{n}"),
+            context: None,
+            options: None,
         };
         f.state
             .db
@@ -2275,6 +2374,8 @@ async fn the_pack_of_a_lines_question_takes_the_steps_chosen_at_submit() {
             parent_id: None,
             user_id: "u1".to_owned(),
             text: text.to_owned(),
+            context: None,
+            options: None,
         };
         asked.push(question.id);
         questions
@@ -2419,6 +2520,8 @@ async fn a_follow_up_needs_the_users_own_parent_and_its_anchor() {
                 parent_id: None,
                 user_id: "u2".to_owned(),
                 text: "theirs".to_owned(),
+                context: None,
+                options: None,
             },
             limits,
             Timestamp::now(),
@@ -2463,7 +2566,10 @@ async fn flow_and_pr_questions_get_their_context() {
         "{prompt}"
     );
     let (status, body) = f
-        .ask_body(json!({ "text": "What is risky here?", "anchor": { "kind": "pr" } }))
+        .ask_body(json!({
+            "text": "What is risky here?", "anchor": { "kind": "pr" },
+            "context": "Fit question: do retries belong in the client or transport?"
+        }))
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = id_of(&body);
@@ -2471,6 +2577,14 @@ async fn flow_and_pr_questions_get_their_context() {
     assert!(
         prompt.contains("Move of backoff helpers util/backoff.rs"),
         "{prompt}"
+    );
+    assert!(prompt.contains("Fit question: do retries belong in the client or transport?"));
+    assert!(
+        prompt.contains(
+            fixture_json("agent/pr_context.json")["problem"]
+                .as_str()
+                .expect("problem")
+        )
     );
     let (status, body) = f
         .ask_body(json!({ "text": "?", "anchor": { "kind": "flow", "flow_id": "f99" } }))
@@ -2561,6 +2675,8 @@ async fn a_follow_up_of_the_users_question_on_another_analysis_is_not_found() {
                 parent_id: None,
                 user_id: "u1".to_owned(),
                 text: "on the other analysis".to_owned(),
+                context: None,
+                options: None,
             },
             limits,
             Timestamp::now(),
@@ -2825,6 +2941,8 @@ async fn shared_history_keeps_standalone_threads_and_isolates_archives_and_reade
             parent_id: None,
             user_id: user_id.into(),
             text: format!("Question {id}?"),
+            context: None,
+            options: None,
         };
         assert!(matches!(
             questions.create(question, limits, now).await.unwrap(),
@@ -2838,6 +2956,8 @@ async fn shared_history_keeps_standalone_threads_and_isolates_archives_and_reade
         parent_id: None,
         user_id: "u1".into(),
         text: "What did the comment mean?".into(),
+        context: None,
+        options: None,
     };
     let standalone_limits = PrQuestionLimits {
         per_pull_request: 100,
@@ -2886,7 +3006,15 @@ async fn shared_history_keeps_standalone_threads_and_isolates_archives_and_reade
 async fn comment_item_question_without_an_analysis_starts_a_private_ask() {
     let f = private_fixture(false).await;
     let item = comment_item(&f.state, "k1").await;
-    let (status, body) = ask_on_pr(&f, &item.id.to_string(), "Is the retry bounded?").await;
+    let anchor = json!({"kind": "comment_item", "item": item.id});
+    let options = json!({"language": "pl", "effort": "high"});
+    let (status, body) = ask_on_pr_body(
+        &f,
+        json!({
+            "anchor": anchor, "text": "Is the retry bounded? Answer in English.", "options": options
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id: QuestionId = serde_json::from_value(body["id"].clone()).expect("id");
     let record = f
@@ -2909,6 +3037,29 @@ async fn comment_item_question_without_an_analysis_starts_a_private_ask() {
         "private Ask must not create an assessment pass"
     );
     let job = f.scripted_job(id).await;
+    assert_eq!(body["options"], options);
+    assert_eq!(
+        job.spec.model.reasoning_effort,
+        contracts::job::spec::ReasoningEffort::High
+    );
+    assert!(job.spec.prompt.contains("default is Polish"));
+    assert!(
+        job.spec
+            .prompt
+            .contains("Is the retry bounded? Answer in English.")
+    );
+    let (status, next) = ask_on_pr_body(
+        &f,
+        json!({
+            "anchor": anchor, "text": "What about teardown?", "parent_id": id
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{next}");
+    assert_eq!(next["options"], options);
+    let (_, listed) = list_questions_at(&f, pr_questions_path(), &f.cookie).await;
+    assert_eq!(listed[1]["options"], options);
+
     assert_eq!(job.spec.kind, contracts::agent::JobKind::Ask);
     assert_eq!(
         serde_json::to_value(&job.spec.target).unwrap()["type"],
@@ -2926,7 +3077,7 @@ async fn comment_item_question_without_an_analysis_starts_a_private_ask() {
             .iter()
             .map(id_of)
             .collect::<Vec<_>>(),
-        vec![id]
+        vec![id, id_of(&next)]
     );
     assert!(list[0]["answered_at"].is_string(), "{list}");
 
@@ -3059,6 +3210,8 @@ async fn private_comment_ask_without_analysis_recovers_after_server_restart() {
                 parent_id: None,
                 user_id: "u1".into(),
                 text: "Does this retry end?".into(),
+                context: None,
+                options: None,
             },
             db::repo::questions::PrQuestionLimits {
                 per_pull_request: 100,
@@ -3146,6 +3299,8 @@ async fn private_comment_ask_context_contains_only_its_payers_history() {
                     parent_id: None,
                     user_id: user.into(),
                     text: text.into(),
+                    context: None,
+                    options: None,
                 },
                 db::repo::questions::PrQuestionLimits {
                     per_pull_request: 100,
@@ -3195,6 +3350,8 @@ async fn private_ask_admission_loss_records_the_link_sentence() {
                 parent_id: None,
                 user_id: "u1".into(),
                 text: "Does this retry end?".into(),
+                context: None,
+                options: None,
             },
             db::repo::questions::PrQuestionLimits {
                 per_pull_request: 100,

@@ -204,6 +204,8 @@ async fn questions_and_job_completion_run_concurrently() {
             parent_id: None,
             user_id: "u1".to_owned(),
             text: format!("question {round}?"),
+            context: None,
+            options: None,
         };
         let (questions, jobs) = (db.questions(), db.jobs());
         let (asked, completed) = tokio::join!(

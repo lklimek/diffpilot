@@ -416,6 +416,8 @@ mod tests {
                         parent_id: None,
                         user_id: user.to_owned(),
                         text: format!("PRIVATE_{user}"),
+                        context: None,
+                        options: None,
                     },
                     QuestionLimits {
                         per_analysis: 10,
@@ -482,6 +484,8 @@ mod tests {
                     parent_id: None,
                     user_id: "u1".to_owned(),
                     text: "Question".to_owned(),
+                    context: None,
+                    options: None,
                 },
                 QuestionLimits {
                     per_analysis: 10,

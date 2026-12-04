@@ -73,6 +73,7 @@ impl ApiErrorSource for QuestionsApiError {
             Self::Ask(
                 AskError::Empty
                 | AskError::TooLong
+                | AskError::ContextTooLong
                 | AskError::InvalidAnchor
                 | AskError::FollowUpAnchor,
             ) => ApiErrorCode::InvalidRequest,
@@ -115,6 +116,10 @@ impl ApiErrorSource for QuestionsApiError {
             Self::Ask(AskError::TooLong) => Cow::Owned(format!(
                 "The question is too long; write at most {} characters.",
                 AskRequest::MAX_TEXT_CHARS
+            )),
+            Self::Ask(AskError::ContextTooLong) => Cow::Owned(format!(
+                "The attached context is too long; shorten it to {} KiB or less.",
+                AskRequest::MAX_CONTEXT_BYTES / 1024
             )),
             Self::Ask(AskError::NotFinished) => {
                 Cow::Borrowed("Questions can be asked once the analysis has finished.")
@@ -261,6 +266,8 @@ async fn create(
             lines: None,
         },
         parent_id: None,
+        context: request.context,
+        options: request.options,
     };
     asked(&state, &session.user_id, &analysis, anchored).await
 }

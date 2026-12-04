@@ -29,6 +29,8 @@ async fn seed(db: &Db) -> QuestionId {
                 parent_id: None,
                 user_id: "u1".into(),
                 text: "Private question".into(),
+                context: None,
+                options: None,
             },
             questions::PrQuestionLimits {
                 per_pull_request: 100,
