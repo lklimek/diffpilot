@@ -175,7 +175,10 @@ export async function navTo(page: Page, name: string | RegExp): Promise<void> {
 
 /** Opens step `step` of flow `flow` from the navigation. */
 export async function openStep(page: Page, flow: number, step: number): Promise<void> {
-  await navTo(page, new RegExp(`^Flow ${flow}:`));
+  const flowButton = nav(page).getByRole("button", { name: new RegExp(`^Flow ${flow}:`) });
+  await expect(flowButton).toBeVisible();
+  if ((await flowButton.getAttribute("aria-expanded")) !== "true") await flowButton.click();
+  await expect(flowButton).toHaveAttribute("aria-expanded", "true");
   await navTo(page, new RegExp(`^Step ${step}:`));
 }
 
