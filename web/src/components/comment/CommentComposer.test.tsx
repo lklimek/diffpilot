@@ -41,7 +41,7 @@ function draftStore(): CommentDrafts & { all: Map<string, string> } {
   const all = new Map<string, string>();
   return {
     all,
-    hasTranslatedSuggestion: () => false,
+    suggestions: () => [],
     get: (key) => all.get(key) ?? "",
     set: (key, text) => {
       if (text === "") all.delete(key);

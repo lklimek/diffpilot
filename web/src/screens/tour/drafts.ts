@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { AnalysisId, CreateCommentRequest } from "../../api/generated/types";
 import type {
   CommentDrafts,
-  TranslatedSuggestion,
+  DraftSuggestion,
   UnresolvedPost,
   UnresolvedPosts,
 } from "../../components/comment/CommentComposer";
@@ -25,19 +25,61 @@ let generation = 0;
 
 interface KeptDraft {
   text: string;
-  suggestions: TranslatedSuggestion[];
+  suggestions: DraftSuggestion[];
 }
 
-function keptSuggestions(text: string, values: unknown): TranslatedSuggestion[] {
-  return Array.isArray(values)
-    ? values.filter(
-        (s): s is TranslatedSuggestion =>
-          typeof s?.source === "string" &&
-          typeof s.contribution === "string" &&
-          s.contribution !== "" &&
-          text.includes(s.contribution),
-      )
-    : [];
+function readSuggestions(text: string, values: unknown): DraftSuggestion[] {
+  if (!Array.isArray(values)) return [];
+  const suggestions: DraftSuggestion[] = [];
+  for (const value of values) {
+    if (typeof value?.source !== "string" || typeof value.contribution !== "string" || !value.contribution)
+      continue;
+    const { source, contribution } = value;
+    let start = value.start;
+    if (start === undefined) {
+      // Older translations have no position. Recover only an unambiguous complete contribution.
+      start = text.indexOf(contribution);
+      if (start !== text.lastIndexOf(contribution) || (start > 0 && !text.slice(0, start).endsWith("\n\n")))
+        continue;
+    }
+    if (Number.isSafeInteger(start) && start >= 0 && text.startsWith(contribution, start)) {
+      suggestions.push({ source, contribution, start, ...(value.pending === true && { pending: true }) });
+    }
+  }
+  return suggestions;
+}
+
+/** Keep ranges wholly before or after a text edit; a change inside a suggestion releases it to the user. */
+function afterEdit(draft: KeptDraft, text: string): DraftSuggestion[] {
+  const prior = draft.text;
+  if (prior === text) return draft.suggestions;
+  const delta = text.length - prior.length;
+  const trimShift =
+    prior.trim() === text.trim() ? delta + prior.trimStart().length - text.trimStart().length : null;
+  const changedAtStart = text.endsWith(prior) || prior.endsWith(text);
+  const suggestions: DraftSuggestion[] = [];
+  for (const s of draft.suggestions) {
+    let start = s.start;
+    if (trimShift !== null) {
+      start += trimShift;
+    } else if (changedAtStart) {
+      start += delta;
+    } else if (!text.startsWith(prior.slice(0, start + s.contribution.length))) {
+      if (!text.endsWith(prior.slice(start))) continue;
+      start += delta;
+    }
+    if (start >= 0 && text.startsWith(s.contribution, start)) suggestions.push({ ...s, start });
+  }
+  // Deleting a shorter suggestion can leave its text inside a longer, still intact contribution.
+  return suggestions.filter(
+    (s) =>
+      !suggestions.some(
+        (other) =>
+          other.contribution.length > s.contribution.length &&
+          other.start <= s.start &&
+          other.start + other.contribution.length >= s.start + s.contribution.length,
+      ),
+  );
 }
 
 function read(key: string | null): Map<string, KeptDraft> {
@@ -50,7 +92,7 @@ function read(key: string | null): Map<string, KeptDraft> {
       // Text-only entries are also written by older versions.
       const entry = typeof value === "string" ? { text: value } : value;
       if (typeof entry?.text === "string" && entry.text !== "") {
-        drafts.set(target, { text: entry.text, suggestions: keptSuggestions(entry.text, entry.suggestions) });
+        drafts.set(target, { text: entry.text, suggestions: readSuggestions(entry.text, entry.suggestions) });
       }
     }
   } catch {
@@ -102,15 +144,17 @@ function createStore(key: string | null): DraftStore {
   };
   return {
     get: (target) => drafts.get(target)?.text ?? "",
-    hasTranslatedSuggestion: (target, source) =>
-      drafts.get(target)?.suggestions.some((suggestion) => suggestion.source === source) ?? false,
-    set: (target, text, suggestion) => {
+    suggestions: (target) => drafts.get(target)?.suggestions ?? [],
+    set: (target, text, ...updates) => {
       const current = drafts.get(target);
-      if ((current?.text ?? "") === text && !suggestion) return;
+      if ((current?.text ?? "") === text && !updates.length) return;
       if (text === "") drafts.delete(target);
       else {
-        const suggestions = keptSuggestions(text, current?.suggestions);
-        if (suggestion) suggestions.push(suggestion);
+        const updated = readSuggestions(text, updates);
+        const retained = current ? afterEdit(current, text) : [];
+        const suggestions = retained
+          .filter((s) => !updated.some((change) => change.source === s.source))
+          .concat(updated);
         drafts.set(target, { text, suggestions });
       }
       clearTimeout(timer);
@@ -156,6 +200,7 @@ function readPosts(key: string | null): UnresolvedPosts {
       if (typeof post !== "object" || post === null || !isRequest(post.request)) continue;
       posts[target] = {
         request: post.request,
+        suggestions: readSuggestions(post.request.body, post.suggestions),
         error: typeof post.error === "string" ? post.error : LEFT_IN_FLIGHT,
       };
     }

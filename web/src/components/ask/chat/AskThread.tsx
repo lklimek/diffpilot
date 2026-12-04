@@ -110,7 +110,7 @@ function Reply({
             event.preventDefault();
             void send();
           }}
-          className="min-h-8 min-w-[min(100%,8rem)] flex-1 resize-none rounded-md border border-border bg-surface px-2 py-1 text-[13px]"
+          className="min-h-8 min-w-0 flex-[1_1_8rem] resize-none rounded-md border border-border bg-surface px-2 py-1 text-[13px]"
         />
         <Tooltip tip="Closes the field (Esc); your text is kept.">
           <button type="button" onClick={onClose} className={`${buttonClass("secondary", true)} min-h-6`}>

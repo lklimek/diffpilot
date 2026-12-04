@@ -1,15 +1,9 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { CommentTarget, CreateCommentResponse } from "../../api/generated/types";
-import {
-  CommentComposer,
-  type CommentDrafts,
-  type CommentLine,
-  type UnresolvedPosts,
-} from "./CommentComposer";
-import { useCommentDrafts } from "../../screens/tour/drafts";
+import { CommentComposer, type CommentDrafts, type CommentLine } from "./CommentComposer";
+import { useCommentDrafts, useUnresolvedPosts } from "../../screens/tour/drafts";
 import { answerComment } from "./prefill";
 
 const target: CommentTarget = { path: "src/rpc/client.rs", side: "head", start_line: 96, line: 99 };
@@ -30,6 +24,7 @@ function Harness({
   onCreate = vi.fn<() => Promise<CreateCommentResponse>>(),
   onTranslate,
   activeLine = line,
+  postLogin = null,
 }: {
   prefill: { text: string } | null;
   drafts: CommentDrafts;
@@ -37,8 +32,9 @@ function Harness({
   onCreate?: () => Promise<CreateCommentResponse>;
   onTranslate?: (text: string, signal: AbortSignal) => Promise<string>;
   activeLine?: CommentLine;
+  postLogin?: string | null;
 }) {
-  const [unresolved, setUnresolved] = useState<UnresolvedPosts>({});
+  const [unresolved, setUnresolved] = useUnresolvedPosts("test", postLogin);
   return (
     <CommentComposer
       available
@@ -237,6 +233,67 @@ it("retries a failed suggestion without duplicating it or translating the earlie
   expect(onTranslate.mock.calls.map(([text]) => text)).toEqual(["Sprawdź `@alice`.", "Sprawdź `@alice`."]);
 });
 
+it("retries the original source in place after writing another note and reopening the draft", async () => {
+  const source = answerComment("Sprawdź.");
+  const onTranslate = vi.fn().mockRejectedValueOnce(new Error("Busy")).mockResolvedValue("Check.");
+  function Page() {
+    const drafts = useCommentDrafts("retry", "alice");
+    return (
+      <Harness prefill={{ text: source }} drafts={drafts} onPrefilled={() => {}} onTranslate={onTranslate} />
+    );
+  }
+  const first = render(<Page />);
+  await screen.findByRole("alert");
+  await userEvent.type(field(), " My note.");
+  first.unmount();
+  render(<Page />);
+  await waitFor(() => expect(field()).toHaveValue(answerComment("Check.") + " My note."));
+  expect(onTranslate.mock.calls.map(([text]) => text)).toEqual(["Sprawdź.", "Sprawdź."]);
+});
+
+it("does not replace a removed source inside another suggestion that begins with the same words", async () => {
+  const drafts = store();
+  const shorter = answerComment("Sprawdź");
+  const longer = answerComment("Sprawdź ponownie");
+  const onTranslate = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("Busy"))
+    .mockRejectedValueOnce(new Error("Busy"))
+    .mockResolvedValue("Check");
+  const page = (text: string | null) => (
+    <Harness
+      prefill={text ? { text } : null}
+      drafts={drafts}
+      onPrefilled={() => {}}
+      onTranslate={onTranslate}
+    />
+  );
+  const view = render(page(null));
+  await userEvent.type(field(), "My note.");
+  view.rerender(page(shorter));
+  await screen.findByRole("alert");
+  view.rerender(page(longer));
+  await waitFor(() => expect(field()).toHaveValue(`My note.\n\n${shorter}\n\n${longer}`));
+  await screen.findByRole("alert");
+  fireEvent.change(field(), { target: { value: `My note.\n\n${longer}` } });
+  view.rerender(page(shorter));
+  await waitFor(() => expect(field()).toHaveValue(`My note.\n\n${longer}\n\n${answerComment("Check")}`));
+});
+
+it("adds a new suggestion separately when another suggestion quotes it at the end", async () => {
+  const drafts = store();
+  const inner = answerComment("Sprawdź.");
+  const quote = answerComment("Quoted:\n\n" + inner);
+  const onTranslate = vi.fn().mockRejectedValueOnce(new Error("Busy")).mockResolvedValue("Check.");
+  const page = (text: string) => (
+    <Harness prefill={{ text }} drafts={drafts} onPrefilled={() => {}} onTranslate={onTranslate} />
+  );
+  const view = render(page(quote));
+  await screen.findByRole("alert");
+  view.rerender(page(inner));
+  await waitFor(() => expect(field()).toHaveValue(quote + "\n\n" + answerComment("Check.")));
+});
+
 it("keeps a suggestion on the original target when that target cannot be commented on", async () => {
   const drafts = store();
   const prefill = { text: answerComment("Sprawdź ten plik.") };
@@ -334,6 +391,79 @@ describe("a prefill while a post on the line is unsettled is kept (shown once th
     missed_by_llm_recorded: false,
   } as unknown as CreateCommentResponse;
   const add = () => screen.getByRole("button", { name: "Add to GitHub pending review" });
+
+  it.each(["refusal", "remounted Discard", "success"])(
+    "retains suggestion identity only for the restored draft after %s",
+    async (outcome) => {
+      const source = answerComment("Pierwsza.");
+      const second = answerComment("Druga.");
+      const english = answerComment("First.");
+      const secondEnglish = answerComment("Second.");
+      const onTranslate = vi
+        .fn()
+        .mockResolvedValueOnce("First.")
+        .mockResolvedValueOnce("Second.")
+        .mockResolvedValue("Again.");
+      let resolve!: (value: CreateCommentResponse) => void;
+      let reject!: (err: Error) => void;
+      const onCreate = vi.fn(
+        () =>
+          new Promise<CreateCommentResponse>((ok, fail) => {
+            resolve = ok;
+            reject = fail;
+          }),
+      );
+      function Page({ prefill }: { prefill: { text: string } | null }) {
+        const drafts = useCommentDrafts(outcome, "alice");
+        return (
+          <Harness
+            drafts={drafts}
+            postLogin={outcome}
+            prefill={prefill}
+            onPrefilled={() => {}}
+            onCreate={onCreate}
+            onTranslate={onTranslate}
+          />
+        );
+      }
+      let view = render(<Page prefill={{ text: source }} />);
+      await waitFor(() => expect(field()).toHaveValue(english));
+      fireEvent.change(field(), { target: { value: "  " + english + "   " } });
+      await userEvent.click(add());
+      view.rerender(<Page prefill={{ text: second }} />);
+      await waitFor(() => expect(onTranslate).toHaveBeenCalledTimes(2));
+      if (outcome === "success") {
+        await act(async () => resolve(createdComment));
+        expect(field()).toHaveValue(secondEnglish);
+      } else {
+        await act(async () =>
+          reject(
+            outcome === "refusal"
+              ? Object.assign(new Error("Refused."), { code: "invalid_request" })
+              : unknown(),
+          ),
+        );
+        if (outcome === "remounted Discard") {
+          view.unmount();
+          view = render(<Page prefill={null} />);
+          await userEvent.click(screen.getByRole("button", { name: "Discard" }));
+        }
+        expect(field()).toHaveValue(english + "\n\n" + secondEnglish);
+      }
+      view.rerender(<Page prefill={{ text: second }} />);
+      await act(async () => {});
+      expect(onTranslate).toHaveBeenCalledTimes(2);
+      view.rerender(<Page prefill={{ text: source }} />);
+      await act(async () => {});
+      expect(onTranslate).toHaveBeenCalledTimes(outcome === "success" ? 3 : 2);
+      expect(field()).toHaveValue(
+        outcome === "success"
+          ? secondEnglish + "\n\n" + answerComment("Again.")
+          : english + "\n\n" + secondEnglish,
+      );
+      expect(onCreate).toHaveBeenCalledTimes(1);
+    },
+  );
 
   async function failedPost(onCreate: () => Promise<CreateCommentResponse>) {
     const drafts = store();

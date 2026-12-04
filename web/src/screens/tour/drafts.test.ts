@@ -26,6 +26,18 @@ it("keeps drafts per user and analysis in sessionStorage; a new page reads them 
   expect(renderHook(() => useCommentDrafts("a1", "alice")).result.current.get("k96")).toBe("");
 });
 
+it("recovers a translated contribution from a draft saved without positions", () => {
+  const contribution = "LLM-suggested — review before posting\n\nCheck.";
+  window.sessionStorage.setItem(
+    "diffpilot.comment-drafts.alice.a1",
+    JSON.stringify({
+      k: { text: "Note.\n\n" + contribution, suggestions: [{ source: "Sprawdź.", contribution }] },
+    }),
+  );
+  const { result } = renderHook(() => useCommentDrafts("a1", "alice"));
+  expect(result.current.suggestions("k")).toEqual([{ source: "Sprawdź.", contribution, start: 7 }]);
+});
+
 it("keeps the draft text when stored suggestion metadata is stale or damaged", () => {
   window.sessionStorage.setItem(
     "diffpilot.comment-drafts.alice.a1",
@@ -35,7 +47,7 @@ it("keeps the draft text when stored suggestion metadata is stale or damaged", (
   );
   const { result } = renderHook(() => useCommentDrafts("a1", "alice"));
   expect(result.current.get("k")).toBe("Still here.");
-  expect(result.current.hasTranslatedSuggestion("k", "stale")).toBe(false);
+  expect(result.current.suggestions("k")).toEqual([]);
 });
 
 it("writes the storage once after typing pauses, not on every key press", () => {
