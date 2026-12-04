@@ -459,6 +459,10 @@ export function usePrAnalysisWork(pr: PrRef, checkUrl: string) {
     onError: (error) => {
       if (error instanceof ApiError && (error.code === "conflict" || error.code === "pr_head_changed")) {
         void client.invalidateQueries({ queryKey: key });
+        if (error.code === "pr_head_changed") {
+          void client.invalidateQueries({ queryKey: prCheckKey(checkUrl) });
+          void client.invalidateQueries({ queryKey: ["pr-page", pr.repo.owner, pr.repo.name, pr.number] });
+        }
       }
     },
   });

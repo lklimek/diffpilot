@@ -125,6 +125,7 @@ export function PrScreen() {
                     language={me.data?.user?.language}
                     progressId={progressId}
                     previous={data.analysis}
+                    displayedHead={data.head}
                   />
                 </CollapsibleSection>
                 <ProcessCommentsCard

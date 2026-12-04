@@ -21,7 +21,16 @@ INSERT OR IGNORE INTO pr_analysis_demand
     (pull_request_id, tenant_id, user_id, head, language, kind, target, requested, updated_at)
 SELECT p.pull_request_id, p.tenant_id, p.user_id, p.head, '', 'comments', '', 1, p.created_at
 FROM comment_passes p JOIN memberships m ON m.tenant_id=p.tenant_id AND m.user_id=p.user_id
-WHERE p.cause='opened' AND p.state IN ('queued','running');
+WHERE p.cause='opened' AND (
+    p.state IN ('queued','running') OR (
+        p.state='finished' AND EXISTS (
+            SELECT 1 FROM comment_passes q
+            WHERE q.pull_request_id=p.pull_request_id AND q.tenant_id=p.tenant_id
+              AND q.cause='question' AND q.state IN ('queued','running')
+              AND json_extract(q.sent, '$[0].resume_after_question')=p.id
+        )
+    )
+);
 
 ALTER TABLE analyses ADD COLUMN flow_demand_loaded INTEGER NOT NULL DEFAULT 0 CHECK (flow_demand_loaded IN (0, 1));
 ALTER TABLE flow_work ADD COLUMN legacy_request INTEGER NOT NULL DEFAULT 0 CHECK (legacy_request IN (0, 1));

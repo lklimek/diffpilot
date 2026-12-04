@@ -77,6 +77,24 @@ async fn annotation_migration_preserves_existing_assessment_jobs() {
         .execute(&pool)
         .await
         .unwrap();
+    let other_pr: i64 = sqlx::query_scalar(
+        "INSERT INTO pull_requests (tenant_id,repo_id,number,title,author,html_url,base_sha,head_sha,fetched_at)
+         SELECT tenant_id,repo_id,number+1,title,author,html_url,base_sha,head_sha,fetched_at FROM pull_requests WHERE id=1
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    db.review_loop()
+        .ensure_pr(DEFAULT_TENANT, other_pr, now)
+        .await
+        .unwrap();
+    let origin = PassId::new_random().to_string();
+    sqlx::query("INSERT INTO comment_passes (id,tenant_id,pull_request_id,user_id,cause,head,items,state,created_at,sent)
+        VALUES (?1,'default',?2,'u1','opened','handoff',0,'finished',?4,'[]'),
+               (?3,'default',?2,'u1','question','handoff',1,'running',?4,json_array(json_object('resume_after_question',?1)))")
+        .bind(&origin).bind(other_pr).bind(PassId::new_random().to_string()).bind(now.to_string())
+        .execute(&pool).await.unwrap();
     migrate(&pool, migration_count_through(46)).await.unwrap();
     let subject = super::pr_analysis_demand::DemandSubject {
         tenant: DEFAULT_TENANT,
@@ -88,6 +106,20 @@ async fn annotation_migration_preserves_existing_assessment_jobs() {
         db.pr_analysis_demand()
             .selected(
                 subject,
+                "u1",
+                super::pr_analysis_demand::DemandKind::Comments
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.pr_analysis_demand()
+            .selected(
+                super::pr_analysis_demand::DemandSubject {
+                    pr_id: other_pr,
+                    head: &contracts::ids::CommitSha("handoff".into()),
+                    ..subject
+                },
                 "u1",
                 super::pr_analysis_demand::DemandKind::Comments
             )
@@ -196,7 +228,7 @@ async fn last_explicit_comment_request_can_withdraw_an_unclaimed_pass() {
             .comment_progress(demand)
             .await
             .unwrap(),
-        (false, false)
+        (false, false, false)
     );
     let next = request("withdraw-continued", false);
     assert!(matches!(

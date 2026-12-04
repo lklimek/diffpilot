@@ -449,21 +449,37 @@ async fn snapshot(
         (!review_ready && any_flow_selected).then(|| "Waiting for Initial analysis.".to_owned()),
     );
     let comment_selected = selected(DemandKind::Comments).await?;
-    let (comment_started, comment_queued) =
+    let (comment_running, comment_queued, comment_started) =
         db.pr_analysis_demand().comment_progress(subject).await?;
-    let comment_state = match db.review_loop().latest_pass(id).await? {
-        Some(pass) if pass.head != *subject.head => PrWorkState::Stale,
-        Some(pass) if pass.state == PassState::Finished => PrWorkState::Ready,
-        Some(pass) if pass.state == PassState::Failed && comment_selected => PrWorkState::Failed,
-        _ if comment_started => PrWorkState::Running,
+    let review_loop = db.review_loop();
+    let (assessed, total) = review_loop.assessment_coverage(id, subject.head).await?;
+    let comment_state = match review_loop.latest_pr_wide_pass(id).await? {
+        _ if comment_running => PrWorkState::Running,
         _ if comment_queued => PrWorkState::Queued,
+        _ if total > 0 && assessed == total => PrWorkState::Ready,
+        Some(pass) if pass.head == *subject.head && pass.state == PassState::Finished => {
+            if assessed == total {
+                PrWorkState::Ready
+            } else {
+                PrWorkState::Partial
+            }
+        }
+        Some(pass)
+            if pass.head == *subject.head
+                && pass.state == PassState::Failed
+                && comment_selected =>
+        {
+            PrWorkState::Failed
+        }
+        _ if assessed > 0 => PrWorkState::Partial,
+        Some(pass) if pass.head != *subject.head => PrWorkState::Stale,
         _ => PrWorkState::Idle,
     };
     let comments = row(
         comment_selected,
         comment_selected && comment_queued && !comment_started,
         comment_state,
-        None,
+        (total > 0).then(|| format!("{assessed}/{total} comments assessed")),
     );
     let annotations = annotation_row(state, session, pr, subject).await?;
     Ok(PrAnalysisWork {

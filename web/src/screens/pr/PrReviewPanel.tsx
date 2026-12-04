@@ -24,12 +24,14 @@ export function PrReviewPanel({
   language,
   progressId,
   previous,
+  displayedHead,
 }: {
   check: ReturnType<typeof useResolvePr>;
   pr: PrRef;
   language?: LlmLanguage;
   progressId?: AnalysisId;
   previous: AnalysisSummary | null;
+  displayedHead?: string;
 }) {
   const url = prGithubUrl(pr);
   const start = useCreateAnalysis();
@@ -55,6 +57,7 @@ export function PrReviewPanel({
   }
 
   const moved = outcome?.kind === "head_moved" ? outcome.analysis : undefined;
+  const headChanged = !moved && displayedHead !== undefined && result.pr.head_sha !== displayedHead;
   const existing = result.analysis;
   const liveId =
     progressId ??
@@ -64,7 +67,7 @@ export function PrReviewPanel({
       ? language
       : null;
   const analyze = () => {
-    if (start.isPending) return;
+    if (start.isPending || headChanged) return;
     void client.cancelQueries({ queryKey: prCheckKey(url) });
     start.mutate(
       { pr, head_sha: result.pr.head_sha },
@@ -85,14 +88,18 @@ export function PrReviewPanel({
 
   const startButton = (describedBy: string, label: string, primary: boolean) => (
     <Tooltip
-      tip={busyTip(
-        `${label}. This starts a fresh analysis of the current pull request head.`,
-        start.isPending,
-      )}
+      tip={
+        headChanged
+          ? "Reload the page to show the current PR head."
+          : busyTip(
+              `${label}. This starts a fresh analysis of the current pull request head.`,
+              start.isPending,
+            )
+      }
     >
       <button
         type="button"
-        aria-disabled={start.isPending || undefined}
+        aria-disabled={start.isPending || headChanged || undefined}
         aria-describedby={describedBy}
         onClick={analyze}
         className={buttonClass(primary ? "primary" : "plain")}

@@ -146,6 +146,8 @@ export function PrAnalysisTable({
   const { read, request } = usePrAnalysisWork(pr, prGithubUrl(pr));
   const [expanded, setExpanded] = useState(false);
   const work = read.data;
+  const headChanged = work !== undefined && work.head !== page.head;
+  const busy = request.isPending || headChanged;
   const flows = work?.flow_rows ?? [];
   const allFlows = flows.length ? flows.every((flow) => flow.work.selected) : (work?.flows.selected ?? false);
   const someFlows = flows.some((flow) => flow.work.selected);
@@ -153,10 +155,10 @@ export function PrAnalysisTable({
   const current = fallback?.pr.head_sha === page.head ? fallback : null;
   const fallbackReady =
     current?.review_ready || current?.state.state === "finished" ? (current?.id ?? null) : null;
-  const ready = work?.review_ready ? work.analysis_id : fallbackReady;
+  const ready = headChanged ? null : work?.review_ready ? work.analysis_id : fallbackReady;
   const toggle = (target: PrWorkTarget) => (selected: boolean) => {
-    if (!work || request.isPending) return;
-    request.mutate({ head: work.head, target, selected });
+    if (!work || busy) return;
+    request.mutate({ head: page.head, target, selected });
   };
   return (
     <section
@@ -187,6 +189,11 @@ export function PrAnalysisTable({
           tip="Read GitHub comments and any saved assessments."
         />
       </nav>
+      {headChanged && (
+        <StatusMessage kind="error">
+          The PR head changed. Reload this page before requesting analysis.
+        </StatusMessage>
+      )}
       {sizeWarning && <SizeWarning warning={sizeWarning} />}
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-sm" aria-label="Analysis requests">
@@ -203,14 +210,14 @@ export function PrAnalysisTable({
             <WorkRow
               name="Initial analysis"
               status={work?.initial}
-              busy={request.isPending}
+              busy={busy}
               onSelect={toggle({ kind: "initial" })}
             />
             <WorkRow
               name="Flow analysis"
               status={overview}
               mixed={!allFlows && someFlows}
-              busy={request.isPending}
+              busy={busy}
               onSelect={toggle({ kind: "all_flows" })}
               expanded={
                 flows.length > 0 && (
@@ -233,7 +240,7 @@ export function PrAnalysisTable({
                   key={flow.id}
                   name={flow.title}
                   status={flow.work}
-                  busy={request.isPending}
+                  busy={busy}
                   onSelect={toggle({ kind: "flow", flow_id: flow.id })}
                   child
                 />
@@ -241,14 +248,18 @@ export function PrAnalysisTable({
             <WorkRow
               name="Comment assessment"
               status={work?.comments}
-              busy={request.isPending}
+              busy={busy}
               onSelect={toggle({ kind: "comments" })}
-              action={work?.comments.state === "ready" ? "Assess new comments" : undefined}
+              action={
+                work?.comments.state === "partial" || work?.comments.state === "ready"
+                  ? "Assess new comments"
+                  : undefined
+              }
             />
             <WorkRow
               name="File line annotations"
               status={work?.annotations}
-              busy={request.isPending}
+              busy={busy}
               onSelect={toggle({ kind: "annotations" })}
               action={work?.annotations.state === "partial" ? "Retry" : undefined}
             />

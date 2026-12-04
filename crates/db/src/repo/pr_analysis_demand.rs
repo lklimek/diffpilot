@@ -233,14 +233,16 @@ impl PrAnalysisDemand<'_> {
         Ok(running)
     }
 
-    /// Whether an assessment of this PR head has a claimed attempt or any queued work left.
+    /// Whether a PR-wide assessment is running, waiting, or has ever been claimed in its current pass.
     pub async fn comment_progress(
         &self,
         subject: DemandSubject<'_>,
-    ) -> Result<(bool, bool), DbError> {
-        Ok(sqlx::query_as("SELECT COALESCE(MAX(j.attempt>0),0), COALESCE(MAX(j.state IN ('queued','paused')),0)
+    ) -> Result<(bool, bool, bool), DbError> {
+        Ok(sqlx::query_as("SELECT COALESCE(MAX(j.state IN ('claimed','running')),0),
+            COALESCE(MAX(j.state IN ('queued','paused')),0), COALESCE(MAX(j.attempt>0),0)
             FROM comment_passes p JOIN jobs j ON (j.pass_id=p.id OR j.assessment_pass_id=p.id)
-            WHERE p.pull_request_id=? AND p.tenant_id=? AND p.head=? AND p.state IN ('queued','running')")
+            WHERE p.pull_request_id=? AND p.tenant_id=? AND p.head=? AND p.state IN ('queued','running')
+              AND p.cause IN ('opened','read','watch')")
             .bind(subject.pr_id).bind(subject.tenant).bind(&subject.head.0).fetch_one(&self.0.pool).await?)
     }
 }

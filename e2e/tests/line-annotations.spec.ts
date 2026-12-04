@@ -55,15 +55,25 @@ test("generates once for the complete diff and keeps both sides anchored across 
   ).toBeVisible();
   expect(requests).toHaveLength(1);
 
+  const landing = await page.context().newPage();
+  await landing.goto(PR_PAGE_PATH);
+  const row = landing.getByRole("row").filter({ hasText: "File line annotations" });
+  await expect(row).toContainText("Complete");
   await stack.moveHead!();
+  await page.bringToFront();
   await page.reload();
   await expect(generate).toBeEnabled();
   await expect(explanations).toHaveCount(0);
   expect(requests).toHaveLength(1);
 
-  const landing = await page.context().newPage();
-  await landing.goto(PR_PAGE_PATH);
-  const row = landing.getByRole("row").filter({ hasText: "File line annotations" });
+  await landing.bringToFront();
+  await expect(
+    landing.getByText("The PR head changed. Reload this page before requesting analysis."),
+  ).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(row.getByRole("checkbox")).toBeDisabled();
+  await landing.reload();
   await expect(row).toContainText("Outdated");
   await row.getByRole("checkbox").click();
   await expect(row.getByRole("checkbox")).toBeChecked();
