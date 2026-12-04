@@ -52,6 +52,8 @@ export interface CodeViewProps {
   /** Lines of the range with their deterministic gutter facts (changed, deleted, moved). */
   lines: LinesResponse;
   hideContextChanges?: boolean;
+  /** Architectural relocation markers indexed by displayed head or base line. */
+  relocations?: ReadonlyMap<string, ReactNode>;
   /** Reveal this line when this range opens, without stealing keyboard focus. */
   revealLine?: number;
   githubLine?: LineGithubLink;
@@ -160,6 +162,7 @@ function edgesOf(keys: readonly string[], hunkOf?: (side: LineSide, line: number
 }
 
 interface LineContext {
+  relocations?: CodeViewProps["relocations"];
   lineAnnotations?: ReadonlyMap<string, string>;
   path: string;
   threads: Map<string, GithubThread[]>;
@@ -368,6 +371,7 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
               className="text-[13px] font-bold"
             />
           )}
+          {ctx.relocations?.get(key)}
           {remarks?.map((a) => (
             <RemarkMarker
               key={a.id}
@@ -784,6 +788,7 @@ export function CodeView({
   removedMarkerLine,
   askLineHint,
   lineAnnotations,
+  relocations,
 }: CodeViewProps) {
   const [dragging, setDragging] = useState(false);
   const [touchKey, setTouchKey] = useState<string | null>(null);
@@ -834,6 +839,9 @@ export function CodeView({
   });
   if (revealLine !== undefined) hidden.delete(revealLine);
   if (flashLine !== undefined) hidden.delete(flashLine);
+  if (relocations && lines.side === "head") {
+    for (const line of hidden) if (relocations.has(keyOf({ side: "head", line }))) hidden.delete(line);
+  }
   // Hidden lines the reader showed in place (per view, not stored), by line key; the top-bar switch resets them.
   const [opened, setOpened] = useState<{ hide: boolean; lines: ReadonlySet<string> }>({
     hide: hideContextChanges,
@@ -917,6 +925,7 @@ export function CodeView({
         : ([...byLine].find(([, cs]) => cs.some((c) => c.id === revealComment))?.[0] ?? null);
   const isOpen = (key: string) => toggled.get(key) ?? key === revealKey;
   const ctx: LineContext = {
+    relocations,
     lineAnnotations,
     path: lines.path,
     threads: new Map(),

@@ -216,10 +216,14 @@ fn no_confidence_like_fields() {
             let name = name.unwrap_or_default();
             // A comment assessment recommends a decision the owner takes or not (ADR-023, RQ7).
             let recommended_decision = kind == JobKind::VerifyComments && name == "recommendation";
+            // PR context recommends concrete code relocations (ADR-021).
+            let relocation_recommendations =
+                kind == JobKind::PrContext && name == "recommendations";
             let hit = BANNED
                 .iter()
                 .any(|banned| name.contains(banned) && name != "importance_rank")
-                && !recommended_decision;
+                && !recommended_decision
+                && !relocation_recommendations;
             assert!(!hit, "{kind:?}: field `{name}`");
         });
     }
@@ -281,7 +285,11 @@ fn samples() -> Vec<(JobKind, Value)> {
                 "problem": "Timeouts fail the whole call.", "why_needed": "Slow nodes.",
                 "what_it_gives": "Fewer failed payments.",
                 "related_work": [{"reference": "acme/node-client#479", "kind": "competing_solution", "overlap": "Also retries."}],
-                "fit_questions": [{"question": "Should retries live in the transport?", "topic": "layer_or_repository", "evidence": evidence}]
+                "fit_questions": [],
+                "fit_assessment": [{"concern": "Where should retries live?", "topic": "layer_or_repository", "status": "ok",
+                    "checked": "Inspected the caller and service implementation.", "rationale": "The caller owns retry policy.",
+                    "consequence": null, "missing_evidence": null, "action": null, "evidence": evidence, "related_references": []}],
+                "relocation_assessment": {"limits": [], "recommendations": []}
             }),
         ),
         (

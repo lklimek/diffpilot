@@ -3176,6 +3176,10 @@ files_outside_crates: number,
  */
 notes: NotesState,
 /**
+ * Actionable architectural relocations from PR context, independent of the Cargo map.
+ */
+relocations?: RelocationsView,
+/**
  * This repository first, then controlled GitHub repositories, other GitHub repositories, other git URLs,
  * registries, paths and unknown sources, holding the direct dependencies of the changed crates.
  */
@@ -3560,6 +3564,27 @@ items?: Array<ExcludedItem>, };
 export type Executor = "agent" | "diffpilot_bot";
 
 /**
+ * A pinned external file and line that the server independently checks before publication.
+ */
+export type ExternalRelocationLocation = {
+/**
+ * GitHub repository from the supplied project context.
+ */
+repo: RepoRef,
+/**
+ * Pinned full commit hash.
+ */
+revision: CommitSha,
+/**
+ * Existing file, relative to that repository.
+ */
+file: string,
+/**
+ * First evidence line.
+ */
+line: number, };
+
+/**
  * A labelled scan fact.
  */
 export type Fact = {
@@ -3918,6 +3943,51 @@ viewed_status: ViewedStatus,
 current_head: CommitSha | null, };
 
 /**
+ * An investigation of one specific PR fit concern.
+ */
+export type FitAssessment = {
+/**
+ * The concrete concern under investigation.
+ */
+concern: string,
+/**
+ * Project-scale fit lens.
+ */
+topic: FitTopic,
+/**
+ * The scoped result of this investigation.
+ */
+status: FitStatus,
+/**
+ * What was inspected, distinguishing test execution from inspection.
+ */
+checked: string,
+/**
+ * How the evidence resolves the concern or what is already established.
+ */
+rationale: string,
+/**
+ * A concrete consequence for needs_changes.
+ */
+consequence: string | null,
+/**
+ * What would settle an uncertain result and is unavailable.
+ */
+missing_evidence: string | null,
+/**
+ * A concrete fix or reviewer action for needs_changes and uncertain.
+ */
+action: string | null,
+/**
+ * Repository code lines supporting this result.
+ */
+evidence: Array<Evidence>,
+/**
+ * References to related_work that informed this result.
+ */
+related_references: Array<string>, };
+
+/**
  * A question about the fit of the change at project scale.
  */
 export type FitQuestion = {
@@ -3933,6 +4003,11 @@ topic: FitTopic,
  * Lines read that motivate the question.
  */
 evidence: Array<Evidence>, };
+
+/**
+ * The result for one fit concern, scoped to the evidence.
+ */
+export type FitStatus = "ok" | "needs_changes" | "uncertain";
 
 /**
  * Topic of a fit question.
@@ -6519,9 +6594,17 @@ what_it_gives: string,
  */
 related_work: Array<RelatedWork>,
 /**
- * Questions about the fit of the change, never verdicts.
+ * Legacy questions retained for stored analyses. Empty on fresh output.
  */
-fit_questions: Array<FitQuestion>, };
+fit_questions: Array<FitQuestion>,
+/**
+ * Per-concern results. Absent or null on question-only stored analyses.
+ */
+fit_assessment?: Array<FitAssessment>,
+/**
+ * Relocation recommendations and known gaps. Absent or null on older analyses.
+ */
+relocation_assessment?: RelocationAssessment, };
 
 /**
  * Self-contained host-supplied review files; GitHub shapes are opaque to contracts.
@@ -7488,6 +7571,83 @@ export type RelatedWorkTargetKind = "pull_request" | "issue";
  * Safe relink reason; never contains a token, upstream response or account identifier.
  */
 export type RelinkReason = "terminal" | "quarantined";
+
+/**
+ * Architecture recommendations from project-scale inspection.
+ */
+export type RelocationAssessment = {
+/**
+ * Gaps in the assessment reported by the model or the server.
+ */
+limits: Array<string>,
+/**
+ * Evidence-backed moves recommended by the model.
+ */
+recommendations: Array<RelocationRecommendation>, };
+
+/**
+ * Destination evidence for an architectural relocation.
+ */
+export type RelocationDestination = {
+/**
+ * Existing code or ownership evidence at the reviewed head, including the parent of a proposed component.
+ */
+evidence: Evidence | null,
+/**
+ * Proposed component name, if the recommendation creates a new component. Displayed as text.
+ */
+proposed: string | null,
+/**
+ * An existing location in a related public GitHub repository. Exclusive with local evidence.
+ */
+external: ExternalRelocationLocation | null, };
+
+/**
+ * A specific responsibility that should move across an architectural boundary.
+ */
+export type RelocationRecommendation = {
+/**
+ * The current code location at the reviewed head.
+ */
+source: Evidence,
+/**
+ * An existing target or the existing boundary for a proposed target.
+ */
+destination: RelocationDestination,
+/**
+ * The code responsibility to move.
+ */
+responsibility: string,
+/**
+ * What makes the destination the right owner.
+ */
+reason: string,
+/**
+ * Identity of each review thread that originated or supports the recommendation.
+ */
+review_threads: Array<string>, };
+
+/**
+ * Coverage of the relocation analysis, independent of the Rust dependency map.
+ */
+export type RelocationState = "not_assessed" | "in_progress" | "partial" | "assessed";
+
+/**
+ * The project-scale relocation assessment shown before the dependency tree.
+ */
+export type RelocationsView = {
+/**
+ * Whether this analysis has relocation coverage.
+ */
+state: RelocationState,
+/**
+ * Specific coverage gaps, when known.
+ */
+limits: Array<string>,
+/**
+ * Verified destinations and their LLM recommendations.
+ */
+recommendations: Array<RelocationRecommendation>, };
 
 /**
  * Where the runner fetches the repository from.

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use contracts::agent::pr_context::RelatedWork;
+use contracts::agent::pr_context::{ExternalRelocationLocation, RelatedWork};
 use contracts::api::tour::{RelatedWorkLink, RelatedWorkTargetKind};
 use contracts::common::{RelatedWorkKind, RepoRef};
 use reqwest::{Client, redirect};
@@ -115,6 +115,185 @@ pub async fn verify(config: &GithubConfig, token: &SecretString, links: &mut [Re
     .await;
 }
 
+/// Checks that a public external relocation line exists at a pinned GitHub commit. No credentials or redirects.
+pub async fn verify_public_lines(
+    config: &GithubConfig,
+    locations: Vec<ExternalRelocationLocation>,
+) -> std::collections::HashSet<ExternalRelocationLocation> {
+    use futures::{StreamExt, stream};
+
+    let Ok(client) = Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return Default::default();
+    };
+    stream::iter(locations.into_iter().take(12))
+        .map(|location| async {
+            public_line(&client, config, &location)
+                .await
+                .then_some(location)
+        })
+        .buffer_unordered(4)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
+async fn public_line(
+    client: &Client,
+    config: &GithubConfig,
+    location: &ExternalRelocationLocation,
+) -> bool {
+    if !is_valid_repo(&location.repo)
+        || location.revision.0.len() != 40
+        || !location
+            .revision
+            .0
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || location.line == 0
+        || location.file.len() > 1024
+        || location.file.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | "..")
+                || part.chars().any(|ch| ch == '\\' || ch.is_control())
+        })
+    {
+        return false;
+    }
+    let (parent, _) = location
+        .file
+        .rsplit_once('/')
+        .unwrap_or(("", location.file.as_str()));
+    // The file endpoint follows in-repository symlinks. Its parent listing identifies the actual entry type.
+    let Some(directory) = public_contents(
+        client,
+        config,
+        location,
+        parent,
+        "application/vnd.github+json",
+    )
+    .await
+    else {
+        return false;
+    };
+    let Some(entries) = bounded_contents(directory)
+        .await
+        .and_then(|body| serde_json::from_slice::<Vec<ContentsEntry>>(&body).ok())
+    else {
+        return false;
+    };
+    if !entries.iter().any(|entry| {
+        entry.path == location.file
+            && entry.kind == "file"
+            && entry.submodule_git_url.is_none()
+            && entry
+                .html_url
+                .as_deref()
+                .is_some_and(|url| public_blob_url(url, location))
+    }) {
+        return false;
+    }
+    let Some(response) = public_contents(
+        client,
+        config,
+        location,
+        &location.file,
+        "application/vnd.github.raw+json",
+    )
+    .await
+    else {
+        return false;
+    };
+    let raw = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|kind| {
+            kind.starts_with("application/vnd.github.raw")
+                || kind.starts_with("application/octet-stream")
+                || kind.starts_with("text/plain")
+        });
+    raw && bounded_contents(response).await.is_some_and(|contents| {
+        std::str::from_utf8(&contents).is_ok_and(|text| {
+            !text.contains('\0') && text.lines().count() >= location.line as usize
+        })
+    })
+}
+
+fn public_blob_url(raw: &str, location: &ExternalRelocationLocation) -> bool {
+    let Some(url) = super::threads::github_web_url(raw) else {
+        return false;
+    };
+    let Some(path) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let mut parts = path.splitn(5, '/');
+    parts
+        .next()
+        .is_some_and(|owner| owner.eq_ignore_ascii_case(&location.repo.owner))
+        && parts
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&location.repo.name))
+        && parts.next() == Some("blob")
+        && parts
+            .next()
+            .is_some_and(|revision| revision.eq_ignore_ascii_case(&location.revision.0))
+        && parts.next().is_some_and(|file| !file.is_empty())
+}
+
+#[derive(Deserialize)]
+struct ContentsEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    submodule_git_url: Option<String>,
+    html_url: Option<String>,
+}
+
+async fn public_contents(
+    client: &Client,
+    config: &GithubConfig,
+    location: &ExternalRelocationLocation,
+    path: &str,
+    accept: &str,
+) -> Option<reqwest::Response> {
+    let mut url = endpoint(
+        &config.api_url,
+        &format!(
+            "repos/{}/{}/contents",
+            location.repo.owner, location.repo.name
+        ),
+    );
+    if !path.is_empty() {
+        url.path_segments_mut().ok()?.extend(path.split('/'));
+    }
+    url.query_pairs_mut()
+        .append_pair("ref", &location.revision.0);
+    let response = client
+        .get(url)
+        .header("Accept", accept)
+        .header("User-Agent", "diffpilot")
+        .send()
+        .await
+        .ok()?;
+    (response.status() == reqwest::StatusCode::OK).then_some(response)
+}
+
+async fn bounded_contents(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut contents = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if contents.len().saturating_add(chunk.len()) > MAX_BYTES {
+            return None;
+        }
+        contents.extend_from_slice(&chunk);
+    }
+    Some(contents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +366,78 @@ mod tests {
         assert!(links[0].verified);
         assert_eq!(links[0].kind, RelatedWorkTargetKind::Issue);
         assert!(!links[1].verified);
+    }
+    #[tokio::test]
+    async fn verify_public_lines_accepts_only_existing_lines_at_a_full_commit() {
+        use contracts::ids::CommitSha;
+        use wiremock::matchers::{header, query_param};
+
+        let server = MockServer::start().await;
+        let revision = "8".repeat(40);
+        Mock::given(method("GET"))
+            .and(path("/api/repos/acme/node/contents/src"))
+            .and(query_param("ref", revision.as_str()))
+            .and(header("accept", "application/vnd.github+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"path": "src/policy.rs", "type": "file", "html_url": format!("https://github.com/acme/node/blob/{revision}/src/policy.rs")},
+                {"path": "src/alias.rs", "type": "symlink"},
+                {"path": "src/internal.rs", "type": "file", "html_url": format!("https://git.example.test/acme/node/blob/{revision}/src/internal.rs")},
+            ])))
+            .expect(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/repos/acme/node/contents/src/alias.rs"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("first\nsecond\n", "text/plain"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/repos/acme/node/contents/src/policy.rs"))
+            .and(query_param("ref", revision.as_str()))
+            .and(header("accept", "application/vnd.github.raw+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("first\nsecond\n", "text/plain"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let valid = ExternalRelocationLocation {
+            repo: repo(),
+            revision: CommitSha(revision),
+            file: "src/policy.rs".to_owned(),
+            line: 2,
+        };
+        let beyond_end = ExternalRelocationLocation {
+            line: 3,
+            ..valid.clone()
+        };
+        let traversal = ExternalRelocationLocation {
+            file: "../policy.rs".to_owned(),
+            ..valid.clone()
+        };
+        let symlink = ExternalRelocationLocation {
+            file: "src/alias.rs".to_owned(),
+            ..valid.clone()
+        };
+        let enterprise = ExternalRelocationLocation {
+            file: "src/internal.rs".to_owned(),
+            ..valid.clone()
+        };
+        let unpinned = ExternalRelocationLocation {
+            revision: CommitSha("main".to_owned()),
+            ..valid.clone()
+        };
+        let verified = verify_public_lines(
+            &github_config(&server),
+            vec![
+                valid.clone(),
+                beyond_end,
+                traversal,
+                symlink,
+                enterprise,
+                unpinned,
+            ],
+        )
+        .await;
+        assert_eq!(verified, [valid].into_iter().collect());
     }
 }

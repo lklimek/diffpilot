@@ -39,8 +39,8 @@ export const commentsPath = (pr: PrRef, page: CommentsPage = "questions") =>
 export const itemPath = (pr: PrRef, no: number) => `${commentsPath(pr)}?item=C${no}`;
 
 /** The exact GitHub review thread, resolved within the PR's Comments view. */
-export const githubThreadPath = (pr: PrRef, id: string) =>
-  `${commentsPath(pr)}?${new URLSearchParams({ thread: id })}`;
+export const githubThreadPath = (pr: PrRef, id: string, analysis?: AnalysisId) =>
+  `${commentsPath(pr)}?${new URLSearchParams(analysis ? { thread: id, analysis } : { thread: id })}`;
 
 /** Carry-overs of all pull requests (V5). */
 export const ALL_CARRY_OVERS_PATH = "/comments/carry-overs";

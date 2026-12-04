@@ -1,4 +1,4 @@
-import { Fragment, useId, useMemo, useState } from "react";
+import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
 import type {
   CommentTarget,
   DiffHunk,
@@ -36,6 +36,7 @@ export interface ClassicDiffProps {
   onAskLine?: (target: CommentTarget) => void;
   askStatus?: AskStatusAtLine;
   lineAnnotations?: ReadonlyMap<string, string>;
+  relocations?: ReadonlyMap<string, ReactNode>;
 }
 
 interface AskLines {
@@ -102,12 +103,14 @@ function Hunk({
   comments,
   ask,
   lineAnnotations,
+  relocations,
 }: {
   hunk: DiffHunk;
   tokens: Token[][] | undefined;
   comments: Comments;
   ask?: AskLines;
   lineAnnotations?: ReadonlyMap<string, string>;
+  relocations?: ReadonlyMap<string, ReactNode>;
 }) {
   return (
     <>
@@ -187,6 +190,7 @@ function Hunk({
               <code className="pr-4 whitespace-pre">
                 <CodeText text={l.text} tokens={tokens?.[i]} />
                 {eol && <span className="ml-2 font-sans text-[11px] text-muted select-none">({eol})</span>}
+                {l.new_line !== null && relocations?.get(lineKey("head", l.new_line))}
                 {mine && (
                   <span className="ml-2.5 align-middle select-none">
                     <CommentMarker
@@ -228,6 +232,7 @@ export function ClassicDiff({
   onAskLine,
   askStatus,
   lineAnnotations,
+  relocations,
 }: ClassicDiffProps) {
   const id = useId();
   const [focusKey, setFocusKey] = useState<string | null>(null);
@@ -279,6 +284,7 @@ export function ClassicDiff({
             comments={shared}
             ask={ask}
             lineAnnotations={lineAnnotations}
+            relocations={relocations}
           />
         ))}
       </div>

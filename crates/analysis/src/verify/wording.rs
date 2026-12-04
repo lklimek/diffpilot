@@ -91,6 +91,32 @@ pub fn pr_context(output: &PrContextOutput) -> Vec<WordingWarning> {
         let at = format!("fit_questions[{index}].question");
         scan(&mut found, &at, &question.question);
     }
+    for (index, item) in output.fit_assessment.iter().flatten().enumerate() {
+        let at = format!("fit_assessment[{index}]");
+        for (field, text) in [
+            ("concern", Some(item.concern.as_str())),
+            ("checked", Some(item.checked.as_str())),
+            ("rationale", Some(item.rationale.as_str())),
+            ("consequence", item.consequence.as_deref()),
+            ("missing_evidence", item.missing_evidence.as_deref()),
+            ("action", item.action.as_deref()),
+        ] {
+            if let Some(text) = text {
+                scan(&mut found, &format!("{at}.{field}"), text);
+            }
+        }
+    }
+    if let Some(assessment) = &output.relocation_assessment {
+        for (index, item) in assessment.recommendations.iter().enumerate() {
+            let at = format!("relocation_assessment.recommendations[{index}]");
+            scan(
+                &mut found,
+                &format!("{at}.responsibility"),
+                &item.responsibility,
+            );
+            scan(&mut found, &format!("{at}.reason"), &item.reason);
+        }
+    }
     found
 }
 
@@ -306,6 +332,8 @@ mod tests {
             why_needed: "Timeouts fail payments.".to_owned(),
             what_it_gives: "Retries.".to_owned(),
             related_work: Vec::new(),
+            fit_assessment: None,
+            relocation_assessment: None,
             fit_questions: vec![FitQuestion {
                 question: question.to_owned(),
                 topic: FitTopic::Other,

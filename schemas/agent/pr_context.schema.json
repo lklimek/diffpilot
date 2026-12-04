@@ -109,7 +109,307 @@
         ],
         "additionalProperties": false
       },
-      "description": "Questions about the fit of the change, never verdicts."
+      "description": "Legacy questions retained for stored analyses. Empty on fresh output."
+    },
+    "fit_assessment": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "description": "An investigation of one specific PR fit concern.",
+        "type": "object",
+        "properties": {
+          "concern": {
+            "description": "The concrete concern under investigation.",
+            "type": "string"
+          },
+          "topic": {
+            "description": "Project-scale fit lens. `layer_or_repository`: Right layer or repository? `size_for_problem`: Oversized for the problem? `duplicate_mechanism`: Duplicates an existing mechanism? `other`: Another fit question.",
+            "type": "string",
+            "enum": [
+              "layer_or_repository",
+              "size_for_problem",
+              "duplicate_mechanism",
+              "other"
+            ]
+          },
+          "status": {
+            "description": "The scoped result of this investigation. `ok`: The checked evidence settles this concern. `needs_changes`: The evidence identified a concrete issue and follow-up. `uncertain`: Specific missing evidence keeps the concern open.",
+            "type": "string",
+            "enum": [
+              "ok",
+              "needs_changes",
+              "uncertain"
+            ]
+          },
+          "checked": {
+            "description": "What was inspected, distinguishing test execution from inspection.",
+            "type": "string"
+          },
+          "rationale": {
+            "description": "How the evidence resolves the concern or what is already established.",
+            "type": "string"
+          },
+          "consequence": {
+            "description": "A concrete consequence for needs_changes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "missing_evidence": {
+            "description": "What would settle an uncertain result and is unavailable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action": {
+            "description": "A concrete fix or reviewer action for needs_changes and uncertain.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence": {
+            "description": "Repository code lines supporting this result.",
+            "type": "array",
+            "items": {
+              "description": "A line the agent actually read and cites as evidence.",
+              "type": "object",
+              "properties": {
+                "file": {
+                  "description": "Repository-relative path on that side.",
+                  "type": "string"
+                },
+                "side": {
+                  "description": "head for the checked-out code; base only for removed code read from the base commit. `head`: Lines of the head commit. `base`: Lines of the base commit (removed code).",
+                  "type": "string",
+                  "enum": [
+                    "head",
+                    "base"
+                  ]
+                },
+                "line": {
+                  "description": "1-based line number on that side.",
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "file",
+                "side",
+                "line"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "related_references": {
+            "description": "References to related_work that informed this result.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "concern",
+          "topic",
+          "status",
+          "checked",
+          "rationale",
+          "consequence",
+          "missing_evidence",
+          "action",
+          "evidence",
+          "related_references"
+        ],
+        "additionalProperties": false
+      },
+      "description": "Per-concern results. Absent or null on question-only stored analyses."
+    },
+    "relocation_assessment": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Gaps in the assessment reported by the model or the server."
+        },
+        "recommendations": {
+          "type": "array",
+          "items": {
+            "description": "A specific responsibility that should move across an architectural boundary.",
+            "type": "object",
+            "properties": {
+              "source": {
+                "description": "The current code location at the reviewed head.",
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "description": "Repository-relative path on that side.",
+                    "type": "string"
+                  },
+                  "side": {
+                    "description": "head for the checked-out code; base only for removed code read from the base commit. `head`: Lines of the head commit. `base`: Lines of the base commit (removed code).",
+                    "type": "string",
+                    "enum": [
+                      "head",
+                      "base"
+                    ]
+                  },
+                  "line": {
+                    "description": "1-based line number on that side.",
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "file",
+                  "side",
+                  "line"
+                ],
+                "additionalProperties": false
+              },
+              "destination": {
+                "description": "An existing target or the existing boundary for a proposed target.",
+                "type": "object",
+                "properties": {
+                  "evidence": {
+                    "description": "Existing code or ownership evidence at the reviewed head, including the parent of a proposed component.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "file": {
+                        "description": "Repository-relative path on that side.",
+                        "type": "string"
+                      },
+                      "side": {
+                        "description": "head for the checked-out code; base only for removed code read from the base commit. `head`: Lines of the head commit. `base`: Lines of the base commit (removed code).",
+                        "type": "string",
+                        "enum": [
+                          "head",
+                          "base"
+                        ]
+                      },
+                      "line": {
+                        "description": "1-based line number on that side.",
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "file",
+                      "side",
+                      "line"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "proposed": {
+                    "description": "Proposed component name, if the recommendation creates a new component. Displayed as text.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "external": {
+                    "description": "An existing location in a related public GitHub repository. Exclusive with local evidence.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "repo": {
+                        "description": "GitHub repository from the supplied project context.",
+                        "type": "object",
+                        "properties": {
+                          "owner": {
+                            "description": "Owner (user or organisation) login.",
+                            "type": "string"
+                          },
+                          "name": {
+                            "description": "Repository name.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "owner",
+                          "name"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "revision": {
+                        "description": "Pinned full commit hash.",
+                        "type": "string"
+                      },
+                      "file": {
+                        "description": "Existing file, relative to that repository.",
+                        "type": "string"
+                      },
+                      "line": {
+                        "description": "First evidence line.",
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "repo",
+                      "revision",
+                      "file",
+                      "line"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "evidence",
+                  "proposed",
+                  "external"
+                ],
+                "additionalProperties": false
+              },
+              "responsibility": {
+                "description": "The code responsibility to move.",
+                "type": "string"
+              },
+              "reason": {
+                "description": "What makes the destination the right owner.",
+                "type": "string"
+              },
+              "review_threads": {
+                "description": "Identity of each review thread that originated or supports the recommendation.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "source",
+              "destination",
+              "responsibility",
+              "reason",
+              "review_threads"
+            ],
+            "additionalProperties": false
+          },
+          "description": "Evidence-backed moves recommended by the model."
+        }
+      },
+      "required": [
+        "limits",
+        "recommendations"
+      ],
+      "description": "Relocation recommendations and known gaps. Absent or null on older analyses.",
+      "additionalProperties": false
     }
   },
   "required": [
@@ -117,7 +417,9 @@
     "why_needed",
     "what_it_gives",
     "related_work",
-    "fit_questions"
+    "fit_questions",
+    "fit_assessment",
+    "relocation_assessment"
   ],
   "description": "The pull request at project scale.",
   "additionalProperties": false

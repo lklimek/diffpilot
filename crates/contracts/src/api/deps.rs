@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::agent::pr_context::RelocationRecommendation;
 use crate::common::{FileRange, RepoRef};
 use crate::ids::FlowId;
 
@@ -21,6 +22,10 @@ pub struct DependencyView {
     pub files_outside_crates: u32,
     /// Whether the LLM's notes exist for this analysis.
     pub notes: NotesState,
+    /// Actionable architectural relocations from PR context, independent of the Cargo map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub relocations: Option<RelocationsView>,
     /// This repository first, then controlled GitHub repositories, other GitHub repositories, other git URLs,
     /// registries, paths and unknown sources, holding the direct dependencies of the changed crates.
     pub repositories: Vec<DependencyRepository>,
@@ -270,4 +275,29 @@ pub struct CrateNote {
     pub lines: Vec<FileRange>,
     /// Changed lines of those hunks: the ranking key.
     pub changed_lines: u32,
+}
+
+/// The project-scale relocation assessment shown before the dependency tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RelocationsView {
+    /// Whether this analysis has relocation coverage.
+    pub state: RelocationState,
+    /// Specific coverage gaps, when known.
+    pub limits: Vec<String>,
+    /// Verified destinations and their LLM recommendations.
+    pub recommendations: Vec<RelocationRecommendation>,
+}
+
+/// Coverage of the relocation analysis, independent of the Rust dependency map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RelocationState {
+    /// Stored output predates relocation analysis, or the job stopped without a result.
+    NotAssessed,
+    /// PR context is being prepared or investigated.
+    InProgress,
+    /// Available evidence or review threads covered only part of the assessment.
+    Partial,
+    /// The assessment finished without a reported gap.
+    Assessed,
 }

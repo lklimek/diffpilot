@@ -114,6 +114,8 @@ fn tour() -> Tour {
                 why_needed: "w".to_owned(),
                 what_it_gives: "g".to_owned(),
                 related_work: vec![],
+                fit_assessment: None,
+                relocation_assessment: None,
                 fit_questions: vec![],
             },
         },

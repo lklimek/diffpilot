@@ -1,8 +1,10 @@
 import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
 import type { Tour } from "../../api/generated/types";
 import { expectTrustWording } from "../../__tests__/wording";
 import { FIXTURE_STATES, seedFor } from "../../mocks/fixtures";
+import { REAL_TOURS } from "../../mocks/real";
 import { PrContextBlock, type PrContextView } from "./PrContextBlock";
 
 const tour = seedFor("default", "tour") as Tour;
@@ -24,7 +26,7 @@ describe("PrContextBlock", () => {
     renderBlock(tour);
     const llm = screen.getByRole("region", { name: "LLM analysis" });
     const facts = screen.getByRole("region", { name: "Facts" });
-    expect(within(llm).getByText("LLM")).toHaveAccessibleDescription(/written by the LLM/);
+    expect(within(llm).getAllByText("LLM")[0]).toHaveAccessibleDescription(/written by the LLM/);
     expect(llm).not.toHaveTextContent(/unless marked otherwise/);
     expect(within(facts).queryByText(/LLM analysis/)).not.toBeInTheDocument();
     // LLM content
@@ -33,7 +35,7 @@ describe("PrContextBlock", () => {
     expect(llm).toHaveTextContent(tour.pr_context.llm.why_needed);
     expect(within(llm).getByText("acme/node-client#479")).toBeInTheDocument();
     expect(within(llm).getAllByRole("listitem").length).toBeGreaterThanOrEqual(6);
-    expect(llm).toHaveTextContent("src/config.rs:23");
+    expect(within(llm).getByRole("link", { name: "src/sync/mod.rs:90" })).toBeVisible();
     // Facts
     expect(facts).toHaveTextContent(
       "Check runs: 3 passed, 1 failed, 1 skipped, 1 neutral. Statuses: 1 pending.",
@@ -148,6 +150,7 @@ describe("PrContextBlock", () => {
     const t = structuredClone(tour);
     t.pr_context.llm.related_work = [{ reference, kind: "competing_solution", overlap: "Overlaps." }];
     t.pr_context.facts.related_work_links = [];
+    t.pr_context.llm.fit_assessment = [];
     renderBlock(t);
     const llm = screen.getByRole("region", { name: "LLM analysis" });
     expect(within(llm).getByText(reference)).toBeInTheDocument();
@@ -218,4 +221,74 @@ it("links the CI summary to the checks page it is given", () => {
   expect(link).toHaveAttribute("href", href);
   expect(link).toHaveAttribute("target", "_blank");
   expect(link).toHaveAccessibleDescription(/^Open the checks on GitHub \(new tab\)/);
+});
+
+it.each([
+  ["ok", "OK", "The transport loop is the only retry owner.", null, null],
+  [
+    "needs_changes",
+    "Needs changes",
+    "Three outer attempts each start three inner attempts.",
+    "Remove the wrapper retry.",
+    null,
+  ],
+  [
+    "uncertain",
+    "Uncertain",
+    "The adapter delegates retries to its provider.",
+    "Inspect the deployed provider's retry configuration.",
+    "The deployed provider's configuration was unavailable.",
+  ],
+] as const)(
+  "shows the investigated retry outcome %s and offers its full context in Ask",
+  async (status, label, rationale, action, missing_evidence) => {
+    const t = structuredClone(tour);
+    const item = {
+      status,
+      topic: "layer_or_repository",
+      concern: "Retry ownership across the transport boundary",
+      checked: "Inspected the caller and transport client. Tests were not run.",
+      rationale,
+      action,
+      missing_evidence,
+      consequence: status === "needs_changes" ? "One timeout can result in nine wire attempts." : null,
+      related_references: [],
+      evidence: [{ file: "src/client.rs", side: "head", line: 29 }],
+    };
+    Object.assign(t.pr_context.llm, { fit_assessment: [item] });
+    const onAskFit = vi.fn();
+    render(<PrContextBlock {...{ onAskFit }} pr={t.analysis.pr} context={t.pr_context} threadCount={0} />);
+    const section = screen.getByRole("region", { name: "Fit assessment" });
+    expect(section).toHaveTextContent(label);
+    expect(section).toHaveTextContent(rationale);
+    expect(section).toHaveTextContent("src/client.rs:29");
+    if (missing_evidence) expect(section).toHaveTextContent(missing_evidence);
+    expect(onAskFit).not.toHaveBeenCalled();
+    await userEvent.click(within(section).getByRole("button", { name: /Ask/ }));
+    expect(onAskFit).toHaveBeenCalledOnce();
+    expect(onAskFit).toHaveBeenCalledWith(expect.stringContaining(item.concern));
+    expect(onAskFit).toHaveBeenCalledWith(expect.stringContaining(item.checked));
+    expect(onAskFit).toHaveBeenCalledWith(expect.stringContaining(item.rationale));
+    expect(onAskFit).toHaveBeenCalledWith(expect.stringContaining("src/client.rs:29"));
+    if (action) expect(onAskFit).toHaveBeenCalledWith(expect.stringContaining(action));
+  },
+);
+
+it("shows a question-only result as unassessed and offers an Ask draft", async () => {
+  const onAskFit = vi.fn();
+  const oldTour = REAL_TOURS["real-tiny"];
+  render(
+    <PrContextBlock
+      {...{ onAskFit }}
+      pr={oldTour.analysis.pr}
+      context={oldTour.pr_context}
+      threadCount={0}
+    />,
+  );
+  const section = screen.getByRole("region", { name: "Fit assessment" });
+  const legacy = oldTour.pr_context.llm.fit_questions[0]!;
+  expect(section).toHaveTextContent("Unassessed");
+  expect(section).toHaveTextContent(legacy.question);
+  await userEvent.click(within(section).getAllByRole("button", { name: /Ask/ })[0]!);
+  expect(onAskFit).toHaveBeenCalledWith(expect.stringContaining(legacy.question));
 });

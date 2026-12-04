@@ -17,6 +17,7 @@ pub(super) fn load(
     base: &CommitSha,
     head: &CommitSha,
     files: &[(LineSide, String)],
+    check_text: bool,
 ) -> Result<LineFacts, VerifyError> {
     let mut wanted: Vec<&(LineSide, String)> = files.iter().collect();
     wanted.sort();
@@ -38,14 +39,39 @@ pub(super) fn load(
     };
     let answers = blob::read_blobs(repo, &requests, limits)?;
     let mut facts = LineFacts::default();
-    for ((side, path), answer) in wanted.into_iter().zip(answers) {
+    let mut text = Vec::new();
+    for (entry, answer) in wanted.into_iter().zip(answers) {
+        let (side, path) = entry;
         match answer {
-            Blob::Content(bytes) => facts.insert(*side, path, count_lines(&bytes)),
+            Blob::Content(bytes) => {
+                facts.insert(*side, path, count_lines(&bytes));
+                if check_text {
+                    if std::str::from_utf8(&bytes).is_ok_and(|text| !text.contains('\0')) {
+                        text.push(entry);
+                    } else {
+                        facts.non_text.insert(entry.clone());
+                    }
+                }
+            }
             Blob::TooLarge { size } | Blob::OverBudget { size } => {
                 facts.insert_unread(*side, path, size);
             }
             Blob::Missing => {}
         }
+    }
+    for (side, commit) in [(LineSide::Base, base), (LineSide::Head, head)] {
+        let paths: Vec<&str> = text
+            .iter()
+            .filter(|(candidate, _)| *candidate == side)
+            .map(|(_, path)| path.as_str())
+            .collect();
+        let regular = blob::regular_blob_paths(repo, commit, &paths, blob::READ_TIMEOUT)?;
+        facts.non_text.extend(
+            paths
+                .into_iter()
+                .filter(|path| !regular.contains(*path))
+                .map(|path| (side, path.to_owned())),
+        );
     }
     Ok(facts)
 }
@@ -166,6 +192,77 @@ mod tests {
             Some(blob::MAX_BLOB_BYTES + 1),
             "too large to read: recorded, not counted"
         );
+    }
+
+    #[test]
+    fn pr_context_evidence_rejects_binary_blobs_and_symlink_text() {
+        use contracts::agent::pr_context::PrContextOutput;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("source.rs"), "fn caller() {}\n").expect("source");
+        std::fs::write(repo.join("parent.rs"), "fn owner() {}\n").expect("owner");
+        std::fs::write(repo.join("asset.bin"), b"ordinary line\nraw\0data\n").expect("binary");
+        std::os::unix::fs::symlink("source.rs", repo.join("alias.rs")).expect("symlink");
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "head"]);
+        let head = CommitSha(git(repo, &["rev-parse", "HEAD"]));
+
+        let mut output: PrContextOutput = serde_json::from_value(serde_json::json!({
+            "problem": "The caller needs an owner.",
+            "why_needed": "Reuse the existing policy.",
+            "what_it_gives": "Centralizes policy.",
+            "related_work": [],
+            "fit_questions": [],
+            "fit_assessment": [{
+                "concern": "Policy ownership", "topic": "duplicate_mechanism", "status": "ok",
+                "checked": "Inspected the caller.", "rationale": "The caller delegates policy.",
+                "evidence": [{"file": "asset.bin", "side": "head", "line": 1}], "related_references": [],
+            }],
+            "relocation_assessment": {"limits": [], "recommendations": [{
+                "source": {"file": "alias.rs", "side": "head", "line": 1},
+                "destination": {"evidence": {"file": "asset.bin", "side": "head", "line": 1}},
+                "responsibility": "Wire policy", "reason": "The transport owns the wire.", "review_threads": [],
+            }]},
+        }))
+        .expect("PR context");
+        let files = ["source.rs", "parent.rs", "alias.rs", "asset.bin"]
+            .map(|path| (LineSide::Head, path.to_owned()));
+        let checked =
+            LineFacts::load_pr_context(repo, &head, &head, &files).expect("read evidence");
+        let Err(VerifyError::Rejected(issues)) = super::super::pr_context(&output, &checked) else {
+            panic!("a text line in a regular file is required for each citation");
+        };
+        for field in [
+            "fit_assessment[0].evidence[0]",
+            "relocation_assessment.recommendations[0].source",
+            "relocation_assessment.recommendations[0].destination.evidence",
+        ] {
+            assert!(
+                issues.iter().any(|issue| {
+                    issue.message.starts_with(field) && issue.message.contains("regular text file")
+                }),
+                "{field}: {issues:?}"
+            );
+        }
+
+        output.fit_assessment.as_mut().unwrap()[0].evidence[0].file = "source.rs".to_owned();
+        let move_ = &mut output
+            .relocation_assessment
+            .as_mut()
+            .unwrap()
+            .recommendations[0];
+        move_.source.file = "source.rs".to_owned();
+        move_.destination.evidence.as_mut().unwrap().file = "parent.rs".to_owned();
+        assert!(super::super::pr_context(&output, &checked).is_ok());
+
+        let legacy = LineFacts::load(repo, &head, &head, &files).expect("read legacy evidence");
+        assert_eq!(
+            legacy.get(LineSide::Head, "asset.bin"),
+            Some(&facts(2, &[]))
+        );
+        assert_eq!(legacy.get(LineSide::Head, "alias.rs"), Some(&facts(1, &[])));
     }
 
     #[test]

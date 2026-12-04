@@ -34,9 +34,26 @@ output against the schema, then verifies it (`analysis::verify`), then projects 
 
 ## `pr_context`
 `problem`, `why_needed`, `what_it_gives`; `related_work[]` (`reference` URL or `owner/repo#n`, `kind`,
-`overlap`); `fit_questions[]` (`question`, `topic`, `evidence`). When the GitHub App is not installed on the PR
-repository there is no GitHub tool: `related_work` is `[]` and the server shows "not checked"
-(`related_work_checked = false`).
+`overlap`). When the GitHub App is unavailable, the server shows related work as not checked.
+
+- `fit_assessment[]`: a concrete `concern`, `topic`, `status`, what was `checked`, `rationale`, head/base `evidence[]`,
+  and `related_references[]` pointing at checked related work. Inspect callers, ownership, configuration, tests and
+  guidance as relevant. Distinguish reading tests from executing them. `ok` settles the specific concern.
+  `needs_changes` requires `consequence` and `action`. `uncertain` requires `missing_evidence` and `action`.
+  Outcome-specific fields are null when unused. `fit_questions` is empty in fresh output. Stored question-only
+  entries remain unassessed and open the private Ask composer with the question and citations.
+- `relocation_assessment`: `limits[]` and `recommendations[]`. Each recommendation names a specific `responsibility`,
+  a `source` in the head diff or at the head location discussed by a supplied thread, a `destination`, the ownership
+  `reason`, and `review_threads[]` by exact supplied id. Citations use only current threads that cover the source
+  line on the head side or have a file-level anchor on the source file. Local destinations cite existing head `evidence` even outside
+  the diff. A `proposed` component cites its existing parent ownership boundary. New Fit and local relocation
+  evidence point to lines in regular UTF-8 text files at the pinned revision. External destinations require a
+  vetted related public GitHub repository, full commit SHA, file and line. The server drops unconfirmed external
+  destinations and merges repeated source/destination pairs, retaining their originating threads. Coverage stays
+  partial because review discussion input samples first comments in code review threads. PR conversation and
+  thread replies are outside that sample.
+- `fit_assessment` and `relocation_assessment` are required for new jobs. Older stored results can omit them.
+  A finished empty assessment indicates no recommendations surfaced in its checked scope.
 
 ## `analyse_flow`
 - `flow_id`, `introduction {problem_before, change, example_before_after}`.

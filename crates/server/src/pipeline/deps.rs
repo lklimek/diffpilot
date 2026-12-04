@@ -277,6 +277,7 @@ pub fn project(input: &ProjectionInput<'_>) -> DependencyView {
     };
     let map = input.map;
     let mut view = DependencyView {
+        relocations: None,
         status: match map.status {
             MapStatus::Available => DependencyStatus::Available,
             MapStatus::NotRust => DependencyStatus::NotRust,

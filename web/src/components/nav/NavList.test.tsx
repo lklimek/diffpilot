@@ -41,7 +41,7 @@ describe("NavList", () => {
     const flowRow = screen.getByRole("button", { name: /^Flow 1/ });
     expect(row).toHaveAttribute("data-row", "menu");
     expect(flowRow).toHaveAttribute("data-row", "menu");
-    expect(row).toHaveAccessibleDescription("Problem, related work, fit questions, CI");
+    expect(row).toHaveAccessibleDescription("Problem, related work, fit assessment, CI");
   });
 
   it("opens the current flow's numbered steps and marks the current step", () => {

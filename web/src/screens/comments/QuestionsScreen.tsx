@@ -3,6 +3,8 @@ import type { CommentItem, DecideRequest, DecisionBatchRow, QueueEntry } from ".
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { errorText } from "../../api/client";
+import { useTour } from "../../api/queries";
+import { RelocationMarker, relocationKey } from "../../components/deps/Relocations";
 import {
   cachedCommentsOverview,
   useAssessAgain,
@@ -65,6 +67,7 @@ const KEYS: [string, string][] = [
 export function QuestionsScreen() {
   const { pr, overview, items, needsYou, askAnswers, login, now, statusHost, focusQueueStatus } =
     useComments();
+  const relocationTour = useTour(overview.analysis ?? "", Boolean(overview.analysis)).data;
   const [search, setSearch] = useSearchParams();
   const client = useQueryClient();
   const status = queueStatusOf(search.get("status"));
@@ -528,6 +531,21 @@ export function QuestionsScreen() {
           )}
           {undoError && <span className="text-high">{undoError}</span>}
         </div>
+        {relocationTour &&
+          single &&
+          relocationTour.pr_context.llm.relocation_assessment?.recommendations
+            .filter((move) =>
+              relocationTour.threads.some(
+                (thread) =>
+                  move.review_threads.includes(thread.id) &&
+                  (thread.id === single.stable_key || Boolean(single.url && thread.url === single.url)),
+              ),
+            )
+            .map((move) => (
+              <div key={relocationKey(move)}>
+                <RelocationMarker pr={relocationTour.analysis.pr} move={move} />
+              </div>
+            ))}
         {card}
         {help && (
           <section

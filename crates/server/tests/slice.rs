@@ -1020,6 +1020,13 @@ async fn slice_pipeline() {
 
     let (status, mut tour) = h.get(&format!("/api/v1/analyses/{id}/tour")).await;
     assert_eq!(status, StatusCode::OK, "{tour}");
+    let statuses: Vec<&str> = tour["pr_context"]["llm"]["fit_assessment"]
+        .as_array()
+        .expect("fit assessment")
+        .iter()
+        .map(|item| item["status"].as_str().expect("status"))
+        .collect();
+    assert_eq!(statuses, ["ok", "needs_changes", "uncertain"]);
     // The analysis id and times are the only run-dependent values: pin them to the seed's.
     let seed = read_json(&fixtures().join("api-seed/default/tour.json"));
     for key in ["id", "created_at", "finished_at"] {
@@ -1242,6 +1249,98 @@ async fn dependency_map_is_stored_and_reaches_the_pr_context_prompt() {
     assert!(
         fenced.contains("retry with backoff around `RpcClient::send`"),
         "{context}"
+    );
+}
+
+#[tokio::test]
+async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary() {
+    let h = harness().await;
+    let mut threads =
+        read_json(&fixtures().join("github/graphql/review-threads.json"))["response"].clone();
+    let review = &mut threads["data"]["repository"]["pullRequest"]["reviewThreads"];
+    review["pageInfo"] = json!({"hasNextPage": false, "endCursor": null});
+    let proposed_fix = "Add another network retry inside RpcClient::send.";
+    review["nodes"][0]["comments"]["nodes"][0]["body"] = json!(proposed_fix);
+    review["nodes"][0]["comments"]["totalCount"] = json!(1);
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_string_contains("reviewThreads"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(threads))
+        .with_priority(1)
+        .mount(&h.github)
+        .await;
+    let mut context = agent_output("pr_context");
+    let recommendation = json!({
+        "source": {"file": "src/rpc/client.rs", "side": "head", "line": 99},
+        "destination": {
+            "evidence": {"file": "src/rpc/transport.rs", "side": "head", "line": 40},
+            "proposed": "Transport retry policy", "external": null,
+        },
+        "responsibility": "Wire timeout retry decisions",
+        "reason": "The transport decides which failures happened before a request reached the peer.",
+        "review_threads": ["PRRT_fixture482_t1"],
+    });
+    context["relocation_assessment"]["recommendations"] =
+        json!([recommendation.clone(), recommendation.clone()]);
+    h.executor.script("pr_context", Script::Output(context));
+    let id = h.create_fixture_analysis().await;
+    h.wait_until_finished(&id).await;
+    let submitted = h.executor.specs_of("pr_context");
+    let prompt = &submitted.first().expect("pr context job").1.prompt;
+    assert!(prompt.contains(proposed_fix));
+    let (status, response) = h.get(&format!("/api/v1/analyses/{id}/dependencies")).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let assessment = &response["relocations"];
+    assert_eq!(assessment["recommendations"], json!([recommendation]));
+    assert_eq!(
+        assessment["state"], "partial",
+        "the snapshot only covers first comments in code review threads"
+    );
+    assert!(
+        assessment["limits"][0]
+            .as_str()
+            .unwrap()
+            .contains("PR conversation and thread replies were outside that sample")
+    );
+}
+
+#[tokio::test]
+async fn pr_context_relocation_repairs_an_unrelated_thread_on_a_changed_line() {
+    let h = harness().await;
+    let mut repaired = agent_output("pr_context");
+    let recommendation = json!({
+        "source": {"file": "src/rpc/client.rs", "side": "head", "line": 99},
+        "destination": {
+            "evidence": {"file": "src/rpc/transport.rs", "side": "head", "line": 40},
+            "proposed": "Transport retry policy", "external": null,
+        },
+        "responsibility": "Wire timeout retry decisions",
+        "reason": "The transport decides which failures happened before a request reached the peer.",
+        "review_threads": [],
+    });
+    repaired["relocation_assessment"]["recommendations"] = json!([recommendation.clone()]);
+    let mut mismatched = repaired.clone();
+    mismatched["relocation_assessment"]["recommendations"][0]["review_threads"] =
+        json!(["PRRT_fixture482_t1", "PRRT_fixture482_t2"]);
+    h.executor.script("pr_context", Script::Output(mismatched));
+    h.executor.script("pr_context#1", Script::Output(repaired));
+
+    let id = h.create_fixture_analysis().await;
+    h.wait_until_finished(&id).await;
+    let specs = h.executor.specs_of("pr_context");
+    assert!(specs[0].1.prompt.contains("PRRT_fixture482_t2"));
+    assert_eq!(specs.len(), 2, "the unrelated citation must trigger repair");
+    assert!(
+        specs[1]
+            .1
+            .prompt
+            .contains("must point to the relocation source")
+    );
+    let (status, response) = h.get(&format!("/api/v1/analyses/{id}/dependencies")).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["relocations"]["recommendations"],
+        json!([recommendation])
     );
 }
 
@@ -2998,7 +3097,7 @@ async fn huge_analysis(h: &Harness, mut plan_script: impl FnMut(usize, Value) ->
             .script(&format!("plan:{}", index + 1), plan_script(index + 1, plan));
     }
     let mut context = agent_output("pr_context");
-    context["fit_questions"] = json!([]);
+    context["fit_assessment"] = json!([]);
     context["related_work"] = json!([]);
     h.executor.script("pr_context", Script::Output(context));
     for flow in ["f1", "f2"] {
@@ -3340,7 +3439,7 @@ async fn flow_too_large_for_a_prompt_stays_failed_with_its_reason() {
     });
     h.executor.script("plan:1", Script::Output(plan));
     let mut context = agent_output("pr_context");
-    context["fit_questions"] = json!([]);
+    context["fit_assessment"] = json!([]);
     context["related_work"] = json!([]);
     h.executor.script("pr_context", Script::Output(context));
     // Rejected (the fixture flow's files are not in this repository): f1 ends Unexplained after its repairs.

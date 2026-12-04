@@ -646,6 +646,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
       });
   };
   const ctx: CodeContext = {
+    relocations: tour.pr_context.llm.relocation_assessment?.recommendations,
     askStatus,
     hideContextChanges,
     analysisId,

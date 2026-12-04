@@ -1,4 +1,4 @@
-# ADR-021: Dependencies view — deterministic Cargo map, conversion facts, crate notes
+# ADR-021: Dependencies view — architectural relocations and a deterministic Cargo map
 
 - Status: accepted (coordinator, 2026-11-20; owner-accepted goal "Dependencies page in PR analysis", 2026-11-20).
   Brief amendment "Owner-approved amendment — 2026-11-20: Dependencies view"; plan §18; ADR-005 addendum
@@ -55,7 +55,30 @@ what was added for other crates' types and where those types are defined.
 ## Consequences
 - A third view "Dependencies" beside Flows and Files (`GET /api/v1/analyses/{id}/dependencies`, R15); Settings
   gains the controlled owners list (`PUT /api/v1/settings/controlled-owners`, R16).
-- Facts carry evidence (line, import line, Cargo.lock line, definition line) and badges naming the check; notes are
-  labelled LLM; no verdict ("should move") anywhere.
-- Follow-ups (plan §18): definitions in other repositories, crates.io repository lookup, newtype and serde-helper
-  patterns, markers in the code view, the mint change for private repositories, other ecosystems.
+- Facts carry evidence (line, import line, Cargo.lock line, definition line) and badges naming the check.
+- Follow-ups (plan §18): crates.io repository lookup, newtype and serde-helper patterns, the mint change for
+  private repositories, other ecosystems.
+
+## v1.9 amendment: architectural relocation recommendations
+
+Dependencies opens with actionable LLM relocation recommendations. The deterministic Cargo map and its
+conversion facts inform the assessment and remain available in the dependency tree. Deep links open the tree
+and reveal the target crate. The existing unchanged-dependency filter still applies. `crate_notes` remains in
+stored plans and API payloads for existing consumers.
+
+The `pr_context` job assesses the PR once across files and ownership boundaries. It receives the existing map,
+project context and a bounded snapshot of submitted review discussion. Recommendations identify the current
+code, a specific destination, the owning abstraction, type, API, or dependency boundary, and any originating
+review threads. Code and review comments carry the same LLM marker with a popover and pinned evidence links.
+Local evidence points to regular UTF-8 text files at the reviewed head, including unchanged targets and existing
+ownership boundaries for proposed components. External links require a confirmed public GitHub file and line at
+a full SHA in a related repository. The same pinned revision must list the path as a regular file with a
+`github.com` link for that repository and revision. The server accepts citations only from current threads
+that anchor the source and merges repeated source/destination pairs.
+
+The discussion sample contains first comments in code review threads. PR conversation and thread replies are
+outside its scope, so coverage is partial. The assessment also reports truncated samples, unverifiable
+destinations and gaps identified by the model. The UI shows whether a finished assessment suggests any moves
+within its partial coverage. It also shows in-progress or paused analysis and stored analyses predating this output. Opening an older analysis does not
+enqueue a new LLM job.
+The flow grammar is unaffected.

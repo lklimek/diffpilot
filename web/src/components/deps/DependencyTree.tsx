@@ -10,7 +10,6 @@ import { CheckBadge } from "../badge/Badge";
 import { GithubMark } from "../github/GithubMark";
 import { Tooltip } from "../tooltip/Tooltip";
 import { CrateFacts } from "./CrateFacts";
-import { CrateNotes } from "./CrateNotes";
 import { inApp } from "../inApp";
 import { LineLinkTo } from "./LineLinkTo";
 import {
@@ -203,10 +202,6 @@ function Changes({
         <h3 className="text-sm font-semibold">{crate}Conversions added for other crates&apos; types</h3>
         <CrateFacts changes={changes} origins={crateOrigins(view)} links={links} />
       </section>
-      <section className="grid gap-1">
-        <h3 className="text-sm font-semibold">{crate}LLM notes on what changed</h3>
-        <CrateNotes changes={changes} notes={view.notes} links={links} />
-      </section>
       {changes.other_dependencies > 0 && (
         <p className="m-0 text-muted">
           {count(changes.other_dependencies, "other direct dependency is", "other direct dependencies are")}{" "}
@@ -290,7 +285,7 @@ function UsedBy({
   );
 }
 
-/** Repositories → crates → per changed crate its facts and LLM notes; levels open on click. */
+/** Repositories → crates → per changed crate its facts; levels open on click. */
 export function DependencyTree({
   view,
   open,
@@ -325,7 +320,7 @@ export function DependencyTree({
         </p>
       ) : visible.length === 0 ? (
         <p className="m-0" role="status">
-          No dependency is changed and none has notes or facts.
+          No dependency is changed and none has conversion facts.
         </p>
       ) : (
         <ul aria-labelledby={id} className="m-0 grid list-none gap-2 p-0">
