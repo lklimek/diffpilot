@@ -72,26 +72,17 @@ export function ProcessCommentsCard({
           </dd>
         </dl>
         <div className="mt-3 flex flex-wrap items-end gap-2">
-          <Tooltip tip="Opens the questions on this pull request's review comments, one at a time.">
-            <a
-              href={questionsHref}
-              onClick={navigateOnClick(questionsHref, onNavigate)}
-              className={buttonClass("primary")}
-            >
-              Open Comments →
-            </a>
-          </Tooltip>
           <Tooltip tip="Opens every comment in one table with a decision per row.">
             <a
               href={tableHref}
               onClick={navigateOnClick(tableHref, onNavigate)}
-              className={buttonClass("plain")}
+              className={buttonClass("secondary")}
             >
               Table
             </a>
           </Tooltip>
           {onWatchChange && (
-            <div className="ml-auto">
+            <div className="shrink-0">
               <WatchControl
                 variant="button"
                 watch={watch}
@@ -101,6 +92,18 @@ export function ProcessCommentsCard({
               />
             </div>
           )}
+          <Tooltip
+            className="ml-auto"
+            tip="Opens the questions on this pull request's review comments, one at a time."
+          >
+            <a
+              href={questionsHref}
+              onClick={navigateOnClick(questionsHref, onNavigate)}
+              className={buttonClass("primary")}
+            >
+              Open Comments →
+            </a>
+          </Tooltip>
         </div>
       </CollapsibleSection>
     </div>

@@ -37,7 +37,11 @@ describe("V0 PR page (US1, US19)", () => {
       "true",
     );
     expect(screen.getByText("Unresolved threads on GitHub")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Open Comments →" })).toHaveAttribute("href", `${PR}/comments`);
+    const open = screen.getByRole("link", { name: "Open Comments →" });
+    expect(open).toHaveAttribute("href", `${PR}/comments`);
+    expect(screen.getByRole("button", { name: "Watch" }).compareDocumentPosition(open)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
     expect(
       screen.getByRole("link", { name: "Open acme/node-client #482 on GitHub (new tab)" }),
     ).toHaveAttribute("target", "_blank");

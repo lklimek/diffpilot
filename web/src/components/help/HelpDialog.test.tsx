@@ -61,7 +61,7 @@ describe("HelpDialog", () => {
       "moved lines keep the change fill, as in the classic diff",
       "≠ line differs from the moved original",
       "outside the diff, unchanged",
-      "◆ LLM remark",
+      "◆ LLM behaviour or consequence",
       "your pending comment (accent bubble)",
       "GitHub review thread (slate bubble)",
       "N comment/import lines hidden · Show",

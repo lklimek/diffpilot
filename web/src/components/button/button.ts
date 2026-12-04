@@ -1,12 +1,15 @@
 // Button look of docs/mockups/mockup.css `.btn` (`.pri`, `.danger`, `.sm`) for buttons and button-like links.
 
-/** Button variant: primary action, destructive action or plain. */
-export type ButtonVariant = "primary" | "danger" | "plain";
+/** Button variant for primary, secondary and destructive actions. */
+export type ButtonVariant = "primary" | "danger" | "secondary" | "plain";
+
+const SECONDARY = "border-border bg-surface text-text hover:border-accent";
 
 const LOOK: Record<ButtonVariant, string> = {
   primary: "border-accent bg-accent font-semibold text-on-accent",
   danger: "border-high-bd bg-surface text-high hover:bg-high-bg",
-  plain: "border-border bg-surface text-text hover:border-accent",
+  secondary: SECONDARY,
+  plain: SECONDARY,
 };
 
 /**

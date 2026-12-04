@@ -234,15 +234,6 @@ export function NotificationChannelCard(props: NotificationChannelCardProps) {
           </p>
         )}
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <Tooltip tip="Saves this channel; an untouched secret stays as stored.">
-            <button
-              type="submit"
-              aria-disabled={props.busy || undefined}
-              className={buttonClass("primary", true)}
-            >
-              Save channel
-            </button>
-          </Tooltip>
           {channel && (
             <>
               <Tooltip tip="Sends one test message now (one attempt, no retry).">
@@ -267,6 +258,15 @@ export function NotificationChannelCard(props: NotificationChannelCardProps) {
               </Tooltip>
             </>
           )}
+          <Tooltip tip="Saves this channel; an untouched secret stays as stored.">
+            <button
+              type="submit"
+              aria-disabled={props.busy || undefined}
+              className={buttonClass("primary", true)}
+            >
+              Save channel
+            </button>
+          </Tooltip>
         </div>
         {channel && (
           <p role="status" className="m-0 text-xs">

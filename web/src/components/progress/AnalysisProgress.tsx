@@ -273,6 +273,7 @@ export function AnalysisProgress({
           </span>
           {(state.state === "finished" || reviewReady) && (
             <Tooltip
+              className="ml-auto"
               tip={
                 reviewStarted
                   ? "Opens your review; ticks and answers are kept. Starts nothing."

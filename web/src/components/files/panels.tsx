@@ -65,7 +65,7 @@ const BUTTON =
 const WHERE =
   "Where these lines are explained: from the analysis plan, which places every changed line exactly once. A step may also show lines another flow explains.";
 const PER_STEP =
-  "Behaviour, why, consequences, flags and assessment are per step: pick Details on a step above, or a ◆ in the code. A changed line without a ◆ has no LLM remark.";
+  "Behaviour, why, consequences, flags and assessment are per step: pick Details on a step above, or a remark marker in the code.";
 
 /** A deterministic label of what the reader is looking at ("hunk", "your selection"). */
 function Kind({ text, tip }: { text: string; tip: string }) {

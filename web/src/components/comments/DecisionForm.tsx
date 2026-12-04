@@ -366,16 +366,6 @@ export function DecisionForm(props: DecisionFormProps) {
       )}
       <DecideNote id={`${id}-blocked`} reason={blocked} preview={props.preview} />
       <div className="mt-2.5 flex flex-wrap gap-2">
-        <Tooltip tip="Stores the decision and opens the next question (Enter).">
-          <button
-            type="submit"
-            aria-disabled={busy || blocked !== null || undefined}
-            aria-describedby={blocked ? `${id}-blocked` : undefined}
-            className={buttonClass("primary")}
-          >
-            Decide <Kbd decorative>Enter</Kbd>
-          </button>
-        </Tooltip>
         <Tooltip
           tip={
             onAsk
@@ -400,6 +390,16 @@ export function DecisionForm(props: DecisionFormProps) {
           </Tooltip>
         )}
         {extra}
+        <Tooltip className="ml-auto" tip="Stores the decision and opens the next question (Enter).">
+          <button
+            type="submit"
+            aria-disabled={busy || blocked !== null || undefined}
+            aria-describedby={blocked ? `${id}-blocked` : undefined}
+            className={buttonClass("primary")}
+          >
+            Decide <Kbd decorative>Enter</Kbd>
+          </button>
+        </Tooltip>
       </div>
     </form>
   );

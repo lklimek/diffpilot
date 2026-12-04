@@ -34,16 +34,24 @@ const remark = (id: string, start: number, end: number, type: Annotation["type"]
 const rowOf = (el: Element) => Number(el.closest("[data-line]")!.getAttribute("data-line"));
 
 describe("CodeView in the Files view (brief §4.5)", () => {
-  it("draws one ◆ per LLM remark, on the remark's own first line; none on lines without one", () => {
+  it("draws a distinct marker per LLM remark, on the remark's own first line; none on lines without one", () => {
     render(
       <CodeView
         lines={plain(1, ["a", "b", "c", "d"])}
-        annotations={[remark("n1", 1, 2, "behaviour"), remark("n2", 1, 1), remark("n3", 2, 3)]}
+        annotations={[
+          remark("n1", 1, 2, "behaviour"),
+          remark("n2", 1, 1),
+          remark("n3", 2, 3),
+          { ...remark("red", 1, 1, "flag"), flag: { level: "red", scenario: [], not_checked: "" } },
+        ]}
         band="medium"
       />,
     );
     const marks = [...document.querySelectorAll("[data-mark=remark]")];
-    expect(marks.map(rowOf)).toEqual([1, 1, 2]);
+    expect(marks.map(rowOf)).toEqual([1, 1, 1, 2]);
+    expect(screen.getByRole("button", { name: /LLM remark at line 1: Red flag/ })).toHaveTextContent("⚑");
+    expect(screen.getByRole("button", { name: /LLM remark at line 1: Red flag/ })).toHaveClass("text-high");
+    expect(screen.getByRole("button", { name: "LLM remark at line 1: Note" })).toHaveTextContent("▤");
     expect(screen.getByRole("button", { name: "LLM remark at line 1: Behaviour" })).toBeVisible();
     expect(screen.getByRole("button", { name: "LLM remark at line 2: Note" })).toBeVisible();
     // One run, one bar, one label for overlapping remarks.

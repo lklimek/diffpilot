@@ -544,6 +544,7 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
   if (!describe) return <Context.Provider value={control}>{children}</Context.Provider>;
   const send = (body: AnchoredAskRequest) => source.ask(body);
   const busy = all.some((q) => q.state === "answering");
+  const queued = all.some((q) => q.state === "pending");
   return (
     <Context.Provider value={control}>
       {children}
@@ -632,7 +633,7 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
         />
       ) : (
         <div ref={launcher}>
-          <AskLauncher unread={unread.length} busy={busy} onOpen={() => show()} />
+          <AskLauncher unread={unread.length} busy={busy} queued={queued} onOpen={() => show()} />
         </div>
       )}
     </Context.Provider>

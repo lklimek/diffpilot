@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import type {
   AnalysisState,
   AnnotationId,
@@ -125,6 +125,9 @@ export function NavList({
   onSetStepReviewed,
 }: NavListProps) {
   const openFlow = currentFlowId(flows, shown);
+  const location = JSON.stringify(shown);
+  const [collapsedAt, setCollapsedAt] = useState<string | null>(null);
+  if (collapsedAt !== null && collapsedAt !== location) setCollapsedAt(null);
   const current = shown;
   const unexplainedLines = quiet.unexplained.reduce((n, f) => n + lineCount(f.ranges), 0);
   const sections = quiet.not_analysed.filter((s) => s.items.length > 0);
@@ -150,6 +153,8 @@ export function NavList({
       <ol className="m-0 list-none p-0">
         {flows.map((flow) => {
           const reviewed = isFlowReviewed(flow, ticked);
+          const expanded = flow.id === openFlow && collapsedAt !== location && flow.steps.length > 0;
+          const stepsId = `${contextHint}-${flow.id}-steps`;
           return (
             <li key={flow.id} className="mb-1">
               {/* A label that would leave the title less than 9rem goes under it, so titles stay readable. */}
@@ -159,7 +164,16 @@ export function NavList({
                   data-row="menu"
                   className={`${ITEM} min-w-0 grow basis-36 break-words`}
                   aria-current={ariaCurrent(current?.block === "flow_intro" && current.flow_id === flow.id)}
-                  onClick={() => onSelect({ block: "flow_intro", flow_id: flow.id })}
+                  aria-expanded={flow.steps.length > 0 ? expanded : undefined}
+                  aria-controls={expanded ? stepsId : undefined}
+                  onClick={() => {
+                    if (expanded) {
+                      setCollapsedAt(location);
+                      return;
+                    }
+                    setCollapsedAt(null);
+                    onSelect({ block: "flow_intro", flow_id: flow.id });
+                  }}
                   aria-label={`Flow ${flow.position}: ${flow.llm.title}${reviewed ? ", reviewed" : ""}`}
                 >
                   {reviewed && !onSetFlowReviewed && (
@@ -217,8 +231,11 @@ export function NavList({
                   />
                 )}
               </div>
-              {flow.id === openFlow && (
-                <ol className="my-0.5 mb-1.5 ml-3.5 list-none border-l-2 border-border py-0 pl-1.5">
+              {expanded && (
+                <ol
+                  id={stepsId}
+                  className="my-0.5 mb-1.5 ml-3.5 list-none border-l-2 border-border py-0 pl-1.5"
+                >
                   {flow.steps.map((step) => {
                     const done = ticked.includes(step.id);
                     const asked = questionCounts[step.id] ?? 0;
