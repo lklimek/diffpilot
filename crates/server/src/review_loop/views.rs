@@ -289,14 +289,21 @@ fn llm_title(description: &str) -> String {
     format!("{cut}…")
 }
 
-/// RC4: the items with the reader's Ask answer counts.
+/// RC4: the items with the reader's Ask answer counts. An Undo response also returns the changed item
+/// when it retires a historical merge question.
 pub async fn items(
     state: &AppState,
     session: &Session,
     handle: PrHandle,
     query: &ItemsQuery,
+    changed: Option<ItemRecord>,
 ) -> Result<Vec<CommentItem>, LoopError> {
-    let loaded = Loaded::of(state, handle).await?;
+    let mut loaded = Loaded::of(state, handle).await?;
+    if let Some(record) = changed
+        && loaded.item(record.no).is_err()
+    {
+        loaded.items.push(record);
+    }
     let mut annotations: HashMap<u32, Vec<AgentAnnotation>> = HashMap::new();
     for (conversation, annotation) in state
         .db

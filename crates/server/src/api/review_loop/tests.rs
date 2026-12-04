@@ -543,6 +543,30 @@ async fn decided_legacy_merge_questions_remain_in_history() {
     assert_eq!(log["decisions"][0]["id"], json!(stored[0].id));
     assert_eq!(log["decisions"][0]["effects"][0]["kind"], "follow_up_pr");
     assert_eq!(log["open_effects"], 1);
+
+    let action = json!({"item_revision": historical["revision"]});
+    let (status, body) = w
+        .post(
+            &format!("{PR}/comments/items/C{}/reopen", item.no),
+            action.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        w.get(&format!("{PR}/comments/log")).await["open_effects"],
+        1
+    );
+
+    let (status, undone) = w
+        .post(&format!("{PR}/comments/items/C{}/undo", item.no), action)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(undone["state"], "undecided");
+    assert!(!w.items().await.iter().any(|entry| entry["no"] == item.no));
+    let log = w.get(&format!("{PR}/comments/log")).await;
+    assert!(log["decisions"][0]["undone_at"].is_string());
+    assert_eq!(log["decisions"][0]["effects"][0]["state"], "cancelled");
+    assert_eq!(log["open_effects"], 0);
 }
 
 #[tokio::test]

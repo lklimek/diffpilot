@@ -1842,6 +1842,11 @@ pub async fn act(
         .item_by_no(handle.id, no)
         .await?
         .ok_or(LoopError::NotFound)?;
+    if matches!(action, ItemAction::Reopen)
+        && matches!(question_of(&record), Some((PrQuestion::Merge, _)))
+    {
+        return Err(LoopError::NotApplicable);
+    }
     let now = Timestamp::now();
     let outcome = match action {
         ItemAction::Undo => {
