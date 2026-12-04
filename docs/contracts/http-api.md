@@ -107,8 +107,8 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   Translation does not post a GitHub comment.
   - 400 for malformed JSON, a blank draft, or more than 65,536 Unicode scalar values.
   - 401 for a missing session and 403 for a failed CSRF check.
-  - 409 for a missing or unusable linked plan or another pending translation for the same payer.
-  - 429 when the payer's plan is paused by a usage limit.
+  - 409 for a missing or unusable linked plan or another translation awaiting admission, execution or cancellation for the same payer.
+  - 429 when the payer's plan is paused by a usage limit. The request ends with any reported usage counted. A new translation may be requested after reset.
   - 503 when the 55-second request budget, including queue time, or the 45-second run limit expires.
     A disconnect or timeout cancels pending work. A claimed attempt holds its slot until it ends or its lease expires.
   - 500 when translation fails, including a response that changes protected Markdown or references.

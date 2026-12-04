@@ -130,6 +130,29 @@ fn prose_abbreviations_can_change_without_exempting_paths_or_code() {
 }
 
 #[test]
+fn inflected_acronyms_translate_in_prose_and_stay_literal_in_code() {
+    for (source, target) in [
+        ("Popraw te PRy.", "Fix these PRs."),
+        ("Sprawdź PRa.", "Check the PR."),
+        ("Pracuj nad PRem.", "Work on the pull request."),
+        ("Sprawdź URLe.", "Check the URLs."),
+        ("Sprawdź APIa i IDki.", "Check the APIs and IDs."),
+    ] {
+        assert_eq!(
+            validated(source, json!({"already_english":false, "text":target})).unwrap(),
+            target
+        );
+    }
+    for (source, changed) in [
+        ("Sprawdź `PRy`.", "Check `PRs`."),
+        ("Sprawdź src/PRem.", "Check src/PR."),
+        ("Sprawdź PRId.", "Check PR."),
+    ] {
+        assert!(validated(source, json!({"already_english":false, "text":changed})).is_err());
+    }
+}
+
+#[test]
 fn plain_pascal_case_references_must_survive_translation() {
     for name in ["JobResult", "HTTPResponse", "GitHub", "IPv6Address"] {
         let source = format!("Czytaj {name}.");
@@ -437,4 +460,93 @@ async fn translation_queue_timeout_cancels_without_a_runner() {
     let stored = state.db.jobs().get(job).await.unwrap();
     assert_eq!(stored.result.unwrap().outcome, JobOutcome::Cancelled);
     assert!(state.translations.prompt(job).is_none());
+}
+
+#[tokio::test]
+async fn translation_reservation_survives_disconnect_during_admission_and_releases_on_error() {
+    use axum::extract::FromRequestParts;
+    use std::task::Poll;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::repo::testing::file_backed(dir.path()).await.unwrap();
+    let state = AppState::with_queue(crate::config::tests::test_config(), db);
+    let cookie = crate::test_support::other_user_cookie(&state).await;
+    let (mut parts, ()) = Request::post(TRANSLATE_COMMENT.path)
+        .header("cookie", cookie)
+        .header("x-csrf-token", "csrf")
+        .body(())
+        .unwrap()
+        .into_parts();
+    let reader = SessionCsrf::from_request_parts(&mut parts, &state)
+        .await
+        .unwrap();
+    let call = || {
+        Box::pin(translate(
+            State(state.clone()),
+            reader.clone(),
+            Ok(Json(TranslateCommentRequest {
+                text: "Przykład.".into(),
+            })),
+        ))
+    };
+
+    let writer = db::repo::testing::hold_write_lock(&state.db).await.unwrap();
+    let mut first = call();
+    assert!(futures::poll!(&mut first).is_pending());
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        futures::poll!(call()),
+        Poll::Ready(Err(ApiFailure(TranslationError::Busy)))
+    ));
+    drop(first);
+    assert!(matches!(
+        futures::poll!(call()),
+        Poll::Ready(Err(ApiFailure(TranslationError::Busy)))
+    ));
+    assert!(state.translations.reserve("another-payer").is_some());
+    drop(writer);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while state.translations.reserve("u2").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    state
+        .db
+        .llm_credentials()
+        .remove_status("u2")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            call().await,
+            Err(ApiFailure(TranslationError::Credential))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn translation_usage_limit_returns_rate_limited_with_reported_usage() {
+    let state = test_state().await;
+    let response = start_translation(&state).await;
+    let claim = claim_translation(&state).await;
+    let job = claim.spec.job_id;
+    let uri = contracts::routes::RUNNER_RESULT
+        .path
+        .replace("{id}", &job.to_string());
+    let (status, _) = runner_post(&state, &uri, claim.job_token.expose(), json!({
+        "job_id":job, "attempt":claim.spec.attempt, "outcome":{"outcome":"usage_limited","resets_at":null},
+        "usage":{"input_tokens":19,"cached_input_tokens":0,"output_tokens":0}
+    })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let response = tokio::time::timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let ended = state.db.jobs().get(job).await.unwrap();
+    assert_eq!(ended.attempt, 1);
+    assert_eq!(ended.result.unwrap().usage.unwrap().input_tokens, 19);
 }

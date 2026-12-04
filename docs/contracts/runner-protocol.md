@@ -24,7 +24,9 @@ the same attempt; 400 malformed body.
 
 A `translate_comment` job uses the payer's shared tool-free workspace and an ephemeral thread.
 The authorized claim takes its prompt from the active browser request. Each admitted translation
-allows one execution attempt. The runner may retry delivery of its result. It sends only heartbeats and a final result. The server
+allows one execution attempt. A usage limit ends that job as failed with its metered `usage_limited` result
+and pauses the payer until reset. The browser receives 429 and may submit a new translation later.
+The runner may retry delivery of its result. It sends only heartbeats and a final result. The server
 accepts event batches for lease renewal, discards their text, and rejects provisional output with 409.
 It delivers the accepted final answer once, to the originating request, after the attempt and cancellation
 checks. A server restart cancels interrupted translations. Active runner leases retain their slot
@@ -84,7 +86,7 @@ Attach. Shutdown stops claiming, cancels all local attempts and waits for cleanu
 | claimed | first non-empty events or the `output` | running (an empty heartbeat does not start the job) |
 | claimed, running | result `succeeded` | succeeded |
 | claimed, running | result `failed` | failed |
-| claimed, running | result `usage_limited` | paused (`resumes_at`; the credential pauses too) |
+| claimed, running | result `usage_limited` | failed for a private translation, otherwise paused (`resumes_at`; the credential pauses too) |
 | paused | `resumes_at` passed | queued |
 | queued | the credential is paused (any job's usage limit) | stays queued; the follower reports `Paused { resumes_at: paused_until }` once per pause end |
 | claimed, running | lease expired, cancel requested | cancelled (never re-claimed) |

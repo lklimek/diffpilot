@@ -1094,6 +1094,10 @@ impl Jobs<'_> {
                 JobOutcome::Succeeded { .. } => JobTransition::Succeed,
                 JobOutcome::Failed { .. } => JobTransition::Fail,
                 JobOutcome::Cancelled => JobTransition::Cancel,
+                // Each draft gets one model execution. Its payer pause and usage still follow the call.
+                JobOutcome::UsageLimited { .. } if kind == JobKind::TranslateComment.as_str() => {
+                    JobTransition::Fail
+                }
                 JobOutcome::UsageLimited { resets_at } => {
                     resumes_at = Some(resets_at.unwrap_or(now + PAUSE_WITHOUT_RESET));
                     JobTransition::Pause
@@ -1329,11 +1333,11 @@ impl Jobs<'_> {
         Ok(expired)
     }
 
-    /// Re-queues paused jobs whose `resumes_at` has passed.
+    /// Re-queues resumable jobs whose `resumes_at` has passed. Startup cancels legacy paused translations.
     pub async fn resume_paused(&self, now: Timestamp) -> Result<Vec<JobId>, DbError> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "UPDATE jobs SET state = 'queued', resumes_at = NULL
-             WHERE state = 'paused' AND resumes_at <= ? RETURNING id, tenant_id",
+             WHERE state = 'paused' AND kind <> 'translate_comment' AND resumes_at <= ? RETURNING id, tenant_id",
         )
         .bind(ts(now))
         .fetch_all(self.pool)
@@ -1942,6 +1946,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_reset_resumes_normal_work_and_preserves_the_single_translation_attempt() {
+        let db = db().await;
+        let analysis = seed_translation_payer(&db).await;
+        let jobs = db.jobs();
+        let normal = enqueue(&db, analysis, "durable", 0).await;
+        assert_eq!(claim(&db, 1).await.unwrap().id, normal);
+        jobs.complete(
+            &result(
+                normal,
+                1,
+                JobOutcome::UsageLimited {
+                    resets_at: Some(at(3)),
+                },
+            ),
+            at(2),
+        )
+        .await
+        .unwrap();
+        let private = enqueue_translation(&db, analysis).await;
+        assert_eq!(claim(&db, 3).await.unwrap().id, private);
+        let mut limited = result(
+            private,
+            1,
+            JobOutcome::UsageLimited {
+                resets_at: Some(at(5)),
+            },
+        );
+        limited.usage = Some(Usage {
+            input_tokens: 17,
+            ..Default::default()
+        });
+        jobs.complete(&limited, at(4)).await.unwrap();
+        assert_eq!(
+            db.llm_credentials()
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .paused_until,
+            Some(at(5))
+        );
+        assert_eq!(jobs.resume_paused(at(6)).await.unwrap(), vec![normal]);
+        assert_eq!(claim(&db, 6).await.unwrap().id, normal);
+        let ended = jobs.get(private).await.unwrap();
+        assert_eq!(ended.state, JobState::Failed);
+        assert_eq!(ended.attempt, 1);
+        assert_eq!(ended.result, Some(limited));
+        jobs.complete(&succeeded(normal, 2), at(7)).await.unwrap();
+        let another = enqueue_translation(&db, analysis).await;
+        assert_eq!(claim(&db, 8).await.unwrap().id, another);
+    }
+
+    #[tokio::test]
     async fn translation_restart_and_retention_keep_usage_and_active_leases() {
         let db = db().await;
         let analysis = seed_translation_payer(&db).await;
@@ -1963,7 +2019,10 @@ mod tests {
             input_tokens: 8,
             ..Default::default()
         });
-        jobs.complete(&limited, at(3)).await.unwrap();
+        // An older installation can restart with a metered translation still paused.
+        sqlx::query("UPDATE jobs SET state='paused', lease_expires_at=NULL, result=?, resumes_at=? WHERE id=?")
+            .bind(json!(limited).to_string()).bind(ts(at(4))).bind(paused.to_string()).execute(&db.pool).await.unwrap();
+        assert!(jobs.resume_paused(at(4)).await.unwrap().is_empty());
         jobs.recover_comment_translations(at(4)).await.unwrap();
         let recovered = jobs.get(paused).await.unwrap();
         assert_eq!(recovered.state, JobState::Cancelled);

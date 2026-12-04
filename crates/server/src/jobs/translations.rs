@@ -1,6 +1,6 @@
 //! Request-owned payloads for answer-only jobs that share the durable payer queue.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -13,8 +13,14 @@ struct Payload {
     output: oneshot::Sender<Value>,
 }
 
+#[derive(Default)]
+struct Pending {
+    payers: Mutex<HashSet<String>>,
+    payloads: Mutex<HashMap<JobId, Payload>>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Translations(Arc<Mutex<HashMap<JobId, Payload>>>);
+pub(crate) struct Translations(Arc<Pending>);
 
 impl fmt::Debug for Translations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -24,21 +30,19 @@ impl fmt::Debug for Translations {
 
 impl Translations {
     fn entries(&self) -> MutexGuard<'_, HashMap<JobId, Payload>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .payloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Register before admission so an immediate runner claim can retrieve its prompt.
-    pub(crate) fn open(&self, prompt: String) -> (TranslationRequest, oneshot::Receiver<Value>) {
-        let job = JobId::new_random();
-        let (output, receive) = oneshot::channel();
-        self.entries().insert(job, Payload { prompt, output });
-        (
-            TranslationRequest {
-                job,
-                owner: self.clone(),
-            },
-            receive,
-        )
+    /// One in-flight admission per payer, including a commit outliving its browser request.
+    pub(crate) fn reserve(&self, payer: &str) -> Option<Admission> {
+        let mut payers = self.0.payers.lock().unwrap_or_else(PoisonError::into_inner);
+        payers.insert(payer.to_owned()).then(|| Admission {
+            payer: payer.to_owned(),
+            owner: self.clone(),
+        })
     }
 
     pub(crate) fn prompt(&self, job: JobId) -> Option<String> {
@@ -50,6 +54,38 @@ impl Translations {
         if let Some(payload) = self.entries().remove(&job) {
             let _ = payload.output.send(output);
         }
+    }
+}
+
+pub(crate) struct Admission {
+    payer: String,
+    owner: Translations,
+}
+
+impl Admission {
+    /// Register before admission so an immediate runner claim can retrieve its prompt.
+    pub(crate) fn open(&self, prompt: String) -> (TranslationRequest, oneshot::Receiver<Value>) {
+        let job = JobId::new_random();
+        let (output, receive) = oneshot::channel();
+        self.owner.entries().insert(job, Payload { prompt, output });
+        (
+            TranslationRequest {
+                job,
+                owner: self.owner.clone(),
+            },
+            receive,
+        )
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.owner
+            .0
+            .payers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.payer);
     }
 }
 

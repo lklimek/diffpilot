@@ -126,7 +126,11 @@ async fn translate(
     if request.text.trim().is_empty() || request.text.chars().count() > MAX_CHARS {
         return Err(TranslationError::Size.into());
     }
-    let (draft, output) = state.translations.open(format!(
+    let admission = state
+        .translations
+        .reserve(&session.user_id)
+        .ok_or(TranslationError::Busy)?;
+    let (draft, output) = admission.open(format!(
         "{INSTRUCTIONS}{}",
         Value::String(request.text.clone())
     ));
@@ -134,9 +138,13 @@ async fn translate(
     // Finish admission even if the HTTP future is dropped during the SQLite commit.
     let (mut send, receive) = oneshot::channel();
     tokio::spawn(async move {
+        if send.is_closed() {
+            return;
+        }
         let handle = match submit(&state, session, job).await {
             Ok(handle) => handle,
             Err(error) => {
+                drop(admission);
                 let _ = send.send(Err(error));
                 return;
             }
@@ -145,17 +153,19 @@ async fn translate(
             () = send.closed() => None,
             result = follow(&state, &handle) => Some(result),
         };
-        if !matches!(result, Some(Ok(())))
+        if !matches!(result, Some(Ok(_)))
             && let Err(error) = state.executor.cancel(&handle).await
         {
             tracing::warn!(%job, %error, "could not cancel translation job");
         }
+        drop(admission);
         if let Some(result) = result {
             let _ = send.send(result);
         }
     });
     let text = tokio::time::timeout(REQUEST_BUDGET, async {
-        receive.await.map_err(|_| TranslationError::Failed)??;
+        let outcome = receive.await.map_err(|_| TranslationError::Failed)??;
+        check_outcome(outcome)?;
         validated(
             &request.text,
             output.await.map_err(|_| TranslationError::Failed)?,
@@ -207,32 +217,35 @@ async fn submit(
         .await?)
 }
 
-async fn follow(state: &AppState, handle: &JobHandle) -> Result<(), TranslationError> {
+async fn follow(state: &AppState, handle: &JobHandle) -> Result<JobOutcome, TranslationError> {
     let mut updates = state.executor.events(handle);
     while let Some(update) = updates.next().await {
         match update? {
-            JobUpdate::Finished { result, .. } => {
-                return match result.outcome {
-                    JobOutcome::Succeeded { .. } => Ok(()),
-                    JobOutcome::Failed {
-                        kind:
-                            JobFailureKind::CredentialMissing
-                            | JobFailureKind::CredentialRelink
-                            | JobFailureKind::CredentialUnusable,
-                        ..
-                    } => Err(TranslationError::Credential),
-                    JobOutcome::Failed {
-                        kind: JobFailureKind::Timeout,
-                        ..
-                    } => Err(TranslationError::Timeout),
-                    _ => Err(TranslationError::Failed),
-                };
-            }
+            JobUpdate::Finished { result, .. } => return Ok(result.outcome),
             JobUpdate::Paused { .. } => return Err(TranslationError::Paused),
             _ => {}
         }
     }
     Err(TranslationError::Failed)
+}
+
+fn check_outcome(outcome: JobOutcome) -> Result<(), TranslationError> {
+    match outcome {
+        JobOutcome::Succeeded { .. } => Ok(()),
+        JobOutcome::UsageLimited { .. } => Err(TranslationError::Paused),
+        JobOutcome::Failed {
+            kind:
+                JobFailureKind::CredentialMissing
+                | JobFailureKind::CredentialRelink
+                | JobFailureKind::CredentialUnusable,
+            ..
+        } => Err(TranslationError::Credential),
+        JobOutcome::Failed {
+            kind: JobFailureKind::Timeout,
+            ..
+        } => Err(TranslationError::Timeout),
+        JobOutcome::Failed { .. } | JobOutcome::Cancelled => Err(TranslationError::Failed),
+    }
 }
 
 fn validated(source: &str, output: Value) -> Result<String, TranslationError> {
@@ -320,7 +333,27 @@ fn protected_literals(text: &str) -> Result<Vec<&str>, TranslationError> {
             let alternatives = ["and/or", "i/lub"]
                 .iter()
                 .any(|word| literal.eq_ignore_ascii_case(word));
-            if abbreviation || alternatives {
+            // Standalone inflected developer abbreviations can translate into a different word or phrase.
+            let inflected_acronym = matches!(
+                literal,
+                "PRy"
+                    | "PRa"
+                    | "PRem"
+                    | "PRze"
+                    | "PRami"
+                    | "PRach"
+                    | "PRs"
+                    | "URLe"
+                    | "URLa"
+                    | "URLu"
+                    | "URLem"
+                    | "URLs"
+                    | "APIa"
+                    | "APIs"
+                    | "IDki"
+                    | "IDs"
+            );
+            if abbreviation || alternatives || inflected_acronym {
                 return None;
             }
             // A final sentence period after a directory slash can be part of the match.
