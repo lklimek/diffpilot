@@ -200,15 +200,9 @@ test("deep links survive reload and browser history, and evidence opens the cite
     .getByRole("navigation")
     .getByRole("button", { name: /^PR context/ })
     .click();
-  await page
-    .getByRole("main")
-    .getByText(/Evidence ·/)
-    .first()
-    .click();
-  await page
-    .getByRole("main")
-    .getByRole("button", { name: "Show src/ui/components/subscreen_chooser_panel.rs:43" })
-    .click();
+  const fit = page.getByRole("region", { name: "Fit assessment" });
+  await expect(fit.getByText("Unassessed", { exact: true })).toBeVisible();
+  await fit.getByRole("button", { name: "Show src/ui/components/subscreen_chooser_panel.rs:43" }).click();
   await expect(page).toHaveURL(/#f1\.2\?file=/);
   await expect(page.locator("main [data-code-slot] [data-line='43']")).toBeInViewport();
 });

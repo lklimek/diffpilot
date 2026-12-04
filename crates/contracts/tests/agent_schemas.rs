@@ -216,10 +216,14 @@ fn no_confidence_like_fields() {
             let name = name.unwrap_or_default();
             // A comment assessment recommends a decision the owner takes or not (ADR-023, RQ7).
             let recommended_decision = kind == JobKind::VerifyComments && name == "recommendation";
+            // PR context recommends concrete code relocations (ADR-021).
+            let relocation_recommendations =
+                kind == JobKind::PrContext && name == "recommendations";
             let hit = BANNED
                 .iter()
                 .any(|banned| name.contains(banned) && name != "importance_rank")
-                && !recommended_decision;
+                && !recommended_decision
+                && !relocation_recommendations;
             assert!(!hit, "{kind:?}: field `{name}`");
         });
     }

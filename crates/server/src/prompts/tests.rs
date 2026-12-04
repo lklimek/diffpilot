@@ -580,21 +580,29 @@ fn golden_prompts_of_fixture_pr_482() {
     );
 }
 
-/// Ask states risks as scenarios (brief §1 addendum 2026-11-18); every other job keeps the question form.
+/// Ask and flow analysis describe risks, PR context reports assessed outcomes, and the plan asks questions.
 #[test]
-fn ask_and_flow_analysis_state_suspected_defects_as_risk_scenarios() {
+fn each_prompt_uses_its_job_specific_defect_form() {
     let question_form = "Suspected defects are phrased as questions to check";
     let statement_form = "A suspected defect is an LLM statement of risk";
     let flag_form = "A suspected defect is a `flag` annotation";
+    let fit_form =
+        "Investigate each fit concern and report its scoped outcome, evidence and limits.";
     for (name, prompt) in all_prompts() {
         if name.starts_with("context_pack") {
             continue;
         }
         let ask = name.starts_with("ask");
         let flow = name.contains("analyse_flow");
+        let fit = name.starts_with("pr_context");
         assert_eq!(prompt.contains(statement_form), ask, "{name}");
         assert_eq!(prompt.contains(flag_form), flow, "{name}");
-        assert_eq!(prompt.contains(question_form), !ask && !flow, "{name}");
+        assert_eq!(prompt.contains(fit_form), fit, "{name}");
+        assert_eq!(
+            prompt.contains(question_form),
+            !ask && !flow && !fit,
+            "{name}"
+        );
     }
 }
 
@@ -667,11 +675,13 @@ fn every_prompt_contains_the_rules_block() {
             instructions.contains(output_rule),
             "{name} lacks {output_rule}"
         );
-        // Ask and flow analysis state risks as scenarios (brief §1 addenda 2026-11-18); plan and PR context ask.
+        // Each job presents concerns in the form required by the review brief.
         let defect_form = if name.starts_with("ask") {
             "A suspected defect is an LLM statement of risk: a short title naming the risk class, prefixed \"Potential\""
         } else if name.contains("analyse_flow") {
             "A suspected defect is a `flag` annotation: a concrete risk scenario, never a question or a verdict."
+        } else if name.starts_with("pr_context") {
+            "Investigate each fit concern and report its scoped outcome, evidence and limits."
         } else {
             "Suspected defects are phrased as questions to check, each ending with \"?\""
         };
