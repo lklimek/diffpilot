@@ -11,6 +11,7 @@ const KIND: Record<LlmJobKind, string> = {
   flow_analysis: "Flow analysis",
   ranking: "Ranking",
   comment_assessment: "Comment assessment",
+  line_annotations: "Line annotations",
   ask: "Ask",
 };
 

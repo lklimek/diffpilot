@@ -308,6 +308,26 @@ impl Analyses<'_> {
         analysis: NewAnalysis,
         now: Timestamp,
     ) -> Result<AnalysisRecord, DbError> {
+        self.create_inner(analysis, now, false).await
+    }
+
+    /// Creates an analysis and records the explicit request atomically.
+    pub async fn create_requested(
+        &self,
+        analysis: NewAnalysis,
+        now: Timestamp,
+    ) -> Result<AnalysisRecord, DbError> {
+        self.create_inner(analysis, now, true).await
+    }
+
+    async fn create_inner(
+        &self,
+        analysis: NewAnalysis,
+        now: Timestamp,
+        requested: bool,
+    ) -> Result<AnalysisRecord, DbError> {
+        use super::pr_analysis_demand::{DemandKind, DemandSubject, record_request};
+
         let mut tx = super::write_tx(self.pool).await?;
         sqlx::query(
             "INSERT INTO analyses (id, tenant_id, pull_request_id, base_sha, head_sha, language, state, created_by,
@@ -325,6 +345,22 @@ impl Analyses<'_> {
         .bind(&analysis.created_by)
         .execute(&mut *tx)
         .await?;
+        if requested {
+            record_request(
+                &mut tx,
+                DemandSubject {
+                    tenant: &analysis.tenant_id,
+                    pr_id: analysis.pull_request_id,
+                    head: &analysis.head_sha,
+                    language: analysis.language,
+                },
+                &analysis.created_by,
+                DemandKind::Initial,
+                true,
+                now,
+            )
+            .await?;
+        }
         advance_generation(&mut tx, analysis.id).await?;
         tx.commit().await?;
         self.get(analysis.id).await
@@ -555,6 +591,54 @@ impl Analyses<'_> {
         .fetch_optional(self.pool)
         .await?;
         row.as_ref().map(record_from_row).transpose()
+    }
+
+    /// Analysis of this exact head in the reader's language, including failed ones that can be retried.
+    pub async fn latest_for_head(
+        &self,
+        tenant: &str,
+        pr_id: i64,
+        head: &CommitSha,
+        language: LlmLanguage,
+    ) -> Result<Option<AnalysisRecord>, DbError> {
+        let row = sqlx::query(concat!(
+            "SELECT ", columns!(),
+            " FROM analyses a WHERE a.tenant_id=? AND a.pull_request_id=? AND a.head_sha=?
+                 AND a.language=? AND a.state<>'cancelled' ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1",
+        ))
+        .bind(tenant).bind(pr_id).bind(&head.0).bind(wire_name(language)?)
+        .fetch_optional(self.pool).await?;
+        row.as_ref().map(record_from_row).transpose()
+    }
+
+    /// A review-ready analysis of the exact diff, preferring the reader's language.
+    pub async fn review_ready_for_revision(
+        &self,
+        tenant_id: &str,
+        pull_request_id: i64,
+        base: &CommitSha,
+        head: &CommitSha,
+        language: LlmLanguage,
+    ) -> Result<Option<AnalysisId>, DbError> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT a.id FROM analyses a WHERE a.tenant_id=? AND a.pull_request_id=?
+                 AND a.base_sha=? AND a.head_sha=? AND a.state <> 'cancelled'
+                 AND (a.state = 'finished' OR (
+                     EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=a.id AND d.kind='plan' AND d.key='')
+                     AND EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=a.id AND d.kind='pr_context' AND d.key='')
+                 ))
+             ORDER BY a.language = ? DESC, a.created_at DESC, a.rowid DESC LIMIT 1",
+        )
+        .bind(tenant_id)
+        .bind(pull_request_id)
+        .bind(&base.0)
+        .bind(&head.0)
+        .bind(wire_name(language)?)
+        .fetch_optional(self.pool)
+        .await?;
+        id.as_deref()
+            .map(|id| parse_wire(id, "analyses.id"))
+            .transpose()
     }
 
     /// Analyses still in `planning`, `running` or `paused`, oldest first: the pipeline resumes them at start.

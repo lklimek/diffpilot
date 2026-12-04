@@ -110,6 +110,21 @@ impl FlowWork<'_> {
         }
         Ok(())
     }
+    /// Ensures a flow id belongs to the accepted plan.
+    pub async fn verify_planned_flow(&self, id: AnalysisId, flow: &FlowId) -> Result<(), DbError> {
+        let plan: PlanOutput = self
+            .db
+            .documents()
+            .get(id, DocumentKind::Plan, "")
+            .await?
+            .ok_or(DbError::NotFound)?;
+        if plan.flows.iter().any(|f| f.id == *flow) {
+            Ok(())
+        } else {
+            Err(DbError::NotFound)
+        }
+    }
+
     /// Request a planned flow, newest demand first. Claimed jobs are never interrupted.
     pub async fn request(
         &self,
@@ -117,15 +132,7 @@ impl FlowWork<'_> {
         flow: &FlowId,
         now: Timestamp,
     ) -> Result<(), DbError> {
-        let plan: PlanOutput = self
-            .db
-            .documents()
-            .get(id, DocumentKind::Plan, "")
-            .await?
-            .ok_or(DbError::NotFound)?;
-        if !plan.flows.iter().any(|f| f.id == *flow) {
-            return Err(DbError::NotFound);
-        }
+        self.verify_planned_flow(id, flow).await?;
         if self
             .db
             .documents()
@@ -136,7 +143,7 @@ impl FlowWork<'_> {
             return Ok(());
         }
         let mut tx = super::write_tx(&self.db.pool).await?;
-        sqlx::query("INSERT INTO flow_work (tenant_id,analysis_id,flow_id,requested_at) SELECT tenant_id,id,?,? FROM analyses WHERE id=? ON CONFLICT(analysis_id,flow_id) DO UPDATE SET requested_at=excluded.requested_at")
+        sqlx::query("INSERT INTO flow_work (tenant_id,analysis_id,flow_id,requested_at,legacy_request) SELECT tenant_id,id,?,?,1 FROM analyses WHERE id=? ON CONFLICT(analysis_id,flow_id) DO UPDATE SET requested_at=excluded.requested_at,legacy_request=1")
             .bind(&flow.0).bind(ts(now)).bind(id.to_string()).execute(&mut *tx).await?;
         demanded(&mut tx, id, flow, now).await?;
         self.commit_job_changes(tx, id).await?;
@@ -320,10 +327,13 @@ impl FlowWork<'_> {
         if !self.ready(id).await? {
             return Ok(true);
         }
-        let demand:Option<String>=sqlx::query_scalar("SELECT w.flow_id FROM flow_work w WHERE w.analysis_id=? AND w.requested_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=w.analysis_id AND d.kind='flow' AND d.key=w.flow_id) ORDER BY w.requested_at DESC LIMIT 1").bind(id.to_string()).fetch_optional(&self.db.pool).await?;
-        Ok(match demand {
-            Some(id) => id == flow.0,
-            None => self.background(id).await?,
+        let next = {
+            let mut connection = self.db.pool.acquire().await?;
+            next_planned_flow(&mut connection, id).await?
+        };
+        Ok(match next {
+            Some(next) if next.requested => next.flow == *flow,
+            _ => self.background(id).await?,
         })
     }
 
@@ -401,6 +411,13 @@ async fn due(
         .bind(id.to_string()).fetch_optional(&mut *connection).await? {
         return Ok(Some(Due { flow: FlowId(flow), failed: false, requested: false }));
     }
+    next_planned_flow(connection, id).await
+}
+
+async fn next_planned_flow(
+    connection: &mut sqlx::SqliteConnection,
+    id: AnalysisId,
+) -> Result<Option<Due>, DbError> {
     // A flow too large to send (its `unsent` document) fails the same way again: only a request runs it.
     let row=sqlx::query("SELECT json_extract(f.value,'$.id') AS flow, w.error IS NOT NULL AS failed, w.requested_at IS NOT NULL AS requested FROM documents d, json_each(d.body,'$.flows') f JOIN analyses a ON a.id=d.analysis_id LEFT JOIN flow_work w ON w.analysis_id=a.id AND w.flow_id=json_extract(f.value,'$.id') WHERE d.analysis_id=? AND d.kind='plan' AND d.key='' AND NOT EXISTS(SELECT 1 FROM documents done WHERE done.analysis_id=a.id AND done.kind='flow' AND done.key=json_extract(f.value,'$.id')) AND (w.requested_at IS NOT NULL OR (a.background_analysis=1 AND (w.error IS NULL OR (w.auto_retries < ? AND NOT EXISTS(SELECT 1 FROM documents u WHERE u.analysis_id=a.id AND u.kind='unsent' AND u.key=json_extract(f.value,'$.id')))))) ORDER BY w.requested_at IS NOT NULL DESC, w.requested_at DESC, w.error IS NOT NULL, CAST(json_extract(f.value,'$.importance_rank') AS INTEGER) LIMIT 1")
         .bind(id.to_string()).bind(AUTO_FLOW_RETRIES).fetch_optional(&mut *connection).await?;
@@ -472,13 +489,13 @@ async fn rerun(
 
 /// After `flow` was requested: other flows' queued jobs withdrawn, and a `finished` analysis `running` again (it
 /// has a flow to analyse).
-async fn demanded(
+pub(super) async fn demanded(
     tx: &mut sqlx::SqliteConnection,
     id: AnalysisId,
     flow: &FlowId,
     now: Timestamp,
 ) -> Result<(), DbError> {
-    let rows = sqlx::query("SELECT id,attempt FROM jobs WHERE analysis_id=? AND kind='analyse_flow' AND state='queued' AND flow_id<>?")
+    let rows = sqlx::query("SELECT id,attempt FROM jobs WHERE analysis_id=? AND kind='analyse_flow' AND state='queued' AND attempt=0 AND flow_id<>?")
         .bind(id.to_string()).bind(&flow.0).fetch_all(&mut *tx).await?;
     withdraw(&mut *tx, rows, now).await?;
     sqlx::query("UPDATE analyses SET state='running' WHERE id=? AND state='finished'")
@@ -489,7 +506,7 @@ async fn demanded(
 }
 
 /// Withdraw only unclaimed work inside the same write transaction as the demand change.
-async fn withdraw(
+pub(super) async fn withdraw(
     tx: &mut sqlx::SqliteConnection,
     rows: Vec<sqlx::sqlite::SqliteRow>,
     now: Timestamp,
@@ -535,6 +552,48 @@ mod tests {
     use contracts::agent::plan::PlannedFlow;
     use contracts::api::analyses::AnalysisState;
     use contracts::common::Classification;
+
+    #[tokio::test]
+    async fn tied_requests_use_the_same_plan_order_when_picked_and_admitted() {
+        let db = Db::in_memory().await.unwrap();
+        let id = seed_analysis(&db).await.unwrap();
+        let now = Timestamp::now();
+        let plan = PlanOutput {
+            flows: [(FlowId("f1".into()), 2), (FlowId("f2".into()), 1)]
+                .into_iter()
+                .map(|(id, importance_rank)| PlannedFlow {
+                    id,
+                    title: "Flow".into(),
+                    classification: Classification::Behavioural,
+                    importance_rank,
+                    intent: "Order queued flow requests".into(),
+                    hunks: vec![],
+                    depends_on: vec![],
+                })
+                .collect(),
+            unassigned: vec![],
+            crate_notes: None,
+        };
+        let docs = db.documents();
+        docs.put(id, DocumentKind::Plan, "", &plan, now)
+            .await
+            .unwrap();
+        docs.put(id, DocumentKind::PrContext, "", &serde_json::json!({}), now)
+            .await
+            .unwrap();
+        let work = db.flow_work();
+        let lower_rank = &plan.flows[0].id;
+        let higher_rank = &plan.flows[1].id;
+        work.request(id, lower_rank, now).await.unwrap();
+        work.request(id, higher_rank, now).await.unwrap();
+        assert_eq!(
+            work.next(id).await.unwrap(),
+            NextFlow::Run(higher_rank.clone())
+        );
+        assert!(work.admitted(id, higher_rank).await.unwrap());
+        assert!(!work.admitted(id, lower_rank).await.unwrap());
+    }
+
     #[tokio::test]
     async fn demand_is_durable_newest_first_and_background_is_ranked() {
         let dir = tempfile::tempdir().unwrap();

@@ -232,8 +232,11 @@ export function mergeRanges(ranges: readonly LineRange[]): LineRange[] {
  * The lines shown on the file's side: every change with `CONTEXT_LINES` around it (a pure deletion around its
  * marker) and the ranges the reader opened. The server clamps the end of a range to the file.
  */
-export function fileRegions(file: PrFile, opened: readonly LineRange[]): LineRange[] {
-  const side = displaySide(file);
+export function fileRegions(
+  file: PrFile,
+  opened: readonly LineRange[],
+  side = displaySide(file),
+): LineRange[] {
   const around = (first: number, last: number): LineRange => ({
     start_line: Math.max(1, first - CONTEXT_LINES),
     end_line: last + CONTEXT_LINES,

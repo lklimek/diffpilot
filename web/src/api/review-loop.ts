@@ -211,21 +211,23 @@ export function useVisitComments(pr: PrRef) {
 }
 
 export type AssessmentStartIssue =
-  AssessmentAdmissionIssue | { code: "failed"; message: string } | { code: "busy" };
+  AssessmentAdmissionIssue | { code: "failed"; message: string } | { code: "busy" } | { code: "skipped" };
 
 const ASSESSMENT_CONFLICT_BACKOFF_MS = [2_000, 8_000];
 
 async function startCommentAssessment(pr: PrRef, signal?: AbortSignal): Promise<AssessmentStartIssue | null> {
   for (let attempt = 0; !signal?.aborted; attempt += 1) {
     try {
-      await api.startCommentAssessment(pr, signal);
+      const outcome = await api.startCommentAssessment(pr, signal);
+      if (outcome === "skipped") return { code: "skipped" };
+      if (outcome === null) return { code: "failed", message: "Assessment is unavailable on this server." };
       return null;
     } catch (error) {
       if (error instanceof AssessmentAdmissionError) return error.issue;
       if (!(error instanceof ApiError && error.status === 409 && error.code === "conflict")) {
         return { code: "failed", message: errorText(error, "Try again later.") };
       }
-      if (!signal) return null;
+      if (!signal) return { code: "busy" };
     }
     const delay = ASSESSMENT_CONFLICT_BACKOFF_MS[attempt];
     if (delay === undefined) return { code: "busy" };
@@ -234,9 +236,15 @@ async function startCommentAssessment(pr: PrRef, signal?: AbortSignal): Promise<
   return null;
 }
 
-/** Start a pass on entry to Comments. */
-export const useStartCommentAssessment = (pr: PrRef) =>
-  useMutation({ mutationFn: () => startCommentAssessment(pr) });
+/** Starts a PR-wide assessment in response to the reviewer's request. */
+export function useStartCommentAssessment(pr: PrRef) {
+  const invalidate = useInvalidatePr(pr);
+  return useMutation({
+    mutationFn: () => startCommentAssessment(pr),
+    onSuccess: (issue) =>
+      !issue || issue.code === "busy" || issue.code === "skipped" ? invalidate() : undefined,
+  });
+}
 
 /** Read GitHub again (RC3). A follow-up assessment has its own lifetime, separate from the read. */
 export function useReadComments(pr: PrRef, onAssessment?: (issue: AssessmentStartIssue | null) => void) {
@@ -267,7 +275,7 @@ export function useReadComments(pr: PrRef, onAssessment?: (issue: AssessmentStar
         current.assessing = false;
         if (current.controller.signal.aborted) return;
         onAssessment(issue);
-        if (!issue) void invalidate();
+        if (!issue || issue.code === "skipped") void invalidate();
       });
     },
   });

@@ -114,14 +114,14 @@ test("live progress and a failed analysis are shown on the PR page", async ({ pa
   await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
 });
 
-test("without the GitHub App: warning, Start analysis anyway", async ({ page }) => {
+test("without the GitHub App: the warning still allows analysis", async ({ page }) => {
   await page.goto("/prs?scenario=no-app");
   await analyze(page);
   const banner = page
     .getByRole("alert")
     .filter({ hasText: "Commenting is not available for acme/node-client right now." });
   await expect(banner).toContainText("comments cannot be written");
-  await startAnalysis(page, "Start analysis anyway");
+  await startAnalysis(page);
   await expect(page).toHaveURL(PROGRESS);
 });
 

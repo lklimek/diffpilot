@@ -2,7 +2,7 @@
 // loaded by range on Show (brief §7: never a whole file at once), drawn by the shared code view.
 import { Fragment, useEffect, useState } from "react";
 import type { Annotation, LineRange, LineSide, PrFile } from "../../api/generated/types";
-import { useLines } from "../../api/queries";
+import { useLines, type CodeRevision } from "../../api/queries";
 import type { CodeViewProps } from "../../components/code-view/CodeView";
 import { ContextFold } from "../../components/code-view/ContextFold";
 import { displaySide, fileRegions, pathOn } from "../../components/files/model";
@@ -15,7 +15,10 @@ type View = Pick<
 
 interface FileCodeProps extends View {
   file: PrFile;
-  ctx: CodeContext;
+  side?: LineSide;
+  lineAnnotations?: ReadonlyMap<string, string>;
+  ctx: Omit<CodeContext, "analysisId">;
+  revision: CodeRevision;
   /** LLM remarks of every analysed step on the file's side (one ◆ each). */
   annotations: readonly Annotation[];
   /** LLM remarks of steps on the file's removed code (base line numbers). */
@@ -68,10 +71,20 @@ function RegionCode({
   last: boolean;
   onShow: (range: LineRange) => void;
 }) {
-  const { ctx, annotations, removedAnnotations, selection, revealLine, oldCode, onTotalLines, ...view } =
-    props;
+  const {
+    ctx,
+    revision,
+    annotations,
+    removedAnnotations,
+    selection,
+    revealLine,
+    oldCode,
+    onTotalLines,
+    lineAnnotations,
+    ...view
+  } = props;
   const query = { path: pathOn(file, side), side, from: range.start_line, to: range.end_line };
-  const lines = useLines(ctx.analysisId, query);
+  const lines = useLines(revision, query);
   const total = lines.data?.total_lines;
   useEffect(() => {
     if (total !== undefined) onTotalLines?.(total);
@@ -80,10 +93,12 @@ function RegionCode({
   return (
     <>
       {oldCode ? (
-        <DiffCode analysisId={ctx.analysisId} query={query} comments={ctx} />
+        <DiffCode revision={revision} query={query} comments={ctx} lineAnnotations={lineAnnotations} />
       ) : (
         <LinesCode
           ctx={ctx}
+          revision={revision}
+          lineAnnotations={lineAnnotations}
           lines={lines}
           annotations={annotations.filter((a) => overlaps(a, range))}
           removedAnnotations={removedAnnotations}
@@ -107,15 +122,14 @@ function RegionCode({
 }
 
 /** The file's changed regions in order, with the unchanged lines between them folded. */
-export function FileCode({ file, show, ...props }: FileCodeProps) {
+export function FileCode({ file, show, side = displaySide(file), ...props }: FileCodeProps) {
   const [opened, setOpened] = useState<readonly LineRange[]>([]);
-  const side = displaySide(file);
   // Every remark's first line is shown, so its one ◆ is never folded away.
   const starts = props.annotations.map((a) => ({
     start_line: a.range.start_line,
     end_line: a.range.start_line,
   }));
-  const regions = fileRegions(file, [...opened, ...starts, ...(show ? [show] : [])]);
+  const regions = fileRegions(file, [...opened, ...starts, ...(show ? [show] : [])], side);
   const onShow = (range: LineRange) => setOpened((all) => [...all, range]);
   const chunks = regions.flatMap((r) =>
     rangeChunks(pathOn(file, side), side, [r]).map((q) => ({ start_line: q.from, end_line: q.to })),

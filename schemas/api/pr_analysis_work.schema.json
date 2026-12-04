@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PrAnalysisWork",
+  "description": "The PR table's live status and its available analysis destinations.",
+  "type": "object",
+  "properties": {
+    "head": {
+      "description": "Current head.",
+      "$ref": "#/$defs/CommitSha"
+    },
+    "analysis_id": {
+      "description": "Analysis of this head, if it exists.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AnalysisId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "review_ready": {
+      "description": "Whether Flows and Dependencies can already open.",
+      "type": "boolean"
+    },
+    "initial": {
+      "description": "Plan and PR context.",
+      "$ref": "#/$defs/PrWorkRow"
+    },
+    "flows": {
+      "description": "Summary over all flows.",
+      "$ref": "#/$defs/PrWorkRow"
+    },
+    "flow_rows": {
+      "description": "The accepted plan's flows, possibly while the PR context is still running.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PrFlowWorkRow"
+      }
+    },
+    "comments": {
+      "description": "Whole-PR comment assessment.",
+      "$ref": "#/$defs/PrWorkRow"
+    },
+    "annotations": {
+      "description": "Whole-PR line annotations.",
+      "$ref": "#/$defs/PrWorkRow"
+    }
+  },
+  "required": [
+    "head",
+    "review_ready",
+    "initial",
+    "flows",
+    "flow_rows",
+    "comments",
+    "annotations"
+  ],
+  "$defs": {
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    },
+    "AnalysisId": {
+      "description": "Identifier of an analysis (one per pull request, head commit and LLM language).",
+      "type": "string",
+      "format": "uuid"
+    },
+    "PrWorkRow": {
+      "description": "A selection and the shared state it controls.",
+      "type": "object",
+      "properties": {
+        "selected": {
+          "description": "Whether this reader selected it.",
+          "type": "boolean"
+        },
+        "can_withdraw": {
+          "description": "Whether this reader can withdraw their demand.",
+          "type": "boolean"
+        },
+        "state": {
+          "description": "State of work on the current revision.",
+          "$ref": "#/$defs/PrWorkState"
+        },
+        "detail": {
+          "description": "Optional human-readable reason or progress.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "selected",
+        "can_withdraw",
+        "state"
+      ]
+    },
+    "PrWorkState": {
+      "description": "One run's progress on the PR page.",
+      "oneOf": [
+        {
+          "description": "There is no request for this revision.",
+          "type": "string",
+          "const": "idle"
+        },
+        {
+          "description": "Blocked on plan and PR context or on a user action.",
+          "type": "string",
+          "const": "waiting"
+        },
+        {
+          "description": "Work admitted but still waiting for a runner or provider allowance.",
+          "type": "string",
+          "const": "queued"
+        },
+        {
+          "description": "A runner has started this work.",
+          "type": "string",
+          "const": "running"
+        },
+        {
+          "description": "Results for the current head.",
+          "type": "string",
+          "const": "ready"
+        },
+        {
+          "description": "Some outputs are available.",
+          "type": "string",
+          "const": "partial"
+        },
+        {
+          "description": "The work failed.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "Available output belongs to an older head.",
+          "type": "string",
+          "const": "stale"
+        }
+      ]
+    },
+    "PrFlowWorkRow": {
+      "description": "A named flow from the accepted plan.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Stable plan id.",
+          "$ref": "#/$defs/FlowId"
+        },
+        "title": {
+          "description": "The accepted title.",
+          "type": "string"
+        },
+        "work": {
+          "description": "Selection state and shared progress.",
+          "$ref": "#/$defs/PrWorkRow"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "work"
+      ]
+    },
+    "FlowId": {
+      "description": "Identifier of a flow, assigned by the `plan` job: `f1`, `f2`, ….",
+      "type": "string",
+      "pattern": "^f[0-9]+$"
+    }
+  }
+}

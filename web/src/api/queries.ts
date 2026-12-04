@@ -17,12 +17,15 @@ import type {
   FilesResponse,
   FlowId,
   LlmLanguage,
+  LineAnnotations,
   LlmSelection,
   PendingReview,
   PrRef,
+  SetPrAnalysisWork,
   QuestionId,
   RangeQuery,
   RepoRef,
+  ReviewRevision,
   Settings,
   Tour,
 } from "./generated/types";
@@ -46,22 +49,118 @@ export const useMyAnalyses = (enabled: boolean, limit?: number) =>
 export const useTour = (id: AnalysisId, enabled = true) =>
   useQuery({ queryKey: ["tour", id], queryFn: () => api.getTour(id), enabled });
 
+/** Pinned manual review code, scoped to the current browser session. */
+export interface ManualCodeRevision {
+  pr: PrRef;
+  revision: ReviewRevision;
+  sessionScope: number;
+}
+
+export type CodeRevision = AnalysisId | ManualCodeRevision;
+
+export const manualFilesKey = (pr: PrRef, sessionScope: number | undefined) =>
+  ["manual-files", sessionScope, pr.repo.owner, pr.repo.name, pr.number] as const;
+
+/** Whole-PR annotation status and an optional file's explanations. Only setDemand queues work. */
+export function useLineAnnotationWork(
+  pr: PrRef,
+  revision: ReviewRevision | undefined,
+  file: string | null = null,
+) {
+  const client = useQueryClient();
+  const me = useMe();
+  const scope = me.data?.user ? me.data.sessionScope : undefined;
+  const language = me.data?.user?.language;
+  const prefix = [
+    "line-annotations",
+    scope,
+    language,
+    pr.repo.owner.toLowerCase(),
+    pr.repo.name.toLowerCase(),
+    pr.number,
+    revision,
+  ];
+  const statusKey = [...prefix, "status"];
+  const status = useQuery({
+    queryKey: statusKey,
+    queryFn:
+      revision && scope !== undefined
+        ? ({ signal }) => api.getLineAnnotations(pr, { ...revision, path: null }, scope, signal)
+        : skipToken,
+    refetchOnWindowFocus: "always",
+    refetchInterval: ({ state }) => {
+      if (state.error instanceof ApiError && state.error.code === "pr_head_changed") return false;
+      switch (state.data?.state) {
+        case "ready":
+          return false;
+        case "queued":
+        case "running":
+          return 1800;
+        default:
+          return 8000;
+      }
+    },
+  });
+  const completed = status.data?.completed_lines ?? 0;
+  const lines = useQuery({
+    queryKey: [...prefix, file, completed],
+    queryFn:
+      revision && scope !== undefined && file && completed > 0 && !status.isError
+        ? ({ signal }) => api.getLineAnnotations(pr, { ...revision, path: file }, scope, signal)
+        : skipToken,
+  });
+  const setDemand = useMutation({
+    mutationFn: (requested: boolean) => {
+      if (!revision || scope === undefined)
+        throw new ApiError(403, "csrf_rejected", "Sign in and open the current revision first.");
+      return api.setLineAnnotations(pr, { revision, requested }, scope);
+    },
+    onSuccess: (value: LineAnnotations) => {
+      client.setQueryData(statusKey, value);
+      void client.invalidateQueries({ queryKey: prefix });
+    },
+  });
+  return { status, lines, setDemand };
+}
+
+function refreshManualFilesOnMoved<T>(client: QueryClient, id: ManualCodeRevision, read: Promise<T>) {
+  return read.catch((error: unknown) => {
+    if (error instanceof ApiError && error.code === "pr_head_changed")
+      void client.invalidateQueries({ queryKey: manualFilesKey(id.pr, id.sessionScope) });
+    throw error;
+  });
+}
+
 /** The query of a range's lines, shared by `useLines` and one-off reads of the same cache entry. */
-export const linesQuery = (id: AnalysisId, query: RangeQuery) => ({
+export const linesQuery = (id: CodeRevision, query: RangeQuery) => ({
   queryKey: ["lines", id, query],
-  queryFn: () => api.getLines(id, query),
+  queryFn: ({ client }: { client: QueryClient }) =>
+    typeof id === "string"
+      ? api.getLines(id, query)
+      : refreshManualFilesOnMoved(
+          client,
+          id,
+          api.getPrFileLines(id.pr, { ...query, ...id.revision }, id.sessionScope),
+        ),
   staleTime: Infinity,
 });
 
 /** Lines of a range; disabled while `query` is undefined. */
-export const useLines = (id: AnalysisId, query: RangeQuery | undefined) =>
+export const useLines = (id: CodeRevision, query: RangeQuery | undefined) =>
   useQuery({ ...linesQuery(id, query!), enabled: query !== undefined });
 
 /** Classic diff of a range; disabled while `query` is undefined. */
-export const useDiff = (id: AnalysisId, query: RangeQuery | undefined) =>
+export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) =>
   useQuery({
     queryKey: ["diff", id, query],
-    queryFn: () => api.getDiff(id, query!),
+    queryFn: ({ client }) =>
+      typeof id === "string"
+        ? api.getDiff(id, query!)
+        : refreshManualFilesOnMoved(
+            client,
+            id,
+            api.getPrFileDiff(id.pr, { ...query!, ...id.revision }, id.sessionScope),
+          ),
     enabled: query !== undefined,
     staleTime: Infinity,
   });
@@ -264,18 +363,31 @@ export const useDeleteFeedback = (id: AnalysisId) => {
 };
 
 /** The user's GitHub pending review of the PR. */
-export const usePendingReview = (id: AnalysisId) =>
-  useQuery({ queryKey: ["pending-review", id], queryFn: () => api.getPendingReview(id) });
+export const usePendingReview = (id: CodeRevision) =>
+  useQuery({
+    queryKey: ["pending-review", id],
+    queryFn: () =>
+      typeof id === "string" ? api.getPendingReview(id) : api.getPrPendingReview(id.pr, id.sessionScope),
+  });
 
 /** Comment writes into the pending review; each refreshes the review, a new comment also the feedback. */
-export const useCommentActions = (id: AnalysisId) => {
+export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) => void) => {
   const client = useQueryClient();
   const refresh = () => client.invalidateQueries({ queryKey: ["pending-review", id] });
   const setComments = (change: (review: PendingReview) => PendingReview) =>
     client.setQueryData<PendingReview>(["pending-review", id], (review) => review && change(review));
+  const write = <T>(request: Promise<T>) =>
+    request.catch((error: unknown) => {
+      onError?.(error);
+      throw error;
+    });
   return {
     create: async (request: CreateCommentRequest) => {
-      const response = await api.createComment(id, request);
+      const response = await write(
+        typeof id === "string"
+          ? api.createComment(id, request)
+          : api.createPrPendingComment(id.pr, id.revision, request, id.sessionScope),
+      );
       setComments((r) => ({
         ...r,
         comments: [...r.comments.filter((c) => c.id !== response.comment.id), response.comment],
@@ -285,12 +397,20 @@ export const useCommentActions = (id: AnalysisId) => {
       return response;
     },
     edit: async (commentId: string, body: string) => {
-      const comment = await api.updateComment(id, commentId, { body });
+      const comment = await write(
+        typeof id === "string"
+          ? api.updateComment(id, commentId, { body })
+          : api.updatePrPendingComment(id.pr, id.revision, commentId, { body }, id.sessionScope),
+      );
       setComments((r) => ({ ...r, comments: r.comments.map((c) => (c.id === comment.id ? comment : c)) }));
       void refresh();
     },
     remove: async (commentId: string) => {
-      await api.deleteComment(id, commentId);
+      await write(
+        typeof id === "string"
+          ? api.deleteComment(id, commentId)
+          : api.deletePrPendingComment(id.pr, id.revision, commentId, id.sessionScope),
+      );
       setComments((r) => ({ ...r, comments: r.comments.filter((c) => c.id !== commentId) }));
       void refresh();
     },
@@ -299,11 +419,55 @@ export const useCommentActions = (id: AnalysisId) => {
 
 /** Resolves a PR URL: the PR now, its latest analysis, head moved, commenting available. */
 export const prCheckKey = (url: string) => ["pr-check", url] as const;
-export const useResolvePr = (url: string) =>
-  useQuery({ queryKey: prCheckKey(url), queryFn: () => api.resolvePr({ url }), retry: false });
+export const useResolvePr = (url: string, enabled: boolean) =>
+  useQuery({ queryKey: prCheckKey(url), queryFn: () => api.resolvePr({ url }), retry: false, enabled });
 
 /** Requests a fresh analysis of a PR at the head the user saw. */
 export const useCreateAnalysis = () => useMutation({ mutationFn: api.createAnalysis });
+
+/** Reading the PR table only observes work requested by reviewers. */
+export function usePrAnalysisWork(pr: PrRef, checkUrl: string) {
+  const me = useMe();
+  const scope = me.data?.user ? me.data.sessionScope : undefined;
+  const language = me.data?.user?.language;
+  const key = ["pr-analysis-work", scope, language, pr.repo.owner, pr.repo.name, pr.number];
+  const client = useQueryClient();
+  const read = useQuery({
+    queryKey: key,
+    queryFn: scope === undefined ? skipToken : ({ signal }) => api.getPrAnalysisWork(pr, scope, signal),
+    refetchInterval: ({ state }) => {
+      const work = state.data;
+      return work &&
+        [work.initial, work.flows, work.comments, work.annotations].some(
+          ({ state }) => state === "queued" || state === "running" || state === "waiting",
+        )
+        ? 1800
+        : 8000;
+    },
+  });
+  const request = useMutation({
+    mutationFn: (body: SetPrAnalysisWork) => {
+      if (scope === undefined) throw new ApiError(403, "csrf_rejected", "Your sign-in changed.");
+      return api.setPrAnalysisWork(pr, body, scope);
+    },
+    onSuccess: (work) => {
+      client.setQueryData(key, work);
+      void client.invalidateQueries({ queryKey: prCheckKey(checkUrl) });
+      void client.invalidateQueries({ queryKey: ["pr-page", pr.repo.owner, pr.repo.name, pr.number] });
+      if (work.analysis_id) void client.invalidateQueries({ queryKey: ["tour", work.analysis_id] });
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && (error.code === "conflict" || error.code === "pr_head_changed")) {
+        void client.invalidateQueries({ queryKey: key });
+        if (error.code === "pr_head_changed") {
+          void client.invalidateQueries({ queryKey: prCheckKey(checkUrl) });
+          void client.invalidateQueries({ queryKey: ["pr-page", pr.repo.owner, pr.repo.name, pr.number] });
+        }
+      }
+    },
+  });
+  return { read, request };
+}
 
 /** Cancels an analysis (partial results are discarded). */
 export const useCancelAnalysis = () => useMutation({ mutationFn: api.cancelAnalysis });

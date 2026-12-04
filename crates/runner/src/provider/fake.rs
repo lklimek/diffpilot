@@ -268,8 +268,8 @@ impl FakeProvider {
             .send(ProviderEvent::OutputReady(finished.output.clone()))
             .await;
         Ok(ProviderOutcome {
-            runtime_session: (!matches!(kind, JobKind::JudgeWork | JobKind::VerifyComments)).then(
-                || {
+            runtime_session: (!kind.uses_tool_free_workspace() && kind != JobKind::VerifyComments)
+                .then(|| {
                     let resumed = call
                         .job_spec
                         .working_session
@@ -295,11 +295,10 @@ impl FakeProvider {
                             .and_then(|w| w.preflight.clone())
                             .map(Box::new),
                     }
-                },
-            ),
+                }),
             session_turns: None,
             output: finished.output,
-            session_id: (!matches!(kind, JobKind::JudgeWork | JobKind::VerifyComments))
+            session_id: (!kind.uses_tool_free_workspace() && kind != JobKind::VerifyComments)
                 .then_some(finished.thread_id)
                 .flatten(),
             usage: usage_delta(
@@ -384,8 +383,26 @@ fn stream(kind: JobKind, prompt: &str) -> Result<String, ProviderError> {
     match kind {
         JobKind::JudgeWork => Ok(answer_stream(&judge_answer(prompt)?)),
         JobKind::VerifyComments => Ok(answer_stream(&verify_answer(prompt)?)),
+        JobKind::ExplainLines => Ok(answer_stream(&explain_answer(prompt)?)),
         _ => recorded(kind, prompt).map(str::to_owned),
     }
+}
+
+fn explain_answer(prompt: &str) -> Result<Value, ProviderError> {
+    let excerpt = prompt
+        .split_once(contracts::agent::explain_lines::EXCERPT_MARKER)
+        .and_then(|(_, data)| serde_json::from_str::<Value>(data).ok());
+    let expected = excerpt
+        .as_ref()
+        .and_then(|data| data["expected"].as_array())
+        .ok_or_else(|| ProviderError::Failed {
+            message: "the fake provider found no line anchors".to_owned(),
+        })?;
+    let lines = expected
+        .iter()
+        .map(|line| json!({"line": line, "text": "Fake line explanation for tests."}))
+        .collect::<Vec<_>>();
+    Ok(json!({"lines": lines}))
 }
 
 /// A valid neutral answer to every item of the prompt's judge input: each asked part 0 (defect likelihood and
@@ -461,11 +478,10 @@ fn recorded(kind: JobKind, prompt: &str) -> Result<&'static str, ProviderError> 
         JobKind::Plan => "plan".to_owned(),
         JobKind::PrContext => "pr-context".to_owned(),
         JobKind::AnalyseFlow => format!("analyse-flow-{}", flow_number(prompt).unwrap_or(1)),
-        JobKind::Ask | JobKind::JudgeWork | JobKind::VerifyComments => {
+        JobKind::Ask | JobKind::JudgeWork | JobKind::VerifyComments | JobKind::ExplainLines => {
             return Err(ProviderError::Failed {
-                message:
-                    "the fake provider has no recording for ask, judge_work or verify_comments jobs"
-                        .to_owned(),
+                message: "the fake provider has no stored recording for this kind of job"
+                    .to_owned(),
             });
         }
     };

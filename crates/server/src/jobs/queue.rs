@@ -186,6 +186,7 @@ impl JobExecutor for QueueExecutor {
                 JobTarget::PullRequestComments(target) => {
                     return self.submit_verify(target.pass_id, request).await;
                 }
+                JobTarget::LineAnnotations { .. } => return Err(DbError::Conflict.into()),
             };
             let stage = request.stage.clone();
             let generation = request.generation;

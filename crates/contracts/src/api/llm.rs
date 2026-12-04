@@ -61,6 +61,8 @@ pub enum LlmJobKind {
     Ranking,
     /// Comment assessment.
     CommentAssessment,
+    /// Explanations of changed lines in Files.
+    LineAnnotations,
     /// An Ask question.
     Ask,
 }

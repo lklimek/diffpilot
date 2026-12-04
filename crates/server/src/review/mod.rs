@@ -18,6 +18,8 @@ use crate::github::{checks, threads};
 use crate::state::AppState;
 
 pub mod comments;
+pub(crate) mod line_annotations;
+pub(crate) mod manual;
 pub mod viewed;
 
 /// Threads and CI status of the pull request, read once at ingest with the analysis creator's token; stored as

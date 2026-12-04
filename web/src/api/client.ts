@@ -39,6 +39,8 @@ import type {
   NotificationChannel,
   NotificationSettings,
   PrPage,
+  PrAnalysisWork,
+  SetPrAnalysisWork,
   PrRef,
   PutChannelRequest,
   UserEvent,
@@ -71,6 +73,11 @@ import type {
   ItemPage,
   ItemQuery,
   LinesResponse,
+  LineAnnotations,
+  LineAnnotationsQuery,
+  SetLineAnnotationsRequest,
+  ManualFilesResponse,
+  ManualRangeQuery,
   LogoutRequest,
   MeResponse,
   PendingComment,
@@ -81,6 +88,7 @@ import type {
   RefreshStatus,
   ResolvePrRequest,
   ResolvePrResponse,
+  ReviewRevision,
   RepoRef,
   RepoSettings,
   ReviewState,
@@ -88,6 +96,7 @@ import type {
   SetLanguageRequest,
   SetTimeZoneRequest,
   SetViewedRequest,
+  SetPrViewedRequest,
   Settings,
   SnoozeRequest,
   StepId,
@@ -308,14 +317,24 @@ export function createApiClient(baseUrl = "") {
   }
 
   function call<T>(name: RouteName, options?: CallOptions): Promise<T>;
-  function call<T>(name: RouteName, options: CallOptions, allowAbsent: true): Promise<T | null>;
-  async function call<T>(name: RouteName, options: CallOptions = {}, allowAbsent = false): Promise<T | null> {
+  function call<T>(
+    name: RouteName,
+    options: CallOptions,
+    allowAbsent: true,
+    read?: (response: Response) => T,
+  ): Promise<T | null>;
+  async function call<T>(
+    name: RouteName,
+    options: CallOptions = {},
+    allowAbsent = false,
+    read?: (response: Response) => T,
+  ): Promise<T | null> {
     const route = routes[name];
     const needsCsrf = route.auth === "session_csrf";
     const scoped = options.sessionScope !== undefined;
     const requestCsrf = () => {
       if (scoped && (options.sessionScope !== sessionScope || !csrfToken)) {
-        throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reopen Settings and try again.");
+        throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reload this page and try again.");
       }
       return needsCsrf || scoped ? (csrfToken ?? null) : null;
     };
@@ -335,6 +354,7 @@ export function createApiClient(baseUrl = "") {
     }
     if (allowAbsent && response.status === 501) return null;
     if (!response.ok) throw await errorOf(response);
+    if (read) return read(response);
     // 204, and the 202 of RC3 and RC6, carry no body.
     const body = await response.text();
     return (body ? JSON.parse(body) : undefined) as T;
@@ -398,6 +418,32 @@ export function createApiClient(baseUrl = "") {
     askAnchored: (id: AnalysisId, body: AnchoredAskRequest) =>
       call<AskQuestion>("askAnchored", { params: { id }, body }),
     getFiles: (id: AnalysisId) => call<FilesResponse>("getFiles", { params: { id } }),
+    getPrFiles: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
+      call<ManualFilesResponse>("getPrFiles", { params: prParams(pr), sessionScope, signal }),
+    getPrFileLines: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>
+      call<LinesResponse>("getPrFileLines", { params: prParams(pr), query: { ...query }, sessionScope }),
+    getPrFileDiff: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>
+      call<DiffResponse>("getPrFileDiff", { params: prParams(pr), query: { ...query }, sessionScope }),
+    setPrFileViewed: (pr: PrRef, body: SetPrViewedRequest, sessionScope: number) =>
+      call<void>("setPrFileViewed", { params: prParams(pr), body, sessionScope }),
+    getLineAnnotations: (
+      pr: PrRef,
+      query: LineAnnotationsQuery,
+      sessionScope: number,
+      signal?: AbortSignal,
+    ) =>
+      call<LineAnnotations>("getLineAnnotations", {
+        params: prParams(pr),
+        query: definedParams(query),
+        sessionScope,
+        signal,
+      }),
+    setLineAnnotations: (pr: PrRef, body: SetLineAnnotationsRequest, sessionScope: number) =>
+      call<LineAnnotations>("setLineAnnotations", { params: prParams(pr), body, sessionScope }),
+    getPrAnalysisWork: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
+      call<PrAnalysisWork>("getPrAnalysisWork", { params: prParams(pr), sessionScope, signal }),
+    setPrAnalysisWork: (pr: PrRef, body: SetPrAnalysisWork, sessionScope: number) =>
+      call<PrAnalysisWork>("setPrAnalysisWork", { params: prParams(pr), body, sessionScope }),
     setFileViewed: (id: AnalysisId, body: SetViewedRequest) =>
       call<void>("setFileViewed", { params: { id }, body }),
     getDependencies: (id: AnalysisId) => call<DependencyView>("getDependencies", { params: { id } }),
@@ -413,6 +459,39 @@ export function createApiClient(baseUrl = "") {
       call<PendingComment>("updateComment", { params: { id, comment_id: commentId }, body }),
     deleteComment: (id: AnalysisId, commentId: string) =>
       call<void>("deleteComment", { params: { id, comment_id: commentId } }),
+    getPrPendingReview: (pr: PrRef, sessionScope: number) =>
+      call<PendingReview>("getPrPendingReview", { params: prParams(pr), sessionScope }),
+    createPrPendingComment: (
+      pr: PrRef,
+      query: ReviewRevision,
+      body: CreateCommentRequest,
+      sessionScope: number,
+    ) =>
+      call<CreateCommentResponse>("createPrPendingComment", {
+        params: prParams(pr),
+        query: { ...query },
+        body,
+        sessionScope,
+      }),
+    updatePrPendingComment: (
+      pr: PrRef,
+      query: ReviewRevision,
+      commentId: string,
+      body: UpdateCommentRequest,
+      sessionScope: number,
+    ) =>
+      call<PendingComment>("updatePrPendingComment", {
+        params: { ...prParams(pr), comment_id: commentId },
+        query: { ...query },
+        body,
+        sessionScope,
+      }),
+    deletePrPendingComment: (pr: PrRef, query: ReviewRevision, commentId: string, sessionScope: number) =>
+      call<void>("deletePrPendingComment", {
+        params: { ...prParams(pr), comment_id: commentId },
+        query: { ...query },
+        sessionScope,
+      }),
     cancelAnalysis: (id: AnalysisId) => call<AnalysisSummary>("cancelAnalysis", { params: { id } }),
     retryAnalysis: (id: AnalysisId) => call<AnalysisSummary>("retryAnalysis", { params: { id } }),
     getCodex: () => call<CredentialStatus>("getCodex"),
@@ -509,7 +588,9 @@ export function createApiClient(baseUrl = "") {
     },
     visitComments: (pr: PrRef) => optional<void>("visitComments", { params: prParams(pr) }),
     startCommentAssessment: (pr: PrRef, signal?: AbortSignal) =>
-      optional<void>("startCommentAssessment", { params: prParams(pr), signal }),
+      call("startCommentAssessment", { params: prParams(pr), signal }, true, (response) =>
+        response.status === 204 ? "skipped" : "queued",
+      ),
     readComments: (pr: PrRef) => call<void>("readComments", { params: prParams(pr) }),
     listCommentItems: (pr: PrRef, query: ItemsQuery = { state: null, kind: null }) =>
       call<CommentItem[]>("listCommentItems", { params: prParams(pr), query: definedParams(query) }),

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetLineAnnotationsRequest",
+  "description": "Requests generation, or withdraws this reader's queued work.",
+  "type": "object",
+  "properties": {
+    "revision": {
+      "description": "Currently displayed diff.",
+      "$ref": "#/$defs/ReviewRevision"
+    },
+    "requested": {
+      "description": "True to request and retry any missing work.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "revision",
+    "requested"
+  ],
+  "$defs": {
+    "ReviewRevision": {
+      "description": "The immutable revisions the browser opened in manual Files.",
+      "type": "object",
+      "properties": {
+        "base_sha": {
+          "description": "Merge base of the diff.",
+          "$ref": "#/$defs/CommitSha"
+        },
+        "head_sha": {
+          "description": "Head commit of the diff.",
+          "$ref": "#/$defs/CommitSha"
+        }
+      },
+      "required": [
+        "base_sha",
+        "head_sha"
+      ]
+    },
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    }
+  }
+}

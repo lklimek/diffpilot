@@ -345,6 +345,10 @@ fn samples() -> Vec<(JobKind, Value)> {
             }]}),
         ),
         (
+            JobKind::ExplainLines,
+            json!({"lines": [{"line": 96, "text": "Passes the timeout into the retry call."}]}),
+        ),
+        (
             JobKind::VerifyComments,
             json!({"purpose": "Retries failed RPC calls.", "answer": null, "items": [{
                 "item": "C1", "validity": "valid",
@@ -394,6 +398,12 @@ fn samples_validate_and_round_trip() {
             JobKind::VerifyComments => serde_json::to_value(
                 serde_json::from_value::<VerifyCommentsOutput>(sample.clone())
                     .expect("verify_comments"),
+            ),
+            JobKind::ExplainLines => serde_json::to_value(
+                serde_json::from_value::<contracts::agent::explain_lines::ExplainLinesOutput>(
+                    sample.clone(),
+                )
+                .expect("line explanations"),
             ),
         }
         .expect("serialises");

@@ -8,6 +8,7 @@ use analysis::blob::{Blob, Limits};
 use analysis::diff::FileDiff;
 use analysis::prepass::{self, Prepass, PrepassError};
 use contracts::api::analyses::AnalysisSummary;
+use contracts::api::pr::PrSummary;
 use contracts::common::LineSide;
 use contracts::ids::AnalysisId;
 use contracts::time::Timestamp;
@@ -64,7 +65,7 @@ pub async fn ensure(
     if let Some(prepass) = stored(state, summary.id).await? {
         return Ok(prepass);
     }
-    let prepass = compute(summary, mirror, files).await?;
+    let prepass = compute(&summary.pr, mirror, files).await?;
     store(state, summary.id, &prepass).await?;
     Ok(prepass)
 }
@@ -80,7 +81,7 @@ pub async fn ensure_for_read(
     if let Some(prepass) = stored(state, summary.id).await? {
         return Ok(prepass);
     }
-    let prepass = compute(summary, mirror, files).await?;
+    let prepass = compute(&summary.pr, mirror, files).await?;
     if let Err(error) = store(state, summary.id, &prepass).await {
         tracing::warn!(
             analysis = %summary.id,
@@ -108,12 +109,12 @@ async fn store(state: &AppState, analysis: AnalysisId, prepass: &Prepass) -> Res
     Ok(())
 }
 
-async fn compute(
-    summary: &AnalysisSummary,
+pub(crate) async fn compute(
+    pr: &PrSummary,
     mirror: &Path,
     files: &[FileDiff],
 ) -> Result<Prepass, PrepassRunError> {
-    let (base, head) = (&summary.pr.base_sha, &summary.pr.head_sha);
+    let (base, head) = (&pr.base_sha, &pr.head_sha);
     let base_paths = mirror::tree_paths(mirror, base).await?;
     let wanted = prepass::files_to_read(files, &base_paths);
     let requests = wanted
@@ -155,10 +156,10 @@ async fn compute(
         }
     }
     if unread > 0 {
-        tracing::warn!(analysis = %summary.id, files = unread,
+        tracing::warn!(repo = ?pr.repo, pr = pr.number, files = unread,
             "pre-pass read limit reached; these files are classified by path only");
     }
-    let (repo, files) = (summary.pr.repo.clone(), files.to_vec());
+    let (repo, files) = (pr.repo.clone(), files.to_vec());
     tokio::task::spawn_blocking(move || {
         let mut result = prepass::prepass(&repo, &files, &base_paths, &|side, path| {
             texts.get(&(side, path.to_owned())).map(String::as_str)

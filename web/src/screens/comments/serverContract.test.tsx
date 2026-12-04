@@ -405,7 +405,7 @@ describe("Decide the rest per recommendation (plan §2.4; queue.rs decide_rest)"
 });
 
 describe("202 Accepted without a body (RC3 read again, RC6 assess again; review_loop.rs answers no body)", () => {
-  it("starts assessment on entering Comments and only reads again when there are no new items", async () => {
+  it("opens Comments and reads again without assessment when there are no new items", async () => {
     const start = vi.fn(() => new HttpResponse(null, { status: 202 }));
     const read = vi.fn(() => new HttpResponse(null, { status: 202 }));
     const user = userEvent.setup();
@@ -418,21 +418,21 @@ describe("202 Accepted without a body (RC3 read again, RC6 assess again; review_
     expect(start).not.toHaveBeenCalled();
     await user.click(open);
     await screen.findByRole("navigation", { name: "Queue" });
-    expect(start).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
     await user.click(await screen.findByRole("button", { name: "Questions waiting" }));
     await user.click(screen.getByRole("button", { name: "Read GitHub again" }));
     await waitFor(() => expect(read).toHaveBeenCalledOnce());
     await waitFor(() => expect(screen.getByRole("button", { name: "Read GitHub again" })).toBeEnabled());
-    expect(start).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
   });
 
-  it("starts another assessment when Read GitHub again finds a new item", async () => {
+  it("starts an assessment when Read GitHub again finds a new item", async () => {
     let starts = 0;
     const user = userEvent.setup();
     server.use(
       http.post("/api/v1/prs/:owner/:name/:number/comments/assess", () => {
         starts += 1;
-        if (starts === 2) byNo(90).title = "Assessment of newly read item";
+        byNo(90).title = "Assessment of newly read item";
         return new HttpResponse(null, { status: 202 });
       }),
       http.post("/api/v1/prs/:owner/:name/:number/comments/read", () => {
@@ -445,7 +445,7 @@ describe("202 Accepted without a body (RC3 read again, RC6 assess again; review_
     await user.click(await screen.findByRole("button", { name: "Questions waiting" }));
     await user.click(screen.getByRole("button", { name: "Read GitHub again" }));
     expect(await screen.findByRole("button", { name: /C90.*Assessment of newly read item/ })).toBeVisible();
-    expect(starts).toBe(2);
+    expect(starts).toBe(1);
   });
 
   it("assesses newly read items after a single-item pass releases the PR", async () => {
@@ -469,7 +469,7 @@ describe("202 Accepted without a body (RC3 read again, RC6 assess again; review_
             { status: 409 },
           );
         }
-        if (starts > 1) byNo(90).title = "Assessment of newly read item";
+        byNo(90).title = "Assessment of newly read item";
         return new HttpResponse(null, { status: 202 });
       }),
     );
@@ -481,22 +481,19 @@ describe("202 Accepted without a body (RC3 read again, RC6 assess again; review_
     await userEvent.click(screen.getByRole("button", { name: "Questions waiting" }));
     await userEvent.click(screen.getByRole("button", { name: "Read GitHub again" }));
     await waitFor(() => {
-      expect(starts).toBe(2);
+      expect(starts).toBe(1);
       expect(screen.getByRole("button", { name: "Read GitHub again" })).not.toHaveAttribute("aria-disabled");
     });
     expect(
       await screen.findByRole("button", { name: /C90.*Assessment of newly read item/ }, { timeout: 4000 }),
     ).toBeVisible();
-    expect(starts).toBe(3);
+    expect(starts).toBe(2);
   });
 
   it("stops asking for a pass after bounded conflicts and lets the read finish", async () => {
-    const start = vi
-      .fn()
-      .mockReturnValueOnce(new HttpResponse(null, { status: 202 }))
-      .mockImplementation(() =>
-        HttpResponse.json({ code: "conflict", message: "Assessment already running." }, { status: 409 }),
-      );
+    const start = vi.fn(() =>
+      HttpResponse.json({ code: "conflict", message: "Assessment already running." }, { status: 409 }),
+    );
     server.use(
       http.post("/api/v1/prs/:owner/:name/:number/comments/assess", start),
       http.post("/api/v1/prs/:owner/:name/:number/comments/read", () => {
@@ -510,20 +507,18 @@ describe("202 Accepted without a body (RC3 read again, RC6 assess again; review_
     try {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
       fireEvent.click(screen.getByRole("button", { name: "Read GitHub again" }));
-      for (const tries of [2, 3, 4]) {
+      for (const tries of [1, 2, 3]) {
         await waitFor(() => expect(start).toHaveBeenCalledTimes(tries));
         await act(() => vi.advanceTimersByTimeAsync(10_000));
       }
-      expect(
-        await screen.findByText("A pass is still running. New comments can be assessed on your next visit."),
-      ).toBeVisible();
-      expect(start).toHaveBeenCalledTimes(4);
+      expect(await screen.findByText("An assessment was already queued or running.")).toBeVisible();
+      expect(start).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("opens Comments when the visit and assessment routes return 501", async () => {
+  it("opens Comments when recording the visit returns 501", async () => {
     const absent = () => new HttpResponse(null, { status: 501 });
     const visit = vi.fn(absent);
     const assess = vi.fn(absent);
@@ -534,7 +529,7 @@ describe("202 Accepted without a body (RC3 read again, RC6 assess again; review_
     renderRoute(`${PR}/comments`);
     expect(await screen.findByRole("navigation", { name: "Queue" })).toBeVisible();
     expect(visit).toHaveBeenCalledOnce();
-    expect(assess).toHaveBeenCalledOnce();
+    expect(assess).not.toHaveBeenCalled();
   });
 
   it("Assess again says it was asked", async () => {

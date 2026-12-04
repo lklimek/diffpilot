@@ -19,7 +19,7 @@ import type {
   RangeQuery,
   RiskBand,
 } from "../../api/generated/types";
-import { useDiff, useLines } from "../../api/queries";
+import { useDiff, useLines, type CodeRevision } from "../../api/queries";
 import { highlight } from "../../app/highlight";
 import { ClassicDiff } from "../../components/code-view/ClassicDiff";
 import { CodeView } from "../../components/code-view/CodeView";
@@ -90,8 +90,8 @@ export interface CodeContext {
   /** A pending comment to show open where its line is displayed. */
   revealComment: string | null;
   /** Edit and delete of a pending comment, on GitHub. */
-  onEditComment: (commentId: string, body: string) => Promise<void>;
-  onDeleteComment: (commentId: string) => Promise<void>;
+  onEditComment?: (commentId: string, body: string) => Promise<void>;
+  onDeleteComment?: (commentId: string) => Promise<void>;
   /** The line an evidence link jumped to: highlighted briefly where it is displayed. */
   flash?: Evidence | null;
   /** "Show in Inspector" of a remark or GitHub thread popover. */
@@ -119,8 +119,10 @@ interface LinesCodeProps extends Pick<
   | "beforeControl"
   | "afterControl"
   | "leadingControl"
+  | "lineAnnotations"
 > {
-  ctx: CodeContext;
+  ctx: Omit<CodeContext, "analysisId">;
+  revision: CodeRevision;
   revealLine?: number;
   lines: UseQueryResult<LinesResponse>;
   annotations?: readonly Annotation[];
@@ -131,7 +133,7 @@ interface LinesCodeProps extends Pick<
 }
 
 /** A code view of fetched lines, or their loading / error state; truncated removed blocks load on demand. */
-export function LinesCode({ ctx, lines, ...view }: LinesCodeProps) {
+export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
   // Removed blocks whose rest the user asked for, by their first base line.
   const [opened, setOpened] = useState<readonly number[]>([]);
   const githubLine = useGithubLines(ctx, lines.data?.path);
@@ -183,10 +185,12 @@ export function LinesCode({ ctx, lines, ...view }: LinesCodeProps) {
       {data.deleted
         .filter((block) => opened.includes(block.base_start))
         .map((block) => (
-          <ChunkedCode
+          <CodeChunks
             key={block.base_start}
             ctx={ctx}
-            path={data.path}
+            revision={revision}
+            lineAnnotations={view.lineAnnotations}
+            path={ctx.files?.find((file) => pathOn(file, data.side) === data.path)?.old_path ?? data.path}
             side="base"
             ranges={[
               {
@@ -241,20 +245,52 @@ function useGithubLines(
 
 /** Code view of one range of at most `MAX_RANGE_LINES` lines. */
 export function RangeCode({ ctx, query }: { ctx: CodeContext; query: RangeQuery }) {
-  return <LinesCode ctx={ctx} lines={useLines(ctx.analysisId, query)} />;
+  return <CodeRange ctx={ctx} revision={ctx.analysisId} query={query} />;
 }
 
-/** Code of line ranges of any length (impact, quiet rows, removed code): one request-sized part at a time. */
-export function ChunkedCode({
+function CodeRange({
   ctx,
-  path,
-  side,
-  ranges,
+  revision,
+  query,
+  lineAnnotations,
 }: {
-  ctx: CodeContext;
+  ctx: Omit<CodeContext, "analysisId">;
+  revision: CodeRevision;
+  query: RangeQuery;
+  lineAnnotations?: ReadonlyMap<string, string>;
+}) {
+  return (
+    <LinesCode
+      ctx={ctx}
+      revision={revision}
+      lines={useLines(revision, query)}
+      lineAnnotations={lineAnnotations}
+    />
+  );
+}
+
+interface Chunks {
   path: string;
   side: LineSide;
   ranges: readonly LineRange[];
+}
+
+/** Code of line ranges of any length (impact, quiet rows, removed code): one request-sized part at a time. */
+export function ChunkedCode({ ctx, ...chunks }: Chunks & { ctx: CodeContext }) {
+  return <CodeChunks ctx={ctx} revision={ctx.analysisId} {...chunks} />;
+}
+
+function CodeChunks({
+  ctx,
+  revision,
+  path,
+  side,
+  ranges,
+  lineAnnotations,
+}: Chunks & {
+  ctx: Omit<CodeContext, "analysisId">;
+  revision: CodeRevision;
+  lineAnnotations?: ReadonlyMap<string, string>;
 }) {
   const chunks = rangeChunks(path, side, ranges);
   const [shown, setShown] = useState(1);
@@ -262,7 +298,13 @@ export function ChunkedCode({
   return (
     <div data-code-path={path} className="grid gap-1.5">
       {chunks.slice(0, shown).map((query) => (
-        <RangeCode key={`${query.from}-${query.to}`} ctx={ctx} query={query} />
+        <CodeRange
+          key={`${query.from}-${query.to}`}
+          ctx={ctx}
+          revision={revision}
+          query={query}
+          lineAnnotations={lineAnnotations}
+        />
       ))}
       {next && (
         <Tooltip
@@ -297,7 +339,7 @@ export function FileDiffCode({ ctx, path, side }: { ctx: CodeContext; path: stri
   return (
     <div data-code-path={path} className="grid gap-1.5">
       {chunks.slice(0, shown).map((query) => (
-        <DiffCode key={query.from} analysisId={ctx.analysisId} query={query} comments={ctx} />
+        <DiffCode key={query.from} revision={ctx.analysisId} query={query} comments={ctx} />
       ))}
       {next && (
         <Tooltip tip="Loads the next part of this file's classic diff; nothing is hidden by the comment/import switch.">
@@ -316,11 +358,13 @@ export function FileDiffCode({ ctx, path, side }: { ctx: CodeContext; path: stri
 
 /** Classic diff of a range ("Show old code", inspector section 1). */
 export function DiffCode({
-  analysisId,
+  revision,
   query,
   comments,
+  lineAnnotations,
 }: {
-  analysisId: AnalysisId;
+  revision: CodeRevision;
+  lineAnnotations?: ReadonlyMap<string, string>;
   query: RangeQuery;
   /** The reviewer's pending comments with edit and delete, marked on their lines. */
   comments?: Pick<
@@ -328,7 +372,7 @@ export function DiffCode({
     "comments" | "onEditComment" | "onDeleteComment" | "onAskLine" | "askStatus" | "pr" | "files"
   >;
 }) {
-  const diff = useDiff(analysisId, query);
+  const diff = useDiff(revision, query);
   const githubLine = useGithubLines(comments ?? {}, query.path);
   if (diff.isPending) return <StatusMessage kind="loading">Loading the diff…</StatusMessage>;
   if (diff.isError) {
@@ -340,6 +384,7 @@ export function DiffCode({
       githubLine={githubLine}
       highlight={highlight}
       comments={comments?.comments}
+      lineAnnotations={lineAnnotations}
       onEditComment={comments?.onEditComment}
       onDeleteComment={comments?.onDeleteComment}
       {...askLineActions(comments ?? {}, query.path, query.side)}

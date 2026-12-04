@@ -77,6 +77,10 @@ const NEW: &[&str] = &[
     "comment_sources",
     "user_llm_selection",
     "agent_comment_submissions",
+    "line_annotation_runs",
+    "line_annotation_requests",
+    "line_annotation_batches",
+    "pr_analysis_demand",
 ];
 const WATCH_RUNTIME: &[&str] = &[
     "probe",

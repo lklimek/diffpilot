@@ -14,6 +14,7 @@ import { PRS_PATH, SETTINGS_PAGES } from "../screens/shell/paths";
 import { SettingsRedirect, SettingsScreen } from "../screens/settings/SettingsScreen";
 import { TourScreen } from "../screens/tour/TourScreen";
 import { FilesScreen } from "../screens/files/FilesScreen";
+import { ManualFilesScreen } from "../screens/files/ManualFilesScreen";
 import { DependenciesScreen } from "../screens/deps/DependenciesScreen";
 import { ReviewRoute } from "../screens/review/ReviewRoute";
 
@@ -39,6 +40,7 @@ const pages: RouteObject[] = [
   { path: "/review", element: <LegacyReviewRedirect /> },
   { path: "/watching", element: <LegacyWatchingRedirect /> },
   { path: "/pr/:owner/:repo/:number", element: <PrScreen /> },
+  { path: "/pr/:owner/:repo/:number/files", element: <ManualFilesScreen /> },
   {
     path: "/pr/:owner/:repo/:number/comments",
     element: <CommentsRoute />,

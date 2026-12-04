@@ -28,20 +28,19 @@ const HOST_VERSION: &str = "13.7.0/71096d7/4.2/brief3";
 
 pub(super) async fn admit(
     state: &AppState,
-    pr: &PrSummary,
     review: &NewPass,
     native: &VerifyCommentsInput,
     items: &[ItemRecord],
     snapshot: Option<&Snapshot>,
     language: LlmLanguage,
+    continued: bool,
 ) -> Result<super::PassQueued, AssessError> {
     let user = UserId(review.user_id.clone().ok_or(db::error::DbError::NotFound)?);
-    let tenant = state
-        .db
-        .pull_requests()
-        .get(review.pull_request_id)
-        .await?
-        .tenant_id;
+    let record = state.db.pull_requests().get(review.pull_request_id).await?;
+    if record.pr.head_sha != review.head {
+        return Err(AssessError::HeadMoved);
+    }
+    let (tenant, pr) = (record.tenant_id, &record.pr);
     let now = Timestamp::now();
     let config = state.db.assessments().config(&user).await?;
     let mut data = snapshot
@@ -227,12 +226,17 @@ pub(super) async fn admit(
         input,
         jobs,
     };
-    match state
-        .db
-        .assessments()
-        .admit_review(&tenant, &user, &request, review, now)
-        .await
-    {
+    let assessments = state.db.assessments();
+    let result = if continued {
+        assessments
+            .continue_review(&tenant, &user, &request, review, now)
+            .await
+    } else {
+        assessments
+            .admit_review(&tenant, &user, &request, review, now)
+            .await
+    };
+    match result {
         Ok(pass) => {
             super::follow(state, pass.id, None);
             Ok(super::PassQueued::Queued)
@@ -248,7 +252,9 @@ pub(super) async fn admit(
                 {
                     Err(AssessError::MarkedItem)
                 }
-                AssessmentError::MarkedItem => Ok(super::PassQueued::Skipped),
+                AssessmentError::MarkedItem | AssessmentError::Withdrawn => {
+                    Ok(super::PassQueued::Skipped)
+                }
                 AssessmentError::Database(db::error::DbError::Conflict) => {
                     Ok(super::PassQueued::AlreadyRunning)
                 }

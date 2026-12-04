@@ -132,7 +132,7 @@ pub(super) async fn drive(
     }
     control::wait_for_resume(state, analysis).await?;
     let mirror = prepare(state, &mut summary).await?;
-    let files = diff_files(mirror.clone(), &summary).await?;
+    let files = diff_files(mirror.clone(), &summary.pr).await?;
     let snapshot = snapshot(state, &summary).await?;
     let prepass = prepass::ensure(state, &summary, &mirror, &files).await?;
     let dependencies = match deps::ensure(state, &summary, &mirror, &files).await {
@@ -466,7 +466,10 @@ impl Driver<'_> {
             }
             JobStage::PrContext => self.results.pr_context.is_some(),
             JobStage::Flow(id) => self.ended.contains_key(id),
-            JobStage::Ask(_) | JobStage::Judge { .. } | JobStage::Verify(_) => true,
+            JobStage::Ask(_)
+            | JobStage::Judge { .. }
+            | JobStage::Verify(_)
+            | JobStage::LineAnnotations(_) => true,
         }
     }
 
@@ -570,6 +573,11 @@ impl Driver<'_> {
             }
             self.put(DocumentKind::Plan, "", &plan).await?;
         }
+        self.state
+            .db
+            .pr_analysis_demand()
+            .apply_to_new_plan(self.analysis, Timestamp::now())
+            .await?;
         self.verified_plan = Some(Arc::new(verified));
         let stored: Vec<FlowId> = self
             .results
@@ -727,7 +735,10 @@ impl Driver<'_> {
                         Err(issues) => Some(issues),
                     }
                 }
-                JobStage::Ask(_) | JobStage::Judge { .. } | JobStage::Verify(_) => {
+                JobStage::Ask(_)
+                | JobStage::Judge { .. }
+                | JobStage::Verify(_)
+                | JobStage::LineAnnotations(_) => {
                     return Err(self.invalid(&stage, "not a pipeline stage"));
                 }
             }
@@ -810,7 +821,8 @@ impl Driver<'_> {
             JobStage::PrContext
             | JobStage::Ask(_)
             | JobStage::Judge { .. }
-            | JobStage::Verify(_) => Err(PipelineError::RepairExhausted {
+            | JobStage::Verify(_)
+            | JobStage::LineAnnotations(_) => Err(PipelineError::RepairExhausted {
                 stage: stage.key(),
                 what: "PR context",
             }),
@@ -964,7 +976,10 @@ impl Driver<'_> {
                 };
                 finish(RepairOf::Flow(&input), &|| prompts::analyse_flow(&input))?
             }
-            JobStage::Ask(_) | JobStage::Judge { .. } | JobStage::Verify(_) => {
+            JobStage::Ask(_)
+            | JobStage::Judge { .. }
+            | JobStage::Verify(_)
+            | JobStage::LineAnnotations(_) => {
                 return Err(self.invalid(stage, "not a pipeline stage"));
             }
         };

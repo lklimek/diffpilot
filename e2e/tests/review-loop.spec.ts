@@ -88,7 +88,7 @@ test("PR page → Comments → the LLM assessment arrives → a decision stores 
       previews.push(response.json());
   });
 
-  // The PR page reads GitHub; opening Comments starts the assessment.
+  // Both pages read GitHub; the assessment starts on request.
   await page.goto(PR_PAGE_PATH);
   const card = page.getByRole("region", { name: "Process PR comments" });
   await expect(card.getByRole("term")).toHaveText([
@@ -110,10 +110,14 @@ test("PR page → Comments → the LLM assessment arrives → a decision stores 
   await checkScreen(page);
   expect(sql(stack, "SELECT COUNT(*) FROM assessment_passes")).toEqual(["0"]);
 
+  await card.getByRole("link", { name: "Open Comments →" }).click();
+  const assess = page.getByRole("button", { name: "Assess comments", exact: true });
+  await expect(assess).toBeVisible();
+  expect(sql(stack, "SELECT COUNT(*) FROM assessment_passes")).toEqual(["0"]);
   const assessment = page.waitForResponse(
     (response) => response.request().method() === "POST" && response.url().endsWith(`${API}/comments/assess`),
   );
-  await card.getByRole("link", { name: "Open Comments →" }).click();
+  await assess.click();
   expect((await assessment).status()).toBe(202);
   await expect(page).toHaveURL(new RegExp(`${COMMENTS_PATH}$`));
   const heading = page.getByRole("heading", {

@@ -59,6 +59,7 @@ impl ApiErrorSource for CommentError {
             Self::NotFound => ApiErrorCode::NotFound,
             Self::AppNotInstalled => ApiErrorCode::AppNotInstalled,
             Self::PrHeadChanged | Self::MisplacedCommentLeft(_) => ApiErrorCode::PrHeadChanged,
+            Self::Revision(error) => error.code(),
             Self::PublishedMeanwhile { .. } | Self::MisplacedPublishedRemoved => {
                 ApiErrorCode::CommentPublished
             }
@@ -80,6 +81,7 @@ impl ApiErrorSource for CommentError {
     fn public_message(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             Self::Token(error) => return error.public_message(),
+            Self::Revision(error) => return error.public_message(),
             Self::Db(error) => return error.public_message(),
             Self::Invalid(_) => {
                 "The comment is not valid: write some text (at most 65536 characters) on existing lines."

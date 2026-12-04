@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import { ApiError, errorText } from "../../api/client";
 import type { AnalysisId, AnalysisSummary, LlmLanguage, PrRef } from "../../api/generated/types";
-import { prCheckKey, useCreateAnalysis, useResolvePr } from "../../api/queries";
+import { prCheckKey, useCreateAnalysis, type useResolvePr } from "../../api/queries";
 import { useTabActivity } from "../../app/tabStatus";
 import { Banner } from "../../components/banner/Banner";
 import { busyTip, buttonClass } from "../../components/button/button";
@@ -10,7 +10,6 @@ import { COMMENTING_UNAVAILABLE_WHY } from "../../components/comment/unavailable
 import { prGithubUrl } from "../../components/github/links";
 import { LANGUAGE_OPTION, LanguageTag } from "../../components/language-tag/LanguageTag";
 import { PrCheckCard } from "../../components/pr-check/PrCheckCard";
-import { SizeWarning } from "../../components/pr-form/SizeWarning";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { Tooltip } from "../../components/tooltip/Tooltip";
 import { GITHUB_SYNC_SETTINGS_PATH } from "../shell/paths";
@@ -19,18 +18,23 @@ import { analysisHref, openTip, reviewOutcome } from "./outcome";
 import { analysisProgressPath } from "./paths";
 
 export function PrReviewPanel({
+  check,
   pr,
   language,
   progressId,
   previous,
+  displayedHead,
+  sizeWarningId,
 }: {
+  check: ReturnType<typeof useResolvePr>;
   pr: PrRef;
   language?: LlmLanguage;
   progressId?: AnalysisId;
   previous: AnalysisSummary | null;
+  displayedHead?: string;
+  sizeWarningId?: string;
 }) {
   const url = prGithubUrl(pr);
-  const check = useResolvePr(url);
   const start = useCreateAnalysis();
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -54,6 +58,7 @@ export function PrReviewPanel({
   }
 
   const moved = outcome?.kind === "head_moved" ? outcome.analysis : undefined;
+  const headChanged = !moved && displayedHead !== undefined && result.pr.head_sha !== displayedHead;
   const existing = result.analysis;
   const liveId =
     progressId ??
@@ -62,9 +67,8 @@ export function PrReviewPanel({
     existing && existing.state.state !== "cancelled" && language && existing.language !== language
       ? language
       : null;
-  const warned = Boolean(result.size_warning) || !result.commenting_available;
   const analyze = () => {
-    if (start.isPending) return;
+    if (start.isPending || headChanged) return;
     void client.cancelQueries({ queryKey: prCheckKey(url) });
     start.mutate(
       { pr, head_sha: result.pr.head_sha },
@@ -85,15 +89,19 @@ export function PrReviewPanel({
 
   const startButton = (describedBy: string, label: string, primary: boolean) => (
     <Tooltip
-      tip={busyTip(
-        `${label}. This starts a fresh analysis of the current pull request head.`,
-        start.isPending,
-      )}
+      tip={
+        headChanged
+          ? "Reload the page to show the current PR head."
+          : busyTip(
+              `${label}. This starts a fresh analysis of the current pull request head.`,
+              start.isPending,
+            )
+      }
     >
       <button
         type="button"
-        aria-disabled={start.isPending || undefined}
-        aria-describedby={describedBy}
+        aria-disabled={start.isPending || headChanged || undefined}
+        aria-describedby={sizeWarningId ? `${describedBy} ${sizeWarningId}` : describedBy}
         onClick={analyze}
         className={buttonClass(primary ? "primary" : "plain")}
       >
@@ -101,11 +109,7 @@ export function PrReviewPanel({
       </button>
     </Tooltip>
   );
-  const newLabel = moved
-    ? `Start analysis of the new head${warned ? " anyway" : ""}`
-    : warned
-      ? "Start analysis anyway"
-      : "Start analysis";
+  const newLabel = moved ? "Start analysis of the new head" : "Start analysis";
 
   return (
     <PrCheckCard
@@ -120,7 +124,6 @@ export function PrReviewPanel({
         </>
       )}
     >
-      {result.size_warning && <SizeWarning warning={result.size_warning} />}
       {result.commenting_available ? (
         <p className="text-sm text-muted">Commenting available through the GitHub App.</p>
       ) : (

@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetPrAnalysisWork",
+  "description": "Changes only the reader's demand at the head they saw.",
+  "type": "object",
+  "properties": {
+    "head": {
+      "description": "Displayed head.",
+      "$ref": "#/$defs/CommitSha"
+    },
+    "target": {
+      "description": "Row to change.",
+      "$ref": "#/$defs/PrWorkTarget"
+    },
+    "selected": {
+      "description": "Whether the reader wants the work.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "head",
+    "target",
+    "selected"
+  ],
+  "$defs": {
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    },
+    "PrWorkTarget": {
+      "description": "Target of a single selection change.",
+      "oneOf": [
+        {
+          "description": "Initial plan and PR context.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "initial"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "All flows.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "all_flows"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "One flow of the plan.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "flow"
+            },
+            "flow_id": {
+              "description": "Id from the accepted plan.",
+              "$ref": "#/$defs/FlowId"
+            }
+          },
+          "required": [
+            "kind",
+            "flow_id"
+          ]
+        },
+        {
+          "description": "Assess discussion on the PR.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "comments"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Explain the changed lines.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "annotations"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "FlowId": {
+      "description": "Identifier of a flow, assigned by the `plan` job: `f1`, `f2`, ….",
+      "type": "string",
+      "pattern": "^f[0-9]+$"
+    }
+  }
+}

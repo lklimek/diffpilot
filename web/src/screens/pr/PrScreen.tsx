@@ -1,6 +1,7 @@
+import { useId } from "react";
 import { Link, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import { errorText } from "../../api/client";
-import { useMe } from "../../api/queries";
+import { useMe, useResolvePr } from "../../api/queries";
 import { usePrPage, useReadComments, useWatchPr } from "../../api/review-loop";
 import { useNow } from "../../app/now";
 import { usePrTabSubject } from "../../app/tabStatus";
@@ -17,6 +18,7 @@ import { APP_NAV_HREFS, MY_WORK_PATH } from "../shell/paths";
 import { PrWork } from "./PrWork";
 import { PrReviewPanel } from "./PrReviewPanel";
 import { commentsPath, prOfParams } from "./paths";
+import { PrAnalysisTable } from "./PrAnalysisTable";
 
 /** V0 PR page (plan §3.1): header, "Review the code" and "Process PR comments". */
 export function PrScreen() {
@@ -29,6 +31,10 @@ export function PrScreen() {
   usePrTabSubject(pr);
   const me = useMe();
   const login = me.data?.user?.login ?? null;
+  const check = useResolvePr(prGithubUrl(pr), login !== null);
+  const warningId = useId();
+  const sizeWarning = check.data?.size_warning ?? undefined;
+  const sizeWarningId = sizeWarning ? warningId : undefined;
   const watch = useWatchPr(pr);
   const read = useReadComments(pr);
   const navigate = useNavigate();
@@ -104,6 +110,12 @@ export function PrScreen() {
               </div>
               {read.isError && <StatusMessage kind="error">{errorText(read.error)}</StatusMessage>}
               {watch.isError && <StatusMessage kind="error">{errorText(watch.error)}</StatusMessage>}
+              <PrAnalysisTable
+                page={data}
+                fallback={check.data?.analysis ?? data.analysis}
+                sizeWarning={sizeWarning}
+                sizeWarningId={sizeWarningId}
+              />
               <div className="grid items-start gap-3.5 lg:grid-cols-2">
                 <CollapsibleSection
                   title="Review the code"
@@ -113,10 +125,13 @@ export function PrScreen() {
                 >
                   <PrReviewPanel
                     key={display}
+                    check={check}
                     pr={pr}
                     language={me.data?.user?.language}
                     progressId={progressId}
                     previous={data.analysis}
+                    displayedHead={data.head}
+                    sizeWarningId={sizeWarningId}
                   />
                 </CollapsibleSection>
                 <ProcessCommentsCard

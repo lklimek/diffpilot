@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LineAnnotations",
+  "description": "Whole-PR progress plus the selected file's available annotations.",
+  "type": "object",
+  "properties": {
+    "state": {
+      "description": "Progress of the shared request for this revision and language.",
+      "$ref": "#/$defs/LineAnnotationsState"
+    },
+    "requested": {
+      "description": "Whether this reader requested the work.",
+      "type": "boolean"
+    },
+    "completed_lines": {
+      "description": "Accepted explanations across the PR.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "total_lines": {
+      "description": "Eligible changed lines across the PR.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "detail": {
+      "description": "Why queued work is waiting for its Codex payer, when known.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "lines": {
+      "description": "Explanations for the requested file.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LineAnnotation"
+      }
+    }
+  },
+  "required": [
+    "state",
+    "requested",
+    "completed_lines",
+    "total_lines",
+    "lines"
+  ],
+  "$defs": {
+    "LineAnnotationsState": {
+      "description": "State of the whole PR request.",
+      "oneOf": [
+        {
+          "description": "Waiting for an explicit request.",
+          "type": "string",
+          "const": "idle"
+        },
+        {
+          "description": "A batch is waiting for its runner slot or usage allowance.",
+          "type": "string",
+          "const": "queued"
+        },
+        {
+          "description": "A runner has a batch.",
+          "type": "string",
+          "const": "running"
+        },
+        {
+          "description": "Some eligible lines were explained; the rest can be requested again.",
+          "type": "string",
+          "const": "partial"
+        },
+        {
+          "description": "All eligible lines were explained.",
+          "type": "string",
+          "const": "ready"
+        },
+        {
+          "description": "No explanations were accepted.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    },
+    "LineAnnotation": {
+      "description": "A checked LLM explanation of an added or removed line.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Path in the pinned tree of `side`; renamed files can have two paths.",
+          "type": "string"
+        },
+        "side": {
+          "description": "Head for an addition, base for a deletion.",
+          "$ref": "#/$defs/LineSide"
+        },
+        "line": {
+          "description": "One-based line number on that side.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "text": {
+          "description": "Explanation in the reader's selected language.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "side",
+        "line",
+        "text"
+      ]
+    },
+    "LineSide": {
+      "description": "Commit a line number refers to. Head is the common case (final code); base only for code that no longer\nexists at the head commit (a deleted file, an emptied file, removed lines without a head line to anchor to).",
+      "oneOf": [
+        {
+          "description": "Lines of the head commit.",
+          "type": "string",
+          "const": "head"
+        },
+        {
+          "description": "Lines of the base commit (removed code).",
+          "type": "string",
+          "const": "base"
+        }
+      ]
+    }
+  }
+}

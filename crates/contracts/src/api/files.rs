@@ -5,9 +5,60 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::api::tour::UnexplainedReason;
+use crate::api::pr::PrSummary;
+use crate::api::tour::{GithubThread, ThreadsStatus, UnexplainedReason};
 use crate::common::{FileRange, LineRange, LineSide, NotAnalysedCategory, ProvenanceBadge};
-use crate::ids::{CommitSha, FlowId, HunkId, StepId};
+use crate::ids::{AnalysisId, CommitSha, FlowId, HunkId, StepId};
+
+/// File tree and metadata of an admitted PR, without requiring an analysis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ManualFilesResponse {
+    /// The reviewed revisions; the base is the merge base.
+    pub pr: PrSummary,
+    /// Files and the reader's Viewed state.
+    pub files: FilesResponse,
+    /// A review-ready analysis of the same revisions, if any.
+    pub analysis_id: Option<AnalysisId>,
+    /// Submitted GitHub threads on the PR.
+    pub threads: Vec<GithubThread>,
+    /// Whether GitHub returned all of the threads.
+    pub threads_status: ThreadsStatus,
+}
+
+/// The immutable revisions the browser opened in manual Files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ReviewRevision {
+    /// Merge base of the diff.
+    pub base_sha: CommitSha,
+    /// Head commit of the diff.
+    pub head_sha: CommitSha,
+}
+
+/// A Viewed write on the displayed manual review revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SetPrViewedRequest {
+    /// The revision the reader viewed.
+    pub revision: ReviewRevision,
+    /// The file and the mark to set.
+    pub change: SetViewedRequest,
+}
+
+/// Query for a manual code read from the displayed diff.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ManualRangeQuery {
+    /// Merge base of the displayed diff.
+    pub base_sha: CommitSha,
+    /// Head commit of the displayed diff.
+    pub head_sha: CommitSha,
+    /// Path in the tree of `side`.
+    pub path: String,
+    /// Which revision supplies the requested lines.
+    pub side: LineSide,
+    /// First requested line, inclusive.
+    pub from: u32,
+    /// Last requested line, inclusive.
+    pub to: u32,
+}
 
 /// Response of `GET /api/v1/analyses/{id}/files`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

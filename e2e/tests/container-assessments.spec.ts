@@ -23,6 +23,10 @@ test("the fake container runtime returns accepted results for both frozen assess
   await page.goto(PR_PAGE_PATH);
   const comments = page.getByRole("region", { name: "Process PR comments" });
   await comments.getByRole("link", { name: "Open Comments →" }).click();
+  const assess = page.getByRole("button", { name: "Assess comments", exact: true });
+  await expect(assess).toBeEnabled();
+  expect(sql(stack, "SELECT COUNT(*) FROM assessment_method_runs")).toEqual(["0"]);
+  await assess.click();
   await expect
     .poll(
       () =>

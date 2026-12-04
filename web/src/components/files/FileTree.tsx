@@ -1,19 +1,21 @@
 import { useId } from "react";
 import type { FileViewedState, PrFile, StepId, Tour, ViewedStatus } from "../../api/generated/types";
 import { ProvenanceBadge } from "../badge/Badge";
+import { busyTip } from "../button/button";
 import { Kbd } from "../help/Kbd";
 import { NOT_ANALYSED_LABEL } from "../quiet/labels";
 import { Tooltip } from "../tooltip/Tooltip";
 import { fileName, fileTicks, treeGroups, unexplainedLines, viewedCount } from "./model";
+import type { ViewedState } from "./FileHeader";
 import { VIEWED_LOOK } from "./ViewedChip";
 
 /** Props of the Files view's file tree. */
 export interface FileTreeProps {
   files: readonly PrFile[];
   /** The tour, for the step ticks per file. */
-  tour: Tour;
+  tour?: Tour;
   /** Steps ticked in the Flows view (read-only here). */
-  ticked: readonly StepId[];
+  ticked?: readonly StepId[];
   /** Path of the open file. */
   current: string | null;
   /** Whether the Viewed marks were read from GitHub. */
@@ -21,6 +23,8 @@ export interface FileTreeProps {
   filter: string;
   onFilter: (filter: string) => void;
   onSelect: (path: string) => void;
+  viewedFor?: (file: PrFile) => ViewedState;
+  onToggleViewed?: (file: PrFile) => void;
 }
 
 const ITEM =
@@ -49,9 +53,16 @@ function Row({
   tour,
   ticked,
   onSelect,
-}: { file: PrFile; current: boolean } & Pick<FileTreeProps, "tour" | "ticked" | "onSelect">) {
-  const ticks = fileTicks(tour, file, ticked);
-  const unexplained = unexplainedLines(file);
+  viewedFor,
+  onToggleViewed,
+}: { file: PrFile; current: boolean } & Pick<
+  FileTreeProps,
+  "tour" | "ticked" | "onSelect" | "viewedFor" | "onToggleViewed"
+>) {
+  const ticks = tour ? fileTicks(tour, file, ticked ?? []) : { total: 0, ticked: 0, flows: [] };
+  const viewed = viewedFor?.(file);
+  const blocked = viewed?.saving || Boolean(viewed?.disabledReason);
+  const unexplained = tour ? unexplainedLines(file) : 0;
   const notes = [
     file.status === "renamed" && file.old_path ? `renamed from ${file.old_path}` : null,
     STATUS_NOTE[file.status] ?? null,
@@ -60,16 +71,48 @@ function Row({
   ].filter(Boolean);
   const allTicked = ticks.total > 0 && ticks.ticked === ticks.total;
   return (
-    <li>
+    <li className="relative">
+      {viewed && (
+        <Tooltip
+          className="absolute top-0.5 left-2"
+          tip={busyTip(
+            viewed.disabledReason ?? "Toggle the GitHub Viewed mark for this file.",
+            viewed.saving,
+          )}
+        >
+          <button
+            type="button"
+            role="checkbox"
+            aria-label={`Viewed: ${file.path}`}
+            aria-checked={viewed.state === "viewed"}
+            aria-disabled={blocked || undefined}
+            aria-busy={viewed.saving || undefined}
+            onClick={() => !blocked && onToggleViewed?.(file)}
+            className="flex size-6 cursor-pointer items-center justify-center rounded hover:bg-accent-bg aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+          >
+            {viewed.saving ? (
+              <span aria-hidden className="inline-block w-4 text-center">
+                …
+              </span>
+            ) : (
+              <Glyph state={viewed.state} />
+            )}
+          </button>
+        </Tooltip>
+      )}
       <button
         type="button"
         data-file={file.path}
         aria-current={current ? "page" : undefined}
         onClick={() => onSelect(file.path)}
-        className={ITEM}
+        className={`${ITEM}${viewed ? " pl-8.5" : ""}`}
       >
         <span className="flex items-baseline gap-1.5">
-          <Glyph state={file.viewed} />
+          {viewed ? (
+            <span className="sr-only">{VIEWED_LOOK[file.viewed ?? "unread"].spoken}</span>
+          ) : (
+            <Glyph state={file.viewed} />
+          )}
           <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">
             <span className="sr-only">{dir(file.path)}</span>
             {fileName(file.path)}
@@ -80,7 +123,7 @@ function Row({
             {file.removed > 0 && <span className="text-high">−{file.removed}</span>}
           </span>
         </span>
-        <span className={`${SMALL} pl-5.5`}>
+        <span className={viewed ? SMALL : `${SMALL} pl-5.5`}>
           {ticks.total > 0 && (
             <>
               {ticks.flows.length > 0 &&
@@ -105,6 +148,30 @@ function Row({
           {notes.length > 0 && `${ticks.total > 0 || unexplained > 0 ? " · " : ""}${notes.join(" · ")}`}
         </span>
       </button>
+      {viewed?.error && (
+        <div role="alert" className="mt-1 pl-8.5 text-xs text-high">
+          <p className="m-0">{viewed.error.message}</p>
+          {viewed.error.signIn ? (
+            <Tooltip tip="Opens the GitHub sign-in; the change is not sent again.">
+              <a href={viewed.error.signIn} className="underline">
+                Sign in again
+              </a>
+            </Tooltip>
+          ) : (
+            !blocked && (
+              <Tooltip tip="Sends the same change to GitHub again.">
+                <button
+                  type="button"
+                  className="cursor-pointer underline"
+                  onClick={() => onToggleViewed?.(file)}
+                >
+                  Retry
+                </button>
+              </Tooltip>
+            )
+          )}
+        </div>
+      )}
     </li>
   );
 }
@@ -122,6 +189,8 @@ export function FileTree({
   filter,
   onFilter,
   onSelect,
+  viewedFor,
+  onToggleViewed,
 }: FileTreeProps) {
   const id = useId();
   const needle = filter.trim().toLowerCase();
@@ -183,6 +252,8 @@ export function FileTree({
                     tour={tour}
                     ticked={ticked}
                     onSelect={onSelect}
+                    viewedFor={viewedFor}
+                    onToggleViewed={onToggleViewed}
                   />,
                 ];
               })}
@@ -191,8 +262,18 @@ export function FileTree({
         );
       })}
       <p className="mt-3 text-xs text-muted">
-        <Kbd>j</Kbd> <Kbd>k</Kbd> hunk · <Kbd>n</Kbd> <Kbd>p</Kbd> file · <Kbd>v</Kbd> viewed · <Kbd>s</Kbd>{" "}
-        Flows · <Kbd>?</Kbd> help
+        {tour && (
+          <>
+            <Kbd>j</Kbd> <Kbd>k</Kbd> hunk ·{" "}
+          </>
+        )}
+        <Kbd>n</Kbd> <Kbd>p</Kbd> file · <Kbd>v</Kbd> viewed ·{" "}
+        {tour && (
+          <>
+            <Kbd>s</Kbd> Flows ·{" "}
+          </>
+        )}
+        <Kbd>?</Kbd> help
       </p>
     </div>
   );

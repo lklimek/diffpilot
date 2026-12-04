@@ -10,7 +10,7 @@ export async function analyze(page: Page, url = PR_URL): Promise<void> {
   await page.getByRole("button", { name: "Open", exact: true }).click();
 }
 
-/** Starts the analysis from its PR page (`name`: "Start analysis" or "Start analysis anyway"). */
+/** Starts the analysis from the Review the code panel. */
 export async function startAnalysis(page: Page, name = "Start analysis"): Promise<void> {
   await page
     .getByRole("region", { name: "Review the code" })

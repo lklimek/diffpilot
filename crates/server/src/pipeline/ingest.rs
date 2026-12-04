@@ -47,7 +47,7 @@ pub enum IngestError {
 
 /// Fetches the pull request with the user's token and stores its repository and snapshot; returns it with its
 /// row id. Private repositories and names outside GitHub's charset are refused.
-async fn fetch_pull(
+pub(crate) async fn fetch_pull(
     state: &AppState,
     session: &Session,
     pr: &PrRef,
@@ -192,7 +192,7 @@ pub async fn create(
     let created = state
         .db
         .analyses()
-        .create(
+        .create_requested(
             NewAnalysis {
                 id: AnalysisId::new_random(),
                 tenant_id: session.tenant_id.clone(),

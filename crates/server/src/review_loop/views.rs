@@ -907,7 +907,7 @@ pub async fn pr_page(
         base: snapshot.map(|s| s.base.clone()).unwrap_or_default(),
         // TODO(WP13-WEB-S): name the PR whose head branch is the base (stacked PRs); needs a GitHub lookup.
         stack_parent: None,
-        head: snapshot.map_or(stored.head_sha, |s| CommitSha(s.head.clone())),
+        head: stored.head_sha,
         ci: snapshot
             .and_then(|s| s.ci.clone())
             .filter(|ci| ci.state != CiState::NotChecked),

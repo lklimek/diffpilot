@@ -88,6 +88,10 @@ uuid_id!(
     PassId
 );
 uuid_id!(
+    /// Identifier of a line annotation run at one PR revision and language.
+    LineAnnotationRunId
+);
+uuid_id!(
     /// Identifier of a per-user event (questions ready, round executed, test).
     UserEventId
 );

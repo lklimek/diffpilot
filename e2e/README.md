@@ -98,7 +98,8 @@ What a test can reach of a local stack (`Stack` in `support/stack.ts`):
   (`POST /_fake/head`).
 - `test.use({ reviewLoop: true })` uses the review-loop scenario for PR 482 instead of the ordinary PR fixture
   (`startStack` sets `SR_DEV_REVIEW_LOOP_RECORDINGS` to `fixtures/review-loop/github`). Opening the PR page reads
-  GitHub. Opening Comments can queue a `verify_comments` job. All tests in a file share the same stack options.
+  GitHub. In Comments, **Assess comments** queues a `verify_comments` job on request. All tests in a file share
+  the same stack options.
 
 ## Against already-running services
 

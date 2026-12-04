@@ -37,6 +37,215 @@ async fn seed(db: &Db) {
 }
 
 #[tokio::test]
+async fn annotation_migration_preserves_existing_assessment_jobs() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .in_memory(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    migrate(&pool, migration_count_through(44)).await.unwrap();
+    let db = Db::from_pool(pool.clone());
+    seed(&db).await;
+    let now = at("2026-11-23T00:00:00Z");
+    db.review_loop()
+        .ensure_pr(DEFAULT_TENANT, 1, now)
+        .await
+        .unwrap();
+    let request = request("upgrade", false);
+    let review = review_loop::NewPass {
+        pull_request_id: 1,
+        user_id: Some("u1".into()),
+        cause: review_loop::PassCause::Read,
+        head: request.input.head.clone(),
+        sent: vec![],
+        question: None,
+    };
+    let pass = db
+        .assessments()
+        .admit_review(DEFAULT_TENANT, &user(), &request, &review, now)
+        .await
+        .unwrap();
+    let queued = request.jobs[0].spec.job_id;
+    let before = db.jobs().get(queued).await.unwrap();
+    // Emulate a manually opened pass still active on the previous release.
+    sqlx::query("UPDATE comment_passes SET cause='opened' WHERE id=?")
+        .bind(pass.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_pr: i64 = sqlx::query_scalar(
+        "INSERT INTO pull_requests (tenant_id,repo_id,number,title,author,html_url,base_sha,head_sha,fetched_at)
+         SELECT tenant_id,repo_id,number+1,title,author,html_url,base_sha,head_sha,fetched_at FROM pull_requests WHERE id=1
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    db.review_loop()
+        .ensure_pr(DEFAULT_TENANT, other_pr, now)
+        .await
+        .unwrap();
+    let origin = PassId::new_random().to_string();
+    sqlx::query("INSERT INTO comment_passes (id,tenant_id,pull_request_id,user_id,cause,head,items,state,created_at,finished_at,sent)
+        VALUES (?1,'default',?2,'u1','opened','handoff',0,'finished',?4,?4,'[]'),
+               (?3,'default',?2,'u1','question','handoff',1,'running',?4,NULL,json_array(json_object('resume_after_question',?1)))")
+        .bind(&origin).bind(other_pr).bind(PassId::new_random().to_string()).bind(now.to_string())
+        .execute(&pool).await.unwrap();
+    migrate(&pool, migration_count_through(46)).await.unwrap();
+    let subject = super::pr_analysis_demand::DemandSubject {
+        tenant: DEFAULT_TENANT,
+        pr_id: 1,
+        head: &request.input.head,
+        language: Default::default(),
+    };
+    assert!(
+        db.pr_analysis_demand()
+            .selected(
+                subject,
+                "u1",
+                super::pr_analysis_demand::DemandKind::Comments
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.pr_analysis_demand()
+            .selected(
+                super::pr_analysis_demand::DemandSubject {
+                    pr_id: other_pr,
+                    head: &contracts::ids::CommitSha("handoff".into()),
+                    ..subject
+                },
+                "u1",
+                super::pr_analysis_demand::DemandKind::Comments
+            )
+            .await
+            .unwrap()
+    );
+    let after = db.jobs().get(queued).await.unwrap();
+    assert_eq!(before.spec, after.spec);
+    assert_eq!(before.state, after.state);
+    assert_eq!(
+        db.review_loop().pass(pass.id).await.unwrap().user_id,
+        Some("u1".into())
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT job_id FROM assessment_method_runs WHERE job_id=?")
+            .bind(queued.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        queued.to_string()
+    );
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn last_explicit_comment_request_can_withdraw_an_unclaimed_pass() {
+    use super::pr_analysis_demand::{DemandKind, DemandSubject};
+    use contracts::common::LlmLanguage;
+    use contracts::job::state::JobState;
+
+    let db = Db::in_memory().await.unwrap();
+    seed(&db).await;
+    analyses::testing::seed_payer(&db, "bob").await.unwrap();
+    sqlx::query(
+        "INSERT INTO memberships (tenant_id,user_id,created_at) VALUES ('default','bob','t')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let now = at("2026-11-23T00:00:00Z");
+    db.review_loop()
+        .ensure_pr(DEFAULT_TENANT, 1, now)
+        .await
+        .unwrap();
+    let requests = request("withdraw", false);
+    let head = requests.input.head.clone();
+    let demand = DemandSubject {
+        tenant: DEFAULT_TENANT,
+        pr_id: 1,
+        head: &head,
+        language: LlmLanguage::En,
+    };
+    let review = review_loop::NewPass {
+        pull_request_id: 1,
+        user_id: Some("u1".into()),
+        cause: review_loop::PassCause::Opened,
+        head: head.clone(),
+        sent: vec![],
+        question: None,
+    };
+    db.assessments()
+        .admit_review(DEFAULT_TENANT, &user(), &requests, &review, now)
+        .await
+        .unwrap();
+    let job = requests.jobs[0].spec.job_id;
+    let selections = db.pr_analysis_demand();
+    assert!(
+        selections
+            .selected(demand, "u1", DemandKind::Comments)
+            .await
+            .unwrap()
+    );
+    let other_head = contracts::ids::CommitSha("different".into());
+    assert!(
+        !selections
+            .join_comments(
+                DemandSubject {
+                    head: &other_head,
+                    ..demand
+                },
+                "bob",
+                now
+            )
+            .await
+            .unwrap()
+    );
+    assert!(selections.join_comments(demand, "bob", now).await.unwrap());
+    db.pr_analysis_demand()
+        .set(demand, "u1", DemandKind::Comments, false, None, now)
+        .await
+        .unwrap();
+    assert_eq!(db.jobs().get(job).await.unwrap().state, JobState::Queued);
+    db.pr_analysis_demand()
+        .set(demand, "bob", DemandKind::Comments, false, None, now)
+        .await
+        .unwrap();
+    assert_eq!(db.jobs().get(job).await.unwrap().state, JobState::Cancelled);
+    assert_eq!(
+        db.pr_analysis_demand()
+            .comment_progress(demand)
+            .await
+            .unwrap(),
+        (false, false, false)
+    );
+    let next = request("withdraw-continued", false);
+    assert!(matches!(
+        db.assessments()
+            .continue_review(DEFAULT_TENANT, &user(), &next, &review, now)
+            .await,
+        Err(AssessmentError::Withdrawn)
+    ));
+    assert!(
+        !selections
+            .selected(demand, "u1", DemandKind::Comments)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn assessment_review_admission_rolls_back_pass_jobs_and_quota_together() {
     let db = Db::in_memory().await.unwrap();
     seed(&db).await;

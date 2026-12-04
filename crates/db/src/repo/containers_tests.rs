@@ -321,7 +321,7 @@ async fn container_shapes_have_independent_slots_and_expected_indexes() {
         .bind(refresh.to_string()).execute(&db.pool).await.is_err());
     for (kind, name) in [
         ("index", "jobs_one_running_per_pr_payer"),
-        ("index", "jobs_one_running_per_judge_payer"),
+        ("index", "jobs_one_running_per_tool_free_payer"),
         ("index", "comment_sources_by_pr"),
         ("index", "comment_items_by_source"),
         ("index", "comment_assessments_by_item"),

@@ -12,6 +12,7 @@ use analysis::lines::{
 use analysis::prepass::Prepass;
 use contracts::api::analyses::AnalysisSummary;
 use contracts::api::code::{CommentScope, DeletedBlock, DiffResponse, LinesResponse, RangeQuery};
+use contracts::api::pr::PrSummary;
 use contracts::common::LineSide;
 use contracts::ids::CommitSha;
 
@@ -74,6 +75,14 @@ pub enum DiffReadError {
     Task(#[source] tokio::task::JoinError),
 }
 
+/// Deterministic inputs shared by an analysis and a manual PR review.
+pub(crate) struct Source<'a> {
+    pub(crate) pr: &'a PrSummary,
+    pub(crate) mirror: &'a Path,
+    pub(crate) files: &'a [FileDiff],
+    pub(crate) prepass: &'a Prepass,
+}
+
 /// Lines `query.from..=query.to` (clamped to the file) of `query.path` on `query.side` of the analysis, with
 /// changed lines, removed blocks and comment scope. The query is validated by the caller.
 pub async fn read(
@@ -82,13 +91,38 @@ pub async fn read(
     query: RangeQuery,
 ) -> Result<LinesResponse, LinesError> {
     let (mirror, files) = pr_diff(state, summary).await?;
-    let prepass =
-        ensure_rendered(state, summary, (&mirror, &files), query.side, &query.path).await?;
+    let prepass = prepass::ensure_for_read(state, summary, &mirror, &files).await?;
+    read_from(
+        Source {
+            pr: &summary.pr,
+            mirror: &mirror,
+            files: &files,
+            prepass: &prepass,
+        },
+        query,
+    )
+    .await
+}
+
+/// Reads the requested code and gutter facts from an already prepared diff.
+pub(crate) async fn read_from(
+    source: Source<'_>,
+    query: RangeQuery,
+) -> Result<LinesResponse, LinesError> {
+    let Source {
+        pr,
+        mirror,
+        files,
+        prepass,
+    } = source;
+    if prepass.is_not_rendered(query.side, &query.path) {
+        return Err(LinesError::NotRendered);
+    }
     let commit = match query.side {
-        LineSide::Head => &summary.pr.head_sha,
-        LineSide::Base => &summary.pr.base_sha,
+        LineSide::Head => &pr.head_sha,
+        LineSide::Base => &pr.base_sha,
     };
-    let text = read_blob(&mirror, commit, &query.path)
+    let text = read_blob(mirror, commit, &query.path)
         .await?
         .ok_or(LinesError::FileNotFound)?;
     let LineWindow {
@@ -113,7 +147,7 @@ pub async fn read(
         .collect();
     let deleted = match (query.side, &view) {
         (LineSide::Head, Some(view)) => {
-            removed_code(&mirror, &summary.pr.base_sha, view, &prepass, from, to).await?
+            removed_code(mirror, &pr.base_sha, view, prepass, from, to).await?
         }
         _ => Vec::new(),
     };
@@ -186,11 +220,37 @@ pub async fn diff(
     query: RangeQuery,
 ) -> Result<DiffResponse, DiffReadError> {
     let (mirror, files) = pr_diff(state, summary).await.map_err(LinesError::from)?;
+    let prepass = prepass::ensure_for_read(state, summary, &mirror, &files)
+        .await
+        .map_err(LinesError::from)?;
+    diff_from(
+        Source {
+            pr: &summary.pr,
+            mirror: &mirror,
+            files: &files,
+            prepass: &prepass,
+        },
+        query,
+    )
+    .await
+}
+
+/// Reads a classic diff from an already prepared diff.
+pub(crate) async fn diff_from(
+    source: Source<'_>,
+    query: RangeQuery,
+) -> Result<DiffResponse, DiffReadError> {
+    let Source {
+        pr,
+        mirror,
+        files,
+        prepass,
+    } = source;
     let (side_commit, other_commit, other_side) = match query.side {
-        LineSide::Head => (&summary.pr.head_sha, &summary.pr.base_sha, LineSide::Base),
-        LineSide::Base => (&summary.pr.base_sha, &summary.pr.head_sha, LineSide::Head),
+        LineSide::Head => (&pr.head_sha, &pr.base_sha, LineSide::Base),
+        LineSide::Base => (&pr.base_sha, &pr.head_sha, LineSide::Head),
     };
-    let text = read_blob(&mirror, side_commit, &query.path)
+    let text = read_blob(mirror, side_commit, &query.path)
         .await
         .map_err(LinesError::from)?
         .ok_or(LinesError::FileNotFound)?;
@@ -205,11 +265,10 @@ pub async fn diff(
         });
     };
     // Generated and binary file sides are never rendered, on either side of the diff.
-    let prepass =
-        ensure_rendered(state, summary, (&mirror, &files), query.side, &query.path).await?;
-    if file
-        .path_on(other_side)
-        .is_some_and(|other| prepass.is_not_rendered(other_side, other))
+    if prepass.is_not_rendered(query.side, &query.path)
+        || file
+            .path_on(other_side)
+            .is_some_and(|other| prepass.is_not_rendered(other_side, other))
     {
         return Err(LinesError::NotRendered.into());
     }
@@ -217,7 +276,7 @@ pub async fn diff(
         return Err(DiffReadError::Binary);
     }
     let other = match file.path_on(other_side) {
-        Some(path) => read_blob(&mirror, other_commit, path)
+        Some(path) => read_blob(mirror, other_commit, path)
             .await
             .map_err(LinesError::from)?
             .unwrap_or_default(),

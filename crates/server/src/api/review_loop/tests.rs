@@ -7,7 +7,8 @@ use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{Request, StatusCode};
 use contracts::api::access_tokens::TokenScope;
 use contracts::api::review_loop::{
-    CommentAssessment, DecisionKind, Gate, Necessity, NecessityVerdict, Recommendation, Validity,
+    CommentAssessment, DecisionKind, Gate, ItemState, Necessity, NecessityVerdict, Recommendation,
+    Validity,
 };
 use contracts::ids::JobId;
 use contracts::time::Timestamp;
@@ -988,6 +989,28 @@ async fn read_again_queues_no_llm_work() {
     let review_loop = w.state.db.review_loop();
     let passes = review_loop.live_passes().await.expect("passes");
     assert!(passes.is_empty(), "refresh queued {passes:?}");
+}
+
+#[tokio::test]
+async fn assessment_request_reports_when_no_pass_was_queued() {
+    let w = world().await;
+    w.get(PR).await;
+    let review_loop = w.state.db.review_loop();
+    let items = review_loop.items(w.pr_id().await).await.expect("items");
+    assert!(!items.is_empty(), "fixture includes comments");
+    for item in items
+        .into_iter()
+        .filter(|item| item.state != ItemState::Outside)
+    {
+        review_loop
+            .set_item_state(item.id, item.revision, ItemState::Done, Timestamp::now())
+            .await
+            .expect("decided item");
+    }
+
+    let (status, body) = w.call("POST", &format!("{PR}/comments/assess"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(review_loop.live_passes().await.expect("passes").is_empty());
 }
 
 #[tokio::test]

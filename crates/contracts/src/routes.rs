@@ -532,6 +532,90 @@ pub const REVOKE_ACCESS_TOKEN: Route = route(
 
 /// R12: the files of the pull request with their hunks, owners and the user's GitHub Viewed marks.
 pub const GET_FILES: Route = route("getFiles", Get, "/api/v1/analyses/{id}/files", READ);
+/// A pull request's file tree and current review revision, without analysing it.
+pub const GET_PR_FILES: Route = route(
+    "getPrFiles",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/files",
+    READ,
+);
+/// A range of lines in the selected manual review revision.
+pub const GET_PR_FILE_LINES: Route = route(
+    "getPrFileLines",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/files/lines",
+    READ,
+);
+/// A classic diff of a range in the selected manual review revision.
+pub const GET_PR_FILE_DIFF: Route = route(
+    "getPrFileDiff",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/files/diff",
+    READ,
+);
+/// Writes the reader's Viewed mark for a file of the selected manual review revision.
+pub const SET_PR_FILE_VIEWED: Route = route(
+    "setPrFileViewed",
+    Put,
+    "/api/v1/prs/{owner}/{name}/{number}/files/viewed",
+    SessionCsrf,
+);
+/// Reads the caller's pending GitHub review from manual Files.
+pub const GET_PR_PENDING_REVIEW: Route = route(
+    "getPrPendingReview",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/files/pending-review",
+    READ,
+);
+/// Adds a private pending comment against the selected manual review revision.
+pub const CREATE_PR_PENDING_COMMENT: Route = route(
+    "createPrPendingComment",
+    Post,
+    "/api/v1/prs/{owner}/{name}/{number}/files/pending-review/comments",
+    SessionCsrf,
+);
+/// Edits the caller's pending comment during manual review.
+pub const UPDATE_PR_PENDING_COMMENT: Route = route(
+    "updatePrPendingComment",
+    Patch,
+    "/api/v1/prs/{owner}/{name}/{number}/files/pending-review/comments/{comment_id}",
+    SessionCsrf,
+);
+/// Removes the caller's pending comment during manual review.
+pub const DELETE_PR_PENDING_COMMENT: Route = route(
+    "deletePrPendingComment",
+    Delete,
+    "/api/v1/prs/{owner}/{name}/{number}/files/pending-review/comments/{comment_id}",
+    SessionCsrf,
+);
+/// Status and one file's accepted line annotations at a pinned revision.
+pub const GET_LINE_ANNOTATIONS: Route = route(
+    "getLineAnnotations",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/files/annotations",
+    READ,
+);
+/// Updates the reader's demand for whole-PR line annotations.
+pub const SET_LINE_ANNOTATIONS: Route = route(
+    "setLineAnnotations",
+    Put,
+    "/api/v1/prs/{owner}/{name}/{number}/files/annotations",
+    SessionCsrf,
+);
+/// Status and selected work on a pull request's landing page.
+pub const GET_PR_ANALYSIS_WORK: Route = route(
+    "getPrAnalysisWork",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/analysis-work",
+    READ,
+);
+/// Selects or withdraws analysis work at the displayed head.
+pub const SET_PR_ANALYSIS_WORK: Route = route(
+    "setPrAnalysisWork",
+    Put,
+    "/api/v1/prs/{owner}/{name}/{number}/analysis-work",
+    SessionCsrf,
+);
 /// R13: marks a file as viewed on GitHub, or removes the mark, as the user.
 pub const SET_FILE_VIEWED: Route = route(
     "setFileViewed",
@@ -583,7 +667,7 @@ pub const READ_COMMENTS: Route = route(
     "/api/v1/prs/{owner}/{name}/{number}/comments/read",
     SessionCsrf,
 );
-/// C20: requests a new assessment pass for the PR's comments (202).
+/// C20: requests a new assessment pass for the PR's comments (202 if queued, 204 if skipped).
 pub const START_COMMENT_ASSESSMENT: Route = route(
     "startCommentAssessment",
     Post,
@@ -849,6 +933,18 @@ pub const ROUTES: &[Route] = &[
     ASK_QUESTION,
     ASK_ANCHORED,
     GET_FILES,
+    GET_PR_FILES,
+    GET_PR_FILE_LINES,
+    GET_PR_FILE_DIFF,
+    SET_PR_FILE_VIEWED,
+    GET_PR_PENDING_REVIEW,
+    CREATE_PR_PENDING_COMMENT,
+    UPDATE_PR_PENDING_COMMENT,
+    DELETE_PR_PENDING_COMMENT,
+    GET_LINE_ANNOTATIONS,
+    SET_LINE_ANNOTATIONS,
+    GET_PR_ANALYSIS_WORK,
+    SET_PR_ANALYSIS_WORK,
     SET_FILE_VIEWED,
     GET_DEPENDENCIES,
     LIST_FEEDBACK,

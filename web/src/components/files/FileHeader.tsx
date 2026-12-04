@@ -8,7 +8,7 @@ import { GithubLink } from "../inspector/text";
 import { Tooltip } from "../tooltip/Tooltip";
 
 /** The Viewed toggle's state: what GitHub said, a save in flight, why it cannot change, the last refusal. */
-export interface ViewedControl {
+export interface ViewedState {
   /** The mark read from GitHub; null when it was not read. */
   state: FileViewedState | null;
   /** Waiting for GitHub to confirm a change. */
@@ -19,7 +19,10 @@ export interface ViewedControl {
    * The last change that failed, with the server's message (written for the reader); `signIn` when the GitHub
    * sign-in ended: a link to sign in again instead of Retry.
    */
-  error: { message: string; retry: () => void; signIn?: string } | null;
+  error: { message: string; signIn?: string } | null;
+}
+
+export interface ViewedControl extends ViewedState {
   /** Marks or unmarks the file; the screen opens the next file once GitHub confirmed a mark. */
   onToggle: () => void;
 }
@@ -128,13 +131,13 @@ export function FileHeader({ file, pr, viewed, oldCode, headingRef }: FileHeader
                 Sign in again
               </a>
             </Tooltip>
-          ) : (
+          ) : !blocked ? (
             <Tooltip tip="Sends the same change to GitHub again.">
-              <button type="button" onClick={viewed.error.retry} className={BUTTON}>
+              <button type="button" onClick={viewed.onToggle} className={BUTTON}>
                 Retry
               </button>
             </Tooltip>
-          )}
+          ) : null}
           <GithubLink
             url={github}
             tip="Open this file in the pull request on GitHub to mark it there (new tab)."

@@ -40,6 +40,8 @@ pub struct AppState {
     pub feed: FeedHub,
     /// Browser readers of webhook-driven Comments pages.
     pub(crate) comments_readers: crate::review_loop::freshness::CommentsReaders,
+    /// Recent, bounded manual review diffs admitted for individual readers.
+    pub(crate) manual_reviews: crate::review::manual::Cache,
     /// Coalesces reads after agent reports within this application (ADR-023).
     pub report_reads: ReportReads,
     /// Numeric resolutions of linked GitHub logins across assessment reads.
@@ -83,6 +85,7 @@ impl AppState {
             dashboard: DashboardHub::default(),
             feed: FeedHub::default(),
             comments_readers: Default::default(),
+            manual_reviews: Default::default(),
             report_reads: ReportReads::default(),
             relay_ids: Default::default(),
             notify: NotifyHub::default(),

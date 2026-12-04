@@ -988,16 +988,51 @@ impl ReviewLoop<'_> {
 
     /// The PR's latest assessment pass.
     pub async fn latest_pass(&self, pull_request_id: i64) -> Result<Option<PassRecord>, DbError> {
+        self.latest_pass_in_scope(pull_request_id, false).await
+    }
+
+    /// Latest assessment initiated for the whole PR.
+    pub async fn latest_pr_wide_pass(
+        &self,
+        pull_request_id: i64,
+    ) -> Result<Option<PassRecord>, DbError> {
+        self.latest_pass_in_scope(pull_request_id, true).await
+    }
+
+    async fn latest_pass_in_scope(
+        &self,
+        pull_request_id: i64,
+        whole_pr: bool,
+    ) -> Result<Option<PassRecord>, DbError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PASS_COLUMNS}, {PASS_MAY_CONTINUE} FROM comment_passes p WHERE p.pull_request_id = ?
+             AND (NOT ? OR p.cause IN ('opened','read','watch'))
              ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1"
         )))
         .bind(pull_request_id)
+        .bind(whole_pr)
         .fetch_optional(self.pool)
         .await?
         .as_ref()
         .map(pass_from_row)
         .transpose()
+    }
+
+    /// Current assessments among the items counted by the Comments progress view.
+    pub async fn assessment_coverage(
+        &self,
+        pull_request_id: i64,
+        head: &CommitSha,
+    ) -> Result<(u32, u32), DbError> {
+        Ok(sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE ?2 = (
+                 SELECT a.head FROM comment_assessments a
+                 WHERE a.item_id=i.id ORDER BY a.id DESC LIMIT 1)), COUNT(*)
+             FROM comment_items i
+             WHERE i.pull_request_id=?1 AND i.kind<>'pr_question' AND i.state<>'outside'
+                AND NOT i.status_comment AND i.gone_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM comment_item_marks m WHERE m.item_id=i.id AND m.undone_at IS NULL)",
+        ).bind(pull_request_id).bind(&head.0).fetch_one(self.pool).await?)
     }
 
     /// Queued and running passes of every pull request, oldest first (server start: follow them again).

@@ -68,6 +68,17 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | POST | `/api/v1/analyses/{id}/questions` | session_csrf | `AnchoredAskRequest` | 202 `AskQuestion` (R14 `askAnchored`, v1.2) |
 | GET | `/api/v1/analyses/{id}/files` | read | – | `FilesResponse` (R12 `getFiles`, v1.2; 409 `analysis_not_finished` until plan and PR context are accepted) |
 | PUT | `/api/v1/analyses/{id}/files/viewed` | session_csrf | `SetViewedRequest` | 204 (R13 `setFileViewed`, v1.2) |
+| GET | `/api/v1/prs/{owner}/{name}/{number}/files` | read | – | `ManualFilesResponse` |
+| GET | `…/files/lines` or `…/files/diff` | read | `ManualRangeQuery` | `LinesResponse` or `DiffResponse` |
+| PUT | `…/files/viewed` | session_csrf | `SetPrViewedRequest` | 204 |
+| GET | `…/files/pending-review` | read | – | `PendingReview` |
+| POST | `…/files/pending-review/comments` | session_csrf | `ReviewRevision` query, `CreateCommentRequest` body | 201 `CreateCommentResponse` |
+| PATCH | `…/files/pending-review/comments/{comment_id}` | session_csrf | `ReviewRevision` query, `UpdateCommentRequest` body | `PendingComment` |
+| DELETE | `…/files/pending-review/comments/{comment_id}` | session_csrf | `ReviewRevision` query | 204 |
+| GET | `…/files/annotations` | read | `LineAnnotationsQuery` | `LineAnnotations` |
+| PUT | `…/files/annotations` | session_csrf | `SetLineAnnotationsRequest` | `LineAnnotations` |
+| GET | `/api/v1/prs/{owner}/{name}/{number}/analysis-work` | read | – | `PrAnalysisWork` |
+| PUT | `/api/v1/prs/{owner}/{name}/{number}/analysis-work` | session_csrf | `SetPrAnalysisWork` | `PrAnalysisWork` |
 | GET | `/api/v1/analyses/{id}/dependencies` | read | – | `DependencyView` (R15 `getDependencies`, v1.2; 409 `analysis_not_finished` until the analysis base is stored) |
 | GET / POST | `/api/v1/analyses/{id}/feedback` | read / session_csrf | – / `FeedbackRequest` | `Feedback[]` / `Feedback` |
 | DELETE | `…/feedback/{feedback_id}` | session_csrf | – | 204 |
@@ -81,6 +92,23 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | GET | `/api/v1/repos/{owner}/{name}/settings` | read | – | `RepoSettings` (read-only; 409 `analysis_not_finished` while not known) |
 
 ## Rules
+- **Manual Files** uses the reader's GitHub access to admit a public PR and serves its three-dot diff. Opening
+  Files reads GitHub threads and Viewed marks without scheduling LLM work. The response includes the merge-base
+  and head SHAs under `pr`. It can include a review-ready `analysis_id` for the same pair. Code reads accept
+  the two SHAs plus the range query and restrict the path to the given side of the diff. Viewed and pending
+  comment writes also require the SHA pair and verify the live PR before writing. A changed revision yields
+  409 `pr_head_changed`. Pending comments are private to the GitHub user until they submit the review there.
+  Creation preserves idempotency per user and request key across retries.
+- **Line annotations** are generated only on request. The linked Codex plan of the admitting reader pays
+  for bounded jobs that explain changed lines on each side of the diff. The worker receives source excerpts
+  and uses a workspace without model tools or repository access. Results are shared for the same PR, merge
+  base, head, and language. The server validates each line anchor against its batch. A retry preserves the
+  accepted explanations and queues incomplete batches. Reads and visibility changes only reuse stored results.
+  Requests exceeding 2,048 batches or 32 MiB of prompts return `range_too_large` before admitting any jobs.
+- **Analysis work** reports the current head and the reader's selections for the PR table. A flow selection
+  can wait for Initial analysis. A per-flow selection overrides that reader's all-flows choice. Withdrawing
+  a selection affects unclaimed jobs only after other readers' and Watch requests are checked. Starts and
+  withdrawals use the same runner queue and admission controls as their section actions.
 - **Ranges** (`lines`, `diff`): query `path`, `side` (`head` | `base`), `from`, `to`; `1 ≤ from ≤ to`,
   `to − from + 1 ≤ RangeQuery::MAX_LINES` (2000) else `range_too_large`; `to` is clamped to the file. The API
   never serves whole files (brief §7). `side=base` serves the base commit (deleted or emptied files, removed
@@ -874,7 +902,7 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | RC5 | GET | `…/comments/items/{item}/context` | read | `ContextQuery` | `CodeContext` |
 | RC18 | GET | `…/comments/threads/{thread}` | session | GitHub review thread node ID | `GithubThreadDetail` with the original submitted comments and the exact mapped C-number when present |
 | RC6 | POST | `…/comments/items/{item}/assess` | session_csrf | – | 202; 409 `conflict` while a pass is live; 429 `AssessmentAdmissionFailure::AssessmentDailyLimit { resets_at }` at 80 admitted UTC daily passes; 409 `credential_missing` without a usable linked plan |
-| C20 | POST | `…/comments/assess` | session_csrf | – | 202; requests a pass for the PR's comments under the same admission rules as RC6 |
+| C20 | POST | `…/comments/assess` | session_csrf | – | 202 if a pass is queued, 204 if the request creates no pass. Uses the same admission rules as RC6. |
 | C11 | POST | `…/comments/visit` | session_csrf | – | 204; advances the visit cursor once on Comments entry |
 | CA1 | GET | `/api/v1/settings/comment-assessment` | read | – | `AssessmentSettings`: primary/A-B configuration and remaining/reset quota |
 | CA2 | PUT | `/api/v1/settings/comment-assessment` | session_csrf | `AssessmentSettingsUpdate` | `AssessmentSettings`; stale revision → 409; never schedules assessment; at most 100 distinct `owner/repo#number` selections |
@@ -911,11 +939,13 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
   reports an incomplete read if GitHub still has replies after 10 pages. A stored review card is matched by
   GitHub thread ID. Reading this detail does not refresh the stored Comments snapshot, record a visit or
   start assessment.
-- **Assessment:** RC1, RC2, RC3 and RC4 can refresh the stored GitHub read. They never start LLM work. Browser
-  clients call `startCommentAssessment` (C20) on entry to Comments and after a manual GitHub refresh that found new
-  items. Items in the live pass input show `running`; other eligible items waiting for a subsequent pass show
-  `queued`. An item title uses the first sentence of the host report's description, or the validated recommendation
-  reason from PromptV4 (its necessity reason when the recommendation has no public text). It uses at most
+- **Assessment.** RC1, RC2, RC3 and RC4 can refresh the stored GitHub read. They never start LLM work. Opening
+  Comments records a visit and loads the stored comments and assessments. The browser calls
+  `startCommentAssessment` (C20) when the reviewer clicks **Assess comments** or when a manual GitHub refresh finds
+  new items. Watch can still start its own passes. Items in the live pass input show `running`; other eligible items
+  waiting for a subsequent pass show `queued`. An item title uses the first sentence of the host report's
+  description, or the validated recommendation reason from PromptV4 (its necessity reason when the
+  recommendation has no public text). It uses at most
   90 characters including an ellipsis when shortened.
 - **Who decides (T22).** Decisions, batches, re-reads, re-assessments, watches and channel settings need a session
   with CSRF; a token gets 403 `token_not_accepted`. `RouteAuth::TokenOnly(TokenScope::ReviewLoopExecute)` (named

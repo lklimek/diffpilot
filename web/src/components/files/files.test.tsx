@@ -120,7 +120,7 @@ describe("FileHeader", () => {
       <FileHeader
         file={client}
         pr={pr}
-        viewed={control({ error: { message: "GitHub refused it.", retry } })}
+        viewed={control({ error: { message: "GitHub refused it." }, onToggle: retry })}
       />,
     );
     const alert = screen.getByRole("alert");
