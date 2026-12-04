@@ -428,13 +428,10 @@ async fn later_rounds_do_not_offer_a_merge_question() {
     );
 }
 
-#[tokio::test]
-async fn unanswered_legacy_merge_questions_are_retired() {
+async fn seed_pr_question(w: &World, key: &str, title: &str) -> db::repo::review_loop::ItemRecord {
     use contracts::api::review_loop::{AuthorKind, CommentItemKind, ItemGithubFacts};
     use db::repo::review_loop::{ObservedItem, UpsertOutcome};
 
-    let w = world().await;
-    let before = w.get(&format!("{PR}/comments")).await;
     let UpsertOutcome::New(item) = w
         .state
         .db
@@ -444,15 +441,15 @@ async fn unanswered_legacy_merge_questions_are_retired() {
             w.pr_id().await,
             &ObservedItem {
                 kind: CommentItemKind::PrQuestion,
-                stable_key: "pr:4:merge".to_owned(),
+                stable_key: key.to_owned(),
                 author: "diffpilot".to_owned(),
                 author_kind: AuthorKind::Diffpilot,
                 status_comment: false,
                 url: None,
                 location: None,
-                title: "Merge now, or another round?".to_owned(),
-                body: "Merge with follow-ups or another round.".to_owned(),
-                body_hash: "legacy-merge-question".to_owned(),
+                title: title.to_owned(),
+                body: title.to_owned(),
+                body_hash: key.to_owned(),
                 head: contracts::ids::CommitSha(crate::test_support::github::HEAD.into()),
                 round: Some(4),
                 bot_severity: None,
@@ -475,6 +472,14 @@ async fn unanswered_legacy_merge_questions_are_retired() {
     else {
         panic!("new legacy item");
     };
+    item
+}
+
+#[tokio::test]
+async fn unanswered_legacy_merge_questions_are_retired() {
+    let w = world().await;
+    let before = w.get(&format!("{PR}/comments")).await;
+    let item = seed_pr_question(&w, "pr:4:merge", "Merge now, or another round?").await;
 
     let after = w.get(&format!("{PR}/comments")).await;
     assert_eq!(before["queue"], after["queue"]);
@@ -482,8 +487,62 @@ async fn unanswered_legacy_merge_questions_are_retired() {
     assert!(!w.items().await.iter().any(|entry| entry["no"] == item.no));
     let mut request = decision("another_round");
     request["item_revision"] = json!(item.revision);
-    let (status, _) = w.decide(item.no.into(), request).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = w.decide(item.no.into(), request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn decided_legacy_merge_questions_remain_in_history() {
+    use contracts::api::review_loop::{DecisionVia, EffectKind, EffectParams, Executor};
+    use db::repo::review_loop::{DecideOutcome, NewDecision, NewEffect};
+
+    let w = world().await;
+    w.get(&format!("{PR}/comments")).await;
+    let item = seed_pr_question(&w, "pr:4:merge", "Merge now, or another round?").await;
+    let DecideOutcome::Stored(stored) = w
+        .state
+        .db
+        .review_loop()
+        .decide(
+            DEFAULT_TENANT,
+            &[NewDecision {
+                origin: None,
+                item: item.id,
+                item_revision: item.revision,
+                user_id: "u1".to_owned(),
+                kind: DecisionKind::MergeWithFollowUps,
+                reason: None,
+                target: None,
+                r#override: None,
+                resolve_ticked: false,
+                reply_text: None,
+                comment: None,
+                recommendation: None,
+                via: DecisionVia::Question,
+                carried_from: None,
+                head: contracts::ids::CommitSha(crate::test_support::github::HEAD.into()),
+                effects: vec![NewEffect {
+                    seq: 1,
+                    after: None,
+                    kind: EffectKind::FollowUpPr,
+                    executor: Executor::Agent,
+                    params: EffectParams::default(),
+                }],
+            }],
+            Timestamp::now(),
+        )
+        .await
+        .expect("stored legacy decision")
+    else {
+        panic!("one new legacy decision");
+    };
+
+    let historical = w.item("pr:4:merge").await;
+    assert_eq!(historical["decisions"][0]["id"], json!(stored[0].id));
+    let log = w.get(&format!("{PR}/comments/log")).await;
+    assert_eq!(log["decisions"][0]["id"], json!(stored[0].id));
+    assert_eq!(log["decisions"][0]["effects"][0]["kind"], "follow_up_pr");
+    assert_eq!(log["open_effects"], 1);
 }
 
 #[tokio::test]
@@ -1020,7 +1079,7 @@ async fn effects_preview_and_github_failure_keeps_the_last_read() {
         overview["read"]["read_at"].is_string(),
         "the last good read stays"
     );
-    assert_eq!(w.items().await.len(), 15);
+    assert_eq!(w.items().await.len(), 14);
 }
 
 #[tokio::test]
@@ -1029,7 +1088,7 @@ async fn read_again_queues_no_llm_work() {
     w.link_llm().await;
     let (status, _) = w.post(&format!("{PR}/comments/read"), json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(w.items().await.len(), 15, "the refresh stored new items");
+    assert_eq!(w.items().await.len(), 14, "the refresh stored new items");
     let review_loop = w.state.db.review_loop();
     let passes = review_loop.live_passes().await.expect("passes");
     assert!(passes.is_empty(), "refresh queued {passes:?}");
