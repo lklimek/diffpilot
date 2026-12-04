@@ -243,7 +243,7 @@ fn validated(source: &str, output: Value) -> Result<String, TranslationError> {
     if text.trim().is_empty()
         || text.chars().count() > MAX_CHARS
         || !markdown_shape(source).eq(markdown_shape(&text))
-        || protected_literals(source) != protected_literals(&text)
+        || protected_literals(source)? != protected_literals(&text)?
     {
         return Err(TranslationError::Output);
     }
@@ -282,8 +282,8 @@ fn markdown_shape(text: &str) -> impl Iterator<Item = MarkdownShape<'_>> {
         })
 }
 
-fn protected_literals(text: &str) -> Vec<&str> {
-    static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+fn protected_literals(text: &str) -> Result<Vec<&str>, TranslationError> {
+    static LITERAL: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
         Regex::new(
             r#"(?x)
             (?:https?://|mailto:) [^\s<>\x60"'\)\]]+
@@ -292,6 +292,7 @@ fn protected_literals(text: &str) -> Vec<&str> {
             | (?:(?:[A-Za-z]:|~)?[/\\]+|(?:[A-Za-z]:)?[\w.-]+[/\\]+)
               (?:[\w.-]+[/\\]+)*(?:[\w.-]*[\w-]|\.{1,2})[/\\]*
               (?::[0-9]+(?::[0-9]+)?|\#L[0-9]+(?:-L[0-9]+)?)?
+            | (?:[A-Za-z]:)?[\w.-]+[/\\]+
             | \b[\w-]+(?:\.[A-Za-z_][\w-]*)+(?::[0-9]+(?::[0-9]+)?|\#L[0-9]+(?:-L[0-9]+)?)?\b
             | \b(?:[A-Za-z_][A-Za-z0-9_]*::)+[A-Za-z_][A-Za-z0-9_]*\b
             | \b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b
@@ -299,9 +300,10 @@ fn protected_literals(text: &str) -> Vec<&str> {
             | \b[0-9a-f]{7,40}\b
         "#,
         )
-        .unwrap_or_else(|error| panic!("invalid literal regex: {error}"))
     });
     let mut literals: Vec<_> = LITERAL
+        .as_ref()
+        .map_err(|_| TranslationError::Output)?
         .find_iter(text)
         .filter_map(|hit| {
             let literal = hit.as_str();
@@ -316,6 +318,13 @@ fn protected_literals(text: &str) -> Vec<&str> {
             if abbreviation || alternatives {
                 return None;
             }
+            // A final sentence period after a directory slash can be part of the match.
+            if let Some(after_separator) = literal
+                .strip_suffix("/.")
+                .or_else(|| literal.strip_suffix("\\."))
+            {
+                return Some(&literal[..after_separator.len() + 1]);
+            }
             if matches!(literal.rsplit(['/', '\\']).next(), Some("." | "..")) {
                 Some(literal)
             } else {
@@ -324,5 +333,5 @@ fn protected_literals(text: &str) -> Vec<&str> {
         })
         .collect();
     literals.sort_unstable();
-    literals
+    Ok(literals)
 }

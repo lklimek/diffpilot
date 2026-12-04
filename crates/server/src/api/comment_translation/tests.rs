@@ -62,6 +62,7 @@ fn unquoted_path_prefixes_and_location_suffixes_cannot_change() {
         ("src/lib.rs:12:8", "src/lib.rs:12:9"),
         ("src/lib.rs#L12-L14", "src/lib.rs#L12-L15"),
         ("/tmp/cache/", "/tmp/cache"),
+        ("src/", "src"),
         ("/tmp/..", "/tmp/"),
     ] {
         let source = format!("Sprawdź {path}.");
@@ -74,6 +75,22 @@ fn unquoted_path_prefixes_and_location_suffixes_cannot_change() {
         assert!(
             validated(&source, json!({"already_english": false, "text": bad})).is_err(),
             "{path} changed to {changed}"
+        );
+    }
+}
+
+#[test]
+fn moving_a_directory_to_the_end_keeps_the_same_protected_path() {
+    for directory in ["src/", "/tmp/cache/", r"C:\work\"] {
+        let source = format!("Sprawdź {directory} przed testem.");
+        let translation = format!("Before the test, check {directory}.");
+        assert_eq!(
+            validated(
+                &source,
+                json!({"already_english": false, "text": translation})
+            )
+            .unwrap(),
+            translation
         );
     }
 }
