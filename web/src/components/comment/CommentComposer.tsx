@@ -24,6 +24,8 @@ export interface CommentLine {
   permalink: string;
 }
 
+type CommentPrefill = { text: string };
+
 /** Props of the comment composer in the inspector dock. */
 export interface CommentComposerProps {
   /** `PendingReview.commenting_available`: false when the GitHub App is missing or could not be checked. */
@@ -58,7 +60,7 @@ export interface CommentComposerProps {
    * Text for the draft on `line` ("Use as review comment"): appended after a blank line to a draft already there,
    * focused, never sent by itself; `onPrefilled` once it is in.
    */
-  prefill?: { text: string } | null;
+  prefill?: CommentPrefill | null;
   onPrefilled?: () => void;
 }
 
@@ -249,10 +251,22 @@ function OwnComment({
 
 /** Comment on any displayed line into the user's GitHub pending review (brief §4.3 Dock, ADR-006). */
 export function CommentComposer(props: CommentComposerProps) {
-  const { available, line, onCreate, unresolved, onUnresolvedChange: setUnresolved, drafts } = props;
+  const { available, line, onCreate, unresolved, onUnresolvedChange: setUnresolved, drafts, prefill } = props;
   const id = useId();
   // Unconfirmed posts live with the screen, including after a remount.
   const inFlight = useRef(new Set<string>());
+  const targetKey = line && identity(line.target);
+  const prefillTarget = useRef<{
+    input: CommentPrefill;
+    key: string;
+    drafts: CommentDrafts;
+    consumed: boolean;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (prefill && targetKey && prefillTarget.current?.input !== prefill) {
+      prefillTarget.current = { input: prefill, key: targetKey, drafts, consumed: false };
+    }
+  }, [prefill, targetKey, drafts]);
 
   const heading = (
     <h3 id={`${id}-h`} className="text-[10.5px] font-bold tracking-wide text-muted uppercase">
@@ -316,6 +330,19 @@ export function CommentComposer(props: CommentComposerProps) {
         post={unresolved[key] ?? null}
         draft={drafts.get(key)}
         draftScope={drafts}
+        consumePrefill={(input) => {
+          const pending = prefillTarget.current;
+          if (
+            pending?.input !== input ||
+            pending.key !== key ||
+            pending.drafts !== drafts ||
+            pending.consumed
+          ) {
+            return false;
+          }
+          pending.consumed = true;
+          return true;
+        }}
         kept={() => drafts.get(key)}
         onDraft={(text) => drafts.set(key, text)}
         send={send}
@@ -342,6 +369,8 @@ interface DraftProps extends Omit<CommentComposerProps, "unresolved" | "drafts">
   draft: string;
   /** Identity of the draft store for the current review and user. */
   draftScope: CommentDrafts;
+  /** Consumes the prefill once, at the target assigned when it arrived. */
+  consumePrefill: (input: CommentPrefill) => boolean;
   /** The kept text now (a prefill may arrive while a post is unsettled). */
   kept: () => string;
   onDraft: (text: string) => void;
@@ -360,6 +389,7 @@ function Draft({
   post: unresolved,
   draft,
   draftScope,
+  consumePrefill,
   kept,
   onDraft,
   send,
@@ -430,10 +460,8 @@ function Draft({
     }
   };
 
-  const prefilled = useRef<{ text: string } | null>(null);
-  const applyPrefill = useEffectEvent((incoming: { text: string }) => {
-    if (prefilled.current === incoming) return;
-    prefilled.current = incoming;
+  const applyPrefill = useEffectEvent((incoming: CommentPrefill) => {
+    if (!consumePrefill(incoming)) return;
     const previous = kept();
     const next = appendSuggestion(previous, incoming.text);
     onPrefilled?.();
@@ -442,6 +470,7 @@ function Draft({
       stopTranslation();
       setText(next);
     }
+    if (line.placement === "not_in_diff") return;
     setEmpty(false);
     field.current?.focus();
     const input = suggestionBody(incoming.text);
@@ -456,7 +485,7 @@ function Draft({
     );
   });
   useEffect(() => {
-    if (!prefill || line.placement === "not_in_diff") return;
+    if (!prefill) return;
     let current = true;
     queueMicrotask(() => {
       if (current) applyPrefill(prefill);
@@ -600,7 +629,7 @@ function Draft({
         )}
         {translation?.busy && (
           <p role="status" className="text-[12px]">
-            Translating…
+            Translating… Waiting for a Codex slot can take a moment.
           </p>
         )}
         {translation?.error && (

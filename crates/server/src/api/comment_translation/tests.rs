@@ -79,6 +79,31 @@ fn unquoted_path_prefixes_and_location_suffixes_cannot_change() {
 }
 
 #[test]
+fn prose_abbreviations_can_change_without_exempting_paths_or_code() {
+    let source = "Zobacz np. /tmp/data, tj. pliki m.in. dla `i/lub`, i/lub por. z.B. w src/z.B.";
+    let target =
+        "See e.g. /tmp/data, i.e. files including `i/lub`, and/or see src/z.B for an example.";
+    assert_eq!(
+        validated(source, json!({"already_english": false, "text": target})).unwrap(),
+        target
+    );
+    for (before, after) in [
+        ("/tmp/data", "tmp/data"),
+        ("src/z.B", "src/z.C"),
+        ("`i/lub`", "`and/or`"),
+    ] {
+        assert!(
+            validated(
+                source,
+                json!({"already_english": false, "text": target.replace(before, after)}),
+            )
+            .is_err(),
+            "{before}"
+        );
+    }
+}
+
+#[test]
 fn english_draft_is_returned_byte_for_byte() {
     let source = "Please check `user_id`.\r\n\r\n";
     assert_eq!(

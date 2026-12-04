@@ -97,9 +97,13 @@ impl ApiErrorSource for TranslationError {
         Cow::Borrowed(match self {
             Self::Request(_) | Self::Size => "Write a draft of 1–65,536 characters to translate.",
             Self::Credential => "Link or reconnect your Codex account in Settings, then try again.",
-            Self::Busy => "A draft translation is in progress. Try again in a moment.",
+            Self::Busy => {
+                "A previous translation is still in the queue or finishing. Try again in a moment."
+            }
             Self::Paused => "Your Codex usage limit was reached. Try again after it resets.",
-            Self::Timeout => "Translation took too long. Try again or keep editing your draft.",
+            Self::Timeout => {
+                "Translation took too long, which can happen while waiting for a Codex slot. Try again or keep editing."
+            }
             Self::Output => {
                 "Translation changed the draft formatting or references. Try again or edit the draft manually."
             }
@@ -299,12 +303,23 @@ fn protected_literals(text: &str) -> Vec<&str> {
     });
     let mut literals: Vec<_> = LITERAL
         .find_iter(text)
-        .map(|hit| {
+        .filter_map(|hit| {
             let literal = hit.as_str();
+            // These spellings are prose when they are standalone. A path prefix or code span still protects them.
+            let abbreviation = text[hit.end()..].starts_with('.')
+                && ["e.g", "i.e", "m.in", "z.b"]
+                    .iter()
+                    .any(|word| literal.eq_ignore_ascii_case(word));
+            let alternatives = ["and/or", "i/lub"]
+                .iter()
+                .any(|word| literal.eq_ignore_ascii_case(word));
+            if abbreviation || alternatives {
+                return None;
+            }
             if matches!(literal.rsplit(['/', '\\']).next(), Some("." | "..")) {
-                literal
+                Some(literal)
             } else {
-                literal.trim_end_matches(['.', ',', ';', ':', '!', '?'])
+                Some(literal.trim_end_matches(['.', ',', ';', ':', '!', '?']))
             }
         })
         .collect();

@@ -159,6 +159,41 @@ it("retries a failed suggestion without duplicating it or translating the earlie
   expect(onTranslate.mock.calls.map(([text]) => text)).toEqual(["Sprawdź `@alice`.", "Sprawdź `@alice`."]);
 });
 
+it("keeps a suggestion on the original target when that target cannot be commented on", async () => {
+  const drafts = store();
+  const prefill = { text: answerComment("Sprawdź ten plik.") };
+  const onPrefilled = vi.fn();
+  const onTranslate = vi.fn().mockResolvedValue("Check this file.");
+  const unsupported: CommentLine = { ...line, placement: "not_in_diff" };
+  const { rerender } = render(
+    <Harness
+      prefill={prefill}
+      drafts={drafts}
+      onPrefilled={onPrefilled}
+      onTranslate={onTranslate}
+      activeLine={unsupported}
+    />,
+  );
+  await waitFor(() => expect(onPrefilled).toHaveBeenCalledOnce());
+  expect(drafts.get(JSON.stringify([target.path, target.side, target.start_line, target.line]))).toBe(
+    prefill.text,
+  );
+
+  const other = { ...line, target: { ...target, start_line: 101, line: 101 } };
+  rerender(
+    <Harness
+      prefill={prefill}
+      drafts={drafts}
+      onPrefilled={onPrefilled}
+      onTranslate={onTranslate}
+      activeLine={other}
+    />,
+  );
+  await act(async () => {});
+  expect(field()).toHaveValue("");
+  expect(onTranslate).not.toHaveBeenCalled();
+});
+
 it.each(["typing", "changing target"])("ignores an old translation after %s", async (change) => {
   const drafts = store();
   const user = userEvent.setup();
