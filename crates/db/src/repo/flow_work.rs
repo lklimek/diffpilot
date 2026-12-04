@@ -327,10 +327,13 @@ impl FlowWork<'_> {
         if !self.ready(id).await? {
             return Ok(true);
         }
-        let demand:Option<String>=sqlx::query_scalar("SELECT w.flow_id FROM flow_work w WHERE w.analysis_id=? AND w.requested_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=w.analysis_id AND d.kind='flow' AND d.key=w.flow_id) ORDER BY w.requested_at DESC LIMIT 1").bind(id.to_string()).fetch_optional(&self.db.pool).await?;
-        Ok(match demand {
-            Some(id) => id == flow.0,
-            None => self.background(id).await?,
+        let next = {
+            let mut connection = self.db.pool.acquire().await?;
+            next_planned_flow(&mut connection, id).await?
+        };
+        Ok(match next {
+            Some(next) if next.requested => next.flow == *flow,
+            _ => self.background(id).await?,
         })
     }
 
@@ -408,6 +411,13 @@ async fn due(
         .bind(id.to_string()).fetch_optional(&mut *connection).await? {
         return Ok(Some(Due { flow: FlowId(flow), failed: false, requested: false }));
     }
+    next_planned_flow(connection, id).await
+}
+
+async fn next_planned_flow(
+    connection: &mut sqlx::SqliteConnection,
+    id: AnalysisId,
+) -> Result<Option<Due>, DbError> {
     // A flow too large to send (its `unsent` document) fails the same way again: only a request runs it.
     let row=sqlx::query("SELECT json_extract(f.value,'$.id') AS flow, w.error IS NOT NULL AS failed, w.requested_at IS NOT NULL AS requested FROM documents d, json_each(d.body,'$.flows') f JOIN analyses a ON a.id=d.analysis_id LEFT JOIN flow_work w ON w.analysis_id=a.id AND w.flow_id=json_extract(f.value,'$.id') WHERE d.analysis_id=? AND d.kind='plan' AND d.key='' AND NOT EXISTS(SELECT 1 FROM documents done WHERE done.analysis_id=a.id AND done.kind='flow' AND done.key=json_extract(f.value,'$.id')) AND (w.requested_at IS NOT NULL OR (a.background_analysis=1 AND (w.error IS NULL OR (w.auto_retries < ? AND NOT EXISTS(SELECT 1 FROM documents u WHERE u.analysis_id=a.id AND u.kind='unsent' AND u.key=json_extract(f.value,'$.id')))))) ORDER BY w.requested_at IS NOT NULL DESC, w.requested_at DESC, w.error IS NOT NULL, CAST(json_extract(f.value,'$.importance_rank') AS INTEGER) LIMIT 1")
         .bind(id.to_string()).bind(AUTO_FLOW_RETRIES).fetch_optional(&mut *connection).await?;
@@ -542,6 +552,48 @@ mod tests {
     use contracts::agent::plan::PlannedFlow;
     use contracts::api::analyses::AnalysisState;
     use contracts::common::Classification;
+
+    #[tokio::test]
+    async fn tied_requests_use_the_same_plan_order_when_picked_and_admitted() {
+        let db = Db::in_memory().await.unwrap();
+        let id = seed_analysis(&db).await.unwrap();
+        let now = Timestamp::now();
+        let plan = PlanOutput {
+            flows: [(FlowId("f1".into()), 2), (FlowId("f2".into()), 1)]
+                .into_iter()
+                .map(|(id, importance_rank)| PlannedFlow {
+                    id,
+                    title: "Flow".into(),
+                    classification: Classification::Behavioural,
+                    importance_rank,
+                    intent: "Order queued flow requests".into(),
+                    hunks: vec![],
+                    depends_on: vec![],
+                })
+                .collect(),
+            unassigned: vec![],
+            crate_notes: None,
+        };
+        let docs = db.documents();
+        docs.put(id, DocumentKind::Plan, "", &plan, now)
+            .await
+            .unwrap();
+        docs.put(id, DocumentKind::PrContext, "", &serde_json::json!({}), now)
+            .await
+            .unwrap();
+        let work = db.flow_work();
+        let lower_rank = &plan.flows[0].id;
+        let higher_rank = &plan.flows[1].id;
+        work.request(id, lower_rank, now).await.unwrap();
+        work.request(id, higher_rank, now).await.unwrap();
+        assert_eq!(
+            work.next(id).await.unwrap(),
+            NextFlow::Run(higher_rank.clone())
+        );
+        assert!(work.admitted(id, higher_rank).await.unwrap());
+        assert!(!work.admitted(id, lower_rank).await.unwrap());
+    }
+
     #[tokio::test]
     async fn demand_is_durable_newest_first_and_background_is_ranked() {
         let dir = tempfile::tempdir().unwrap();
