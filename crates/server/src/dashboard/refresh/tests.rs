@@ -1944,7 +1944,7 @@ async fn dashboard_tally_equals_comments_count() {
         ("dedupe-b", CommentItemKind::Thread, ItemState::Done),
         ("dedupe-c", CommentItemKind::Thread, ItemState::Assessing),
         (
-            "pr:1:merge",
+            "pr:1:dismiss",
             CommentItemKind::PrQuestion,
             ItemState::Undecided,
         ),
