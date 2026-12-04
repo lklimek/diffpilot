@@ -403,22 +403,28 @@ describe("msw handlers of the screens", () => {
 
   it("anchored Ask (R14): a lines question has no step", async () => {
     const api = createApiClient(BASE);
-    const question = await api.askAnchored(ID, {
-      text: "Why?",
-      anchor: {
-        kind: "lines",
-        path: "src/rpc/metrics.rs",
-        side: "head",
-        range: { start_line: 41, end_line: 46 },
+    const { sessionScope } = await api.getBrowserSession();
+    const question = await api.askAnchored(
+      ID,
+      {
+        text: "Why?",
+        anchor: {
+          kind: "lines",
+          path: "src/rpc/metrics.rs",
+          side: "head",
+          range: { start_line: 41, end_line: 46 },
+        },
       },
-    });
+      sessionScope,
+    );
     expect(question).toMatchObject({ state: "pending", anchor: { kind: "lines" } });
     expect(question.step_id).toBeUndefined();
   });
 
   it("Ask chat: a follow-up keeps its thread (parent_id); flow and whole-PR questions are taken", async () => {
     const api = createApiClient(BASE);
-    const ask = (body: AnchoredAskRequest) => api.askAnchored(ID, body);
+    const { sessionScope } = await api.getBrowserSession();
+    const ask = (body: AnchoredAskRequest) => api.askAnchored(ID, body, sessionScope);
     const root = (await ask({ text: "Why?", anchor: { kind: "pr" } })) as AskQuestion;
     expect(root).toMatchObject({ state: "pending", anchor: { kind: "pr" } });
     expect(root.parent_id).toBeUndefined();
@@ -430,7 +436,7 @@ describe("msw handlers of the screens", () => {
     expect(follow.parent_id).toBe(root.id);
     const flow = (await ask({ text: "What?", anchor: { kind: "flow", flow_id: "f2" } })) as AskQuestion;
     expect(flow.anchor).toEqual({ kind: "flow", flow_id: "f2" });
-    const listed = (await api.listQuestions(ID)) as AskQuestion[];
+    const listed = (await api.listQuestions(ID, sessionScope)) as AskQuestion[];
     expect(listed.find((q) => q.id === follow.id)?.parent_id).toBe(root.id);
     // Like the server: a follow-up of a follow-up joins the thread's first question; its anchor must match it.
     const deeper = (await ask({ text: "And?", anchor: { kind: "pr" }, parent_id: follow.id })) as AskQuestion;

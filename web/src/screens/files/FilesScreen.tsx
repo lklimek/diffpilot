@@ -2,7 +2,7 @@ import type { PrRef } from "../../api/generated/types";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useOutletContext, Navigate, useLocation, useNavigate, useParams } from "react-router";
-import { ApiError, errorText } from "../../api/client";
+import { api, ApiError, errorText } from "../../api/client";
 import { routes } from "../../api/generated/routes";
 import type {
   AnalysisId,
@@ -82,7 +82,7 @@ import {
 } from "../tour/review";
 import { FlowsMenu } from "../tour/FlowsMenu";
 import { Workspace } from "../tour/Workspace";
-import { useAskChat, useAskLineStatuses, useAskPlace, type AnswerDraft } from "../review/askChat";
+import { useAskChat, useAskLineStatuses, useAskPlace } from "../review/askChat";
 import { rangeText } from "../../components/section/format";
 import { FileCode } from "./FileCode";
 import { LineAnnotationsControls, useFileLineAnnotations } from "./LineAnnotations";
@@ -767,6 +767,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
   ) => {
     const placed = draftAt(path, side, start_line, end_line, text);
     const draft = (data: LinesResponse) => {
+      if (chat.sessionScope !== undefined && chat.sessionScope !== api.currentSessionScope()) return;
       placed(data);
       done?.();
     };
@@ -811,16 +812,19 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
     });
   };
   // A draft handed over from Flows ("Use as review comment" on an answer about lines of a file) is taken once.
-  const incoming = (location.state as { commentDraft?: AnswerDraft } | null)?.commentDraft;
+  const takeAnswerDraft = (location.state as { takeAnswerDraft?: boolean } | null)?.takeAnswerDraft;
   const taken = useRef<string | null>(null);
   useEffect(() => {
     chat.setActions({ onEvidence, onUseAsComment: answerAsComment });
-    if (!incoming || taken.current === location.key) return;
+    if (!takeAnswerDraft || taken.current === location.key) return;
     taken.current = location.key;
     void navigate({ ...location }, { replace: true, state: null });
+    const incoming = chat.takeAnswer();
+    if (!incoming || chat.sessionScope !== api.currentSessionScope()) return;
     const { path, side, range, text } = incoming;
     readLines(path, side, range.start_line, range.end_line).then(
       (data) => {
+        if (chat.sessionScope !== api.currentSessionScope()) return;
         draftAt(path, side, range.start_line, range.end_line, text)(data);
         chat.announce(movedText(path, range));
       },

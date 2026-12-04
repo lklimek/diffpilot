@@ -60,6 +60,8 @@
 
 Question snapshots are queried by user. Live foreign question events are skipped, without closing the stream
 or emitting counts/author markers. The shared broadcast stays server-internal; no other user's Q&A leaves it.
+The browser uses a question event to refresh the private Ask history with the expected session header.
+The native EventSource reconnects using the current cookie and cannot attach that header.
 
 Lazy review reuses `analysis` snapshots: `review_ready` becomes true after accepted plan and PR context,
 and each accepted flow, flow failure, demand or background-switch change publishes a snapshot. The client

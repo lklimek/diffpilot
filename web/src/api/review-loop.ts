@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   keepPreviousData,
+  skipToken,
   useInfiniteQuery,
   useMutation,
   useQuery,
@@ -10,6 +11,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { api, ApiError, AssessmentAdmissionError, errorText, type AssessmentAdmissionIssue } from "./client";
+import { useAskSession } from "./queries";
 import { awaitsFinalAnswer, QUESTIONS_POLL_MS, withoutRetried } from "./questionHistory";
 import type {
   CommentItem,
@@ -390,39 +392,44 @@ export function useMarkGate(pr: PrRef) {
 }
 
 /** The reader's shared review history and standalone comments, read again while one is open. */
-const prQuestionsKey = (pr: PrRef, analysisId: AnalysisId | null) => [
+const prQuestionsKey = (pr: PrRef, analysisId: AnalysisId | null, scope: number | undefined) => [
   "pr-questions",
   ...prKey(pr),
   analysisId,
+  scope,
 ];
 
-export const usePrQuestions = (pr: PrRef, analysisId: AnalysisId | null | undefined) =>
-  useQuery({
-    queryKey: prQuestionsKey(pr, analysisId ?? null),
-    queryFn: () => api.listPrQuestions(pr),
-    enabled: analysisId !== undefined,
-    // A failed question asked again shows once, as in the analysis chat.
+export function usePrQuestions(pr: PrRef, analysisId: AnalysisId | null | undefined) {
+  const scope = useAskSession()?.sessionScope;
+  return useQuery({
+    queryKey: prQuestionsKey(pr, analysisId ?? null, scope),
+    queryFn:
+      scope === undefined || analysisId === undefined
+        ? skipToken
+        : ({ signal }) => api.listPrQuestions(pr, scope, signal),
     select: withoutRetried,
     refetchInterval: (query) => (query.state.data?.some(awaitsFinalAnswer) ? QUESTIONS_POLL_MS : false),
   });
+}
 
 /** Asks about a comment item (RC7) or continues an analysis thread from Comments. */
 export function useAskPrQuestion(pr: PrRef, analysisId: AnalysisId | null) {
   const client = useQueryClient();
-  const queryKey = prQuestionsKey(pr, analysisId);
-  return useMutation({
-    mutationFn: (body: AnchoredAskRequest) =>
+  const scope = useAskSession()?.sessionScope;
+  return async (body: AnchoredAskRequest) => {
+    const session = api.requireSessionScope(scope);
+    const question =
       analysisId && body.anchor.kind !== "comment_item"
-        ? api.askAnchored(analysisId, body)
-        : api.askPrQuestion(pr, body),
-    onSuccess: (question) => {
-      client.setQueryData<AskQuestion[]>(queryKey, (all = []) => [
-        ...all.filter((q) => q.id !== question.id),
-        question,
-      ]);
-      void client.invalidateQueries({ queryKey });
-    },
-  });
+        ? await api.askAnchored(analysisId, body, session)
+        : await api.askPrQuestion(pr, body, session);
+    api.requireSessionScope(session);
+    const queryKey = prQuestionsKey(pr, analysisId, session);
+    client.setQueryData<AskQuestion[]>(queryKey, (all = []) =>
+      all.some((q) => q.id === question.id) ? all : [...all, question],
+    );
+    void client.invalidateQueries({ queryKey });
+    return question;
+  };
 }
 
 /** A group, "Decide the rest" or table batch (RC9). */

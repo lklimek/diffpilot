@@ -8,8 +8,9 @@ import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
 import type { AnalysisSummary, AnchoredAskRequest, AskQuestion } from "../../api/generated/types";
 import { seedFor, setFixtureState } from "../../mocks/fixtures";
+import { updateStore } from "../../mocks/review-store";
 import { setScenario } from "../../mocks/scenarios";
-import { AskChatProvider, useAskChat } from "./askChat";
+import { AskChatProvider, PrAskChatProvider, useAskChat } from "./askChat";
 
 const server = startMockServer();
 const ID = (seedFor("default", "analysis") as AnalysisSummary).id;
@@ -52,6 +53,89 @@ function captureAsk() {
 }
 
 describe("Ask chat in the review (proposal AC1, AC4, AC6, AC8, AC11)", () => {
+  it.each(["analysis", "pr"] as const)(
+    "switches a mounted %s chat to the new reader's history and draft",
+    async (kind) => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const pr = { repo: { owner: "acme", name: "node-client" }, number: 482 };
+      const source = kind === "analysis" ? ID : "pr:acme/node-client/482";
+      let login = "alice";
+      const question = (author: string): AskQuestion => ({
+        id: author,
+        text: `${author}'s question`,
+        context: `${author}'s saved attachment`,
+        anchor: { kind: "pr" },
+        state: "failed",
+        answer: null,
+        failure: "Failed",
+        mine: true,
+        created_at: "2026-11-17T10:00:00Z",
+      });
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const posted: (string | null)[] = [];
+      server.use(
+        http.get("/api/v1/me", () =>
+          HttpResponse.json({ user: { login, language: "en" }, csrf_token: login + "-session" }),
+        ),
+        http.get("/api/v1/*/questions", ({ request }) =>
+          HttpResponse.json([
+            question(request.headers.get("X-CSRF-Token") === "alice-session" ? "alice" : "bob"),
+          ]),
+        ),
+        http.post("/api/v1/*/questions", async ({ request }) => {
+          posted.push(request.headers.get("X-CSRF-Token"));
+          await pending;
+          return HttpResponse.json(question("late"));
+        }),
+      );
+      for (const user of ["alice", "bob"]) {
+        localStorage.setItem(`diffpilot.askChat.${user}`, JSON.stringify({ open: true }));
+        sessionStorage.setItem(
+          `diffpilot.askChat.draft.${user}.${source}`,
+          JSON.stringify({ text: `${user}'s draft`, context: `${user}'s draft attachment` }),
+        );
+      }
+      render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            {kind === "analysis" ? (
+              <AskChatProvider analysisId={ID}>{null}</AskChatProvider>
+            ) : (
+              <PrAskChatProvider pr={pr} analysisId={null} numbers={new Map()}>
+                {null}
+              </PrAskChatProvider>
+            )}
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const first = await screen.findByRole("dialog", { name: "Ask" });
+      expect(await within(first).findByText("alice's question")).toBeVisible();
+      expect(within(first).getByRole("textbox", { name: "Your question" })).toHaveValue("alice's draft");
+      const previousStream = FakeEventSource.instances.at(-1);
+      await user().click(within(first).getByRole("button", { name: /Ask again/i }));
+      await waitFor(() => expect(posted).toEqual(["alice-session"]));
+      login = "bob";
+      await act(() => client.refetchQueries({ queryKey: ["me"] }));
+      expect(await screen.findByText("bob's question")).toBeVisible();
+      await act(async () => {
+        previousStream?.emit({ event: "question", question: question("alice") });
+        finish();
+        await pending;
+      });
+      const next = chat();
+      expect(next).not.toHaveTextContent("alice's");
+      expect(next).not.toHaveTextContent("late's");
+      expect(within(next).getByRole("textbox", { name: "Your question" })).toHaveValue("bob's draft");
+      expect(
+        JSON.parse(sessionStorage.getItem(`diffpilot.askChat.draft.bob.${source}`) ?? "null"),
+      ).toMatchObject({ context: "bob's draft attachment" });
+      expect(posted).toEqual(["alice-session"]);
+    },
+  );
+
   it("marks the asked line across the review, including after the answer and a reload", async () => {
     const analysisPath = `/pr/acme/node-client/482/analyses/${ID}`;
     const file = "src/rpc/client.rs";
@@ -188,6 +272,9 @@ describe("Ask chat in the review (proposal AC1, AC4, AC6, AC8, AC11)", () => {
       failure: null,
       created_at: "2026-11-16T10:15:00Z",
     };
+    updateStore((store) => {
+      store.questions = store.questions.map((q) => (q.id === answered.id ? answered : q));
+    });
     act(() =>
       FakeEventSource.latest(`/api/v1/analyses/${ID}/events`).emit({ event: "question", question: answered }),
     );

@@ -38,6 +38,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   srp_<id>_<secret>`; `RouteAuth::SessionOrToken(TokenScope::Read)`, named `read` in `routes.ts`). Only `GET` routes
   of the public listener are `read` (contract test); a token never lists or mints tokens (R8 is `session`). Rules
   of the token check: "Dashboard (v1.1)" below.
+- For private Ask history and pending-review reads, both on analyses and directly on PRs, a browser may
+  send `X-CSRF-Token` to bind the response to the session that opened the view. A mismatch returns
+  403 `csrf_rejected`. Cookie requests without the header and personal access tokens use normal read authentication.
 
 ## Routes
 | Method | Path | Auth | Request | Response |

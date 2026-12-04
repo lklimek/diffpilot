@@ -257,6 +257,14 @@ impl Session {
         }
     }
 
+    /// Binds an opt-in browser read to its session while preserving access-token reads.
+    pub(crate) fn check_read_scope(&self, headers: &HeaderMap) -> Result<(), AuthError> {
+        if headers.contains_key(CSRF_HEADER) && !self.is_access_token() {
+            self.check_csrf(headers)?;
+        }
+        Ok(())
+    }
+
     /// Whether the request authenticated with a personal access token.
     pub(crate) fn is_access_token(&self) -> bool {
         matches!(self.credential, Credential::AccessToken(_))
@@ -363,6 +371,23 @@ impl OptionalFromRequestParts<AppState> for Session {
         state: &AppState,
     ) -> Result<Option<Self>, Self::Rejection> {
         Ok(Self::load_any(parts, state).await?)
+    }
+}
+
+/// A read that checks the browser's expected session when the client supplies its CSRF header.
+pub(crate) struct ScopedReadSession(pub Session);
+
+impl FromRequestParts<AppState> for ScopedReadSession {
+    type Rejection = ApiFailure<AuthError>;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let session =
+            <Session as FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
+        session.check_read_scope(&parts.headers)?;
+        Ok(Self(session))
     }
 }
 

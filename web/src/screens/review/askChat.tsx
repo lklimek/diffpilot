@@ -33,7 +33,7 @@ import type {
 } from "../../api/generated/types";
 import {
   useAskInChat,
-  useMe,
+  useAskSession,
   usePendingReview,
   useQuestionEvents,
   useQuestions,
@@ -94,6 +94,10 @@ export interface AskChatControl {
   /** Opens the chat about the place (or `anchor`), or at a thread; focuses its field. Nothing is sent. */
   open: (options?: OpenAsk) => void;
   setActions: (actions: ChatActions) => void;
+  /** A one-use answer handoff between Flows and Files inside this reader's review. */
+  handOffAnswer: (draft: AnswerDraft) => void;
+  takeAnswer: () => AnswerDraft | null;
+  sessionScope: number | undefined;
   /** Says something politely to screen readers (e.g. where "Use as review comment" moved the review). */
   announce: (text: string) => void;
 }
@@ -103,6 +107,9 @@ const NONE: AskChatControl = {
   setPlace: () => {},
   open: () => {},
   setActions: () => {},
+  handOffAnswer: () => {},
+  takeAnswer: () => null,
+  sessionScope: undefined,
   announce: () => {},
 };
 const Context = createContext<AskChatControl>(NONE);
@@ -227,6 +234,7 @@ interface ChatSource {
 
 /** Provides the chat to the review's screens and draws it (or its launcher) over them. */
 export function AskChatProvider({ analysisId, children }: { analysisId: AnalysisId; children: ReactNode }) {
+  const reader = useAskSession();
   const tour = useTour(analysisId);
   const questions = useQuestions(analysisId);
   const stream = useQuestionEvents(analysisId);
@@ -247,7 +255,7 @@ export function AskChatProvider({ analysisId, children }: { analysisId: Analysis
   const source: ChatSource = {
     key: analysisId,
     questions,
-    ask: (body) => ask.mutateAsync(body),
+    ask,
     describe: theTour ? (anchor) => subjectOf(anchor, theTour, numbers) : null,
     linkOf: (anchor) => (theTour ? linkOf(analysisId, anchor, theTour, numbers) : ""),
     linesOf: (anchor) => (theTour ? linesOf(anchor, theTour) : null),
@@ -260,7 +268,9 @@ export function AskChatProvider({ analysisId, children }: { analysisId: Analysis
   };
   return (
     <AskLineStatuses.Provider value={lineStatuses}>
-      <ChatShell source={source}>{children}</ChatShell>
+      <ChatShell key={JSON.stringify([source.key, reader?.sessionScope])} source={source} reader={reader}>
+        {children}
+      </ChatShell>
     </AskLineStatuses.Provider>
   );
 }
@@ -287,6 +297,7 @@ export function PrAskChatProvider({
   numbers: ItemNumbers;
   children: ReactNode;
 }) {
+  const reader = useAskSession();
   const questions = usePrQuestions(pr, analysisId);
   // Only the ready head analysis contributes non-comment questions to this feed.
   const hasAnalysisQuestions = questions.data?.some((question) => question.anchor.kind !== "comment_item");
@@ -295,7 +306,7 @@ export function PrAskChatProvider({
   const source: ChatSource = {
     key: `pr:${pr.repo.owner}/${pr.repo.name}/${pr.number}`,
     questions,
-    ask: (body) => ask.mutateAsync(body),
+    ask,
     describe: (anchor) =>
       anchor.kind === "comment_item"
         ? commentSubject(anchor.item, numbers)
@@ -316,11 +327,23 @@ export function PrAskChatProvider({
     wholePrUnavailable:
       "Questions here are about one comment. Ask about the whole PR in Flows or Files of its analysis.",
   };
-  return <ChatShell source={source}>{children}</ChatShell>;
+  return (
+    <ChatShell key={JSON.stringify([source.key, reader?.sessionScope])} source={source} reader={reader}>
+      {children}
+    </ChatShell>
+  );
 }
 
 /** The chat's state, its context for screens and its drawing, over one source. */
-function ChatShell({ source, children }: { source: ChatSource; children: ReactNode }) {
+function ChatShell({
+  source,
+  reader,
+  children,
+}: {
+  source: ChatSource;
+  reader: ReturnType<typeof useAskSession>;
+  children: ReactNode;
+}) {
   const [place, setPlaceState] = useState<AskAnchor | null>(null);
   const actions = useRef<ChatActions>({});
   const setPlace = useCallback((next: AskAnchor | null) => setPlaceState(next), []);
@@ -328,8 +351,9 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
     actions.current = next;
   }, []);
   const navigate = useNavigate();
-  const me = useMe();
-  const login = me.data?.user?.login ?? "anonymous";
+  const login = reader?.login ?? "anonymous";
+  const sessionScope = reader?.sessionScope;
+  const answerDraft = useRef<AnswerDraft | null>(null);
   const { questions } = source;
   const all = questions.data ?? [];
 
@@ -356,18 +380,7 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
     const stored = read<{ ids: QuestionId[] | null }>(local, seenKey, { ids: null }).ids;
     return stored ? new Set(stored) : null;
   });
-  // Everything remembered is per user: read again once the signed-in user is known.
-  const [readFor, setReadFor] = useState(login);
-  if (readFor !== login) {
-    setReadFor(login);
-    const layout = read(local, layoutKey, FIRST);
-    setRemembered(layout);
-    setGeometry(readGeometry(layout));
-    setDraft(readDraft(draftKey));
-    setReplies(read<Record<QuestionId, string>>(session, repliesKey, {}));
-    const stored = read<{ ids: QuestionId[] | null }>(local, seenKey, { ids: null }).ids;
-    setSeen(stored ? new Set(stored) : null);
-  } else if (seen === null && questions.isSuccess && me.isSuccess) setSeen(new Set(unreadOf(all, new Set())));
+  if (seen === null && questions.isSuccess && reader) setSeen(new Set(unreadOf(all, new Set())));
   const unread = unreadOf(all, seen ?? new Set());
   // Keep the new marker visible for this opening even after the answer enters the viewport.
   const [marked, setMarked] = useState<ReadonlySet<QuestionId>>(new Set());
@@ -484,8 +497,23 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
   });
   const stableOpen = useCallback((options?: Parameters<typeof open>[0]) => latestOpen.current(options), []);
   const control = useMemo<AskChatControl>(
-    () => ({ place, setPlace, open: stableOpen, setActions, announce }),
-    [place, setPlace, stableOpen, setActions, announce],
+    () => ({
+      place,
+      setPlace,
+      open: stableOpen,
+      setActions,
+      announce,
+      sessionScope,
+      handOffAnswer: (draft) => {
+        answerDraft.current = draft;
+      },
+      takeAnswer: () => {
+        const draft = answerDraft.current;
+        answerDraft.current = null;
+        return draft;
+      },
+    }),
+    [place, setPlace, stableOpen, setActions, announce, sessionScope],
   );
 
   const subject: AskAnchor = wholePr
@@ -569,7 +597,13 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
   }, [geometry, remembered.open]);
 
   const { describe, commenting } = source;
-  if (!describe) return <Context.Provider value={control}>{children}</Context.Provider>;
+  if (!describe || !reader)
+    return (
+      <Context.Provider value={control}>
+        {children}
+        {source.activity}
+      </Context.Provider>
+    );
   const send = (body: AnchoredAskRequest) => source.ask(body);
   const busy = all.some((q) => q.state === "answering");
   const queued = all.some((q) => q.state === "pending");

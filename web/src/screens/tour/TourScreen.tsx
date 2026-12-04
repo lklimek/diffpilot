@@ -87,7 +87,7 @@ import { analysisPath, analysisProgressPath, commentsPath, githubThreadPath, prP
 import { useNow } from "../../app/now";
 import { FlowsMenu } from "./FlowsMenu";
 import { Workspace } from "./Workspace";
-import { useAskChat, useAskLineStatuses, useAskPlace, type AnswerDraft } from "../review/askChat";
+import { useAskChat, useAskLineStatuses, useAskPlace } from "../review/askChat";
 import { StepCode } from "./StepCode";
 import {
   checksHref,
@@ -551,13 +551,13 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
     chat.setActions({
       onEvidence: showEvidence,
       onUseAsComment: (anchor, text) => {
+        if (chat.sessionScope !== api.currentSessionScope()) return;
         // Lines of a file: Files drafts (and says so) once it has their lines.
         if (anchor.kind === "lines" && anchor.range) {
           const { path, side, range } = anchor;
           const hash = filesHash({ file: path, side, line: range.start_line, end: range.end_line });
-          return void navigate(`${filesPath}${hash}`, {
-            state: { commentDraft: { path, side, range, text } satisfies AnswerDraft },
-          });
+          chat.handOffAnswer({ path, side, range, text });
+          return void navigate(`${filesPath}${hash}`, { state: { takeAnswerDraft: true } });
         }
         if (anchor.kind !== "step") return;
         const found = findStep(tour, anchor.step_id);
@@ -579,6 +579,7 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
         go({ block: "step", step_id: target.id });
         queryClient.fetchQuery(linesQuery(analysisId, stepQuery(target))).then(
           (lines) => {
+            if (chat.sessionScope !== api.currentSessionScope()) return;
             draftOn(lines, lines.changed[0] ?? lines.from);
             chat.announce(
               `Opened flow ${found.flow.position} · step ${target.number} to comment on its lines; the draft is in the Comment composer.`,

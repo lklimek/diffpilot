@@ -7,14 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { FakeEventSource } from "../__tests__/fake-event-source";
 import { seedFor } from "../mocks/fixtures";
 import type { AnalysisSummary, AskQuestion, MeResponse, Tour } from "./generated/types";
-import {
-  ANALYSIS_RECONNECT_MS,
-  mergeFetchedQuestions,
-  useAskInChat,
-  useQuestionEvents,
-  useQuestions,
-  useTour,
-} from "./queries";
+import { ANALYSIS_RECONNECT_MS, useAskInChat, useQuestionEvents, useQuestions, useTour } from "./queries";
 
 const ID = (seedFor("default", "analysis") as AnalysisSummary).id;
 const q = (id: string, state: AskQuestion["state"]): AskQuestion => ({
@@ -74,27 +67,27 @@ const emit = (question: AskQuestion) =>
   act(() => FakeEventSource.latest().emit({ event: "question", question }));
 
 describe("question cache", () => {
-  it("merges by arrival: newer cached copies win, others take the fetched copy", () => {
-    const merged = mergeFetchedQuestions(
-      [q("a", "pending"), q("b", "answered")],
-      [q("a", "answered"), q("b", "answering"), q("c", "pending")],
-      (id) => id !== "b",
-    );
-    expect(merged.map((x) => [x.id, x.state])).toEqual([
-      ["a", "answered"],
-      ["b", "answered"],
-      ["c", "pending"],
-    ]);
+  it("keeps a pending POST that completed during the initial history read", async () => {
+    const reply = deferred<AskQuestion[]>();
+    listed = () => reply.promise;
+    asked = async () => q("new", "pending");
+    const { result } = setup();
+    await waitFor(() => expect(lists).toBe(1));
+    await act(() => result.current.ask({ anchor: { kind: "pr" }, text: "Twice?" }));
+    reply.resolve([q("prior", "answered")]);
+    await waitFor(() => expect(result.current.list.data?.map((row) => row.id)).toEqual(["prior", "new"]));
   });
 
-  it("a stream snapshot that arrives while the list is read wins over the list's older copy", async () => {
+  it("an event during a history read triggers a fresh scoped read", async () => {
     const reply = deferred<AskQuestion[]>();
     listed = () => reply.promise;
     const { result } = setup();
-    emit(q("a", "answered"));
+    await waitFor(() => expect(lists).toBe(1));
+    listed = async () => [q("a", "answered")];
+    emit(q("a", "pending"));
     reply.resolve([q("a", "pending")]);
     await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
-    expect(result.current.list.data!.map((x) => x.state)).toEqual(["answered"]);
+    await waitFor(() => expect(result.current.list.data!.map((x) => x.state)).toEqual(["answered"]));
   });
 
   it("a slow POST response never replaces the snapshot the stream already delivered", async () => {
@@ -103,9 +96,10 @@ describe("question cache", () => {
     asked = () => reply.promise;
     const { result } = setup();
     await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
-    const asking = act(() => result.current.ask.mutateAsync({ anchor: { kind: "pr" }, text: "Twice?" }));
-    await waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
+    const asking = result.current.ask({ anchor: { kind: "pr" }, text: "Twice?" });
+    listed = async () => [q("new", "answered")];
     emit(q("new", "answered"));
+    await waitFor(() => expect(result.current.list.data?.[0]?.state).toBe("answered"));
     reply.resolve(q("new", "pending"));
     await asking;
     expect(result.current.list.data!.map((x) => [x.id, x.state])).toEqual([["new", "answered"]]);
@@ -115,8 +109,9 @@ describe("question cache", () => {
     listed = async () => [q("a", "answered")];
     const { result } = setup();
     await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
+    listed = async () => [q("a", "answering")];
     emit(q("a", "answering"));
-    expect(result.current.list.data!.map((x) => x.state)).toEqual(["answering"]);
+    await waitFor(() => expect(result.current.list.data!.map((x) => x.state)).toEqual(["answering"]));
   });
 });
 
@@ -127,14 +122,16 @@ describe("question stream", () => {
     const { result } = setup();
     await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
     const before = lists;
+    const streams = FakeEventSource.instances.length;
     act(() => FakeEventSource.latest().fail());
     expect(result.current.stream.lost).toBe(true);
     await waitFor(() => expect(lists).toBe(before + 1));
     await act(() => vi.advanceTimersByTimeAsync(ANALYSIS_RECONNECT_MS));
-    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(FakeEventSource.instances).toHaveLength(streams + 1);
+    listed = async () => [q("a", "answered")];
     emit(q("a", "answered"));
     expect(result.current.stream.lost).toBe(false);
-    expect(result.current.list.data!.map((x) => x.state)).toEqual(["answered"]);
+    await waitFor(() => expect(result.current.list.data!.map((x) => x.state)).toEqual(["answered"]));
   });
 
   it("stops reconnecting after unmount", async () => {
