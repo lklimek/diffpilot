@@ -74,7 +74,11 @@ it("translates a new draft in place without submitting it", async () => {
       onCreate={onCreate}
     />,
   );
-  expect(translate()).toBeDisabled();
+  expect(translate()).toHaveAttribute("aria-disabled", "true");
+  expect(translate()).toHaveAccessibleDescription("Enter a draft to translate.");
+  translate().focus();
+  await user.keyboard("{Enter}");
+  expect(onTranslate).not.toHaveBeenCalled();
   await user.type(field(), "Sprawdź wynik.");
   await user.click(translate());
   expect(onTranslate).toHaveBeenCalledWith("Sprawdź wynik.", expect.any(AbortSignal));

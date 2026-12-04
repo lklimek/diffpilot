@@ -5,7 +5,7 @@ import type {
   CreateCommentResponse,
   PendingComment,
 } from "../../api/generated/types";
-import { busyTip } from "../button/button";
+import { busyTip, buttonClass } from "../button/button";
 import { GithubCommentText } from "../comments/GithubCommentText";
 import { assignRef, codeOf, growField, messageOf, useAction } from "../inspector/action";
 import { GithubLink } from "../inspector/text";
@@ -682,12 +682,19 @@ function Draft({
             </span>
             <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
               {onTranslate && !locked && (
-                <Tooltip tip={TIP.translate}>
+                <Tooltip
+                  tip={busyTip(
+                    text.trim() ? TIP.translate : "Enter a draft to translate.",
+                    translation?.busy === true,
+                  )}
+                >
                   <button
                     type="button"
-                    disabled={translation?.busy || !text.trim()}
-                    onClick={() => void translateDraft(text, text, (value) => value)}
-                    className={`${BUTTON} disabled:cursor-not-allowed disabled:opacity-60`}
+                    aria-disabled={translation?.busy || !text.trim() || undefined}
+                    onClick={() => {
+                      if (!translation?.busy) void translateDraft(text, text, (value) => value);
+                    }}
+                    className={`${buttonClass("secondary", true)} min-h-6`}
                   >
                     Translate to English
                   </button>
