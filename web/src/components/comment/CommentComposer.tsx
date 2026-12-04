@@ -71,6 +71,7 @@ const PRIMARY =
 
 // Tooltips (brief §4 rule 3): what each button does, and what happens on GitHub.
 const TIP = {
+  translate: "Translates the editable draft into English. Nothing is sent to GitHub.",
   add: "Adds this comment to your pending review on GitHub; nothing is published. You submit the review on GitHub.",
   leave:
     "Leaves this line; a text not added yet is kept in this tab and returns when you reopen the line. Nothing is sent to GitHub.",
@@ -681,14 +682,16 @@ function Draft({
             </span>
             <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
               {onTranslate && !locked && (
-                <button
-                  type="button"
-                  disabled={translation?.busy || !text.trim()}
-                  onClick={() => void translateDraft(text, text, (value) => value)}
-                  className={`${BUTTON} disabled:cursor-not-allowed disabled:opacity-60`}
-                >
-                  Translate to English
-                </button>
+                <Tooltip tip={TIP.translate}>
+                  <button
+                    type="button"
+                    disabled={translation?.busy || !text.trim()}
+                    onClick={() => void translateDraft(text, text, (value) => value)}
+                    className={`${BUTTON} disabled:cursor-not-allowed disabled:opacity-60`}
+                  >
+                    Translate to English
+                  </button>
+                </Tooltip>
               )}
               <Tooltip tip={busyTip(TIP.add, pending)}>
                 <button type="submit" aria-disabled={pending || undefined} className={PRIMARY}>
