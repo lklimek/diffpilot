@@ -123,6 +123,42 @@ it("keeps a failed translation editable and lets the user retry", async () => {
   expect(field()).toHaveValue("Check.");
 });
 
+it("retries a failed suggestion without duplicating it or translating the earlier draft", async () => {
+  const drafts = store();
+  const own = "Moja uwaga.  ";
+  const suggestion = answerComment("Sprawdź @alice.");
+  const user = userEvent.setup();
+  const onTranslate = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("Service unavailable"))
+    .mockResolvedValue("Check `@alice`.");
+  const { rerender } = render(
+    <Harness prefill={null} drafts={drafts} onPrefilled={() => {}} onTranslate={onTranslate} />,
+  );
+  await user.type(field(), own);
+  rerender(
+    <Harness
+      prefill={{ text: suggestion }}
+      drafts={drafts}
+      onPrefilled={() => {}}
+      onTranslate={onTranslate}
+    />,
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(/try again/i);
+  expect(field()).toHaveValue(`${own}\n\n${suggestion}`);
+
+  rerender(
+    <Harness
+      prefill={{ text: suggestion }}
+      drafts={drafts}
+      onPrefilled={() => {}}
+      onTranslate={onTranslate}
+    />,
+  );
+  await waitFor(() => expect(field()).toHaveValue(`${own}\n\n${answerComment("Check @alice.")}`));
+  expect(onTranslate.mock.calls.map(([text]) => text)).toEqual(["Sprawdź `@alice`.", "Sprawdź `@alice`."]);
+});
+
 it.each(["typing", "changing target"])("ignores an old translation after %s", async (change) => {
   const drafts = store();
   const user = userEvent.setup();

@@ -285,8 +285,10 @@ fn protected_literals(text: &str) -> Vec<&str> {
             (?:https?://|mailto:) [^\s<>\x60"'\)\]]+
             | (?:[\w.-]+/[\w.-]+)?\#[0-9]+\b
             | @ [A-Za-z0-9][A-Za-z0-9-]* (?:/[A-Za-z0-9_.-]+)?
-            | (?:[\w.-]+[/\\])+[\w.-]+(?::[0-9]+)?
-            | \b[\w-]+(?:\.[A-Za-z_][\w-]*)+(?::[0-9]+)?\b
+            | (?:(?:[A-Za-z]:|~)?[/\\]+|(?:[A-Za-z]:)?[\w.-]+[/\\]+)
+              (?:[\w.-]+[/\\]+)*(?:[\w.-]*[\w-]|\.{1,2})[/\\]*
+              (?::[0-9]+(?::[0-9]+)?|\#L[0-9]+(?:-L[0-9]+)?)?
+            | \b[\w-]+(?:\.[A-Za-z_][\w-]*)+(?::[0-9]+(?::[0-9]+)?|\#L[0-9]+(?:-L[0-9]+)?)?\b
             | \b(?:[A-Za-z_][A-Za-z0-9_]*::)+[A-Za-z_][A-Za-z0-9_]*\b
             | \b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b
             | \b[a-z][a-z0-9]+[A-Z][A-Za-z0-9]*\b
@@ -298,8 +300,12 @@ fn protected_literals(text: &str) -> Vec<&str> {
     let mut literals: Vec<_> = LITERAL
         .find_iter(text)
         .map(|hit| {
-            hit.as_str()
-                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+            let literal = hit.as_str();
+            if matches!(literal.rsplit(['/', '\\']).next(), Some("." | "..")) {
+                literal
+            } else {
+                literal.trim_end_matches(['.', ',', ';', ':', '!', '?'])
+            }
         })
         .collect();
     literals.sort_unstable();

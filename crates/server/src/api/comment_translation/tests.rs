@@ -46,6 +46,39 @@ fn translated_markdown_keeps_code_paths_links_and_github_refs() {
 }
 
 #[test]
+fn unquoted_path_prefixes_and_location_suffixes_cannot_change() {
+    for (path, changed) in [
+        ("/tmp/data", "tmp/data"),
+        ("tmp/data", "/tmp/data"),
+        ("/tmp", "tmp"),
+        ("./src/lib.rs", "src/lib.rs"),
+        ("../src/lib.rs", "./src/lib.rs"),
+        ("~/.config/diffpilot", "/.config/diffpilot"),
+        (r"C:\work\repo", r"D:\work\repo"),
+        (r"C:work\repo", r"work\repo"),
+        (r"\\server\share", r"server\share"),
+        ("///tmp/data", "//tmp/data"),
+        ("src//lib.rs", "src/lib.rs"),
+        ("src/lib.rs:12:8", "src/lib.rs:12:9"),
+        ("src/lib.rs#L12-L14", "src/lib.rs#L12-L15"),
+        ("/tmp/cache/", "/tmp/cache"),
+        ("/tmp/..", "/tmp/"),
+    ] {
+        let source = format!("Sprawdź {path}.");
+        let good = format!("Check {path}.");
+        let bad = format!("Check {changed}.");
+        assert_eq!(
+            validated(&source, json!({"already_english": false, "text": good})).unwrap(),
+            good
+        );
+        assert!(
+            validated(&source, json!({"already_english": false, "text": bad})).is_err(),
+            "{path} changed to {changed}"
+        );
+    }
+}
+
+#[test]
 fn english_draft_is_returned_byte_for_byte() {
     let source = "Please check `user_id`.\r\n\r\n";
     assert_eq!(

@@ -387,25 +387,26 @@ function Draft({
   const [settled, setSettled] = useState<string | null>(null);
   const [headMoved, setHeadMoved] = useState(false);
 
-  const active = useRef<AbortController | null>(null);
+  const active = useRef<{ request: AbortController; input: string; expected: string } | null>(null);
   useLayoutEffect(() => {
     return () => {
-      active.current?.abort();
+      active.current?.request.abort();
       active.current = null;
     };
   }, [draftScope]);
 
   const stopTranslation = () => {
-    active.current?.abort();
+    active.current?.request.abort();
     active.current = null;
     setTranslation(undefined);
   };
 
   const translateDraft = async (input: string, expected: string, apply: (text: string) => string) => {
     if (!onTranslate || !input.trim()) return;
-    active.current?.abort();
+    if (active.current?.input === input && active.current.expected === expected) return;
+    active.current?.request.abort();
     const request = new AbortController();
-    active.current = request;
+    active.current = { request, input, expected };
     setTranslation({ busy: true });
     try {
       const translated = await onTranslate(input, request.signal);
@@ -425,7 +426,7 @@ function Draft({
         });
       }
     } finally {
-      if (active.current === request) active.current = null;
+      if (active.current?.request === request) active.current = null;
     }
   };
 
@@ -436,13 +437,23 @@ function Draft({
     const previous = kept();
     const next = appendSuggestion(previous, incoming.text);
     onPrefilled?.();
-    if (next === previous) return;
-    stopTranslation();
-    setText(next);
+    if (!incoming.text.trim()) return;
+    if (next !== previous) {
+      stopTranslation();
+      setText(next);
+    }
     setEmpty(false);
     field.current?.focus();
     const input = suggestionBody(incoming.text);
-    void translateDraft(input, next, (translated) => appendSuggestion(previous, answerComment(translated)));
+    // On retry the source suggestion is already at the end of the draft.
+    const end = next.trimEnd().length;
+    const before = next.slice(0, end - incoming.text.trimEnd().length).replace(/\n\n$/, "");
+    const trailing = next.slice(end);
+    void translateDraft(
+      input,
+      next,
+      (translated) => appendSuggestion(before, answerComment(translated)) + trailing,
+    );
   });
   useEffect(() => {
     if (!prefill || line.placement === "not_in_diff") return;
