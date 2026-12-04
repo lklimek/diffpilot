@@ -35,7 +35,7 @@ import {
   useCommentActions,
   useFiles,
   useLines,
-  useMe,
+  useReviewSession,
   usePendingReview,
   useTour,
   useFeedback,
@@ -113,10 +113,10 @@ export function TourScreen() {
   const { analysisId = "" } = useParams();
   const pr = useOutletContext<PrRef>();
   const location = useLocation();
-  const me = useMe();
+  const { reader } = useReviewSession();
   const tour = useTour(analysisId);
   const review = useReviewStateStore(analysisId);
-  const login = me.data?.user?.login ?? null;
+  const login = reader?.login ?? null;
 
   if (tour.error instanceof ApiError && tour.error.code === "analysis_not_finished") {
     return (
@@ -146,7 +146,7 @@ export function TourScreen() {
   // The open comment and other local review controls belong to this reader and analysis.
   return (
     <TourView
-      key={JSON.stringify([analysisId, login, me.data?.sessionScope])}
+      key={JSON.stringify([analysisId, reader?.sessionScope])}
       analysisId={analysisId}
       tour={tour.data}
       review={review}

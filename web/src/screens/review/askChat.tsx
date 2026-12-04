@@ -33,7 +33,7 @@ import type {
 } from "../../api/generated/types";
 import {
   useAskInChat,
-  useAskSession,
+  useReviewSession,
   usePendingReview,
   useQuestionEvents,
   useQuestions,
@@ -234,7 +234,7 @@ interface ChatSource {
 
 /** Provides the chat to the review's screens and draws it (or its launcher) over them. */
 export function AskChatProvider({ analysisId, children }: { analysisId: AnalysisId; children: ReactNode }) {
-  const reader = useAskSession();
+  const { reader } = useReviewSession();
   const tour = useTour(analysisId);
   const questions = useQuestions(analysisId);
   const stream = useQuestionEvents(analysisId);
@@ -297,7 +297,7 @@ export function PrAskChatProvider({
   numbers: ItemNumbers;
   children: ReactNode;
 }) {
-  const reader = useAskSession();
+  const { reader } = useReviewSession();
   const questions = usePrQuestions(pr, analysisId);
   // Only the ready head analysis contributes non-comment questions to this feed.
   const hasAnalysisQuestions = questions.data?.some((question) => question.anchor.kind !== "comment_item");
@@ -341,7 +341,7 @@ function ChatShell({
   children,
 }: {
   source: ChatSource;
-  reader: ReturnType<typeof useAskSession>;
+  reader: ReturnType<typeof useReviewSession>["reader"];
   children: ReactNode;
 }) {
   const [place, setPlaceState] = useState<AskAnchor | null>(null);

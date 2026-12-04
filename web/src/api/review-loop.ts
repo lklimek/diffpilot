@@ -11,7 +11,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { api, ApiError, AssessmentAdmissionError, errorText, type AssessmentAdmissionIssue } from "./client";
-import { useAskSession } from "./queries";
+import { useReviewSession } from "./queries";
 import { awaitsFinalAnswer, QUESTIONS_POLL_MS, withoutRetried } from "./questionHistory";
 import type {
   CommentItem,
@@ -400,7 +400,7 @@ const prQuestionsKey = (pr: PrRef, analysisId: AnalysisId | null, scope: number 
 ];
 
 export function usePrQuestions(pr: PrRef, analysisId: AnalysisId | null | undefined) {
-  const scope = useAskSession()?.sessionScope;
+  const scope = useReviewSession().reader?.sessionScope;
   return useQuery({
     queryKey: prQuestionsKey(pr, analysisId ?? null, scope),
     queryFn:
@@ -415,7 +415,7 @@ export function usePrQuestions(pr: PrRef, analysisId: AnalysisId | null | undefi
 /** Asks about a comment item (RC7) or continues an analysis thread from Comments. */
 export function useAskPrQuestion(pr: PrRef, analysisId: AnalysisId | null) {
   const client = useQueryClient();
-  const scope = useAskSession()?.sessionScope;
+  const scope = useReviewSession().reader?.sessionScope;
   return async (body: AnchoredAskRequest) => {
     const session = api.requireSessionScope(scope);
     const question =

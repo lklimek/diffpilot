@@ -25,7 +25,7 @@ import {
   useFiles,
   linesQuery,
   useFlowWork,
-  useMe,
+  useReviewSession,
   usePendingReview,
   useSetFileViewed,
   useTour,
@@ -96,11 +96,11 @@ export function FilesScreen() {
   const { analysisId = "" } = useParams();
   const pr = useOutletContext<PrRef>();
   const location = useLocation();
-  const me = useMe();
+  const { reader } = useReviewSession();
   const tour = useTour(analysisId);
   const files = useFiles(analysisId);
   const review = useReviewStateStore(analysisId);
-  const login = me.data?.user?.login ?? null;
+  const login = reader?.login ?? null;
   const notFinished = [tour.error, files.error].some(
     (e) => e instanceof ApiError && e.code === "analysis_not_finished",
   );
@@ -140,7 +140,7 @@ export function FilesScreen() {
   }
   return (
     <FilesView
-      key={JSON.stringify([analysisId, login, me.data?.sessionScope])}
+      key={JSON.stringify([analysisId, reader?.sessionScope])}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}

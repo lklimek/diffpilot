@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { FakeEventSource } from "../__tests__/fake-event-source";
 import { seedFor } from "../mocks/fixtures";
 import type { AnalysisSummary, AskQuestion, MeResponse, Tour } from "./generated/types";
+import { QUESTIONS_POLL_MS } from "./questionHistory";
 import { ANALYSIS_RECONNECT_MS, useAskInChat, useQuestionEvents, useQuestions, useTour } from "./queries";
 
 const ID = (seedFor("default", "analysis") as AnalysisSummary).id;
@@ -132,6 +133,28 @@ describe("question stream", () => {
     emit(q("a", "answered"));
     expect(result.current.stream.lost).toBe(false);
     await waitFor(() => expect(result.current.list.data!.map((x) => x.state)).toEqual(["answered"]));
+  });
+
+  it("recovers an unfinished step answer after the event's history read fails, then stops polling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    listed = async () => [q("step", "answering")];
+    const { result } = setup();
+    await waitFor(() => expect(result.current.list.data?.[0]?.state).toBe("answering"));
+    server.use(
+      http.get(
+        `/api/v1/analyses/${ID}/questions`,
+        () => HttpResponse.json({ code: "internal", message: "Temporary read failure." }, { status: 500 }),
+        { once: true },
+      ),
+    );
+    emit(q("step", "answered"));
+    await waitFor(() => expect(result.current.list.isRefetchError).toBe(true));
+    listed = async () => [q("step", "answered")];
+    await act(() => vi.advanceTimersByTimeAsync(QUESTIONS_POLL_MS));
+    await waitFor(() => expect(result.current.list.data?.[0]?.state).toBe("answered"));
+    const settled = lists;
+    await act(() => vi.advanceTimersByTimeAsync(QUESTIONS_POLL_MS * 2));
+    expect(lists).toBe(settled);
   });
 
   it("stops reconnecting after unmount", async () => {

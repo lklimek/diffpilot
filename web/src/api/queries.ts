@@ -165,7 +165,7 @@ export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) =>
   });
 
 /** The private reader, including session changes learned by a CSRF retry outside the me query. */
-export function useAskSession() {
+export function useReviewSession() {
   const me = useMe();
   const client = useQueryClient();
   const current = useSyncExternalStore(api.subscribeSession, api.currentSessionScope);
@@ -174,9 +174,9 @@ export function useAskSession() {
     if (scope !== undefined && scope !== current)
       void client.refetchQueries({ queryKey: ["me"], exact: true }, { cancelRefetch: false });
   }, [client, current, scope]);
-  return me.data?.user && scope === current
-    ? { login: me.data.user.login, sessionScope: current }
-    : undefined;
+  const reader =
+    me.data?.user && scope === current ? { login: me.data.user.login, sessionScope: current } : undefined;
+  return { reader, isPending: me.isPending || (scope !== current && me.isFetching), error: me.error };
 }
 
 const questionsKey = (id: AnalysisId, scope: number | undefined) => ["questions", id, scope] as const;
@@ -184,7 +184,7 @@ const questionsKey = (id: AnalysisId, scope: number | undefined) => ["questions"
 /** Private Ask history of this review. Standalone comments have no analysis stream. */
 export const useQuestions = (id: AnalysisId) => {
   const client = useQueryClient();
-  const scope = useAskSession()?.sessionScope;
+  const scope = useReviewSession().reader?.sessionScope;
   const queryKey = questionsKey(id, scope);
   return useQuery({
     queryKey,
@@ -201,17 +201,14 @@ export const useQuestions = (id: AnalysisId) => {
           },
     // Every view (chat, Inspector copy, menu counts) shows a failed question asked again once.
     select: withoutRetried,
-    refetchInterval: (query) =>
-      query.state.data?.some((q) => q.anchor.kind === "comment_item" && awaitsFinalAnswer(q))
-        ? QUESTIONS_POLL_MS
-        : false,
+    refetchInterval: (query) => (query.state.data?.some(awaitsFinalAnswer) ? QUESTIONS_POLL_MS : false),
   });
 };
 
 /** Sends under the session that supplied the draft and keeps a newer fetched answer. */
 export const useAskInChat = (id: AnalysisId, pr?: PrRef) => {
   const client = useQueryClient();
-  const scope = useAskSession()?.sessionScope;
+  const scope = useReviewSession().reader?.sessionScope;
   return async (body: AnchoredAskRequest) => {
     const session = api.requireSessionScope(scope);
     const question =
@@ -265,7 +262,7 @@ export const useSetFileViewed = (id: AnalysisId) => {
  */
 export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
   const client = useQueryClient();
-  const scope = useAskSession()?.sessionScope;
+  const scope = useReviewSession().reader?.sessionScope;
   const [lost, setLost] = useState(false);
   useEffect(() => {
     let active = true;
@@ -366,8 +363,8 @@ export const useDeleteFeedback = (id: AnalysisId) => {
 };
 
 function usePendingReviewScope(id: CodeRevision) {
-  const me = useMe();
-  return typeof id === "string" ? me.data?.sessionScope : id.sessionScope;
+  const scope = useReviewSession().reader?.sessionScope;
+  return typeof id === "string" || id.sessionScope === scope ? scope : undefined;
 }
 
 const pendingReviewKey = (id: CodeRevision, scope: number | undefined) =>
@@ -393,10 +390,7 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
   const client = useQueryClient();
   const scope = usePendingReviewScope(id);
   const key = pendingReviewKey(id, scope);
-  const session = () => {
-    if (scope === undefined) throw new ApiError(403, "csrf_rejected", "Your sign-in changed.");
-    return scope;
-  };
+  const session = () => api.requireSessionScope(scope);
   const refresh = () => client.invalidateQueries({ queryKey: key });
   const setComments = (change: (review: PendingReview) => PendingReview) =>
     client.setQueryData<PendingReview>(key, (review) => review && change(review));
@@ -410,16 +404,13 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
       const response = await write(
         typeof id === "string"
           ? api.createComment(id, request, session())
-          : api.createPrPendingComment(id.pr, id.revision, request, id.sessionScope),
+          : api.createPrPendingComment(id.pr, id.revision, request, session()),
       );
       setComments((r) => ({
         ...r,
         comments: [...r.comments.filter((c) => c.id !== response.comment.id), response.comment],
       }));
-      if (
-        response.missed_by_llm_recorded &&
-        client.getQueryData<{ sessionScope: number }>(["me"])?.sessionScope === scope
-      )
+      if (response.missed_by_llm_recorded && api.currentSessionScope() === scope)
         void client.invalidateQueries({ queryKey: ["feedback", id] });
       void refresh();
       return response;
@@ -428,7 +419,7 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
       const comment = await write(
         typeof id === "string"
           ? api.updateComment(id, commentId, { body }, session())
-          : api.updatePrPendingComment(id.pr, id.revision, commentId, { body }, id.sessionScope),
+          : api.updatePrPendingComment(id.pr, id.revision, commentId, { body }, session()),
       );
       setComments((r) => ({ ...r, comments: r.comments.map((c) => (c.id === comment.id ? comment : c)) }));
       void refresh();
@@ -437,7 +428,7 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
       await write(
         typeof id === "string"
           ? api.deleteComment(id, commentId, session())
-          : api.deletePrPendingComment(id.pr, id.revision, commentId, id.sessionScope),
+          : api.deletePrPendingComment(id.pr, id.revision, commentId, session()),
       );
       setComments((r) => ({ ...r, comments: r.comments.filter((c) => c.id !== commentId) }));
       void refresh();

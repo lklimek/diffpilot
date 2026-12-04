@@ -184,12 +184,23 @@ describe("Tour: unsent comment drafts survive navigation", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const me = seedFor("default", "me") as MeResponse;
     let login = "alice";
+    let reconcile: "ready" | "discover" | "wait" = "ready";
+    let resumeIdentity!: (ok: boolean) => void;
+    const delayedIdentity = new Promise<boolean>((resolve) => {
+      resumeIdentity = resolve;
+    });
     let answer!: (response: Response) => void;
     const create = vi.spyOn(api, "createComment");
     server.use(
-      http.get("/api/v1/me", () =>
-        HttpResponse.json({ ...me, user: { ...me.user, login }, csrf_token: `session-${login}` }),
-      ),
+      http.get("/api/v1/me", async () => {
+        if (reconcile === "wait" && !(await delayedIdentity))
+          return HttpResponse.json(
+            { code: "internal", message: "Identity temporarily unavailable." },
+            { status: 500 },
+          );
+        if (reconcile === "discover") reconcile = "wait";
+        return HttpResponse.json({ ...me, user: { ...me.user, login }, csrf_token: `session-${login}` });
+      }),
       http.post(
         "/api/v1/analyses/:id/pending-review/comments",
         () =>
@@ -203,20 +214,32 @@ describe("Tour: unsent comment drafts survive navigation", () => {
     await user().type(await commentOn95(), "Submitted first");
     await user().click(within(inspector()).getByRole("button", { name: "Add to GitHub pending review" }));
     await waitFor(() => expect(answer).toBeTypeOf("function"));
+    await waitFor(() => expect(client.isFetching({ queryKey: ["me"] })).toBe(0));
+    const previousScope = client.getQueryData<{ sessionScope: number }>(["me"])!.sessionScope;
+    const previousKey = ["pending-review", ID, previousScope];
+    expect(client.getQueryState(previousKey)?.status).toBe("success");
     login = "bob";
-    await act(async () => {
-      await client.refetchQueries({ queryKey: ["me"], exact: true });
-    });
-    const scope = client.getQueryData<{ sessionScope: number }>(["me"])!.sessionScope;
-    await waitFor(() => expect(client.getQueryState(["pending-review", ID, scope])?.status).toBe("success"));
+    reconcile = "discover";
+    // A CSRF refresh learns the new identity outside TanStack Query.
+    await act(() => api.getMe());
+    const expectPrivateViewClosed = () => {
+      expect(client.getQueryData<{ sessionScope: number }>(["me"])!.sessionScope).toBe(previousScope);
+      expect(client.getQueryCache().find({ queryKey: previousKey, exact: true })?.isActive()).not.toBe(true);
+      expect(screen.queryByDisplayValue("Submitted first")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Add to GitHub pending review" })).toBeNull();
+    };
+    await waitFor(expectPrivateViewClosed);
+    resumeIdentity(outcome === "success");
+    if (outcome === "failure") {
+      await waitFor(() => expect(client.getQueryState(["me"])?.status).toBe("error"));
+      expectPrivateViewClosed();
+      reconcile = "ready";
+      await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+    }
+    const currentKey = ["pending-review", ID, api.currentSessionScope()];
+    await waitFor(() => expect(client.getQueryState(currentKey)?.status).toBe("success"));
     await user().type(await commentOn95(), "Current draft");
-    const cache = client
-      .getQueryCache()
-      .findAll({ queryKey: ["pending-review", ID] })
-      .filter((q) => q.state.status === "success");
-    expect(cache).toHaveLength(2);
-    const currentReview = cache.find((q) => q.isActive())!;
-    const savedReview = currentReview.state.data;
+    const savedReview = client.getQueryData(currentKey);
     await act(async () => {
       answer(
         outcome === "failure"
@@ -239,7 +262,8 @@ describe("Tour: unsent comment drafts survive navigation", () => {
     });
     expect(within(inspector()).getByRole("textbox", { name: /^Comment on/ })).toHaveValue("Current draft");
     expect(within(inspector()).queryByRole("button", { name: "Retry" })).toBeNull();
-    expect(currentReview.state.data).toBe(savedReview);
+    expect(client.getQueryData(currentKey)).toBe(savedReview);
+    expect(client.getQueryData<MeResponse>(["me"])?.user?.login).toBe("bob");
     expect(window.sessionStorage.getItem(`diffpilot.comment-posts.bob.${ID}`)).toBeNull();
   });
 
