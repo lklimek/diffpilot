@@ -262,7 +262,7 @@ export function AnalysisProgress({
       ? durationText(Math.max(0, activity.now - activity.clockOffset - Date.parse(progress.started_at)))
       : null;
   return (
-    <section aria-label="Analysis progress" className="w-3/5 max-w-[1400px] min-w-[min(100vw_-_4rem,480px)]">
+    <section aria-label="Analysis progress" className="w-3/5 max-w-[1400px] min-w-[min(100%,480px)]">
       {/* Live: the headline and the stage and silence lines (every tick at most); Open and the time stay outside. */}
       <div className="mb-2 grid gap-0.5">
         <p className="flex flex-wrap items-baseline gap-x-4 text-[15px] font-semibold">

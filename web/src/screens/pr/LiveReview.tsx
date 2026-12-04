@@ -51,7 +51,7 @@ export function LiveReview({
     );
   }
   return (
-    <div className="grid gap-3">
+    <div className="grid min-w-0 grid-cols-1 gap-3">
       <p className="m-0 flex items-center gap-2 text-sm">
         <LanguageTag language={summary.language} /> Analysis at <code>{summary.pr.head_sha.slice(0, 7)}</code>
       </p>
