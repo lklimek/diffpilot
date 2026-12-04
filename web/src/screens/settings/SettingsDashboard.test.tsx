@@ -136,7 +136,10 @@ describe("Settings: dashboard section, ranking effort, access tokens (plan §F.6
     void router.navigate("/");
     const ask = await screen.findByRole("alertdialog", { name: "Unsaved settings" });
     expect(router.state.location.pathname).toBe("/settings/repositories");
-    await userEvent.click(within(ask).getByRole("button", { name: "Stay" }));
+    const stay = within(ask).getByRole("button", { name: "Stay" });
+    await waitFor(() => expect(stay).toHaveFocus());
+    expect(stay).toAppearAfter(within(ask).getByRole("button", { name: "Leave without saving" }));
+    await userEvent.click(stay);
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(within(dashboard).getByLabelText("Watch issues of acme/node-client")).toBeChecked();
     void router.navigate("/");

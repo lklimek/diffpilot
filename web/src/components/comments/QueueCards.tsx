@@ -14,7 +14,6 @@ import { buttonClass } from "../button/button";
 import { Banner } from "../banner/Banner";
 import { OpenExternal } from "../dashboard/common/OpenExternal";
 import { clockText } from "../format/time";
-import { GithubMark } from "../github/GithubMark";
 import { Kbd } from "../help/Kbd";
 import { CodeText } from "../section/CodeText";
 import { ProvenanceTag } from "../section/ProvenanceTag";
@@ -614,8 +613,6 @@ export function DecideRestCard({
 
 interface PrQuestionCardProps {
   item: CommentItem;
-  /** The PR on GitHub ("Merge on GitHub"). */
-  prUrl: string;
   onDecide: (request: DecideRequest) => void;
   onSkip?: () => void;
   busy: boolean;
@@ -626,13 +623,11 @@ interface PrQuestionCardProps {
   onDraft: (rows: DecisionBatchRow[] | null) => void;
 }
 
-/**
- * PR-level questions (US11, US12): merge now with follow-ups / another round; dismiss stale reviews / keep them.
- * Keys: 1–2 choose, Enter decide, s Skip.
- */
+const DISMISSAL_CHOICES = ["dismiss_stale_reviews", "keep_reviews"] as const;
+
+/** Dismiss stale reviews or keep them (US12). Keys: 1–2 choose, Enter decides, s skips. */
 export function PrQuestionCard({
   item,
-  prUrl,
   onDecide,
   onSkip,
   busy,
@@ -641,11 +636,7 @@ export function PrQuestionCard({
   onDraft,
 }: PrQuestionCardProps) {
   const id = useId();
-  const dismiss = item.stable_key.endsWith(":dismiss");
-  const options: Choice[] = dismiss
-    ? ["dismiss_stale_reviews", "keep_reviews"]
-    : ["merge_with_follow_ups", "another_round"];
-  const [choice, setChoice] = useState<Choice>(options[0]!);
+  const [choice, setChoice] = useState<(typeof DISMISSAL_CHOICES)[number]>(DISMISSAL_CHOICES[0]);
   // The dismissal message as edited; null shows the server's default (posted when left as is).
   const [message, setMessage] = useState<string | null>(null);
   const [comment, setComment] = useState("");
@@ -662,7 +653,7 @@ export function PrQuestionCard({
   // The plan the owner had in view for this draft: one that changes while the card is open (other items were read
   // or decided since) needs the owner's confirmation before Decide sends it.
   const draftKey = JSON.stringify(draft);
-  // The plan is its effects and, for P1 and P3, the digest of what they rest on (items and their revisions, reviews).
+  // The plan is its effects and, for dismissal, the digest of the reviews they act on.
   const digest = digestFor(preview, item.no);
   const plan = decideBlocked(preview, draft) === null ? JSON.stringify({ effects, digest }) : null;
   const [seenPlan, setSeenPlan] = useState<{ draft: string; plan: string } | null>(null);
@@ -678,9 +669,9 @@ export function PrQuestionCard({
     onDecide(digest === null ? requestFor(comment) : { ...requestFor(comment), plan_digest: digest });
   };
   useCardKeys({
-    options: options.length,
+    options: DISMISSAL_CHOICES.length,
     choose: (index) => {
-      setChoice(options[index]!);
+      setChoice(DISMISSAL_CHOICES[index]!);
       radios.current[index]?.focus();
     },
     decide: submit,
@@ -700,25 +691,21 @@ export function PrQuestionCard({
       <div className="whitespace-pre-wrap">
         <GithubCommentText text={item.body} />
       </div>
-      {dismiss && (
-        <>
-          <label htmlFor={`${id}-msg`} className="mb-0.5 block text-xs font-semibold">
-            Dismissal message (posted)
-          </label>
-          <input
-            id={`${id}-msg`}
-            type="text"
-            value={message ?? defaultMessage}
-            // Left empty, the default message is posted.
-            placeholder={defaultMessage}
-            onChange={(e) => setMessage(e.target.value)}
-            className={INPUT}
-          />
-        </>
-      )}
-      <CollapsibleSection title="Your decision" storageKey={`pr-question:${dismiss ? "dismiss" : "merge"}`}>
+      <label htmlFor={`${id}-msg`} className="mb-0.5 block text-xs font-semibold">
+        Dismissal message (posted)
+      </label>
+      <input
+        id={`${id}-msg`}
+        type="text"
+        value={message ?? defaultMessage}
+        // Left empty, the default message is posted.
+        placeholder={defaultMessage}
+        onChange={(e) => setMessage(e.target.value)}
+        className={INPUT}
+      />
+      <CollapsibleSection title="Your decision" storageKey="pr-question:dismiss">
         <div role="radiogroup" aria-label={`Decision on ${itemId(item)}`} className="grid gap-1">
-          {options.map((c, i) => (
+          {DISMISSAL_CHOICES.map((c, i) => (
             <label key={c} className="flex min-h-6 cursor-pointer items-start gap-2">
               <input
                 ref={(el) => {
@@ -735,16 +722,6 @@ export function PrQuestionCard({
               </span>
               <span>
                 {CHOICE_LABEL[c]}
-                {c === "merge_with_follow_ups" && (
-                  <span className="text-xs text-muted">
-                    {" "}
-                    — an agent creates one follow-up PR listing them, replies with its link and resolves each
-                    thread; gate items stay in the queue for their own decision; you merge on GitHub
-                  </span>
-                )}
-                {c === "another_round" && (
-                  <span className="text-xs text-muted"> — the items are asked one by one</span>
-                )}
                 {c === "dismiss_stale_reviews" && (
                   <span className="text-xs text-muted"> — executed by an external agent</span>
                 )}
@@ -767,10 +744,7 @@ export function PrQuestionCard({
           {COMMENT_HINT}
         </p>
       </CollapsibleSection>
-      <CollapsibleSection
-        title="What happens next"
-        storageKey={`pr-question:${dismiss ? "dismiss" : "merge"}:effects`}
-      >
+      <CollapsibleSection title="What happens next" storageKey="pr-question:dismiss:effects">
         <PlannedEffects preview={preview} nos={[item.no]} several idle="Planning what happens…" />
         {rescoped && (
           <div role="status" className="mt-1.5 flex flex-wrap items-center gap-2 text-sm text-med">
@@ -788,9 +762,7 @@ export function PrQuestionCard({
           </div>
         )}
       </CollapsibleSection>
-      <p className="text-xs text-muted">
-        No recommendation: this is a PR-level choice. Merging stays your own action on GitHub.
-      </p>
+      <p className="text-xs text-muted">No recommendation: this is a PR-level choice.</p>
       {error && (
         <p role="alert" className="text-sm text-high">
           {error}
@@ -798,13 +770,6 @@ export function PrQuestionCard({
       )}
       <DecideNote id={`${id}-blocked`} reason={blocked} preview={preview} />
       <div className="flex flex-wrap gap-2">
-        {!dismiss && (
-          <Tooltip tip="Opens the pull request on GitHub, where you merge it yourself (new tab).">
-            <a href={prUrl} target="_blank" rel="noopener noreferrer" className={buttonClass("plain")}>
-              Merge on GitHub <GithubMark />
-            </a>
-          </Tooltip>
-        )}
         {onSkip && (
           <Tooltip tip="Keeps this question undecided and opens the next one (s).">
             <button type="button" onClick={onSkip} className={buttonClass("plain")}>

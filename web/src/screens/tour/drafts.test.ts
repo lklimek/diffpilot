@@ -26,6 +26,18 @@ it("keeps drafts per user and analysis in sessionStorage; a new page reads them 
   expect(renderHook(() => useCommentDrafts("a1", "alice")).result.current.get("k96")).toBe("");
 });
 
+it("keeps the draft text when stored suggestion metadata is stale or damaged", () => {
+  window.sessionStorage.setItem(
+    "diffpilot.comment-drafts.alice.a1",
+    JSON.stringify({
+      k: { text: "Still here.", suggestions: [null, { source: "stale", contribution: "Gone." }] },
+    }),
+  );
+  const { result } = renderHook(() => useCommentDrafts("a1", "alice"));
+  expect(result.current.get("k")).toBe("Still here.");
+  expect(result.current.hasTranslatedSuggestion("k", "stale")).toBe(false);
+});
+
 it("writes the storage once after typing pauses, not on every key press", () => {
   const write = vi.spyOn(Storage.prototype, "setItem");
   const { result } = renderHook(() => useCommentDrafts("a1", "alice"));

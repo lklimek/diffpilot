@@ -37,7 +37,9 @@ it("Sign out everywhere asks first, says what it ends, and Cancel keeps everythi
   expect(dialog).toHaveAccessibleDescription(
     "This ends every session of yours in every browser, revokes all your personal access tokens and deletes the GitHub sign-in this server keeps for the nightly scan; the nightly scan then waits until you sign in again. Nothing changes on GitHub.",
   );
-  expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+  const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+  expect(cancel).toHaveFocus();
+  expect(cancel).toAppearAfter(within(dialog).getByRole("button", { name: "Yes, sign out everywhere" }));
   await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
   expect(screen.queryByRole("alertdialog")).toBeNull();
   expect(button).toHaveFocus();

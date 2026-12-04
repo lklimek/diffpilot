@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import {
   type CommentLine,
   type UnresolvedPosts,
 } from "./CommentComposer";
+import { useCommentDrafts } from "../../screens/tour/drafts";
 import { answerComment } from "./prefill";
 
 const target: CommentTarget = { path: "src/rpc/client.rs", side: "head", start_line: 96, line: 99 };
@@ -18,9 +19,8 @@ const line: CommentLine = {
   permalink: "https://github.com/a/b/blob/c/src/rpc/client.rs#L96",
 };
 
-function store(initial: Record<string, string> = {}): CommentDrafts {
-  const all = new Map(Object.entries(initial));
-  return { get: (k) => all.get(k) ?? "", set: (k, t) => (t ? all.set(k, t) : all.delete(k)) };
+function store(): CommentDrafts {
+  return renderHook(() => useCommentDrafts("test", null)).result.current;
 }
 
 function Harness({
@@ -110,6 +110,80 @@ it("translates only the incoming suggestion and retains attribution and escaped 
   expect(field()).toHaveValue(`Moja uwaga.  \n\n${answerComment("Sprawdź @alice i owner/repo#42.")}`);
   await act(async () => resolve("Check `@alice` and `owner/repo#42`."));
   expect(field()).toHaveValue(`Moja uwaga.  \n\n${answerComment("Check @alice and owner/repo#42.")}`);
+});
+
+it("reuses each successful suggestion while its translation remains in the kept draft", async () => {
+  const drafts = store();
+  const onTranslate = vi
+    .fn()
+    .mockResolvedValueOnce("First.")
+    .mockResolvedValueOnce("Second.")
+    .mockResolvedValueOnce("On the other line.")
+    .mockResolvedValueOnce("First again.");
+  const onCreate = vi.fn();
+  const first = answerComment("Pierwsza.");
+  const second = answerComment("Druga.");
+  const show = (text: string, activeLine = line) => (
+    <Harness
+      prefill={{ text }}
+      drafts={drafts}
+      onPrefilled={() => {}}
+      onTranslate={onTranslate}
+      onCreate={onCreate}
+      activeLine={activeLine}
+    />
+  );
+  const { rerender } = render(show(first));
+  await waitFor(() => expect(field()).toHaveValue(answerComment("First.")));
+  rerender(show(second));
+  const both = `${answerComment("First.")}\n\n${answerComment("Second.")}`;
+  await waitFor(() => expect(field()).toHaveValue(both));
+  const user = userEvent.setup();
+  await user.type(field(), " My note.");
+  const other = { ...line, target: { ...target, line: 500 } };
+  rerender(show(first, other));
+  await waitFor(() => expect(field()).toHaveValue(answerComment("On the other line.")));
+  rerender(show(first));
+  await act(async () => {});
+  expect(onTranslate).toHaveBeenCalledTimes(3);
+  expect(field()).toHaveValue(`${both} My note.`);
+  expect(onCreate).not.toHaveBeenCalled();
+  await user.clear(field());
+  rerender(show(first));
+  await waitFor(() => expect(field()).toHaveValue(answerComment("First again.")));
+  expect(onTranslate).toHaveBeenCalledTimes(4);
+});
+
+it("keeps translation identity when the screen reopens, and forgets a removed contribution", async () => {
+  const storage = "diffpilot.comment-drafts.alice.reopen";
+  const key = JSON.stringify([target.path, target.side, target.start_line, target.line]);
+  const original = "My note already says Check.";
+  window.sessionStorage.setItem(storage, JSON.stringify({ [key]: original }));
+  const onTranslate = vi.fn().mockResolvedValueOnce("Check.").mockResolvedValueOnce("Check again.");
+  function Page() {
+    const drafts = useCommentDrafts("reopen", "alice");
+    return (
+      <Harness
+        prefill={{ text: answerComment("Sprawdź.") }}
+        drafts={drafts}
+        onPrefilled={() => {}}
+        onTranslate={onTranslate}
+      />
+    );
+  }
+  const first = render(<Page />);
+  const both = `${original}\n\n${answerComment("Check.")}`;
+  await waitFor(() => expect(field()).toHaveValue(both));
+  first.unmount();
+  const next = render(<Page />);
+  await act(async () => {});
+  expect(field()).toHaveValue(both);
+  expect(onTranslate).toHaveBeenCalledTimes(1);
+  fireEvent.change(field(), { target: { value: original } });
+  next.unmount();
+  render(<Page />);
+  await waitFor(() => expect(field()).toHaveValue(`${original}\n\n${answerComment("Check again.")}`));
+  expect(onTranslate).toHaveBeenCalledTimes(2);
 });
 
 it("keeps a failed translation editable and lets the user retry", async () => {

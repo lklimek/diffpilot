@@ -78,15 +78,15 @@ function EverywherePrompt({ onCancel, onConfirm }: { onCancel: () => void; onCon
       className="grid gap-2 rounded-md border border-l-4 border-med-bd bg-med-bg px-3.5 py-2.5 text-text"
     >
       <p id={id}>{EVERYWHERE_TEXT}</p>
-      <div className="flex gap-2">
-        <Tooltip tip="Keeps every session and token as they are.">
-          <button ref={cancel} type="button" className={buttonClass("primary")} onClick={onCancel}>
-            Cancel
-          </button>
-        </Tooltip>
+      <div className="flex flex-wrap gap-2">
         <Tooltip tip="Signs you out everywhere now.">
           <button type="button" className={buttonClass("danger")} onClick={onConfirm}>
             Yes, sign out everywhere
+          </button>
+        </Tooltip>
+        <Tooltip className="ml-auto" tip="Keeps every session and token as they are.">
+          <button ref={cancel} type="button" className={buttonClass("primary")} onClick={onCancel}>
+            Cancel
           </button>
         </Tooltip>
       </div>

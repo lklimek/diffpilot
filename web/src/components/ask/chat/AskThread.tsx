@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type SetStateAction } from "react";
 import type { AskAnchor, AskOptions, AskQuestion } from "../../../api/generated/types";
-import { busyTip } from "../../button/button";
+import { busyTip, buttonClass } from "../../button/button";
 import { clockText, dateTimeText } from "../../format/time";
 import { growField, useAction } from "../../inspector/action";
 import { Tooltip } from "../../tooltip/Tooltip";
@@ -92,7 +92,7 @@ function Reply({
         Follow-up to {number} <span className="font-normal text-muted">— the LLM gets this thread</span>
       </label>
       <AskOptionsControl value={editedOptions ?? options} onChange={setEditedOptions} />
-      <div className="flex items-end gap-1.5">
+      <div className="flex flex-wrap items-end justify-end gap-1.5">
         <textarea
           id={id}
           ref={field}
@@ -110,18 +110,22 @@ function Reply({
             event.preventDefault();
             void send();
           }}
-          className="min-h-8 flex-1 resize-none rounded-md border border-border bg-surface px-2 py-1 text-[13px]"
+          className="min-h-8 min-w-[min(100%,8rem)] flex-1 resize-none rounded-md border border-border bg-surface px-2 py-1 text-[13px]"
         />
+        <Tooltip tip="Closes the field (Esc); your text is kept.">
+          <button type="button" onClick={onClose} className={`${buttonClass("secondary", true)} min-h-6`}>
+            Cancel
+          </button>
+        </Tooltip>
         <Tooltip
           tip={busyTip("Sends the follow-up. It keeps this thread’s subject and context.", action.busy)}
         >
-          <button type="submit" aria-disabled={action.busy || undefined} className={BUTTON}>
+          <button
+            type="submit"
+            aria-disabled={action.busy || undefined}
+            className={`${buttonClass("primary", true)} min-h-6`}
+          >
             Send follow-up
-          </button>
-        </Tooltip>
-        <Tooltip tip="Closes the field (Esc); your text is kept.">
-          <button type="button" onClick={onClose} className={BUTTON}>
-            Cancel
           </button>
         </Tooltip>
       </div>

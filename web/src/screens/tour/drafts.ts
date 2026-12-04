@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { AnalysisId, CreateCommentRequest } from "../../api/generated/types";
 import type {
   CommentDrafts,
+  TranslatedSuggestion,
   UnresolvedPost,
   UnresolvedPosts,
 } from "../../components/comment/CommentComposer";
@@ -22,16 +23,40 @@ export const DRAFT_WRITE_MS = 300;
 // Bumped by `clearCommentDrafts`: stores from before it no longer write.
 let generation = 0;
 
-function read(key: string): Record<string, string> {
+interface KeptDraft {
+  text: string;
+  suggestions: TranslatedSuggestion[];
+}
+
+function keptSuggestions(text: string, values: unknown): TranslatedSuggestion[] {
+  return Array.isArray(values)
+    ? values.filter(
+        (s): s is TranslatedSuggestion =>
+          typeof s?.source === "string" &&
+          typeof s.contribution === "string" &&
+          s.contribution !== "" &&
+          text.includes(s.contribution),
+      )
+    : [];
+}
+
+function read(key: string | null): Map<string, KeptDraft> {
+  const drafts = new Map<string, KeptDraft>();
+  if (key === null) return drafts;
   try {
-    const raw = JSON.parse(window.sessionStorage.getItem(key) ?? "{}") as unknown;
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
-    return Object.fromEntries(
-      Object.entries(raw).filter((e): e is [string, string] => typeof e[1] === "string" && e[1] !== ""),
-    );
+    const raw: unknown = JSON.parse(window.sessionStorage.getItem(key) ?? "{}");
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return drafts;
+    for (const [target, value] of Object.entries(raw)) {
+      // Text-only entries are also written by older versions.
+      const entry = typeof value === "string" ? { text: value } : value;
+      if (typeof entry?.text === "string" && entry.text !== "") {
+        drafts.set(target, { text: entry.text, suggestions: keptSuggestions(entry.text, entry.suggestions) });
+      }
+    }
   } catch {
-    return {};
+    // Storage unavailable or damaged: keep this page's drafts in memory.
   }
+  return drafts;
 }
 
 /**
@@ -58,7 +83,7 @@ interface DraftStore extends CommentDrafts {
 
 function createStore(key: string | null): DraftStore {
   const born = generation;
-  const drafts = key === null ? {} : read(key);
+  const drafts = read(key);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const flush = () => {
     if (timer === undefined) return;
@@ -66,17 +91,28 @@ function createStore(key: string | null): DraftStore {
     timer = undefined;
     if (key === null || born !== generation) return;
     try {
-      window.sessionStorage.setItem(key, JSON.stringify(drafts));
+      const entries = Array.from(drafts, ([target, draft]) => [
+        target,
+        draft.suggestions.length ? draft : draft.text,
+      ]);
+      window.sessionStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
     } catch {
       // Storage unavailable or full: the drafts stay in memory for this page.
     }
   };
   return {
-    get: (target) => drafts[target] ?? "",
-    set: (target, text) => {
-      if ((drafts[target] ?? "") === text) return;
-      if (text === "") delete drafts[target];
-      else drafts[target] = text;
+    get: (target) => drafts.get(target)?.text ?? "",
+    hasTranslatedSuggestion: (target, source) =>
+      drafts.get(target)?.suggestions.some((suggestion) => suggestion.source === source) ?? false,
+    set: (target, text, suggestion) => {
+      const current = drafts.get(target);
+      if ((current?.text ?? "") === text && !suggestion) return;
+      if (text === "") drafts.delete(target);
+      else {
+        const suggestions = keptSuggestions(text, current?.suggestions);
+        if (suggestion) suggestions.push(suggestion);
+        drafts.set(target, { text, suggestions });
+      }
       clearTimeout(timer);
       timer = setTimeout(flush, DRAFT_WRITE_MS);
     },

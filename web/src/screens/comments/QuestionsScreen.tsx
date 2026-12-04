@@ -412,7 +412,6 @@ export function QuestionsScreen() {
       <PrQuestionCard
         key={single.id}
         item={single}
-        prUrl={overview.url}
         onDecide={(request) => onDecide(single, request)}
         onSkip={entry.skipped ? undefined : skip}
         busy={decide.isPending}
