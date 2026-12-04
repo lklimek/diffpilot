@@ -345,6 +345,10 @@ fn samples() -> Vec<(JobKind, Value)> {
             }]}),
         ),
         (
+            JobKind::TranslateComment,
+            json!({"already_english": false, "text": "Check the result."}),
+        ),
+        (
             JobKind::ExplainLines,
             json!({"lines": [{"line": 96, "text": "Passes the timeout into the retry call."}]}),
         ),
@@ -398,6 +402,12 @@ fn samples_validate_and_round_trip() {
             JobKind::VerifyComments => serde_json::to_value(
                 serde_json::from_value::<VerifyCommentsOutput>(sample.clone())
                     .expect("verify_comments"),
+            ),
+            JobKind::TranslateComment => serde_json::to_value(
+                serde_json::from_value::<contracts::agent::translate_comment::TranslationOutput>(
+                    sample.clone(),
+                )
+                .expect("translation"),
             ),
             JobKind::ExplainLines => serde_json::to_value(
                 serde_json::from_value::<contracts::agent::explain_lines::ExplainLinesOutput>(

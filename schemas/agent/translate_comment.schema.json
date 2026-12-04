@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "already_english": {
+      "type": "boolean",
+      "description": "True if the source prose was already English or contains no translatable prose."
+    },
+    "text": {
+      "type": "string",
+      "description": "The translated source Markdown, or an empty string when the source needs no translation."
+    }
+  },
+  "required": [
+    "already_english",
+    "text"
+  ],
+  "description": "An English translation or a report that the input needs no translation."
+}

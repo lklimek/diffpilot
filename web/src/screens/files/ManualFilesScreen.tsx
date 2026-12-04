@@ -491,6 +491,7 @@ function ManualReview({
                   emptyHint="Select a line number to write a pending GitHub review comment."
                   comments={ctx.comments}
                   onCreate={actions.create}
+                  onTranslate={(text, signal) => api.translateComment(text, signal, scope)}
                   onEdit={actions.edit}
                   onDelete={actions.remove}
                   onCancel={() => setComment(null)}

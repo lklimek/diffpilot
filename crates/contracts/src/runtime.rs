@@ -91,7 +91,7 @@ impl ThreadKind {
             JobKind::Plan | JobKind::PrContext | JobKind::AnalyseFlow => Self::Analytic,
             JobKind::Ask => Self::Ask,
             JobKind::VerifyComments => Self::Verify,
-            JobKind::JudgeWork | JobKind::ExplainLines => Self::Judge,
+            JobKind::JudgeWork | JobKind::ExplainLines | JobKind::TranslateComment => Self::Judge,
         }
     }
     /// Whether read-only MemCan tools may be enabled.

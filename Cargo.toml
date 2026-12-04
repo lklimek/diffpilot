@@ -72,6 +72,7 @@ subtle = "2.6.1"
 similar = "3.2.1"
 ra-ap-rustc_lexer = "0.185.0"
 regex = "1.13.1"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse"] }
 
 # Tests

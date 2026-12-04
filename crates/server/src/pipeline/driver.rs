@@ -469,7 +469,8 @@ impl Driver<'_> {
             JobStage::Ask(_)
             | JobStage::Judge { .. }
             | JobStage::Verify(_)
-            | JobStage::LineAnnotations(_) => true,
+            | JobStage::LineAnnotations(_)
+            | JobStage::CommentTranslation => true,
         }
     }
 
@@ -738,7 +739,8 @@ impl Driver<'_> {
                 JobStage::Ask(_)
                 | JobStage::Judge { .. }
                 | JobStage::Verify(_)
-                | JobStage::LineAnnotations(_) => {
+                | JobStage::LineAnnotations(_)
+                | JobStage::CommentTranslation => {
                     return Err(self.invalid(&stage, "not a pipeline stage"));
                 }
             }
@@ -822,7 +824,8 @@ impl Driver<'_> {
             | JobStage::Ask(_)
             | JobStage::Judge { .. }
             | JobStage::Verify(_)
-            | JobStage::LineAnnotations(_) => Err(PipelineError::RepairExhausted {
+            | JobStage::LineAnnotations(_)
+            | JobStage::CommentTranslation => Err(PipelineError::RepairExhausted {
                 stage: stage.key(),
                 what: "PR context",
             }),
@@ -979,7 +982,8 @@ impl Driver<'_> {
             JobStage::Ask(_)
             | JobStage::Judge { .. }
             | JobStage::Verify(_)
-            | JobStage::LineAnnotations(_) => {
+            | JobStage::LineAnnotations(_)
+            | JobStage::CommentTranslation => {
                 return Err(self.invalid(stage, "not a pipeline stage"));
             }
         };

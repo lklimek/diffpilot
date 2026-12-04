@@ -4910,7 +4910,11 @@ run_id: LineAnnotationRunId,
 /**
  * Batch index within the run.
  */
-batch: number, };
+batch: number, } | { "type": "comment_translation",
+/**
+ * Tenant of the authenticated payer.
+ */
+tenant_id: string, };
 
 /**
  * Judgement state and its evidence.
@@ -5261,7 +5265,7 @@ kind: LlmJobKind, };
 /**
  * Kind of LLM work as shown in the activity list.
  */
-export type LlmJobKind = "analysis" | "flow_analysis" | "ranking" | "comment_assessment" | "line_annotations" | "ask";
+export type LlmJobKind = "analysis" | "flow_analysis" | "ranking" | "comment_assessment" | "line_annotations" | "comment_translation" | "ask";
 
 /**
  * Request and response of `PUT /api/v1/settings/llm/job-slots`.
@@ -8659,6 +8663,24 @@ quiet: QuietRows,
  * Every GitHub review thread of the pull request.
  */
 threads: Array<GithubThread>, };
+
+/**
+ * Private draft to translate into English.
+ */
+export type TranslateCommentRequest = {
+/**
+ * The editable draft text.
+ */
+text: string, };
+
+/**
+ * The translation for the same draft.
+ */
+export type TranslateCommentResponse = {
+/**
+ * English text, identical to the input if it is already English.
+ */
+text: string, };
 
 /**
  * Where a fact's type is defined.

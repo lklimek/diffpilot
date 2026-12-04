@@ -7,6 +7,21 @@ use uuid::Uuid;
 
 use crate::common::LineSide;
 
+/// Private draft to translate into English.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct TranslateCommentRequest {
+    /// The editable draft text.
+    pub text: String,
+}
+
+/// The translation for the same draft.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct TranslateCommentResponse {
+    /// English text, identical to the input if it is already English.
+    pub text: String,
+}
+
 /// The user's pending review on GitHub, merged over every pending review of the user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct PendingReview {

@@ -42,6 +42,8 @@ dotenvy.workspace = true
 futures.workspace = true
 ipnet.workspace = true
 jsonschema.workspace = true
+pulldown-cmark.workspace = true
+regex.workspace = true
 jsonwebtoken.workspace = true
 rmcp.workspace = true
 mime_guess = { workspace = true, optional = true }
@@ -61,7 +63,6 @@ fake-github = { path = "../../tools/fake-github" }
 wiremock.workspace = true
 http-body-util.workspace = true
 proptest.workspace = true
-regex.workspace = true
 # The fake MemCan of the tests is a real MCP server.
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 serde.workspace = true

@@ -47,6 +47,7 @@ export const routes = {
   deleteFeedback: { method: "DELETE", path: "/api/v1/analyses/{id}/feedback/{feedback_id}", auth: "session_csrf" },
   getPendingReview: { method: "GET", path: "/api/v1/analyses/{id}/pending-review", auth: "read" },
   createComment: { method: "POST", path: "/api/v1/analyses/{id}/pending-review/comments", auth: "session_csrf" },
+  translateComment: { method: "POST", path: "/api/v1/comment-translation", auth: "session_csrf" },
   updateComment: { method: "PATCH", path: "/api/v1/analyses/{id}/pending-review/comments/{comment_id}", auth: "session_csrf" },
   deleteComment: { method: "DELETE", path: "/api/v1/analyses/{id}/pending-review/comments/{comment_id}", auth: "session_csrf" },
   getSettings: { method: "GET", path: "/api/v1/settings", auth: "read" },

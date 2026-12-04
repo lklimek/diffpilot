@@ -13,6 +13,7 @@ pub mod analyses;
 pub mod assessment;
 pub mod auth;
 pub mod codex;
+mod comment_translation;
 pub mod comments;
 pub mod dashboard;
 pub mod decision_feed;
@@ -61,6 +62,7 @@ pub fn router(state: AppState) -> Router {
         .merge(flow_work::routes())
         .merge(auth::routes())
         .merge(comments::routes())
+        .merge(comment_translation::routes())
         .merge(dashboard::routes())
         .merge(decision_feed::routes())
         .merge(deps::routes())

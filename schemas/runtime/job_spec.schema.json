@@ -210,6 +210,11 @@
           "description": "Explain a bounded batch of changed lines in Files.",
           "type": "string",
           "const": "explain_lines"
+        },
+        {
+          "description": "Translate a private review draft to English.",
+          "type": "string",
+          "const": "translate_comment"
         }
       ]
     },
@@ -316,6 +321,24 @@
             "pull_request_id",
             "run_id",
             "batch"
+          ]
+        },
+        {
+          "description": "A private review draft, scoped to a tenant, without a PR, checkout or agent credentials.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "comment_translation"
+            },
+            "tenant_id": {
+              "description": "Tenant of the authenticated payer.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tenant_id"
           ]
         }
       ]

@@ -459,7 +459,20 @@ describe("Files Inspector panels (proposal §3)", () => {
     expect(within(inspector()).queryByRole("button", { name: /flag on step 3$/ })).toBeNull();
   });
 
-  it("a flag offers Use as review comment: the composer opens on the flag's lines with it as a draft", async () => {
+  it("Use as review comment translates the flag into an editable draft on its lines", async () => {
+    const translated = vi.fn<(text: string) => void>();
+    const posted = vi.fn();
+    server.use(
+      http.post("/api/v1/comment-translation", async ({ request }) => {
+        const body = (await request.json()) as { text: string };
+        translated(body.text);
+        return HttpResponse.json({ text: "Check the retry budget." });
+      }),
+      http.post("/api/v1/analyses/:id/pending-review/comments", () => {
+        posted();
+        return new HttpResponse(null, { status: 500 });
+      }),
+    );
     await open("#lines?file=src%2Frpc%2Fclient.rs&side=head&line=96&end=109");
     const card = await waitFor(() => {
       const found = inspector().querySelector<HTMLElement>('[data-annotation-id="f1.5.a3"]');
@@ -469,7 +482,12 @@ describe("Files Inspector panels (proposal §3)", () => {
     await userEvent.setup().click(await within(card).findByRole("button", { name: "Use as review comment" }));
     const composer = await within(inspector()).findByRole("textbox", { name: /^Comment on / });
     expect(composer).toHaveAccessibleName("Comment on src/rpc/client.rs:99");
-    expect((composer as HTMLTextAreaElement).value).toMatch(/^LLM-suggested — review before posting/);
+    await waitFor(() =>
+      expect(composer).toHaveValue("LLM-suggested — review before posting\n\nCheck the retry budget."),
+    );
+    expect(translated).toHaveBeenCalledOnce();
+    expect(translated.mock.calls[0]?.[0]).not.toMatch(/^LLM-suggested/);
+    expect(posted).not.toHaveBeenCalled();
   });
 
   it("a flag whose last line is folded away still opens the composer on its lines", async () => {

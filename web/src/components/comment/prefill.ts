@@ -65,3 +65,16 @@ export function appendDraft(draft: string, text: string): string {
   if (!added || kept === added || kept.endsWith(`\n\n${added}`)) return draft;
   return kept ? `${kept}\n\n${text}` : text;
 }
+
+/** The already escaped suggestion, without its fixed English attribution. */
+export const suggestionBody = (text: string): string => {
+  const prefix = `${LLM_SUGGESTED}\n\n`;
+  return text.startsWith(prefix) ? text.slice(prefix.length) : text;
+};
+
+/** Appends a suggestion without changing the existing draft's text or duplicating its last suggestion. */
+export function appendSuggestion(draft: string, suggestion: string): string {
+  const appended = appendDraft(draft, suggestion);
+  if (appended === draft || !draft.trim()) return appended;
+  return `${draft}\n\n${suggestion}`;
+}

@@ -53,7 +53,8 @@ pub fn select_model(
         | JobKind::PrContext
         | JobKind::AnalyseFlow
         | JobKind::VerifyComments
-        | JobKind::ExplainLines => choice,
+        | JobKind::ExplainLines
+        | JobKind::TranslateComment => choice,
     }
 }
 

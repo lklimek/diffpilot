@@ -63,6 +63,8 @@ pub enum LlmJobKind {
     CommentAssessment,
     /// Explanations of changed lines in Files.
     LineAnnotations,
+    /// Translation of a private review draft.
+    CommentTranslation,
     /// An Ask question.
     Ask,
 }

@@ -101,6 +101,8 @@ import type {
   SnoozeRequest,
   StepId,
   Tour,
+  TranslateCommentRequest,
+  TranslateCommentResponse,
   UpdateCommentRequest,
 } from "./generated/types";
 
@@ -453,6 +455,14 @@ export function createApiClient(baseUrl = "") {
     deleteFeedback: (id: AnalysisId, feedbackId: FeedbackId) =>
       call<void>("deleteFeedback", { params: { id, feedback_id: feedbackId } }),
     getPendingReview: (id: AnalysisId) => call<PendingReview>("getPendingReview", { params: { id } }),
+    translateComment: async (text: string, signal: AbortSignal, sessionScope: number) =>
+      (
+        await call<TranslateCommentResponse>("translateComment", {
+          body: { text } satisfies TranslateCommentRequest,
+          signal,
+          sessionScope,
+        })
+      ).text,
     createComment: (id: AnalysisId, body: CreateCommentRequest) =>
       call<CreateCommentResponse>("createComment", { params: { id }, body }),
     updateComment: (id: AnalysisId, commentId: string, body: UpdateCommentRequest) =>

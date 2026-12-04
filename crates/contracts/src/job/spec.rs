@@ -76,6 +76,11 @@ pub enum JobTarget {
         /// Batch index within the run.
         batch: u32,
     },
+    /// A private review draft, scoped to a tenant, without a PR, checkout or agent credentials.
+    CommentTranslation {
+        /// Tenant of the authenticated payer.
+        tenant_id: String,
+    },
 }
 
 impl JobTarget {
@@ -86,7 +91,8 @@ impl JobTarget {
             Self::Dashboard { .. }
             | Self::PullRequestComments(_)
             | Self::PullRequestAsk(_)
-            | Self::LineAnnotations { .. } => None,
+            | Self::LineAnnotations { .. }
+            | Self::CommentTranslation { .. } => None,
         }
     }
 
@@ -96,7 +102,9 @@ impl JobTarget {
             Self::PullRequest(target) => Some(&target.repo),
             Self::PullRequestComments(target) => Some(&target.repo),
             Self::PullRequestAsk(target) => Some(&target.repo),
-            Self::Dashboard { .. } | Self::LineAnnotations { .. } => None,
+            Self::Dashboard { .. }
+            | Self::LineAnnotations { .. }
+            | Self::CommentTranslation { .. } => None,
         }
     }
 
