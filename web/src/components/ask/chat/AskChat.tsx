@@ -479,16 +479,18 @@ export function AskChat(props: AskChatProps) {
           <div className="mb-1 grid gap-1 text-[12px]">
             <div className="flex items-center justify-between">
               <label htmlFor={`${fieldId}-context`}>Attached context</label>
-              <button
-                type="button"
-                className={buttonClass("plain", true)}
-                onClick={() => {
-                  props.onRemoveContext?.();
-                  field.current?.focus();
-                }}
-              >
-                Remove context
-              </button>
+              <Tooltip tip="Removes the attached context and keeps your question.">
+                <button
+                  type="button"
+                  className={`${buttonClass("plain", true)} min-h-6 min-w-6`}
+                  onClick={() => {
+                    props.onRemoveContext?.();
+                    field.current?.focus();
+                  }}
+                >
+                  Remove context
+                </button>
+              </Tooltip>
             </div>
             <textarea
               id={`${fieldId}-context`}
