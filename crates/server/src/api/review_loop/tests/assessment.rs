@@ -1041,11 +1041,11 @@ async fn fixture_status_sources_are_omitted_and_new_prose_sources_explain_review
     let items = w.items().await;
     assert_eq!(
         items.len(),
-        15,
-        "8 threads, legacy body findings, three newly eligible prose sources and merge question"
+        14,
+        "8 threads, legacy body findings and three newly eligible prose sources"
     );
     assert_eq!(w.item("comment:5000000104:1").await["status_comment"], true);
-    assert_eq!(page["comments"]["counts"]["undecided"], 12);
+    assert_eq!(page["comments"]["counts"]["undecided"], 11);
     assert_eq!(page["comments"]["assessment"]["total"], 11);
     assert_eq!(
         w.call("POST", &format!("{PR}/comments/assess"), None)

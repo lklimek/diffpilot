@@ -153,8 +153,7 @@ test("PR page → Comments → the LLM assessment arrives → a decision stores 
   );
   await queueStatus.click();
   await expect(queue.getByRole("menuitemradio", { name: "Status comments · 1", exact: true })).toBeVisible();
-  // Needs you includes the eleven assessed comments and the separate PR-level merge question.
-  await queue.getByRole("menuitemradio", { name: "Needs you · 12", exact: true }).click();
+  await queue.getByRole("menuitemradio", { name: "Needs you · 11", exact: true }).click();
   await expect(
     queue.getByRole("button", { name: new RegExp(`^${ITEM} .*LLM recommends Fix here$`) }),
   ).toBeVisible();

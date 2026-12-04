@@ -342,8 +342,8 @@ async fn comments_work_without_analysis() {
     let items = w.items().await;
     assert_eq!(
         items.len(),
-        15,
-        "8 inline threads, legacy body findings, newly eligible prose sources and the merge question"
+        14,
+        "8 inline threads, legacy body findings and newly eligible prose sources"
     );
     for item in items
         .iter()
@@ -396,24 +396,15 @@ async fn outside_resolution_not_recorded() {
 }
 
 #[tokio::test]
-async fn round_three_asks_merge_question_once() {
+async fn later_rounds_do_not_offer_a_merge_question() {
     let w = world().await;
-    let overview = w.get(&format!("{PR}/comments")).await;
-    assert_eq!(
-        overview["queue"][0],
-        json!({"item_nos": [w.item("pr:3:merge").await["no"]], "reason": "pr_question"})
+    w.get(&format!("{PR}/comments")).await;
+    assert!(
+        !w.items()
+            .await
+            .iter()
+            .any(|item| item["stable_key"] == "pr:3:merge")
     );
-    let merge = w.item("pr:3:merge").await;
-    assert_eq!(merge["author_kind"], "diffpilot");
-    assert_eq!(merge["title"], "Merge now, or another round?");
-    w.reread(&[]).await;
-    let questions = w
-        .items()
-        .await
-        .into_iter()
-        .filter(|item| item["kind"] == "pr_question")
-        .count();
-    assert_eq!(questions, 1, "asked once per round");
 
     let fourth: &dyn Fn(&mut Value) = &|answer| {
         let nodes = answer["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
@@ -429,17 +420,70 @@ async fn round_three_asks_merge_question_once() {
         nodes.push(round);
     };
     w.reread(&[("reviews.json", fourth)]).await;
-    let overview = w.get(&format!("{PR}/comments")).await;
-    let latest = w.item("pr:4:merge").await;
-    assert_eq!(overview["queue"][0]["item_nos"], json!([latest["no"]]));
     assert!(
-        overview["queue"]
-            .as_array()
-            .expect("queue")
+        !w.items()
+            .await
             .iter()
-            .all(|entry| entry["item_nos"] != json!([merge["no"]])),
-        "only the latest merge question waits"
+            .any(|item| item["stable_key"] == "pr:4:merge")
     );
+}
+
+#[tokio::test]
+async fn unanswered_legacy_merge_questions_are_retired() {
+    use contracts::api::review_loop::{AuthorKind, CommentItemKind, ItemGithubFacts};
+    use db::repo::review_loop::{ObservedItem, UpsertOutcome};
+
+    let w = world().await;
+    let before = w.get(&format!("{PR}/comments")).await;
+    let UpsertOutcome::New(item) = w
+        .state
+        .db
+        .review_loop()
+        .upsert_item(
+            DEFAULT_TENANT,
+            w.pr_id().await,
+            &ObservedItem {
+                kind: CommentItemKind::PrQuestion,
+                stable_key: "pr:4:merge".to_owned(),
+                author: "diffpilot".to_owned(),
+                author_kind: AuthorKind::Diffpilot,
+                status_comment: false,
+                url: None,
+                location: None,
+                title: "Merge now, or another round?".to_owned(),
+                body: "Merge with follow-ups or another round.".to_owned(),
+                body_hash: "legacy-merge-question".to_owned(),
+                head: contracts::ids::CommitSha(crate::test_support::github::HEAD.into()),
+                round: Some(4),
+                bot_severity: None,
+                github: ItemGithubFacts {
+                    resolved: None,
+                    resolved_by: None,
+                    outdated: None,
+                    bot_status: None,
+                    edited_after_decision: false,
+                    replies: 0,
+                    marker: None,
+                },
+                outside: None,
+            },
+            ItemState::Undecided,
+            Timestamp::now(),
+        )
+        .await
+        .expect("legacy item")
+    else {
+        panic!("new legacy item");
+    };
+
+    let after = w.get(&format!("{PR}/comments")).await;
+    assert_eq!(before["queue"], after["queue"]);
+    assert_eq!(before["counts"], after["counts"]);
+    assert!(!w.items().await.iter().any(|entry| entry["no"] == item.no));
+    let mut request = decision("another_round");
+    request["item_revision"] = json!(item.revision);
+    let (status, _) = w.decide(item.no.into(), request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

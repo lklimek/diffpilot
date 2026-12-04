@@ -394,7 +394,8 @@ async fn marked_bot_point_does_not_block_stale_review_dismissal() {
 #[tokio::test]
 async fn mark_cannot_hide_a_pr_question() {
     let w = world().await;
-    let question = w.item("pr:3:merge").await;
+    super::loop_rules::bot_items_decided(&w).await;
+    let question = w.item("pr:3:dismiss").await;
     assert_eq!(question["kind"], "pr_question");
     let request = row(&question, MARK, None);
     let (status, body) = w
@@ -403,5 +404,5 @@ async fn mark_cannot_hide_a_pr_question() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, body) = batch(&w, "group", &[request]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(w.item("pr:3:merge").await[MARK].is_null());
+    assert!(w.item("pr:3:dismiss").await[MARK].is_null());
 }

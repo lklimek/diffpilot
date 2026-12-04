@@ -1243,8 +1243,7 @@ fn effect_item(record: &ItemRecord, snapshot: &Snapshot, gates: &[Gate]) -> Effe
     }
 }
 
-/// Asks the PR-level questions a read made due: "merge now?" from round 3 on, once per round (RQ10); "dismiss
-/// stale bot reviews?" once per round when a bot's change request has only decided items (RQ11).
+/// Offers stale bot review dismissal once per round when the bot's items are decided (RQ11).
 async fn add_pr_questions(
     state: &AppState,
     tenant: &str,
@@ -1259,16 +1258,25 @@ async fn add_pr_questions(
     }
     let rl = state.db.review_loop();
     let items = rl.items(handle.id).await?;
-    let has = |key: &str| items.iter().any(|item| item.stable_key == key);
-    let question = |key: String, title: &str, body: String| ObservedItem {
+    let stable_key = format!("pr:{round}:dismiss");
+    if items.iter().any(|item| item.stable_key == stable_key) {
+        return Ok(());
+    }
+    let decisions = rl.pr_decisions(handle.id).await?;
+    let stale = stale_reviews(snapshot, &items, &standing(&decisions));
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let body = dismiss_body(&stale);
+    let ask = ObservedItem {
         kind: CommentItemKind::PrQuestion,
-        stable_key: key,
+        stable_key,
         author: "diffpilot".to_owned(),
         author_kind: AuthorKind::Diffpilot,
         status_comment: false,
         url: None,
         location: None,
-        title: title.to_owned(),
+        title: "Dismiss stale bot reviews?".to_owned(),
         body_hash: markers::body_hash(&body),
         body,
         head: CommitSha(snapshot.head.clone()),
@@ -1285,41 +1293,15 @@ async fn add_pr_questions(
         },
         outside: None,
     };
-    let mut asks = Vec::new();
-    let merge = format!("pr:{round}:merge");
-    if round >= 3 && !has(&merge) {
-        asks.push(question(
-            merge,
-            "Merge now, or another round?",
-            format!(
-                "Bot round {round} has ended. Merge with the remaining items as follow-ups (one follow-up pull \
-                 request), or another round."
-            ),
-        ));
-    }
-    let dismiss = format!("pr:{round}:dismiss");
-    if !has(&dismiss) {
-        let decisions = rl.pr_decisions(handle.id).await?;
-        let stale = stale_reviews(snapshot, &items, &standing(&decisions));
-        if !stale.is_empty() {
-            asks.push(question(
-                dismiss,
-                "Dismiss stale bot reviews?",
-                dismiss_body(&stale),
-            ));
-        }
-    }
-    for ask in asks {
-        rl.upsert_item(
-            tenant,
-            handle.id,
-            &ask,
-            ItemState::Undecided,
-            Timestamp::now(),
-        )
-        .await?;
-        tracing::info!(pr = handle.id, key = %ask.stable_key, "PR-level question asked");
-    }
+    rl.upsert_item(
+        tenant,
+        handle.id,
+        &ask,
+        ItemState::Undecided,
+        Timestamp::now(),
+    )
+    .await?;
+    tracing::info!(pr = handle.id, key = %ask.stable_key, "PR-level question asked");
     Ok(())
 }
 
@@ -1408,7 +1390,15 @@ impl Loaded {
             handle,
             row,
             snapshot,
-            items: view.items,
+            // Keep historical decisions and effects, including their item numbers.
+            items: view
+                .items
+                .into_iter()
+                .filter(|item| {
+                    !queue::is_open(item.state)
+                        || !matches!(question_of(item), Some((PrQuestion::Merge, _)))
+                })
+                .collect(),
             item_numbers: numbers,
             assessments,
         })

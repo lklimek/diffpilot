@@ -38,12 +38,10 @@ const marksOf = (queue: HTMLElement, id: RegExp) =>
   within(queue).getByRole("button", { name: id }).querySelector<HTMLElement>("[data-marks]");
 
 describe("QueueList order (owner 2026-11-23)", () => {
-  it("opens the neutral Status menu and includes PR-level questions in Needs you", async () => {
+  it("opens the neutral Status menu for Needs you", async () => {
     const queue = showQueue();
     const status = within(queue).getByRole("button", { name: /^Status: Needs you/ });
-    expect(status).toHaveTextContent(/Needs you · 11.*2 gates/);
-    const list = within(queue).getByRole("list");
-    expect(within(list).getAllByRole("listitem").at(-1)).toHaveTextContent("P24");
+    expect(status).toHaveTextContent(/Needs you · 10.*2 gates/);
     await userEvent.click(status);
     const menu = screen.getByRole("menu");
     expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(9);
@@ -105,7 +103,6 @@ describe("QueueList state marks in Needs you (owner 2026-11-23, plan §3.9)", ()
 
     const group = within(queue).getByRole("button", { name: /threat model \(2\)/ });
     expect(group.querySelector("[data-recommendation='reject']")).not.toBeNull();
-    expect(marksOf(queue, /^P24(?!\d)/)).toBeNull();
 
     expect(queue.querySelector("[data-marks] [data-fact]")).toBeNull();
     for (const mark of queue.querySelectorAll("[data-marks] *"))
@@ -124,9 +121,6 @@ describe("QueueList state marks in Needs you (owner 2026-11-23, plan §3.9)", ()
     expect(group.querySelectorAll("[aria-describedby]")).toHaveLength(0);
     expect(group).toHaveAccessibleDescription(
       "Opens these questions as one group. LLM tag: This text was written by the LLM; it was not checked.",
-    );
-    expect(within(queue).getByRole("button", { name: /^P24(?!\d)/ })).toHaveAccessibleDescription(
-      "Opens this question.",
     );
   });
 

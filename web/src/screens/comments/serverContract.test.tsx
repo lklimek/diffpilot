@@ -7,9 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
 import type { CommentItem, DecideRequest, Gate } from "../../api/generated/types";
-import { COMMENTS_POLL_MS } from "../../api/review-loop";
 import { DISMISS_MESSAGE, dismissBody } from "../../mocks/effects-plan";
-import { BOT_CHANGE_REQUESTS, listItems, overview, resetReviewLoop } from "../../mocks/review-loop";
+import {
+  addStaleDismissalQuestion,
+  BOT_CHANGE_REQUESTS,
+  listItems,
+  overview,
+  resetReviewLoop,
+} from "../../mocks/review-loop";
 import { setScenario } from "../../mocks/scenarios";
 
 const server = startMockServer();
@@ -53,16 +58,7 @@ function askStaleDismissal(): CommentItem {
   const standing = listItems().flatMap((i) => i.decisions)[0]!;
   for (const i of listItems().filter((i) => i.author === "thepastaclaw" && i.state !== "outside"))
     Object.assign(i, { state: "decided", decisions: [standing] });
-  const question: CommentItem = {
-    ...byNo(24),
-    id: "00000000-0000-4000-8000-000000000030",
-    no: 30,
-    stable_key: "pr:3:dismiss",
-    title: "Dismiss stale bot reviews?",
-    body: dismissBody(BOT_CHANGE_REQUESTS),
-  };
-  listItems().push(question);
-  return question;
+  return addStaleDismissalQuestion(dismissBody(BOT_CHANGE_REQUESTS));
 }
 
 /** Source heading and quote for the grounded review item used in the preview cases. */
@@ -234,35 +230,9 @@ describe("Dismiss stale bot reviews (P3): the edited dismissal message reaches t
   });
 });
 
-describe("Merge with follow-ups (P1) leaves gate items to their own decision (mod.rs `Loaded::scope`)", () => {
-  it("What happens next and the stored effects name no gate item; C14 and C15 stay in the queue", async () => {
-    renderRoute(`${PR}/comments?item=P24`);
-    await screen.findByRole("heading", { name: /Merge now, or another round\?/ });
-    const created = await screen.findByText(/^creates one draft follow-up PR listing /);
-    expect(created.textContent).toContain("C22");
-    expect(created.textContent).not.toMatch(/C1[45]\b/);
-    const next = created.closest("ol")!;
-    expect(next.textContent).not.toMatch(/C1[45]\b/);
-    await userEvent.click(screen.getByRole("button", { name: "Decide" }));
-    await waitFor(() => expect(byNo(24).decisions).toHaveLength(1));
-    const touched = byNo(24).decisions[0]!.effects.flatMap((e) => e.params.item_nos);
-    expect(touched).toContain(22);
-    expect(touched).not.toContain(14);
-    expect(touched).not.toContain(15);
-    expect([byNo(14).state, byNo(15).state]).toEqual(["undecided", "undecided"]);
-  });
-});
-
 describe("Dismiss stale bot reviews (P3) acts on the reviews its question lists (mod.rs `dismissal`)", () => {
   it("a listed review that is no longer stale: What happens next says why, in the server's words", async () => {
-    listItems().push({
-      ...byNo(24),
-      id: "00000000-0000-4000-8000-000000000030",
-      no: 30,
-      stable_key: "pr:3:dismiss",
-      title: "Dismiss stale bot reviews?",
-      body: dismissBody(BOT_CHANGE_REQUESTS),
-    });
+    addStaleDismissalQuestion(dismissBody(BOT_CHANGE_REQUESTS));
     renderRoute(`${PR}/comments?item=P30`);
     await screen.findByRole("heading", { name: /Dismiss stale bot reviews\?/ });
     expect(
@@ -302,43 +272,6 @@ describe("Decide sends only what the server planned for the current input (RC16)
   });
 });
 
-describe("Merge now carries the digest of the confirmed plan (RC16 `plan_digest`, RC8 409 conflict)", () => {
-  it("a comment that joined the scope unseen refuses the decision; the plan is made again and confirmed first", async () => {
-    const sent = sentDecisions();
-    renderRoute(`${PR}/comments?item=P24`);
-    await screen.findByRole("heading", { name: /Merge now, or another round\?/ });
-    const listing = () => screen.getByText(/^creates one draft follow-up PR listing /).textContent ?? "";
-    await waitFor(() => expect(listing()).toContain("C22"));
-    // Another reader's change, not yet read by this page.
-    listItems().push({
-      ...byNo(22),
-      id: "00000000-0000-4000-8000-000000000030",
-      no: 30,
-      stable_key: "thread-30",
-      decisions: [],
-    });
-    const decide = screen.getByRole("button", { name: "Decide" });
-    await waitFor(() => expect(decide).not.toHaveAttribute("aria-disabled"));
-    await userEvent.click(decide);
-    expect(
-      await screen.findByText(
-        "What the decision would do changed since you confirmed it: C24. Check the plan again.",
-      ),
-    ).toHaveAttribute("role", "alert");
-    expect(sent[0]!.plan_digest).toEqual(expect.any(String));
-    expect(byNo(24).decisions).toHaveLength(0);
-    await waitFor(() => expect(listing()).toContain("C30"));
-    expect(screen.getByText(/What this decision acts on changed since you looked/)).toBeVisible();
-    await userEvent.click(decide);
-    expect(sent).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Use the new plan" }));
-    await userEvent.click(decide);
-    await waitFor(() => expect(byNo(24).decisions).toHaveLength(1));
-    expect(sent[1]!.plan_digest).not.toBe(sent[0]!.plan_digest);
-    expect(byNo(24).decisions[0]!.effects.flatMap((e) => e.params.item_nos)).toContain(30);
-  });
-});
-
 describe("A failed plan never leaves valid input blocked (RC16 unavailable)", () => {
   it("while RC16 answers 503 Decide waits with Plan again; once the server answers, Plan again makes it available", async () => {
     server.use(
@@ -360,38 +293,6 @@ describe("A failed plan never leaves valid input blocked (RC16 unavailable)", ()
     expect(screen.queryByRole("button", { name: "Plan again" })).toBeNull();
     await userEvent.click(decide);
     await waitFor(() => expect(sent).toHaveLength(1));
-  });
-});
-
-describe("PR-level plans follow the PR: a P1 plan is made again when the items change (RC16)", () => {
-  it("a comment found by the minute poll re-plans Merge with follow-ups; Decide waits until the owner confirms", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const sent = sentDecisions();
-    renderRoute(`${PR}/comments?item=P24`);
-    await screen.findByRole("heading", { name: /Merge now, or another round\?/ });
-    const listing = () => screen.getByText(/^creates one draft follow-up PR listing /).textContent ?? "";
-    await waitFor(() => expect(listing()).toContain("C22"));
-    expect(listing()).not.toContain("C30");
-    listItems().push({
-      ...byNo(22),
-      id: "00000000-0000-4000-8000-000000000030",
-      no: 30,
-      stable_key: "thread-30",
-      decisions: [],
-    });
-    await act(() => vi.advanceTimersByTimeAsync(COMMENTS_POLL_MS));
-    await waitFor(() => expect(listing()).toContain("C30"));
-    expect(screen.getByText(/What this decision acts on changed since you looked/)).toHaveAttribute(
-      "role",
-      "status",
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Decide" }));
-    expect(sent).toHaveLength(0);
-    await userEvent.click(screen.getByRole("button", { name: "Use the new plan" }));
-    await userEvent.click(screen.getByRole("button", { name: "Decide" }));
-    await waitFor(() => expect(sent).toHaveLength(1));
-    await waitFor(() => expect(byNo(24).decisions).toHaveLength(1));
-    expect(byNo(24).decisions[0]!.effects.flatMap((e) => e.params.item_nos)).toContain(30);
   });
 });
 

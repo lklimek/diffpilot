@@ -301,19 +301,6 @@ const CODE: CodeLine[] = [
 
 function seedItems(): CommentItem[] {
   return [
-    item(24, {
-      kind: "pr_question",
-      stable_key: "pr:3:merge",
-      author: "diffpilot",
-      author_kind: "diffpilot",
-      url: null,
-      location: null,
-      bot_severity: null,
-      first_round: 3,
-      github: facts({ resolved: null, outdated: null }),
-      title: "Merge now, or another round?",
-      body: "Bot round 3 has ended. Merge with the remaining items as follow-ups (one follow-up pull request), or another round.",
-    }),
     item(21, {
       state: "reopened",
       repeat_of: 3,
@@ -1014,6 +1001,25 @@ export function context(no: number, from: number | null, to: number | null): Cod
 export const BOT_CHANGE_REQUESTS: BotChangeRequest[] = [
   { login: "thepastaclaw", review_id: "PRR_round3", url: `${URL_PR}#pullrequestreview-3` },
 ];
+
+/** Adds a stale review dismissal as the server would after a relevant read. */
+export function addStaleDismissalQuestion(body: string): CommentItem {
+  const question = item(30, {
+    kind: "pr_question",
+    stable_key: "pr:3:dismiss",
+    author: "diffpilot",
+    author_kind: "diffpilot",
+    url: null,
+    location: null,
+    bot_severity: null,
+    first_round: 3,
+    github: facts({ resolved: null, outdated: null }),
+    title: "Dismiss stale bot reviews?",
+    body,
+  });
+  items().push(question);
+  return question;
+}
 
 /** What a PR-level decision acts on while `deciding` are decided with it (mod.rs `Loaded::scope`): P1 the waiting
  * items except gate items, which keep their own decision. */

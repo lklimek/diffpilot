@@ -658,7 +658,7 @@ async fn previewed(w: &World, key: &str, kind: &str) -> (Value, Value) {
 }
 
 /// Thepastaclaw's items decided in one table batch, then read again: the question "Dismiss stale bot reviews?" waits.
-async fn bot_items_decided(w: &World) {
+pub(super) async fn bot_items_decided(w: &World) {
     w.get(&format!("{PR}/comments")).await;
     let rows: Vec<Value> = w
         .items()
@@ -680,86 +680,6 @@ async fn bot_items_decided(w: &World) {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     w.reread(&[]).await;
-}
-
-/// RQ4, RQ5: "Merge now" carries the digest of the plan the owner confirmed; an item that joined its scope since
-/// (here asked again) refuses the decision until the owner checks the new plan, which then includes it.
-#[tokio::test]
-async fn merge_now_is_refused_when_its_confirmed_plan_grew() {
-    let w = world().await;
-    w.get(&format!("{PR}/comments")).await;
-    w.decide_ok(L2, reject("The ceiling is the caller's."))
-        .await;
-    let (mut body, digest) = previewed(&w, "pr:3:merge", "merge_with_follow_ups").await;
-    let l2 = w.item(L2).await;
-    let (status, reopened) = w
-        .post(
-            &format!("{PR}/comments/items/C{}/reopen", l2["no"]),
-            json!({"item_revision": l2["revision"]}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{reopened}");
-    body["plan_digest"] = digest;
-    let merge = w.item("pr:3:merge").await;
-    let (status, refused) = w
-        .decide(merge["no"].as_u64().expect("no"), body.clone())
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["code"], "conflict", "{refused}");
-    assert!(
-        refused["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("Check the plan again")),
-        "{refused}"
-    );
-    let (_, digest) = previewed(&w, "pr:3:merge", "merge_with_follow_ups").await;
-    body["plan_digest"] = digest;
-    let (status, stored) = w.decide(merge["no"].as_u64().expect("no"), body).await;
-    assert_eq!(status, StatusCode::CREATED, "{stored}");
-    assert!(
-        stored["effects"]
-            .as_array()
-            .expect("effects")
-            .iter()
-            .any(|effect| effect["params"]["item_nos"]
-                .as_array()
-                .is_some_and(|nos| nos.contains(&l2["no"]))),
-        "{stored}"
-    );
-}
-
-/// RQ4, RQ5: the digest binds everything "Merge now" would do, not only which items at which revisions: a stored
-/// read that maps an item to its thread differently (no item revision changes) turns a PR comment into a thread
-/// reply and resolution, which refuses the confirmed plan.
-#[tokio::test]
-async fn merge_now_is_refused_when_its_effects_changed_without_a_revision() {
-    let w = world().await;
-    w.get(&format!("{PR}/comments")).await;
-    let (mut body, digest) = previewed(&w, "pr:3:merge", "merge_with_follow_ups").await;
-    let id = w.pr_id().await;
-    let rl = w.state.db.review_loop();
-    let row = rl.pr_state(id).await.expect("state").expect("row");
-    let mut snapshot = row.github_snapshot.expect("snapshot");
-    let mapped = snapshot["thread_ids"]
-        .as_object_mut()
-        .expect("thread ids")
-        .remove(L2);
-    assert!(mapped.is_some(), "{snapshot}");
-    rl.record_read(
-        id,
-        &ReadResult::Read {
-            snapshot,
-            round_count: row.round_count,
-        },
-        Timestamp::now(),
-    )
-    .await
-    .expect("read stored");
-    body["plan_digest"] = digest;
-    let merge = w.item("pr:3:merge").await;
-    let (status, refused) = w.decide(merge["no"].as_u64().expect("no"), body).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["code"], "conflict", "{refused}");
 }
 
 /// RQ11: the dismissal's digest covers the listed reviews and whether they are still stale, not the items' other

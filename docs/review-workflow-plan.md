@@ -71,7 +71,7 @@ included; out of scope now, all data kept; RQ14, RQ22).
 | US8 | AC1 | **Given** the table page, **when** he sets a decision per row (default = recommendation; gate rows empty until chosen) and submits once, **then** one record per row is stored; submit stays disabled while a gate row has no choice or a row lacks its reason or target (RQ21). |
 | US9 | AC1 | **Given** a new bot thread with the `dedupe=` marker of decided item C3, **when** the server reads the PR, **then** C3's decision is carried without a question and logged; **if** the bot edited the comment text after the decision or a commit after the decision changed the code at the thread's lines, **then** it is asked again with that reason, and the re-ask is logged (RQ3). |
 | US10 | AC1 | **Given** carry-overs happened, **when** he opens Carry-overs (this PR or all PRs), **then** he sees counts (carried, asked again by reason, effects pending) and a dated list with evidence. |
-| US11 | AC1 | **Given** bot round 3 has ended, **when** he opens Comments, **then** the first question is the PR-level "Merge now, remaining items as follow-ups?" with "Merge now; remaining items become follow-ups" and "Another round" (RQ10). |
+| US11 | AC1 | **Given** bot round 3 or a later round has ended, **when** the owner opens Comments, **then** the round counter is visible and the old merge prompt is absent from the queue and counts (RQ10). |
 | US12 | AC1 | **Given** every item of a bot's `CHANGES_REQUESTED` review is decided at the end of a round, **when** he opens Comments, **then** a PR-level question "Dismiss stale bot reviews?" lists those reviews; "Dismiss" puts a dismissal effect into the feed (RQ11). |
 | US13 | AC1 | **Given** a question, **when** he presses "Ask about this comment" (`a`) and asks "why is this pre-existing?", **then** the floating Ask chat of Flows and Files opens with the subject chip "Comment C14", the answer arrives in that thread (LLM tag) with follow-ups, the card and the table row show "1 Ask answer", and the item keeps its options (WM §6.4 item 6). |
 | US25 | AC1 | **Given** any decision, **when** he writes "keep the test small" in "Your comment", **then** it is stored with the decision, shown in the log and the table, sent to the executing agent with the decision, and not posted to GitHub. |
@@ -97,7 +97,7 @@ included; out of scope now, all data kept; RQ14, RQ22).
 | I1 | review thread (F3) | server, GitHub | the bot's `dedupe=` marker, else thread node id | yes |
 | I2 | review-body item (F4: `CHANGES_REQUESTED` bodies, each human's latest review, bot body findings without a thread, of each bot's latest round only) | server reads; Codex splits a body into items | review id + ordinal of the split **[A]** | yes |
 | I3 | human PR-level comment | as I2 | comment id + ordinal | yes |
-| I4 | PR-level question (round-3 merge, stale-review dismissal) | server, from rounds | `pr:<round>:merge`, `pr:<round>:dismiss` | yes |
+| I4 | PR-level question (stale-review dismissal) | server, from rounds | `pr:<round>:dismiss` | yes |
 
 Bot: GitHub `Bot` type, a `[bot]` login, or Settings `known_bots`; `claude` stays human unless listed (RQ17). Each
 item gets a per-PR number (`C1`, `C2`, …) at first sight, never reused. Threads resolved or answered outside
@@ -203,9 +203,9 @@ item open; decisions, comments and Ask answers given in Questions or the Ask cha
 
 ### 2.6 Rounds and PR-level questions
 A round is a submitted thepastaclaw review whose body carries `phase=final sha=<head>` (WM F4) **[S-1]**; the PR
-header shows the round counter. When round 3 ends, and after each later round, P1/P2 is asked once (RQ10) **[A]
-"each later round"**. At the end of a round, when a bot's latest review requests changes and every item it raised has
-a decision, P3/P4 is asked once (RQ11).
+header shows the round counter (RQ10). At the end of a round, when a bot's latest review requests changes and
+every item it raised has a decision, P3/P4 is asked once (RQ11). The earlier round-3 merge prompt (P1/P2) is
+retired. Previously recorded P1/P2 decisions and their effects are kept for history and execution.
 
 ### 2.7 States
 Item: `undecided` → `asked_back` → `decided` → `executing` (effects claimed or pending) → `done` (`assessing` is
@@ -617,7 +617,7 @@ Named tests (besides §7): `effects_follow_matrix`, `gate_items_never_grouped_or
 `accept_despite_gate_requires_reason_and_resolves`, `table_submit_blocked_until_gate_rows_chosen`,
 `repeat_by_dedupe_marker_is_carried_and_logged`, `bot_edit_or_code_change_reasks`, `unchanged_item_reuses_assessment`,
 `comments_work_without_analysis`, `claim_conflict_is_409`, `expired_lease_returns_decision`,
-`round_three_asks_merge_question_once`, `stale_review_dismissal_question_after_round`, `outside_resolution_not_recorded`,
+`later_rounds_do_not_offer_a_merge_question`, `stale_review_dismissal_question_after_round`, `outside_resolution_not_recorded`,
 `watch_probe_batches_ten_prs`, `unchanged_probe_reads_nothing_more`, `one_assessment_job_per_pr`,
 `watched_pass_waits_for_bot_round`, `questions_ready_event_once_per_round`, `daily_cap_stops_automatic_passes`,
 `ntfy_message_has_title_body_and_click_link`, `webhook_payload_has_fixed_shape`, `delivery_tries_three_times_then_fails`,
@@ -649,7 +649,7 @@ Named tests (besides §7): `effects_follow_matrix`, `gate_items_never_grouped_or
 | RQ7 | Recommendation on the card | visible under the evidence, recommended option first "(Recommended)"; plus PR purpose and the surrounding code |
 | RQ8 | Language of agent text | the existing LLM-language setting |
 | RQ9 | Tracking, single channel | no tracking; any PR on demand; diffpilot is not the only channel |
-| RQ10 | Round budget | round counter in the PR header; after round 3 the PR-level question "Merge now, remaining items as follow-ups?" |
+| RQ10 | Round budget | round counter in the PR header; unanswered old merge questions are hidden |
 | RQ11 | Dismissals | at the end of a round the PR-level question "Dismiss stale bot reviews?"; executed from the feed (agent, or diffpilot[bot] in phase 3) |
 | RQ12 | Coordinator-side contract | closed: diffpilot's API is the only contract |
 | RQ13 | Internal review findings | closed: out of scope |

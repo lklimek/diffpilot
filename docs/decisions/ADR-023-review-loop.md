@@ -88,9 +88,10 @@ read with tokens (ADR-019).
 8. **Repeats are carried.** A finding whose `dedupe=` marker matches a decided item takes that decision without a
    question; it is asked again only when the bot edited the comment text or a later commit changed the code at the
    thread's lines. Every carry and re-ask is logged with its evidence and counted per PR and overall (RQ3).
-9. **Rounds and PR-level questions.** Rounds are thepastaclaw final reviews; the header counts them. After round 3 the
-   queue asks "Merge now, remaining items as follow-ups?"; at the end of a round, when a bot's change request has only
-   decided items, it asks "Dismiss stale bot reviews?" (RQ10, RQ11). Merging stays the owner's own act on GitHub.
+9. **Rounds and PR-level questions.** Rounds are thepastaclaw final reviews; the header counts them. At the end
+   of a round, when a bot's change request has only decided items, the queue asks "Dismiss stale bot reviews?"
+   (RQ11). The earlier round-3 merge prompt is retired. Unanswered legacy merge prompts are hidden; historical
+   decisions and effects are still available. Merging stays the owner's own act on GitHub.
 10. **thepastaclaw status plug-in** (RQ16): a second ADR-022 plug-in reading the review system's `status.json`;
     statements "reviewing (phase, progress)" or "queued (reason)", attributed, no Ready to merge opinion. Plug-ins also
     poll while any user watches a PR (ADR-022 amendment).
