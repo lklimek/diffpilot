@@ -90,9 +90,9 @@ async fn annotation_migration_preserves_existing_assessment_jobs() {
         .await
         .unwrap();
     let origin = PassId::new_random().to_string();
-    sqlx::query("INSERT INTO comment_passes (id,tenant_id,pull_request_id,user_id,cause,head,items,state,created_at,sent)
-        VALUES (?1,'default',?2,'u1','opened','handoff',0,'finished',?4,'[]'),
-               (?3,'default',?2,'u1','question','handoff',1,'running',?4,json_array(json_object('resume_after_question',?1)))")
+    sqlx::query("INSERT INTO comment_passes (id,tenant_id,pull_request_id,user_id,cause,head,items,state,created_at,finished_at,sent)
+        VALUES (?1,'default',?2,'u1','opened','handoff',0,'finished',?4,?4,'[]'),
+               (?3,'default',?2,'u1','question','handoff',1,'running',?4,NULL,json_array(json_object('resume_after_question',?1)))")
         .bind(&origin).bind(other_pr).bind(PassId::new_random().to_string()).bind(now.to_string())
         .execute(&pool).await.unwrap();
     migrate(&pool, migration_count_through(46)).await.unwrap();
