@@ -72,7 +72,8 @@ code, a specific destination, the owning abstraction, type, API, or dependency b
 review threads. Code and review comments carry the same LLM marker with a popover and pinned evidence links.
 Local evidence is checked against the reviewed head, including unchanged targets and existing ownership
 boundaries for proposed components. External links require a confirmed public GitHub file and line at a full SHA
-in a related repository. The server checks exact thread ids and merges repeated source/destination pairs.
+in a related repository. The same pinned revision must list the path as a regular file in its containing directory.
+The server checks exact thread ids and merges repeated source/destination pairs.
 
 The assessment reports gaps from unavailable or truncated discussions, unverifiable destinations and any other
 gaps identified by the model. The UI distinguishes completed empty results, partial coverage, in-progress

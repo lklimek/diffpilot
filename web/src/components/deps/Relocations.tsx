@@ -39,15 +39,17 @@ function Move({ move, codeLink }: { move: RelocationRecommendation; codeLink: Co
       <span className="block">
         {proposed ? <>Proposed {proposed} · ownership evidence </> : "Destination "}
         {evidence && codeLink(evidence)}
-        {external &&
-          pinnedLine(
-            { repo: external.repo, number: 0, head_sha: external.revision, base_sha: external.revision },
-            {
-              side: "head",
-              file: external.file,
-              line: external.line,
-            },
-          )}
+        {external && (
+          <>
+            <span className="font-mono">
+              {external.repo.owner}/{external.repo.name}
+            </span>{" "}
+            {pinnedLine(
+              { repo: external.repo, number: 0, head_sha: external.revision, base_sha: external.revision },
+              { side: "head", file: external.file, line: external.line },
+            )}
+          </>
+        )}
       </span>
       <span className="block">{move.reason}</span>
     </>
