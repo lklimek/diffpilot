@@ -146,7 +146,7 @@ export function NavList({
       >
         PR context
         <span id={contextHint} className={SMALL}>
-          Problem, related work, fit questions, CI
+          Problem, related work, fit assessment, CI
         </span>
       </button>
       <Heading>Flows</Heading>

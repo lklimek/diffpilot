@@ -527,7 +527,7 @@ is opened; the owner decides about merging after deployment.
 | §2 Input: PR URL, public repos only; errors | INGEST, SCREENS | `resolve_rejects_non_pr_url`, `resolve_rejects_private_repo`, Home error Playwright |
 | §2 GitHub login; single tenant `default`; allowed logins as tenant setting (since v1.2 from `SR_ALLOWED_LOGINS`) | AUTH (2+3), WP1-A | login e2e; `tenant_default_seeded`; `allowlist_rejects_unlisted_login` |
 | §2 Review opens only when finished | PIPE, SCREENS | Playwright: no Open before finished |
-| §2/§3 PR context (problem, related work, fit questions, CI, counters, profile status) | PIPE, PROMPTS, PREPASS, BLOCKS | pipeline fixture test; PR-context component test |
+| §2/§3 PR context (problem, related work, fit assessment, CI, counters, profile status) | PIPE, PROMPTS, PREPASS, BLOCKS | pipeline fixture test; PR-context component test |
 | §2 GitHub threads at steps with LLM status (from `analyse_flow`; others none); CI status | REVIEW, PIPE, INSPECTOR | thread placement and status tests; top-bar CI test |
 | §2/§5 Ask (resumes the analysis session, pinned LLM answer, priority at claim) | ASK, RUN, INSPECTOR, E2E | `ask_resumes_analysis_session`, `ask_claimed_before_batch`, `ask_answer_stored_and_streamed`; Playwright Ask |
 | §5 Agent sessions: one per analysis, compaction, sub-agents optional, loss fallback, new on re-analysis | RUN, PIPE, PROMPTS | WP3-RUN and WP3-PIPE session tests; M3b session smoke |

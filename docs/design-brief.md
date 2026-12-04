@@ -24,7 +24,7 @@ a "group" (entity `Group`); the UI and this brief say "flow". A **step** is one 
 
 **Purpose beyond the diff: avoid the local optimum.** A PR can be correct in isolation and still be the wrong
 solution for the project (duplicate mechanism, wrong layer, competing PR, oversized for the problem). The tool
-gives the reviewer the PR context (problem, related work, fit questions, CI, project profile) so the reviewer
+gives the reviewer the PR context (problem, related work, fit assessment, CI, project profile) so the reviewer
 can judge the PR at project scale, not only line by line.
 
 **Principles**
@@ -94,7 +94,7 @@ can judge the PR at project scale, not only line by line.
 | Input | One field: GitHub PR URL. Public repositories only. No dashboard, no recent-reviews list. |
 | Users | GitHub login (GitHub App, user access tokens). The GitHub logins allowed to sign in are a tenant setting; v1 has no UI or configuration file for it: the seeded tenant `default` allows exactly `lklimek`. Single tenant `default`, hardcoded. |
 | Analysis | The review opens only when the analysis has finished. No partial review. |
-| PR context | Problem and why, related work, fit questions, CI, deterministic counters, project profile status. |
+| PR context | Problem and why, related work, fit assessment, CI, deterministic counters, project profile status. |
 | GitHub context | Existing review threads at their steps, with an LLM status; CI status. |
 | Ask | Free-text question about the current step, answered by an on-demand agent run with repo access that resumes the analysis's agent session, pinned and labelled as an LLM answer. In the MVP. No one-click deepen actions. |
 | Progress | Tick off steps (Flows view only); a flow is reviewed when all its steps are ticked; top-bar "Your progress k / n"; persisted per analysis, together with the last viewed block. Per-file GitHub "Viewed" is synced in the Files view (v1.2); ticks stay local. |
