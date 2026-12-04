@@ -362,20 +362,41 @@ export const useDeleteFeedback = (id: AnalysisId) => {
   });
 };
 
+function usePendingReviewScope(id: CodeRevision) {
+  const me = useMe();
+  return typeof id === "string" ? me.data?.sessionScope : id.sessionScope;
+}
+
+const pendingReviewKey = (id: CodeRevision, scope: number | undefined) =>
+  ["pending-review", id, scope] as const;
+
 /** The user's GitHub pending review of the PR. */
-export const usePendingReview = (id: CodeRevision) =>
-  useQuery({
-    queryKey: ["pending-review", id],
-    queryFn: () =>
-      typeof id === "string" ? api.getPendingReview(id) : api.getPrPendingReview(id.pr, id.sessionScope),
+export const usePendingReview = (id: CodeRevision) => {
+  const scope = usePendingReviewScope(id);
+  return useQuery({
+    queryKey: pendingReviewKey(id, scope),
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : ({ signal }) =>
+            typeof id === "string"
+              ? api.getPendingReview(id, scope, signal)
+              : api.getPrPendingReview(id.pr, scope),
   });
+};
 
 /** Comment writes into the pending review; each refreshes the review, a new comment also the feedback. */
 export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) => void) => {
   const client = useQueryClient();
-  const refresh = () => client.invalidateQueries({ queryKey: ["pending-review", id] });
+  const scope = usePendingReviewScope(id);
+  const key = pendingReviewKey(id, scope);
+  const session = () => {
+    if (scope === undefined) throw new ApiError(403, "csrf_rejected", "Your sign-in changed.");
+    return scope;
+  };
+  const refresh = () => client.invalidateQueries({ queryKey: key });
   const setComments = (change: (review: PendingReview) => PendingReview) =>
-    client.setQueryData<PendingReview>(["pending-review", id], (review) => review && change(review));
+    client.setQueryData<PendingReview>(key, (review) => review && change(review));
   const write = <T>(request: Promise<T>) =>
     request.catch((error: unknown) => {
       onError?.(error);
@@ -385,21 +406,25 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
     create: async (request: CreateCommentRequest) => {
       const response = await write(
         typeof id === "string"
-          ? api.createComment(id, request)
+          ? api.createComment(id, request, session())
           : api.createPrPendingComment(id.pr, id.revision, request, id.sessionScope),
       );
       setComments((r) => ({
         ...r,
         comments: [...r.comments.filter((c) => c.id !== response.comment.id), response.comment],
       }));
-      if (response.missed_by_llm_recorded) void client.invalidateQueries({ queryKey: ["feedback", id] });
+      if (
+        response.missed_by_llm_recorded &&
+        client.getQueryData<{ sessionScope: number }>(["me"])?.sessionScope === scope
+      )
+        void client.invalidateQueries({ queryKey: ["feedback", id] });
       void refresh();
       return response;
     },
     edit: async (commentId: string, body: string) => {
       const comment = await write(
         typeof id === "string"
-          ? api.updateComment(id, commentId, { body })
+          ? api.updateComment(id, commentId, { body }, session())
           : api.updatePrPendingComment(id.pr, id.revision, commentId, { body }, id.sessionScope),
       );
       setComments((r) => ({ ...r, comments: r.comments.map((c) => (c.id === comment.id ? comment : c)) }));
@@ -408,7 +433,7 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
     remove: async (commentId: string) => {
       await write(
         typeof id === "string"
-          ? api.deleteComment(id, commentId)
+          ? api.deleteComment(id, commentId, session())
           : api.deletePrPendingComment(id.pr, id.revision, commentId, id.sessionScope),
       );
       setComments((r) => ({ ...r, comments: r.comments.filter((c) => c.id !== commentId) }));

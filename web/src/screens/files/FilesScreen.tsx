@@ -140,7 +140,7 @@ export function FilesScreen() {
   }
   return (
     <FilesView
-      key={analysisId}
+      key={JSON.stringify([analysisId, login, me.data?.sessionScope])}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}

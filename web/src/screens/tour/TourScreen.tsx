@@ -143,10 +143,10 @@ export function TourScreen() {
       </Shell>
     );
   }
-  // Session state (block, comment line, unconfirmed posts) belongs to one analysis.
+  // The open comment and other local review controls belong to this reader and analysis.
   return (
     <TourView
-      key={analysisId}
+      key={JSON.stringify([analysisId, login, me.data?.sessionScope])}
       analysisId={analysisId}
       tour={tour.data}
       review={review}

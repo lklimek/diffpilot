@@ -108,6 +108,33 @@ it("translates only the incoming suggestion and retains attribution and escaped 
   expect(field()).toHaveValue(`Moja uwaga.  \n\n${answerComment("Check @alice and owner/repo#42.")}`);
 });
 
+it("keeps the original suggestion when translating both paragraphs around it", async () => {
+  const drafts = store();
+  const source = answerComment("Sprawdź.");
+  const kept = answerComment("Check.");
+  const translated = `Opening.\n\n${kept}\n\nClosing.`;
+  const onTranslate = vi.fn().mockResolvedValueOnce("Check.").mockResolvedValueOnce(translated);
+  const show = (text: string | null) => (
+    <Harness
+      prefill={text ? { text } : null}
+      drafts={drafts}
+      onPrefilled={() => {}}
+      onTranslate={onTranslate}
+    />
+  );
+  const view = render(show(null));
+  fireEvent.change(field(), { target: { value: "Początek." } });
+  view.rerender(show(source));
+  await waitFor(() => expect(field()).toHaveValue("Początek.\n\n" + kept));
+  fireEvent.change(field(), { target: { value: `Początek.\n\n${kept}\n\nKoniec.` } });
+  await userEvent.click(translate());
+  await waitFor(() => expect(field()).toHaveValue(translated));
+  view.rerender(show(source));
+  await act(async () => {});
+  expect(onTranslate).toHaveBeenCalledTimes(2);
+  expect(field()).toHaveValue(translated);
+});
+
 it("reuses each successful suggestion while its translation remains in the kept draft", async () => {
   const drafts = store();
   const onTranslate = vi

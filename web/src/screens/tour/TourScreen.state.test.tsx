@@ -1,4 +1,5 @@
 // Tour screen: analysis state, drafts, background refresh failures and the user's questions.
+import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, delay, http } from "msw";
@@ -6,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
 import { expectTrustWording } from "../../__tests__/wording";
+import { api } from "../../api/client";
 import type { AnalysisSummary, CreateCommentRequest, MeResponse, Tour } from "../../api/generated/types";
 import { seedFor, setFixtureState } from "../../mocks/fixtures";
 import { setScenario } from "../../mocks/scenarios";
@@ -18,6 +20,8 @@ beforeEach(() => {
   vi.stubGlobal("EventSource", FakeEventSource);
 });
 afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
   window.sessionStorage.clear();
@@ -134,7 +138,7 @@ describe("Tour: unsent comment drafts survive navigation", () => {
   const commentOn95 = async () => {
     const code = await within(main()).findByRole("region", { name: /lines 88 to 96/ });
     await user().click(within(code).getByRole("button", { name: "Comment on line 95" }));
-    return within(inspector()).getByRole("textbox", { name: "Comment on src/rpc/client.rs:95" });
+    return within(inspector()).findByRole("textbox", { name: "Comment on src/rpc/client.rs:95" });
   };
 
   it("Next and back to the line restore the text; a reload of the tab too", async () => {
@@ -174,6 +178,69 @@ describe("Tour: unsent comment drafts survive navigation", () => {
     server.resetHandlers();
     await open(null, "#f1.2");
     expect(await commentOn95()).toHaveValue("kept over a timeout");
+  });
+
+  it.each(["success", "failure"])("keeps a late %s with the originating review session", async (outcome) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const me = seedFor("default", "me") as MeResponse;
+    let login = "alice";
+    let answer!: (response: Response) => void;
+    const create = vi.spyOn(api, "createComment");
+    server.use(
+      http.get("/api/v1/me", () =>
+        HttpResponse.json({ ...me, user: { ...me.user, login }, csrf_token: `session-${login}` }),
+      ),
+      http.post(
+        "/api/v1/analyses/:id/pending-review/comments",
+        () =>
+          new Promise<Response>((done) => {
+            answer = done;
+          }),
+      ),
+    );
+    renderRoute(`/analyses/${ID}#f1.2`, client);
+    await screen.findByRole("navigation", { name: "Flows and steps" });
+    await user().type(await commentOn95(), "Submitted first");
+    await user().click(within(inspector()).getByRole("button", { name: "Add to GitHub pending review" }));
+    await waitFor(() => expect(answer).toBeTypeOf("function"));
+    login = "bob";
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["me"], exact: true });
+    });
+    const scope = client.getQueryData<{ sessionScope: number }>(["me"])!.sessionScope;
+    await waitFor(() => expect(client.getQueryState(["pending-review", ID, scope])?.status).toBe("success"));
+    await user().type(await commentOn95(), "Current draft");
+    const cache = client
+      .getQueryCache()
+      .findAll({ queryKey: ["pending-review", ID] })
+      .filter((q) => q.state.status === "success");
+    expect(cache).toHaveLength(2);
+    const currentReview = cache.find((q) => q.isActive())!;
+    const savedReview = currentReview.state.data;
+    await act(async () => {
+      answer(
+        outcome === "failure"
+          ? HttpResponse.json({ code: "internal", message: "Synthetic unknown outcome." }, { status: 500 })
+          : HttpResponse.json({
+              comment: {
+                id: "sent",
+                thread_id: "synthetic",
+                path: "src/rpc/client.rs",
+                kind: "line",
+                start_line: null,
+                line: 95,
+                side: "head",
+                body: "Submitted first",
+              },
+              missed_by_llm_recorded: false,
+            }),
+      );
+      await Promise.allSettled([create.mock.results[0]!.value]);
+    });
+    expect(within(inspector()).getByRole("textbox", { name: /^Comment on/ })).toHaveValue("Current draft");
+    expect(within(inspector()).queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(currentReview.state.data).toBe(savedReview);
+    expect(window.sessionStorage.getItem(`diffpilot.comment-posts.bob.${ID}`)).toBeNull();
   });
 
   it("after an unknown outcome and a reload, the post comes back locked; Retry sends the same key", async () => {

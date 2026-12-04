@@ -454,7 +454,8 @@ export function createApiClient(baseUrl = "") {
       call<Feedback>("postFeedback", { params: { id }, body }),
     deleteFeedback: (id: AnalysisId, feedbackId: FeedbackId) =>
       call<void>("deleteFeedback", { params: { id, feedback_id: feedbackId } }),
-    getPendingReview: (id: AnalysisId) => call<PendingReview>("getPendingReview", { params: { id } }),
+    getPendingReview: (id: AnalysisId, sessionScope: number, signal?: AbortSignal) =>
+      call<PendingReview>("getPendingReview", { params: { id }, sessionScope, signal }),
     translateComment: async (text: string, signal: AbortSignal, sessionScope: number) =>
       (
         await call<TranslateCommentResponse>("translateComment", {
@@ -463,12 +464,12 @@ export function createApiClient(baseUrl = "") {
           sessionScope,
         })
       ).text,
-    createComment: (id: AnalysisId, body: CreateCommentRequest) =>
-      call<CreateCommentResponse>("createComment", { params: { id }, body }),
-    updateComment: (id: AnalysisId, commentId: string, body: UpdateCommentRequest) =>
-      call<PendingComment>("updateComment", { params: { id, comment_id: commentId }, body }),
-    deleteComment: (id: AnalysisId, commentId: string) =>
-      call<void>("deleteComment", { params: { id, comment_id: commentId } }),
+    createComment: (id: AnalysisId, body: CreateCommentRequest, sessionScope: number) =>
+      call<CreateCommentResponse>("createComment", { params: { id }, body, sessionScope }),
+    updateComment: (id: AnalysisId, commentId: string, body: UpdateCommentRequest, sessionScope: number) =>
+      call<PendingComment>("updateComment", { params: { id, comment_id: commentId }, body, sessionScope }),
+    deleteComment: (id: AnalysisId, commentId: string, sessionScope: number) =>
+      call<void>("deleteComment", { params: { id, comment_id: commentId }, sessionScope }),
     getPrPendingReview: (pr: PrRef, sessionScope: number) =>
       call<PendingReview>("getPrPendingReview", { params: prParams(pr), sessionScope }),
     createPrPendingComment: (

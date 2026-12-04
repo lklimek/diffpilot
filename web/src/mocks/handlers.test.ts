@@ -134,14 +134,19 @@ describe("msw handlers from fixtures/pr-482", () => {
     expect((await api.getTour(ID)).pr_context.facts.threads_status).toBe("partial");
     resetStore();
     setScenario("pending-incomplete");
-    expect((await api.getPendingReview(ID)).incomplete).toBe(true);
+    const { sessionScope } = await api.getBrowserSession();
+    expect((await api.getPendingReview(ID, sessionScope)).incomplete).toBe(true);
     setScenario("comment-published");
     await expect(
-      api.createComment(ID, {
-        idempotency_key: crypto.randomUUID(),
-        target: { path: "src/rpc/client.rs", side: "head", start_line: null, line: 96 },
-        body: "x",
-      }),
+      api.createComment(
+        ID,
+        {
+          idempotency_key: crypto.randomUUID(),
+          target: { path: "src/rpc/client.rs", side: "head", start_line: null, line: 96 },
+          body: "x",
+        },
+        sessionScope,
+      ),
     ).rejects.toMatchObject({ status: 409, code: "comment_published" });
   });
 

@@ -181,6 +181,34 @@ describe("api client", () => {
     },
   );
 
+  it("uses the initiating session for analysis pending-review reads and writes", async () => {
+    const seen: [string, string | null][] = [];
+    server.use(
+      http.get(`${BASE}/api/v1/me`, () =>
+        HttpResponse.json({ user: { login: "alice" }, csrf_token: "synthetic-session" }),
+      ),
+      http.all(`${BASE}/api/v1/analyses/a1/pending-review*`, ({ request }) => {
+        seen.push([request.method, request.headers.get("X-CSRF-Token")]);
+        return HttpResponse.json({});
+      }),
+    );
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    await api.getPendingReview("a1", sessionScope);
+    await api.createComment(
+      "a1",
+      {
+        idempotency_key: "synthetic",
+        target: { path: "a.ts", side: "head", start_line: null, line: 1 },
+        body: "Review",
+      },
+      sessionScope,
+    );
+    await api.updateComment("a1", "comment", { body: "Edited" }, sessionScope);
+    await api.deleteComment("a1", "comment", sessionScope);
+    expect(seen).toEqual(["GET", "POST", "PATCH", "DELETE"].map((method) => [method, "synthetic-session"]));
+  });
+
   it("passes query parameters of range routes", async () => {
     let url = "";
     server.use(
