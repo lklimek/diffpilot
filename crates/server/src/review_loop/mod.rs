@@ -107,6 +107,9 @@ pub enum LoopError {
     /// The item action does not apply now (nothing to undo, an effect already claimed).
     #[error("the action does not apply to the item now")]
     NotApplicable,
+    /// The round-based merge question is retired.
+    #[error("the merge question was retired")]
+    RetiredMergeQuestion,
     /// The requested line range is too large.
     #[error("the line range is too large")]
     RangeTooLarge,
@@ -1598,7 +1601,7 @@ impl Loaded {
             .map(|row| {
                 let record = self.item(row.item_no)?;
                 if matches!(question_of(record), Some((PrQuestion::Merge, _))) {
-                    return Err(LoopError::NotApplicable);
+                    return Err(LoopError::RetiredMergeQuestion);
                 }
                 let kind = row.decision.kind.into();
                 if kind == DecisionKind::NotAReviewPoint {
@@ -1848,7 +1851,7 @@ pub async fn act(
     if matches!(action, ItemAction::Reopen)
         && matches!(question_of(&record), Some((PrQuestion::Merge, _)))
     {
-        return Err(LoopError::NotApplicable);
+        return Err(LoopError::RetiredMergeQuestion);
     }
     let now = Timestamp::now();
     let outcome = match action {

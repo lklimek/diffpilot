@@ -102,6 +102,7 @@ impl ApiErrorSource for ReviewLoopApiError {
                 | LoopError::BadRange => ApiErrorCode::InvalidRequest,
                 LoopError::SubmissionConflict => ApiErrorCode::Conflict,
                 LoopError::NotApplicable
+                | LoopError::RetiredMergeQuestion
                 | LoopError::AssessmentRunning
                 | LoopError::FollowerClaimed(_) => ApiErrorCode::Conflict,
                 LoopError::WatchLimitReached => ApiErrorCode::WatchLimitReached,
@@ -169,6 +170,9 @@ impl ApiErrorSource for ReviewLoopApiError {
                 LoopError::FollowerClaimed(no) => Cow::Owned(format!(
                     "An agent has claimed the effects of duplicate C{no}. Try again after the claim ends."
                 )),
+                LoopError::RetiredMergeQuestion => Cow::Borrowed(
+                    "This merge question was retired. Previous decisions remain in the decision log.",
+                ),
                 LoopError::NotApplicable => Cow::Borrowed(
                     "This does not apply to the comment now: it has no standing decision, or an agent claimed \
                      its effects.",

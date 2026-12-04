@@ -399,13 +399,6 @@ async fn outside_resolution_not_recorded() {
 async fn later_rounds_do_not_offer_a_merge_question() {
     let w = world().await;
     w.get(&format!("{PR}/comments")).await;
-    assert!(
-        !w.items()
-            .await
-            .iter()
-            .any(|item| item["stable_key"] == "pr:3:merge")
-    );
-
     let fourth: &dyn Fn(&mut Value) = &|answer| {
         let nodes = answer["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
             .as_array_mut()
@@ -420,11 +413,17 @@ async fn later_rounds_do_not_offer_a_merge_question() {
         nodes.push(round);
     };
     w.reread(&[("reviews.json", fourth)]).await;
+    let items = w
+        .state
+        .db
+        .review_loop()
+        .items(w.pr_id().await)
+        .await
+        .expect("stored review items");
     assert!(
-        !w.items()
-            .await
+        items
             .iter()
-            .any(|item| item["stable_key"] == "pr:4:merge")
+            .all(|item| item.stable_key != "pr:3:merge" && item.stable_key != "pr:4:merge")
     );
 }
 
