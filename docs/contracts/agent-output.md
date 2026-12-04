@@ -44,8 +44,8 @@ output against the schema, then verifies it (`analysis::verify`), then projects 
   entries remain unassessed and open the private Ask composer with the question and citations.
 - `relocation_assessment`: `limits[]` and `recommendations[]`. Each recommendation names a specific `responsibility`,
   a `source` in the head diff or at the head location discussed by a supplied thread, a `destination`, the ownership
-  `reason`, and `review_threads[]` by exact supplied id. Each current thread covers the source line on the head
-  side or has a file-level anchor on the source file. Local destinations cite existing head `evidence` even outside
+  `reason`, and `review_threads[]` by exact supplied id. Citations use only current threads that cover the source
+  line on the head side or have a file-level anchor on the source file. Local destinations cite existing head `evidence` even outside
   the diff. A `proposed` component cites its existing parent ownership boundary. New Fit and local relocation
   evidence point to lines in regular UTF-8 text files at the pinned revision. External destinations require a
   vetted related public GitHub repository, full commit SHA, file and line. The server drops unconfirmed external

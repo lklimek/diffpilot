@@ -73,12 +73,12 @@ review threads. Code and review comments carry the same LLM marker with a popove
 Local evidence points to regular UTF-8 text files at the reviewed head, including unchanged targets and existing
 ownership boundaries for proposed components. External links require a confirmed public GitHub file and line at
 a full SHA in a related repository. The same pinned revision must list the path as a regular file with a
-`github.com` link for that repository and revision. The server checks that each cited current review thread
-anchors the source and merges repeated source/destination pairs.
+`github.com` link for that repository and revision. The server accepts citations only from current threads
+that anchor the source and merges repeated source/destination pairs.
 
 The discussion sample contains first comments in code review threads. PR conversation and thread replies are
 outside its scope, so coverage is partial. The assessment also reports truncated samples, unverifiable
-destinations and gaps identified by the model. The UI distinguishes completed empty results, partial coverage,
-in-progress or paused analysis, and stored analyses predating this output. Opening an older analysis does not
+destinations and gaps identified by the model. The UI shows whether a finished assessment suggests any moves
+within its partial coverage. It also shows in-progress or paused analysis and stored analyses predating this output. Opening an older analysis does not
 enqueue a new LLM job.
 The flow grammar is unaffected.
