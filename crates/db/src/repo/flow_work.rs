@@ -495,7 +495,7 @@ pub(super) async fn demanded(
     flow: &FlowId,
     now: Timestamp,
 ) -> Result<(), DbError> {
-    let rows = sqlx::query("SELECT id,attempt FROM jobs WHERE analysis_id=? AND kind='analyse_flow' AND state='queued' AND flow_id<>?")
+    let rows = sqlx::query("SELECT id,attempt FROM jobs WHERE analysis_id=? AND kind='analyse_flow' AND state='queued' AND attempt=0 AND flow_id<>?")
         .bind(id.to_string()).bind(&flow.0).fetch_all(&mut *tx).await?;
     withdraw(&mut *tx, rows, now).await?;
     sqlx::query("UPDATE analyses SET state='running' WHERE id=? AND state='finished'")
