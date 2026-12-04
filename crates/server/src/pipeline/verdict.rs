@@ -175,7 +175,13 @@ pub async fn pr_context(
     output: PrContextOutput,
 ) -> Result<Checked<()>, VerdictError> {
     blocking(move || {
-        let lines = load(&facts, &verify::pr_context_files(&output))?;
+        let lines = LineFacts::load_pr_context(
+            &facts.mirror,
+            &facts.base,
+            &facts.head,
+            &verify::pr_context_files(&output),
+        )
+        .map_err(VerdictError::Verify)?;
         checked(verify::pr_context(&output, &lines))
     })
     .await

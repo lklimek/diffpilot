@@ -44,11 +44,14 @@ output against the schema, then verifies it (`analysis::verify`), then projects 
   entries remain unassessed and open the private Ask composer with the question and citations.
 - `relocation_assessment`: `limits[]` and `recommendations[]`. Each recommendation names a specific `responsibility`,
   a `source` in the head diff or at the head location discussed by a supplied thread, a `destination`, the ownership
-  `reason`, and `review_threads[]` by exact supplied id. Local destinations cite existing head `evidence` even
-  outside the diff. A `proposed` component cites its existing parent ownership boundary. External destinations
-  require a vetted related public GitHub repository, full commit SHA, file and line. The server drops unconfirmed
-  external destinations, reports partial coverage, and merges repeated source/destination pairs, retaining their
-  originating threads.
+  `reason`, and `review_threads[]` by exact supplied id. Each current thread covers the source line on the head
+  side or has a file-level anchor on the source file. Local destinations cite existing head `evidence` even outside
+  the diff. A `proposed` component cites its existing parent ownership boundary. New Fit and local relocation
+  evidence point to lines in regular UTF-8 text files at the pinned revision. External destinations require a
+  vetted related public GitHub repository, full commit SHA, file and line. The server drops unconfirmed external
+  destinations and merges repeated source/destination pairs, retaining their originating threads. Coverage stays
+  partial because review discussion input samples first comments in code review threads. PR conversation and
+  thread replies are outside that sample.
 - `fit_assessment` and `relocation_assessment` are required for new jobs. Older stored results can omit them.
   A finished empty assessment indicates no recommendations surfaced in its checked scope.
 

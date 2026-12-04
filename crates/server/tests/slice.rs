@@ -1261,6 +1261,7 @@ async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary
     review["pageInfo"] = json!({"hasNextPage": false, "endCursor": null});
     let proposed_fix = "Add another network retry inside RpcClient::send.";
     review["nodes"][0]["comments"]["nodes"][0]["body"] = json!(proposed_fix);
+    review["nodes"][0]["comments"]["totalCount"] = json!(1);
     Mock::given(method("POST"))
         .and(path("/api/graphql"))
         .and(body_string_contains("reviewThreads"))
@@ -1293,13 +1294,13 @@ async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary
     assert_eq!(assessment["recommendations"], json!([recommendation]));
     assert_eq!(
         assessment["state"], "partial",
-        "the snapshot is missing a thread reply"
+        "the snapshot only covers first comments in code review threads"
     );
     assert!(
         assessment["limits"][0]
             .as_str()
             .unwrap()
-            .contains("discussion")
+            .contains("PR conversation and thread replies were outside that sample")
     );
 }
 

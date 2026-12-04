@@ -2,7 +2,7 @@
 //! and for verification. Every read has a per-file size limit, a total budget and a deadline that kills git;
 //! paths are looked up only in a commit's tree, never through the filesystem.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -74,13 +74,13 @@ pub enum BlobError {
     #[error("could not run git")]
     Io(#[from] std::io::Error),
     /// `git` failed or answered unexpectedly.
-    #[error("git cat-file failed: {message}")]
+    #[error("git read failed: {message}")]
     Git {
         /// Plain git error output.
         message: String,
     },
     /// The read did not finish before the deadline; git was killed.
-    #[error("git cat-file did not finish within {seconds} seconds")]
+    #[error("git read did not finish within {seconds} seconds")]
     Timeout {
         /// The limit in seconds.
         seconds: u64,
@@ -122,10 +122,15 @@ fn read_blobs_with(
     }
     // Sizes first, so nothing over the limits is ever read.
     let names: String = named.iter().map(|(_, name)| name.as_str()).collect();
-    let headers: Vec<Option<Header>> =
-        cat_file(git, repo, "--batch-check", names, deadline, limits, |out| {
-            named.iter().map(|_| read_header(out)).collect()
-        })?;
+    let headers: Vec<Option<Header>> = read_git(
+        git,
+        repo,
+        &["cat-file", "--batch-check"],
+        names,
+        deadline,
+        limits.timeout,
+        |out| named.iter().map(|_| read_header(out)).collect(),
+    )?;
     let mut budget = limits.total_bytes;
     let mut objects: Vec<String> = Vec::new();
     let mut slot_of: HashMap<String, usize> = HashMap::new();
@@ -156,16 +161,80 @@ fn read_blobs_with(
         return Ok(answers);
     }
     let input: String = objects.iter().map(|oid| format!("{oid}\n")).collect();
-    let contents: Vec<Arc<[u8]>> =
-        cat_file(git, repo, "--batch", input, deadline, limits, |out| {
-            objects.iter().map(|oid| read_content(out, oid)).collect()
-        })?;
+    let contents: Vec<Arc<[u8]>> = read_git(
+        git,
+        repo,
+        &["cat-file", "--batch"],
+        input,
+        deadline,
+        limits.timeout,
+        |out| objects.iter().map(|oid| read_content(out, oid)).collect(),
+    )?;
     for (index, slot) in chosen {
         if let Some(content) = contents.get(slot) {
             answers[index] = Blob::Content(Arc::clone(content));
         }
     }
     Ok(answers)
+}
+
+/// Checks the pinned tree modes of paths already known to resolve to blobs. Directory requests can expand
+/// to many entries, so callers must only pass paths returned as blob content by [`read_blobs`].
+pub(crate) fn regular_blob_paths(
+    repo: &Path,
+    commit: &CommitSha,
+    paths: &[&str],
+    timeout: Duration,
+) -> Result<HashSet<String>, BlobError> {
+    let deadline = Instant::now() + timeout;
+    let mut regular = HashSet::new();
+    for batch in paths.chunks(64) {
+        let args: Vec<_> = [
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            &commit.0,
+            "--",
+        ]
+        .into_iter()
+        .chain(batch.iter().copied())
+        .collect();
+        read_git(
+            OsStr::new("git"),
+            repo,
+            &args,
+            String::new(),
+            deadline,
+            timeout,
+            |out| {
+                for _ in batch {
+                    let mut row = Vec::new();
+                    if out.by_ref().take(HEADER_LIMIT).read_until(0, &mut row)? == 0 {
+                        return Ok(());
+                    }
+                    if let Some((header, path)) = row.strip_suffix(&[0]).and_then(|row| {
+                        let row = std::str::from_utf8(row).ok()?;
+                        row.split_once('\t')
+                    }) && (header.starts_with("100644 blob ")
+                        || header.starts_with("100755 blob "))
+                        && batch.contains(&path)
+                    {
+                        regular.insert(path.to_owned());
+                    }
+                }
+                if out.fill_buf()?.is_empty() {
+                    Ok(())
+                } else {
+                    Err(BlobError::Git {
+                        message: "git ls-tree returned unexpected entries".to_owned(),
+                    })
+                }
+            },
+        )?;
+    }
+    Ok(regular)
 }
 
 /// One `--batch-check` answer; `None` for `<name> missing` or `ambiguous`.
@@ -218,14 +287,14 @@ fn read_content(out: &mut BufReader<ChildStdout>, oid: &str) -> Result<Arc<[u8]>
     Ok(content.into())
 }
 
-/// Runs `git cat-file <mode>` with `input` on stdin and `read` on stdout; git is killed at `deadline`.
-fn cat_file<T>(
+/// Runs a read-only git command with `input` on stdin and `read` on stdout; git is killed at `deadline`.
+fn read_git<T>(
     git: &OsStr,
     repo: &Path,
-    mode: &str,
+    args: &[&str],
     input: String,
     deadline: Instant,
-    limits: Limits,
+    timeout: Duration,
     read: impl FnOnce(&mut BufReader<ChildStdout>) -> Result<T, BlobError>,
 ) -> Result<T, BlobError> {
     let mut child = Command::new(git)
@@ -233,7 +302,7 @@ fn cat_file<T>(
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .arg("-C")
         .arg(repo)
-        .args(["cat-file", mode])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -274,7 +343,7 @@ fn cat_file<T>(
     let result = match stdout {
         Some(stdout) => read(&mut BufReader::new(stdout)),
         None => Err(BlobError::Git {
-            message: "git cat-file has no output".to_owned(),
+            message: "git has no output".to_owned(),
         }),
     };
     if result.is_err() {
@@ -302,7 +371,7 @@ fn cat_file<T>(
         .unwrap_or_default();
     if timed_out {
         return Err(BlobError::Timeout {
-            seconds: limits.timeout.as_secs(),
+            seconds: timeout.as_secs(),
         });
     }
     let status = status?;

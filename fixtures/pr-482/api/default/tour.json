@@ -196,7 +196,7 @@
       ],
       "relocation_assessment": {
         "limits": [
-          "Only part of the review discussion was available in the analysis snapshot."
+          "Review discussion coverage is limited to first comments in sampled code review threads. PR conversation and thread replies were outside that sample."
         ],
         "recommendations": []
       }

@@ -1016,16 +1016,20 @@ impl Driver<'_> {
                     .to_owned(),
             );
         }
+        assessment.limits.push(
+            "Review discussion coverage is limited to first comments in sampled code review threads. PR conversation and thread replies were outside that sample."
+                .to_owned(),
+        );
         if self.snapshot.threads_status != ThreadsStatus::Checked
             || self.snapshot.threads.len() > prompts::MAX_RELOCATION_THREADS
             || self
                 .snapshot
                 .threads
                 .iter()
-                .any(|thread| thread.comment_count > 1 || thread.excerpt.ends_with('…'))
+                .any(|thread| thread.excerpt.ends_with('…'))
         {
             assessment.limits.push(
-                "Only part of the review discussion was available in the analysis snapshot."
+                "Some code review threads or first comments were unavailable or truncated."
                     .to_owned(),
             );
         }

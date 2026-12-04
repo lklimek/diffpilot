@@ -186,7 +186,13 @@ async fn public_line(
         return false;
     };
     if !entries.iter().any(|entry| {
-        entry.path == location.file && entry.kind == "file" && entry.submodule_git_url.is_none()
+        entry.path == location.file
+            && entry.kind == "file"
+            && entry.submodule_git_url.is_none()
+            && entry
+                .html_url
+                .as_deref()
+                .is_some_and(|url| public_blob_url(url, location))
     }) {
         return false;
     }
@@ -217,12 +223,34 @@ async fn public_line(
     })
 }
 
+fn public_blob_url(raw: &str, location: &ExternalRelocationLocation) -> bool {
+    let Some(url) = super::threads::github_web_url(raw) else {
+        return false;
+    };
+    let Some(path) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let mut parts = path.splitn(5, '/');
+    parts
+        .next()
+        .is_some_and(|owner| owner.eq_ignore_ascii_case(&location.repo.owner))
+        && parts
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&location.repo.name))
+        && parts.next() == Some("blob")
+        && parts
+            .next()
+            .is_some_and(|revision| revision.eq_ignore_ascii_case(&location.revision.0))
+        && parts.next().is_some_and(|file| !file.is_empty())
+}
+
 #[derive(Deserialize)]
 struct ContentsEntry {
     path: String,
     #[serde(rename = "type")]
     kind: String,
     submodule_git_url: Option<String>,
+    html_url: Option<String>,
 }
 
 async fn public_contents(
@@ -351,10 +379,11 @@ mod tests {
             .and(query_param("ref", revision.as_str()))
             .and(header("accept", "application/vnd.github+json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"path": "src/policy.rs", "type": "file"},
+                {"path": "src/policy.rs", "type": "file", "html_url": format!("https://github.com/acme/node/blob/{revision}/src/policy.rs")},
                 {"path": "src/alias.rs", "type": "symlink"},
+                {"path": "src/internal.rs", "type": "file", "html_url": format!("https://git.example.test/acme/node/blob/{revision}/src/internal.rs")},
             ])))
-            .expect(3)
+            .expect(4)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -389,13 +418,24 @@ mod tests {
             file: "src/alias.rs".to_owned(),
             ..valid.clone()
         };
+        let enterprise = ExternalRelocationLocation {
+            file: "src/internal.rs".to_owned(),
+            ..valid.clone()
+        };
         let unpinned = ExternalRelocationLocation {
             revision: CommitSha("main".to_owned()),
             ..valid.clone()
         };
         let verified = verify_public_lines(
             &github_config(&server),
-            vec![valid.clone(), beyond_end, traversal, symlink, unpinned],
+            vec![
+                valid.clone(),
+                beyond_end,
+                traversal,
+                symlink,
+                enterprise,
+                unpinned,
+            ],
         )
         .await;
         assert_eq!(verified, [valid].into_iter().collect());

@@ -41,6 +41,8 @@ pub struct LineFacts {
     files: BTreeMap<(LineSide, String), FileFacts>,
     /// Files of the pinned tree that were not read: larger than the per-file limit or over the budget.
     unread: BTreeMap<(LineSide, String), u64>,
+    /// PR context paths read as blobs that are binary or do not have regular file mode.
+    non_text: BTreeSet<(LineSide, String)>,
 }
 
 /// Line facts of one file on one side.
@@ -71,7 +73,17 @@ impl LineFacts {
         head: &CommitSha,
         files: &[(LineSide, String)],
     ) -> Result<Self, VerifyError> {
-        facts::load(repo, base, head, files)
+        facts::load(repo, base, head, files, false)
+    }
+
+    /// Reads PR context evidence with a pinned regular-file and UTF-8 text check for new assessments.
+    pub fn load_pr_context(
+        repo: &Path,
+        base: &CommitSha,
+        head: &CommitSha,
+        files: &[(LineSide, String)],
+    ) -> Result<Self, VerifyError> {
+        facts::load(repo, base, head, files, true)
     }
 
     /// Adds or replaces the facts of `path` on `side`.
@@ -117,6 +129,8 @@ pub enum VerifyIssueKind {
     LineAssignedTwice,
     /// A line number outside its file.
     LineOutOfRange,
+    /// New PR context evidence names a binary or non-regular file.
+    NonTextEvidence,
     /// A changed line of the flow outside every step.
     ChangedLineUncovered,
     /// Two flows or steps share an id.
@@ -183,6 +197,7 @@ impl VerifyIssueKind {
             Self::LineUnassigned => "line_unassigned",
             Self::LineAssignedTwice => "line_assigned_twice",
             Self::LineOutOfRange => "line_out_of_range",
+            Self::NonTextEvidence => "non_text_evidence",
             Self::ChangedLineUncovered => "changed_line_uncovered",
             Self::DuplicateId => "duplicate_id",
             Self::UnknownReference => "unknown_reference",
@@ -391,7 +406,9 @@ pub fn pr_context(output: &PrContextOutput, facts: &LineFacts) -> Result<(), Ver
                 format!("{at} must cite the checked code"),
             );
         }
-        issues.evidence(facts, &at, &item.evidence);
+        for (index, evidence) in item.evidence.iter().enumerate() {
+            issues.regular_evidence(facts, &format!("{at}.evidence[{index}]"), evidence);
+        }
         for reference in &item.related_references {
             if !output
                 .related_work
@@ -433,7 +450,7 @@ pub fn pr_context(output: &PrContextOutput, facts: &LineFacts) -> Result<(), Ver
                         format!("{field} must cite the reviewed head"),
                     );
                 }
-                issues.location(facts, &field, item.side, &item.file, (item.line, item.line));
+                issues.regular_evidence(facts, &field, item);
             }
             if recommendation.destination.evidence.is_some()
                 == recommendation.destination.external.is_some()
@@ -859,6 +876,17 @@ impl Issues {
         for (index, item) in evidence.iter().enumerate() {
             let at = format!("{at}.evidence[{index}]");
             self.location(facts, &at, item.side, &item.file, (item.line, item.line));
+        }
+    }
+
+    fn regular_evidence(&mut self, facts: &LineFacts, at: &str, item: &Evidence) {
+        if facts.non_text.contains(&(item.side, item.file.clone())) {
+            self.push(
+                VerifyIssueKind::NonTextEvidence,
+                format!("{at}: {} must point to a regular text file", item.file),
+            );
+        } else {
+            self.location(facts, at, item.side, &item.file, (item.line, item.line));
         }
     }
 
