@@ -12,6 +12,7 @@ import {
   type Planned,
 } from "./effects-plan";
 import {
+  addLegacyMergeQuestion,
   BOT_CHANGE_REQUESTS,
   decide,
   decideBatch,
@@ -82,6 +83,7 @@ function askDismissal(): CommentItem {
 beforeEach(resetReviewLoop);
 
 describe("mock effect function (effects.rs plan)", () => {
+  beforeEach(addLegacyMergeQuestion);
   it("D1 replies only to human authors; D2 fixes, replies after the fix and resolves", () => {
     const bot = byNo(22);
     const human = { ...bot, author_kind: "human" as const };

@@ -1002,6 +1002,25 @@ export const BOT_CHANGE_REQUESTS: BotChangeRequest[] = [
   { login: "thepastaclaw", review_id: "PRR_round3", url: `${URL_PR}#pullrequestreview-3` },
 ];
 
+/** Seeds a pre-retirement item for tests of the legacy decision and effect representations. */
+export function addLegacyMergeQuestion(): void {
+  items().push(
+    item(24, {
+      kind: "pr_question",
+      stable_key: "pr:3:merge",
+      author: "diffpilot",
+      author_kind: "diffpilot",
+      url: null,
+      location: null,
+      bot_severity: null,
+      first_round: 3,
+      github: facts({ resolved: null, outdated: null }),
+      title: "Merge now, or another round?",
+      body: "Bot round 3 has ended. Merge with follow-ups, or start another round.",
+    }),
+  );
+}
+
 /** Adds a stale review dismissal as the server would after a relevant read. */
 export function addStaleDismissalQuestion(body: string): CommentItem {
   const question = item(30, {
