@@ -5,7 +5,7 @@ import { Tooltip } from "../tooltip/Tooltip";
 export function AskRemarkButton({ onAsk }: { onAsk: () => void }) {
   return (
     <Tooltip tip="Opens your private Ask draft with the remark and its lines. You choose what to send.">
-      <button type="button" onClick={onAsk} className={buttonClass("secondary", true)}>
+      <button type="button" onClick={onAsk} className={`${buttonClass("secondary", true)} min-h-6`}>
         Ask about this remark
       </button>
     </Tooltip>
