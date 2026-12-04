@@ -597,6 +597,7 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
       .find((s) => s.llm.annotations.some((annotation) => annotation.id === remark.id));
     if (owner) chat.open({ anchor: { kind: "step", step_id: owner.id, lines: remark.range }, remark });
   };
+  const relocations = tour.pr_context.llm.relocation_assessment?.recommendations;
   const threadActions: NonNullable<CodeContext["threadActions"]> = {
     loadBody: async (id) => {
       try {
@@ -607,11 +608,16 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
         return { error: errorText(error) };
       }
     },
-    href: (id) => githubThreadPath(tour.analysis.pr, id),
+    href: (id) =>
+      githubThreadPath(
+        tour.analysis.pr,
+        id,
+        relocations?.some((move) => move.review_threads.includes(id)) ? analysisId : undefined,
+      ),
     navigate: (href) => void navigate(href),
   };
   const ctx: CodeContext = {
-    relocations: tour.pr_context.llm.relocation_assessment?.recommendations,
+    relocations,
     askStatus,
     hideContextChanges,
     analysisId,

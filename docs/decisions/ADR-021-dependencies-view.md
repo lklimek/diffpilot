@@ -74,7 +74,10 @@ Local evidence points to regular UTF-8 text files at the reviewed head, includin
 ownership boundaries for proposed components. External links require a confirmed public GitHub file and line at
 a full SHA in a related repository. The same pinned revision must list the path as a regular file with a
 `github.com` link for that repository and revision. The server accepts citations only from current threads
-that anchor the source and merges repeated source/destination pairs.
+that anchor the source and merges repeated source/destination pairs. A file-level thread can support a move
+whose source line is independently changed or covered by a cited head-side thread. The live Comments card
+uses the stored assessment at its current head and the snapshot’s GitHub thread identity. Following a cited
+discussion from an analysis retains that analysis and its pinned evidence, including historical revisions.
 
 The discussion sample contains first comments in code review threads. PR conversation and thread replies are
 outside its scope, so coverage is partial. The assessment also reports truncated samples, unverifiable

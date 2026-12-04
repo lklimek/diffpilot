@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use contracts::agent::pr_context::{PrContextOutput, RelocationRecommendation};
 use contracts::api::analyses::AnalysisSummary;
 use contracts::api::deps::{CrateChanges, DependencyView, RepositoryKind};
 use contracts::api::files::{PartOwner, PrFile};
@@ -1222,7 +1223,12 @@ pub async fn context(
         from_analysis.head,
         from_analysis.in_flows,
     );
+    let relocations = match super::submissions::item_thread(&loaded, record) {
+        Some(thread) => thread_relocations(state, session, loaded.handle.id, &head, thread).await?,
+        None => Vec::new(),
+    };
     Ok(CodeContext {
+        relocations,
         path: location.path.clone(),
         head,
         lines,
@@ -1234,6 +1240,37 @@ pub async fn context(
         in_flows,
         notes,
     })
+}
+
+/// Only recommendations citing this exact thread at the Comments snapshot's head.
+async fn thread_relocations(
+    state: &AppState,
+    session: &Session,
+    pr: i64,
+    head: &CommitSha,
+    thread: &str,
+) -> Result<Vec<RelocationRecommendation>, DbError> {
+    let language = state.db.users().get(&session.user_id).await?.language;
+    let Some(id) = state
+        .db
+        .analyses()
+        .review_ready_for_revision(&session.tenant_id, pr, None, head, language)
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let context: Option<PrContextOutput> = state
+        .db
+        .documents()
+        .get(id, db::repo::documents::DocumentKind::PrContext, "")
+        .await?;
+    let Some(mut assessment) = context.and_then(|context| context.relocation_assessment) else {
+        return Ok(Vec::new());
+    };
+    assessment
+        .recommendations
+        .retain(|recommendation| recommendation.review_threads.iter().any(|id| id == thread));
+    Ok(assessment.recommendations)
 }
 
 /// What the PR's latest review-ready analysis says about an item's lines.

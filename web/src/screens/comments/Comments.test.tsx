@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -5,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
 import { expectTrustWording } from "../../__tests__/wording";
-import { listItems, overview, prPage } from "../../mocks/review-loop";
+import { context, listItems, overview, prPage } from "../../mocks/review-loop";
 import { setScenario } from "../../mocks/scenarios";
 
 const server = startMockServer();
@@ -244,6 +245,52 @@ describe("V1 Questions (US3, US4, US11)", () => {
     expect(queue.queryByRole("button", { name: /^P24/ })).toBeNull();
     fireEvent.keyDown(document.body, { key: "j" });
     await waitFor(() => expect(router.state.location.search).toBe("?item=C12"));
+  });
+
+  it("shows a saved relocation only for the selected thread at the current Comments head", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const data = context(14, null, null)!;
+    let head = data.head;
+    const getTour = vi.fn();
+    const contextRead = vi.fn();
+    server.use(
+      http.get("/api/v1/prs/acme/node-client/482/questions", () => HttpResponse.json([])),
+      http.get("/api/v1/analyses/:id/tour", () => {
+        getTour();
+        return new HttpResponse(null, { status: 404 });
+      }),
+      http.get("/api/v1/prs/acme/node-client/482/comments", () => HttpResponse.json({ ...overview(), head })),
+      http.get("/api/v1/prs/acme/node-client/482/comments/items/C14/context", () => {
+        contextRead();
+        return HttpResponse.json({
+          ...data,
+          relocations: [
+            {
+              source: { file: "src/rpc/client.rs", side: "head", line: 99 },
+              destination: { evidence: { file: "src/rpc/transport.rs", side: "head", line: 40 } },
+              review_threads: ["T14"],
+              responsibility: "Timeout handling",
+              reason: "Transport owns timeouts.",
+            },
+          ],
+        });
+      }),
+    );
+    renderRoute(`${PR}/comments?item=C14`, client);
+    const marker = { name: "LLM relocation recommendation for Timeout handling" };
+    await userEvent.click(await screen.findByRole("button", marker));
+    const evidence = within(screen.getByRole("dialog", marker)).getByRole("link", {
+      name: "src/rpc/client.rs:99",
+    });
+    expect(evidence).toHaveAttribute(
+      "href",
+      `https://github.com/acme/node-client/blob/${head}/src/rpc/client.rs#L99`,
+    );
+    head = "b".repeat(40);
+    await act(() => client.invalidateQueries({ queryKey: ["comments"] }));
+    await waitFor(() => expect(screen.queryByRole("button", marker)).toBeNull());
+    expect(contextRead).toHaveBeenCalledTimes(2);
+    expect(getTour).not.toHaveBeenCalled();
   });
 
   it("?item=C14 opens it; a decision is stored and the next question opens with an announcement", async () => {

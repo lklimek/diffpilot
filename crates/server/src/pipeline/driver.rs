@@ -931,18 +931,18 @@ impl Driver<'_> {
                         );
                         continue;
                     };
-                    let matches_source = thread.path == source.file
-                        && !thread.is_outdated
-                        && thread.line.is_none_or(|end| {
-                            thread.side == Some(contracts::common::LineSide::Head)
-                                && (thread.start_line.unwrap_or(end)..=end).contains(&source.line)
+                    let same_file = thread.path == source.file && !thread.is_outdated;
+                    let file_level = thread.line.is_none() && thread.side.is_none();
+                    let covers_line = thread.side == Some(contracts::common::LineSide::Head)
+                        && thread.line.is_some_and(|end| {
+                            (thread.start_line.unwrap_or(end)..=end).contains(&source.line)
                         });
                     check(
-                        !matches_source,
+                        !(same_file && (covers_line || file_level)),
                         VerifyIssueKind::ThreadAnchorMismatch,
                         "each cited review thread must point to the relocation source at the reviewed head",
                     );
-                    discussed |= matches_source;
+                    discussed |= same_file && covers_line;
                 }
                 check(
                     !changed && !discussed,

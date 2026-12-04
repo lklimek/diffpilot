@@ -1,6 +1,6 @@
 import { useId, type ReactNode } from "react";
-import type { RelocationRecommendation, RelocationsView, Evidence } from "../../api/generated/types";
-import { githubLineUrl, type PrLinkBase } from "../github/links";
+import type { RelocationRecommendation, RelocationsView, RepoRef, Evidence } from "../../api/generated/types";
+import { githubBlobUrl, type PrLinkBase } from "../github/links";
 import { Popover } from "../popover/Popover";
 import { ProvenanceTag } from "../section/ProvenanceTag";
 
@@ -27,9 +27,9 @@ export const relocationKey = ({ source, destination, responsibility }: Relocatio
 type CodeLink = (line: Evidence) => ReactNode;
 
 /** An evidence line opened on GitHub at the reviewed revision. */
-export const pinnedLine = (pr: PrLinkBase, line: Evidence) => (
+const pinnedLine = (repo: RepoRef, revision: string, line: Pick<Evidence, "file" | "line">) => (
   <a
-    href={githubLineUrl(pr, { path: line.file, start: line.line, end: line.line, side: line.side }, false)}
+    href={`${githubBlobUrl(repo, revision, line.file)}#L${line.line}`}
     target="_blank"
     rel="noopener noreferrer"
     className="font-mono break-all"
@@ -52,10 +52,7 @@ function Move({ move, codeLink }: { move: RelocationRecommendation; codeLink: Co
             <span className="font-mono">
               {external.repo.owner}/{external.repo.name}
             </span>{" "}
-            {pinnedLine(
-              { repo: external.repo, number: 0, head_sha: external.revision, base_sha: external.revision },
-              { side: "head", file: external.file, line: external.line },
-            )}
+            {pinnedLine(external.repo, external.revision, external)}
           </>
         )}
       </span>
@@ -94,6 +91,9 @@ export function Relocations({
         </h2>
         <ProvenanceTag source="llm" />
       </div>
+      {state === "partial" && recommendations.length === 0 && (
+        <p className="m-0">No relocation recommendations within the inspected scope.</p>
+      )}
       {(state !== "assessed" || recommendations.length === 0) && <p className="m-0">{message}</p>}
       {!!view?.limits.length && (
         <ul className="m-0 list-disc pl-5 text-muted">
@@ -120,14 +120,20 @@ export function Relocations({
 }
 
 /** Open the evidenced LLM relocation in place on an affected code line or review comment. */
-export function RelocationMarker({ move, pr }: { move: RelocationRecommendation; pr: PrLinkBase }) {
+export function RelocationMarker({
+  move,
+  pr,
+}: {
+  move: RelocationRecommendation;
+  pr: Pick<PrLinkBase, "repo" | "head_sha">;
+}) {
   const label = `LLM relocation recommendation for ${move.responsibility}`;
   return (
     <Popover
       label={label}
       tag="llm"
       hint="Open the relocation recommendation and its evidence."
-      content={() => <Move move={move} codeLink={(line) => pinnedLine(pr, line)} />}
+      content={() => <Move move={move} codeLink={(line) => pinnedLine(pr.repo, pr.head_sha, line)} />}
     >
       <button
         type="button"

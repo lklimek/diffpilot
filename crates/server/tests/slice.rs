@@ -1004,6 +1004,16 @@ async fn slice_pipeline() {
     h.set_background(&id, true).await;
 
     let finished = h.wait_until_finished(&id).await;
+    let (status, dependencies) = h.get(&format!("/api/v1/analyses/{id}/dependencies")).await;
+    assert_eq!(status, StatusCode::OK, "{dependencies}");
+    let moves = &dependencies["relocations"];
+    assert_eq!(moves["state"], "partial");
+    assert_eq!(moves["recommendations"], json!([]));
+    assert!(
+        moves["limits"]
+            .to_string()
+            .contains("limited to first comments")
+    );
     assert_eq!(finished.state, AnalysisState::Finished { total: 5 });
     assert_eq!(
         h.executor.submitted(),
@@ -1252,16 +1262,17 @@ async fn dependency_map_is_stored_and_reaches_the_pr_context_prompt() {
     );
 }
 
-#[tokio::test]
-async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary() {
-    let h = harness().await;
+/// Serve the fixture's submitted review threads with these edits to its nodes.
+async fn relocation_discussion(h: &Harness, edit: impl FnOnce(&mut Vec<Value>)) {
     let mut threads =
         read_json(&fixtures().join("github/graphql/review-threads.json"))["response"].clone();
     let review = &mut threads["data"]["repository"]["pullRequest"]["reviewThreads"];
+    let nodes = review["nodes"]
+        .as_array_mut()
+        .expect("fixture review threads");
+    edit(nodes);
+    review["totalCount"] = json!(nodes.len());
     review["pageInfo"] = json!({"hasNextPage": false, "endCursor": null});
-    let proposed_fix = "Add another network retry inside RpcClient::send.";
-    review["nodes"][0]["comments"]["nodes"][0]["body"] = json!(proposed_fix);
-    review["nodes"][0]["comments"]["totalCount"] = json!(1);
     Mock::given(method("POST"))
         .and(path("/api/graphql"))
         .and(body_string_contains("reviewThreads"))
@@ -1269,6 +1280,17 @@ async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary
         .with_priority(1)
         .mount(&h.github)
         .await;
+}
+
+#[tokio::test]
+async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary() {
+    let h = harness().await;
+    let proposed_fix = "Add another network retry inside RpcClient::send.";
+    relocation_discussion(&h, |nodes| {
+        nodes[0]["comments"]["nodes"][0]["body"] = json!(proposed_fix);
+        nodes[0]["comments"]["totalCount"] = json!(1);
+    })
+    .await;
     let mut context = agent_output("pr_context");
     let recommendation = json!({
         "source": {"file": "src/rpc/client.rs", "side": "head", "line": 99},
@@ -1342,6 +1364,249 @@ async fn pr_context_relocation_repairs_an_unrelated_thread_on_a_changed_line() {
         response["relocations"]["recommendations"],
         json!([recommendation])
     );
+}
+
+#[tokio::test]
+async fn pr_context_relocation_file_thread_requires_independent_line_evidence() {
+    let h = harness().await;
+    relocation_discussion(&h, |nodes| {
+        let mut file_thread = nodes[0].clone();
+        file_thread["subjectType"] = json!("FILE");
+        file_thread["id"] = json!("FILE_THREAD");
+        nodes.push(file_thread);
+        let mut line_thread = nodes[0].clone();
+        line_thread["line"] = json!(1);
+        line_thread["id"] = json!("HEAD_LINE");
+        nodes.push(line_thread);
+    })
+    .await;
+    let mut corrected = agent_output("pr_context");
+    let recommendation = json!({
+        "source": {"file":"src/rpc/client.rs","side":"head","line":99},
+        "destination": {"evidence":{"file":"src/rpc/transport.rs","side":"head","line":40},"proposed":null,"external":null},
+        "responsibility":"Retry policy", "reason":"The transport owns retries.", "review_threads":["FILE_THREAD"]
+    });
+    let mut discussed = recommendation.clone();
+    discussed["source"]["line"] = json!(1);
+    discussed["review_threads"] = json!(["FILE_THREAD", "HEAD_LINE"]);
+    let expected = json!([recommendation, discussed]);
+    corrected["relocation_assessment"]["recommendations"] = expected.clone();
+    let mut unsupported = corrected.clone();
+    unsupported["relocation_assessment"]["recommendations"][0]["source"]["line"] = json!(1);
+    h.executor.script("pr_context", Script::Output(unsupported));
+    h.executor.script("pr_context#1", Script::Output(corrected));
+    let id = h.create_fixture_analysis().await;
+    h.wait_until_finished(&id).await;
+    let submitted = h.executor.specs_of("pr_context");
+    assert_eq!(
+        submitted.len(),
+        2,
+        "a file-level comment cannot establish an unchanged line as discussed"
+    );
+    assert!(
+        submitted[1]
+            .1
+            .prompt
+            .contains("must be a changed head line")
+    );
+    let (status, response) = h.get(&format!("/api/v1/analyses/{id}/dependencies")).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["relocations"]["recommendations"], expected);
+}
+
+#[tokio::test]
+async fn pr_context_relocation_filters_external_targets_and_reports_sample_limits() {
+    let h = harness().await;
+    relocation_discussion(&h, |nodes| {
+        let template = nodes[0].clone();
+        nodes.extend((1..=18).map(|i| {
+            let mut node = template.clone();
+            node["id"] = json!(format!("T{i}"));
+            node
+        }));
+    })
+    .await;
+    let revision = "a".repeat(40);
+    for (repo, requests) in [("transport", 2), ("unrelated", 0)] {
+        let root = format!("/api/repos/acme/{repo}/contents/src");
+        let listing = json!([{
+            "type": "file", "path": "src/lib.rs",
+            "html_url": format!("https://github.com/acme/{repo}/blob/{revision}/src/lib.rs")
+        }]);
+        Mock::given(method("GET"))
+            .and(path(root.clone()))
+            .and(wiremock::matchers::query_param("ref", revision.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+            .expect(requests)
+            .mount(&h.github)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{root}/lib.rs")))
+            .and(wiremock::matchers::query_param("ref", revision.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("pub struct Policy;\n", "text/plain"),
+            )
+            .expect(requests)
+            .mount(&h.github)
+            .await;
+    }
+    let recommendation = |repo, line, ids: &[&str]| {
+        json!({
+            "source": {"file":"src/rpc/client.rs","side":"head","line":99},
+            "destination": {"evidence":null,"proposed":null,"external":{
+                "repo":{"owner":"acme","name":repo},"revision":revision,"file":"src/lib.rs","line":line}},
+            "responsibility":"Retry policy", "reason":"The transport owns retries.", "review_threads":ids
+        })
+    };
+    let mut context = agent_output("pr_context");
+    context["relocation_assessment"]["recommendations"] = json!([
+        recommendation("transport", 1, &["T1"]),
+        recommendation("transport", 1, &["T1", "T2"]),
+        recommendation("transport", 2, &[]),
+        recommendation("unrelated", 1, &[])
+    ]);
+    h.executor.script("pr_context", Script::Output(context));
+    let id = h.seed_analysis().await;
+    let dependencies = json!({"status":"available","limits":[],"crates":[],"facts":[],"external":[{
+        "package":"transport","source":{"kind":"git","url":"https://github.com/acme/transport",
+        "repo":{"owner":"acme","name":"transport"}}, "evidence":{"file":"Cargo.toml","line":10}
+    }]});
+    h.state
+        .db
+        .documents()
+        .put(
+            id,
+            DocumentKind::Dependencies,
+            "",
+            &dependencies,
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    server::pipeline::resume_unfinished(&h.state).await.unwrap();
+    h.wait_for_state(&id.to_string(), |state| {
+        matches!(state, AnalysisState::Running { idle: true, .. })
+    })
+    .await;
+    let (status, response) = h.get(&format!("/api/v1/analyses/{id}/dependencies")).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let result = &response["relocations"];
+    assert_eq!(
+        result["recommendations"],
+        json!([recommendation("transport", 1, &["T1", "T2"])]),
+        "{result}"
+    );
+    assert_eq!(result["state"], "partial");
+    let limits = result["limits"].to_string();
+    for label in [
+        "could not be confirmed",
+        "limited to first comments",
+        "unavailable or truncated",
+    ] {
+        assert!(limits.contains(label), "{limits}");
+    }
+}
+
+#[tokio::test]
+async fn comment_context_projects_only_cited_relocations_at_the_snapshot_head() {
+    let h = harness().await;
+    let id = h.seed_analysis().await;
+    let mut context = agent_output("pr_context");
+    let recommendation = json!({
+        "source":{"file":"src/rpc/client.rs","side":"head","line":99},
+        "destination":{"evidence":{"file":"src/rpc/transport.rs","side":"head","line":40},"proposed":null,"external":null},
+        "responsibility":"Retry policy", "reason":"The transport owns retries.", "review_threads":["PRRT_fixture482_l2"]
+    });
+    let mut other = recommendation.clone();
+    other["review_threads"] = json!(["OTHER"]);
+    context["relocation_assessment"]["recommendations"] = json!([recommendation.clone(), other]);
+    let docs = h.state.db.documents();
+    docs.put(
+        id,
+        DocumentKind::Plan,
+        "",
+        &agent_output("plan:1"),
+        Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    docs.put(id, DocumentKind::PrContext, "", &context, Timestamp::now())
+        .await
+        .unwrap();
+    for (marker, file) in [
+        ("reviewDecision", "pr"),
+        ("reviewThreads(first:100", "review-threads"),
+        ("reviews(first:100", "reviews"),
+        ("comments(first:100", "comments"),
+    ] {
+        let mut response =
+            read_json(&fixtures().join(format!("../review-loop/github/{file}.json")));
+        if file == "review-threads" {
+            let nodes = response["response"]["data"]["repository"]["pullRequest"]["reviewThreads"]
+                ["nodes"]
+                .as_array_mut()
+                .unwrap();
+            let cited = nodes
+                .iter_mut()
+                .find(|node| node["id"] == "PRRT_fixture482_l2")
+                .unwrap();
+            cited["path"] = json!("src/rpc/client.rs");
+            cited["line"] = json!(99);
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/graphql"))
+            .and(body_string_contains(marker))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&response["response"]))
+            .with_priority(1)
+            .mount(&h.github)
+            .await;
+    }
+    let base = read_json(&fixtures().join("repo/commits.json"))["base"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.seed_analysis_at(Some(base.clone())).await;
+    let comments = "/api/v1/prs/acme/node-client/482/comments";
+    let (status, overview) = h.get(comments).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let (status, items) = h.get(&format!("{comments}/items")).await;
+    assert_eq!(status, StatusCode::OK, "{items}");
+    let item = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["stable_key"] == "ef3c2e21454eefc7")
+        .unwrap();
+    let url = format!("{comments}/items/C{}/context", item["no"]);
+    let (status, result) = h.get(&url).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["head"], overview["head"]);
+    assert_eq!(
+        result["relocations"],
+        json!([recommendation]),
+        "bot-keyed item maps to its exact thread id"
+    );
+
+    // Another read keeps the same thread identity, now at a commit with no review-ready analysis.
+    let pr = h.state.db.analyses().get(id).await.unwrap().pull_request_id;
+    let rl = h.state.db.review_loop();
+    let stored = rl.pr_state(pr).await.unwrap().unwrap();
+    let mut snapshot = stored.github_snapshot.unwrap();
+    snapshot["head"] = json!(base);
+    rl.record_read(
+        pr,
+        &db::repo::review_loop::ReadResult::Read {
+            snapshot,
+            round_count: stored.round_count,
+        },
+        Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    let (status, current) = h.get(&url).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_ne!(current["head"], result["head"]);
+    assert!(current.get("relocations").is_none());
 }
 
 /// The analysis's one MemCan profile lookup reaches every prompt (fenced as data) and the Tour's facts.

@@ -611,18 +611,18 @@ impl Analyses<'_> {
         row.as_ref().map(record_from_row).transpose()
     }
 
-    /// A review-ready analysis of the exact diff, preferring the reader's language.
+    /// A review-ready analysis of the head (and exact base when supplied), preferring the reader's language.
     pub async fn review_ready_for_revision(
         &self,
         tenant_id: &str,
         pull_request_id: i64,
-        base: &CommitSha,
+        base: Option<&CommitSha>,
         head: &CommitSha,
         language: LlmLanguage,
     ) -> Result<Option<AnalysisId>, DbError> {
         let id: Option<String> = sqlx::query_scalar(
             "SELECT a.id FROM analyses a WHERE a.tenant_id=? AND a.pull_request_id=?
-                 AND a.base_sha=? AND a.head_sha=? AND a.state <> 'cancelled'
+                 AND a.base_sha=COALESCE(?, a.base_sha) AND a.head_sha=? AND a.state <> 'cancelled'
                  AND (a.state = 'finished' OR (
                      EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=a.id AND d.kind='plan' AND d.key='')
                      AND EXISTS(SELECT 1 FROM documents d WHERE d.analysis_id=a.id AND d.kind='pr_context' AND d.key='')
@@ -631,7 +631,7 @@ impl Analyses<'_> {
         )
         .bind(tenant_id)
         .bind(pull_request_id)
-        .bind(&base.0)
+        .bind(base.map(|sha| &sha.0))
         .bind(&head.0)
         .bind(wire_name(language)?)
         .fetch_optional(self.pool)

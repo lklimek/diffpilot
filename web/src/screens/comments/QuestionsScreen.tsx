@@ -3,7 +3,6 @@ import type { CommentItem, DecideRequest, DecisionBatchRow, QueueEntry } from ".
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { errorText } from "../../api/client";
-import { useTour } from "../../api/queries";
 import { RelocationMarker, relocationKey } from "../../components/deps/Relocations";
 import {
   cachedCommentsOverview,
@@ -67,7 +66,6 @@ const KEYS: [string, string][] = [
 export function QuestionsScreen() {
   const { pr, overview, items, needsYou, askAnswers, login, now, statusHost, focusQueueStatus } =
     useComments();
-  const relocationTour = useTour(overview.analysis ?? "", Boolean(overview.analysis)).data;
   const [search, setSearch] = useSearchParams();
   const client = useQueryClient();
   const status = queueStatusOf(search.get("status"));
@@ -197,10 +195,10 @@ export function QuestionsScreen() {
     if (first) selectItem(itemId(first));
   };
 
-  const contextItem = single && single.location ? single.no : null;
+  const contextItem = !rest && single?.location && single.kind !== "pr_question" ? single.no : null;
   useAskPlace(single && single.kind !== "pr_question" ? { kind: "comment_item", item: single.id } : null);
   const range = lines.item === contextItem ? lines : { from: null, to: null };
-  const context = useCommentContext(pr, contextItem, { from: range.from, to: range.to });
+  const context = useCommentContext(pr, contextItem, overview.head, { from: range.from, to: range.to });
   const contextState: ContextState = !contextItem
     ? { state: "none" }
     : context.isError
@@ -530,21 +528,13 @@ export function QuestionsScreen() {
           )}
           {undoError && <span className="text-high">{undoError}</span>}
         </div>
-        {relocationTour &&
-          single &&
-          relocationTour.pr_context.llm.relocation_assessment?.recommendations
-            .filter((move) =>
-              relocationTour.threads.some(
-                (thread) =>
-                  move.review_threads.includes(thread.id) &&
-                  (thread.id === single.stable_key || Boolean(single.url && thread.url === single.url)),
-              ),
-            )
-            .map((move) => (
-              <div key={relocationKey(move)}>
-                <RelocationMarker pr={relocationTour.analysis.pr} move={move} />
-              </div>
-            ))}
+        {contextItem !== null &&
+          context.data?.head === overview.head &&
+          context.data.relocations?.map((move) => (
+            <div key={relocationKey(move)}>
+              <RelocationMarker pr={{ ...pr, head_sha: overview.head }} move={move} />
+            </div>
+          ))}
         {card}
         {help && (
           <section

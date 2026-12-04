@@ -456,7 +456,7 @@ async fn matching_analysis(
             .review_ready_for_revision(
                 &session.tenant_id,
                 review.pr_id,
-                &review.pr.base_sha,
+                Some(&review.pr.base_sha),
                 &review.pr.head_sha,
                 reader.language,
             )

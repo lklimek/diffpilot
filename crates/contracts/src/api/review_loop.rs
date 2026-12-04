@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+use crate::agent::pr_context::RelocationRecommendation;
 use crate::api::analyses::AnalysisSummary;
 use crate::api::dashboard::PluginNote;
 use crate::api::tour::CiStatus;
@@ -1591,6 +1592,10 @@ pub struct CodeContext {
     pub analysis_head: Option<CommitSha>,
     /// Flow steps containing the lines.
     pub in_flows: Vec<FlowStepRef>,
+    /// Saved moves citing this thread in a review-ready analysis of `head`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<RelocationRecommendation>>", optional)]
+    pub relocations: Vec<RelocationRecommendation>,
     /// Notes elsewhere.
     pub notes: Vec<NoteElsewhere>,
 }

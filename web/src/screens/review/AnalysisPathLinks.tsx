@@ -11,24 +11,21 @@ import { analysisPath } from "../pr/paths";
 export function AnalysisPathLinks({
   analysisId,
   pr,
-  head,
   children,
 }: {
   analysisId: string | null;
   pr: PrRef;
-  head?: string | null;
   children: ReactNode;
 }) {
   const tour = useTour(analysisId ?? "", analysisId !== null);
   const analysedPr = tour.data?.analysis.pr;
-  const matchesHead = !!analysedPr && (head === undefined || head === analysedPr.head_sha);
-  // Review screens already read Files; the Comments route needs its own read after checking the head.
-  const files = useFiles(analysisId ?? "", analysisId !== null && head !== undefined && matchesHead);
+  // The review screens own the Files request; observe their cached index for inline path links.
+  const files = useFiles(analysisId ?? "", false);
   return (
     <FilePathLinks
       analysisId={analysisId}
       pr={pr}
-      files={matchesHead ? files.data?.files : undefined}
+      files={analysedPr && files.data?.files}
       githubPr={analysedPr}
     >
       {children}

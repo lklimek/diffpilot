@@ -41,8 +41,8 @@ export const cachedCommentsOverview = (client: QueryClient, pr: PrRef) =>
   client.getQueryData<CommentsOverview>(overviewKey(pr));
 
 /** One authorized read of an analysis to identify its pull request. */
-export const useAnalysisOnce = (id: AnalysisId) =>
-  useQuery({ queryKey: ["analysis-once", id], queryFn: () => api.getAnalysis(id) });
+export const useAnalysisOnce = (id: AnalysisId, enabled = true) =>
+  useQuery({ queryKey: ["analysis-once", id], queryFn: () => api.getAnalysis(id), enabled });
 
 /** The PR page (RC1). */
 export const usePrPage = (pr: PrRef) =>
@@ -76,9 +76,9 @@ export const useImportedCommentItems = (pr: PrRef, enabled: boolean) =>
   });
 
 /** The code an item (`C<no>`) discusses, its flows and notes elsewhere (RC5); none without an item. */
-export const useCommentContext = (pr: PrRef, no: number | null, query: ContextQuery) =>
+export const useCommentContext = (pr: PrRef, no: number | null, head: string, query: ContextQuery) =>
   useQuery({
-    queryKey: ["comment-context", ...prKey(pr), no, query.from, query.to],
+    queryKey: ["comment-context", ...prKey(pr), no, head, query.from, query.to],
     queryFn: () => api.getCommentContext(pr, no!, query),
     enabled: no !== null,
   });

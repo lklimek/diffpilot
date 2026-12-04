@@ -1603,6 +1603,10 @@ analysis_head: CommitSha | null,
  */
 in_flows: Array<FlowStepRef>,
 /**
+ * Saved moves citing this thread in a review-ready analysis of `head`.
+ */
+relocations?: Array<RelocationRecommendation>,
+/**
  * Notes elsewhere.
  */
 notes: Array<NoteElsewhere>, };

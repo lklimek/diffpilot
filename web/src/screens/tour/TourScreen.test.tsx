@@ -373,58 +373,66 @@ describe("Tour screen (brief §4.3)", () => {
     expect(await within(main()).findByRole("button", { name: "Comment on line 23" })).toBeVisible();
   });
 
-  it("marks an affected source line and its originating review comment at the reviewed revision", async () => {
-    const tour = structuredClone(seedFor("default", "tour") as Tour);
-    const thread = tour.threads.find((thread) => thread.line === 99)!;
-    const step = tour.flows
-      .flatMap((flow) => flow.steps)
-      .find(
-        (step) =>
-          step.facts.file === thread.path &&
-          step.facts.side === "head" &&
-          step.facts.range.start_line <= 99 &&
-          step.facts.range.end_line >= 99,
-      )!;
-    tour.pr_context.llm.relocation_assessment = {
-      limits: [],
-      recommendations: [
-        {
-          source: { file: thread.path, side: "head", line: 99 },
-          destination: {
-            evidence: { file: "src/rpc/transport.rs", side: "head", line: 40 },
-            proposed: null,
-            external: null,
+  it.each([14, null])(
+    "opens a cited discussion from Flows at the reviewed revision (item %s)",
+    async (itemNo) => {
+      const tour = structuredClone(seedFor("default", "tour") as Tour);
+      tour.analysis.pr.head_sha = "c".repeat(40);
+      const thread = tour.threads.find((thread) => thread.line === 99)!;
+      const step = tour.flows
+        .flatMap((flow) => flow.steps)
+        .find(
+          (step) =>
+            step.facts.file === thread.path &&
+            step.facts.side === "head" &&
+            step.facts.range.start_line <= 99 &&
+            step.facts.range.end_line >= 99,
+        )!;
+      tour.pr_context.llm.relocation_assessment = {
+        limits: [],
+        recommendations: [
+          {
+            source: { file: thread.path, side: "head", line: 99 },
+            destination: {
+              evidence: { file: "src/rpc/transport.rs", side: "head", line: 40 },
+              proposed: null,
+              external: null,
+            },
+            responsibility: "Timeout handling",
+            reason: "The transport detects network failures before decoding.",
+            review_threads: [thread.id],
           },
-          responsibility: "Timeout handling",
-          reason: "The transport detects network failures before decoding.",
-          review_threads: [thread.id],
-        },
-      ],
-    };
-    server.use(
-      http.get("/api/v1/analyses/:id/tour", () => HttpResponse.json(tour)),
-      http.get("/api/v1/prs/acme/node-client/482/comments/threads/:thread", () =>
-        HttpResponse.json({
-          item_no: 14,
-          title: "Timeout handling",
-          path: thread.path,
-          complete: true,
-          comments: [],
-        }),
-      ),
-    );
-    const router = renderRoute(`${analysisPath(ANALYSIS.pr, ID)}#${step.id}`);
-    const label = "LLM relocation recommendation for Timeout handling";
-    const codeMarker = await screen.findByRole("button", { name: label });
-    expect(codeMarker.closest("[data-line]")).toHaveAttribute("data-line", "99");
-    await act(() => router.navigate(githubThreadPath(ANALYSIS.pr, thread.id, ID)));
-    await user().click(await screen.findByRole("button", { name: label }));
-    const popup = await screen.findByRole("dialog", { name: label });
-    expect(within(popup).getByRole("link", { name: "src/rpc/transport.rs:40" })).toHaveAttribute(
-      "href",
-      expect.stringContaining(`/blob/${ANALYSIS.pr.head_sha}/`),
-    );
-  });
+        ],
+      };
+      server.use(
+        http.get("/api/v1/analyses/:id/tour", () => HttpResponse.json(tour)),
+        http.get("/api/v1/prs/acme/node-client/482/comments/threads/:thread", () =>
+          HttpResponse.json({
+            item_no: itemNo,
+            title: "Timeout handling",
+            path: thread.path,
+            complete: true,
+            comments: [],
+          }),
+        ),
+      );
+      renderRoute(`${analysisPath(ANALYSIS.pr, ID)}#${step.id}`);
+      const label = "LLM relocation recommendation for Timeout handling";
+      const codeMarker = await screen.findByRole("button", { name: label });
+      expect(codeMarker.closest("[data-line]")).toHaveAttribute("data-line", "99");
+      const threads = within(inspector()).getByRole("button", { name: /GitHub threads at this location/ });
+      if (threads.getAttribute("aria-expanded") === "false") await user().click(threads);
+      const link = within(inspector()).getByRole("link", { name: "Open in Comments" });
+      expect(link).toHaveAttribute("href", githubThreadPath(ANALYSIS.pr, thread.id, ID));
+      await user().click(link);
+      await user().click(await screen.findByRole("button", { name: label }));
+      const popup = await screen.findByRole("dialog", { name: label });
+      expect(within(popup).getByRole("link", { name: "src/rpc/transport.rs:40" })).toHaveAttribute(
+        "href",
+        expect.stringContaining(`/blob/${tour.analysis.pr.head_sha}/`),
+      );
+    },
+  );
 
   it("sends an analysis that has not finished to its progress screen", async () => {
     setScenario("running");

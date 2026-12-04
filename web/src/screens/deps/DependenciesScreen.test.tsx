@@ -251,7 +251,7 @@ it("opens on relocation recommendations and links to the unchanged owner at the 
 
 it.each([
   ["assessed", "No relocation recommendations from this assessment."],
-  ["partial", "Relocation assessment has partial coverage."],
+  ["partial", "No relocation recommendations within the inspected scope."],
   ["in_progress", "Relocation assessment is in progress."],
   ["not_assessed", "Relocations have not been assessed."],
 ])("distinguishes an empty %s result from a complete assessment", async (state, message) => {
@@ -264,12 +264,17 @@ it.each([
         files_outside_crates: 0,
         notes: "produced",
         repositories: [],
-        relocations: { state, limits: [], recommendations: [] },
+        relocations: {
+          state,
+          limits: state === "partial" ? ["Only first comments were sampled."] : [],
+          recommendations: [],
+        },
       }),
     ),
   );
   renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
   expect(await screen.findByText(message!)).toBeVisible();
+  if (state === "partial") expect(screen.getByText("Only first comments were sampled.")).toBeVisible();
   expect(screen.queryByText(/LLM notes on what changed/)).not.toBeInTheDocument();
 });
 
@@ -281,4 +286,8 @@ it.each([
   const router = renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
   expect(await screen.findByText(message)).toBeVisible();
   expect(router.state.location.pathname).toBe(`/pr/acme/node-client/482/analyses/${ID}/deps`);
+  await userEvent.click(screen.getByRole("link", { name: "Analysis progress" }));
+  await waitFor(() =>
+    expect(router.state.location.pathname).toBe(`/pr/acme/node-client/482/analyses/${ID}/progress`),
+  );
 });

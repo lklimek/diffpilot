@@ -958,6 +958,8 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | RF5 | PUT / DELETE | `/api/v1/decision-feed/push-target` | token: review_loop_execute | `PutPushTargetRequest` / – | `PushTarget` / 204; the calling token's own target only; as RN2 for the URL, and 422 `secret_required` when a kept secret would follow a changed kind or URL origin, 409 `conflict` when the target changed meanwhile |
 
 ### Rules
+- **Comment context (RC5).** Optional `relocations` contains saved recommendations citing the selected item’s
+  GitHub thread in a review-ready analysis of the snapshot’s `head`. The selection prefers the reader’s language.
 - **GitHub thread detail (RC18).** The server reads the exact node with the reader's GitHub token and checks its
   pull request. Submitted comments retain their original bodies and appear in conversation order. The response
   reports an incomplete read if GitHub still has replies after 10 pages. A stored review card is matched by
