@@ -66,14 +66,12 @@ impl QueueExecutor {
         if let Some(handle) = current().await? {
             return Ok(handle);
         }
-        let mut spec = request.spec;
-        self.apply_payer_selection(&mut spec).await?;
         match self
             .db
             .jobs()
             .enqueue_linked(
                 NewJob {
-                    spec,
+                    spec: request.spec,
                     priority: request.priority,
                     stage: request.stage,
                     generation,
@@ -237,8 +235,8 @@ impl JobExecutor for QueueExecutor {
                         let mut job = job.clone();
                         if !matches!(stage, JobStage::Ask(_)) {
                             job.spec.payer = contracts::ids::UserId(current.payer_id);
+                            self.apply_payer_selection(&mut job.spec).await?;
                         }
-                        self.apply_payer_selection(&mut job.spec).await?;
                         match self.db.jobs().enqueue_linked(job, Timestamp::now()).await {
                             Ok(job) => Ok(Some(JobHandle { job_id: job.id })),
                             Err(DbError::Conflict) => self

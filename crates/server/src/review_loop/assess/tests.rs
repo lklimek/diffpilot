@@ -2367,6 +2367,8 @@ async fn question(state: &AppState, item: CommentItemId, text: &str) -> Question
                 parent_id: None,
                 user_id: "u1".to_owned(),
                 text: text.to_owned(),
+                context: None,
+                options: None,
             },
             PrQuestionLimits {
                 per_pull_request: 100,

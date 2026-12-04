@@ -419,6 +419,8 @@ mod tests {
                     parent_id: None,
                     user_id: "u1".into(),
                     text: "why?".into(),
+                    context: None,
+                    options: None,
                 },
                 db::repo::questions::QuestionLimits {
                     per_analysis: 10,

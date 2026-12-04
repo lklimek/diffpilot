@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { AskAnchor, AskQuestion, Tour } from "../../../api/generated/types";
+import type { Annotation, AskAnchor, AskQuestion, Tour } from "../../../api/generated/types";
 import { seedFor } from "../../../mocks/fixtures";
-import { questionsAt, subjectOf, threadsOf, unreadOf } from "./model";
+import { questionsAt, quoteRemark, subjectOf, threadsOf, unreadOf } from "./model";
 
 const tour = seedFor("default", "tour") as Tour;
 
@@ -34,6 +34,13 @@ describe("threadsOf", () => {
       ["a", ["c", "d"]],
       ["b", []],
     ]);
+  });
+
+  it("orders follow-ups within the same millisecond by their admission time", () => {
+    const root = q("root", 1, step("f1.5"));
+    const early = q("z", 2, root.anchor, { parent_id: root.id, created_at: "2026-11-19T10:02:00.001001Z" });
+    const late = q("a", 2, root.anchor, { parent_id: root.id, created_at: "2026-11-19T10:02:00.001002Z" });
+    expect(threadsOf([late, root, early])[0]?.followUps.map(({ id }) => id)).toEqual(["z", "a"]);
   });
 
   it("shows a follow-up whose first question is unknown as a thread of its own", () => {
@@ -128,5 +135,59 @@ describe("unreadOf", () => {
       q("c", 3, { kind: "pr" }, { state: "answering", answer: null }),
     ];
     expect(unreadOf(all, new Set(["a"]))).toEqual(["b"]);
+  });
+});
+
+describe("quoteRemark", () => {
+  const anchor = { file: "src/owner.rs", side: "base" as const };
+  const remark: Annotation = {
+    id: "f1.5.a1",
+    type: "flag",
+    basis: "inference",
+    range: { start_line: 9, end_line: 11 },
+    text: "Potential race",
+    was: "",
+    is: "",
+    evidence: [
+      { file: "src/reader.rs", side: "head", line: 29 },
+      { file: "src/owner.rs", side: "base", line: 13 },
+    ],
+    flag: {
+      level: "red",
+      scenario: ["The first step.\nIts details.", "The next step."],
+      not_checked: "The slow path.",
+    },
+  };
+  it("includes the full flag, original anchor and every evidence reference", () => {
+    expect(quoteRemark(remark, anchor)).toBe(
+      [
+        "LLM remark (Red flag, lines 9–11)",
+        "Anchor: src/owner.rs:9–11 (base)",
+        "Basis: inference",
+        "Title: Potential race",
+        "Scenario:",
+        "1. The first step.\nIts details.",
+        "2. The next step.",
+        "Not checked: The slow path.",
+        "Evidence:",
+        "- src/reader.rs:29 (head)",
+        "- src/owner.rs:13 (base)",
+      ].join("\n"),
+    );
+  });
+  it("includes both sides of behaviour and preserves multiline notes without evidence", () => {
+    const behaviour = {
+      ...remark,
+      type: "behaviour" as const,
+      flag: undefined,
+      text: null,
+      basis: "fact" as const,
+      was: "Old.\nOld detail.",
+      is: "New.",
+      evidence: [],
+    };
+    expect(quoteRemark(behaviour, anchor)).toContain("Basis: fact\nWas: Old.\nOld detail.\nIs: New.");
+    const note = { ...behaviour, type: "note" as const, text: "A note.\nIts details.", was: "", is: "" };
+    expect(quoteRemark(note, anchor)).toContain("A note.\nIts details.\nEvidence: none provided");
   });
 });

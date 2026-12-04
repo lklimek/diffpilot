@@ -593,6 +593,8 @@ async fn token_reads_as_its_user_only() {
                     parent_id: None,
                     user_id: user.to_owned(),
                     text: format!("PRIVATE_{user}"),
+                    context: None,
+                    options: None,
                 },
                 QuestionLimits {
                     per_analysis: 10,

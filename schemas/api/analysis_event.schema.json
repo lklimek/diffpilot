@@ -1079,6 +1079,24 @@
           "description": "The question.",
           "type": "string"
         },
+        "context": {
+          "description": "The separately supplied context of this question, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "The thread preferences captured when this turn was submitted; absent for default or older turns.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "state": {
           "description": "State.",
           "$ref": "#/$defs/AskState"
@@ -1299,6 +1317,34 @@
       "description": "Identifier of a review-loop item (a PR review comment, review-body item or PR-level question).",
       "type": "string",
       "format": "uuid"
+    },
+    "AskOptions": {
+      "description": "Per-thread preferences for Ask; null fields use the existing defaults.",
+      "type": "object",
+      "properties": {
+        "language": {
+          "description": "Preferred language unless the current question explicitly asks for another.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LlmLanguage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effort": {
+          "description": "Preferred reasoning effort, with the payer's setting as the fallback.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningEffort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     },
     "AskState": {
       "description": "State of a question.",

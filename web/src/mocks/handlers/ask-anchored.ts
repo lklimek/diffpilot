@@ -12,7 +12,8 @@ import { answerLater } from "./ask-question";
 export const askAnchored = route(
   "askAnchored",
   forAnalysis(async ({ request }) => {
-    const { text, anchor, parent_id } = (await request.json()) as AnchoredAskRequest;
+    const body = (await request.json()) as AnchoredAskRequest;
+    const { anchor, parent_id } = body;
     // A flow question needs the flow shown analysed.
     const tour = seedFor("default", "tour") as Tour;
     const flow = anchor.kind === "flow" ? tour.flows.find((f) => f.id === anchor.flow_id) : undefined;
@@ -40,6 +41,6 @@ export const askAnchored = route(
       if (JSON.stringify(root.anchor) !== JSON.stringify(anchor))
         return apiError(400, "invalid_request", "A follow-up must repeat its thread's anchor.");
     }
-    return HttpResponse.json(answerLater(anchor, text, root?.id), { status: 202 });
+    return HttpResponse.json(answerLater({ ...body, parent_id: root?.id }), { status: 202 });
   }),
 );

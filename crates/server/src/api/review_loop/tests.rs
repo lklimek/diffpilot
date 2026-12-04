@@ -1510,6 +1510,8 @@ async fn items_count_the_readers_ask_answers() {
                     parent_id: None,
                     user_id: user.into(),
                     text: "Why is this pre-existing?".into(),
+                    context: None,
+                    options: None,
                 },
                 limits,
                 Timestamp::now(),

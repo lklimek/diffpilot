@@ -515,6 +515,8 @@ fn ask_anchors_and_files_wire_formats() {
         (
             serde_json::to_value(AnchoredAskRequest {
                 text: "q".to_owned(),
+                context: None,
+                options: None,
                 anchor: AskAnchor::Lines {
                     path: "src/a.rs".to_owned(),
                     side: LineSide::Head,
@@ -540,6 +542,8 @@ fn ask_anchors_and_files_wire_formats() {
         (
             serde_json::to_value(AnchoredAskRequest {
                 text: "and then?".to_owned(),
+                context: None,
+                options: None,
                 anchor: AskAnchor::Pr,
                 parent_id: Some(QuestionId(uuid::Uuid::nil())),
             }),
@@ -632,6 +636,8 @@ fn sse_event_name_is_the_tag() {
         step_id: Some(StepId("f1.1".to_owned())),
         parent_id: None,
         text: "q".to_owned(),
+        context: None,
+        options: None,
         state: AskState::Answered,
         answer: Some(AskOutput {
             answer: "a".to_owned(),
@@ -670,6 +676,8 @@ fn ask_question_resumes_at_only_while_waiting_for_the_usage_limit() {
         step_id: Some(StepId("f1.1".to_owned())),
         parent_id: None,
         text: "q".to_owned(),
+        context: None,
+        options: None,
         state: AskState::Pending,
         answer: None,
         failure: None,

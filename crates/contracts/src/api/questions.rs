@@ -1,6 +1,5 @@
 //! Ask: private questions about a step, lines or a file, a flow, the whole PR or a review-comment item, with
-//! follow-ups in threads, answered in the asker's working session for this PR (or, for a comment item without an
-//! analysis, by a `verify_comments` question pass).
+//! follow-ups in threads, answered in the asker's private working session for this PR.
 
 use crate::time::Timestamp;
 use schemars::JsonSchema;
@@ -8,19 +7,30 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::agent::ask::AskOutput;
-use crate::common::{LineRange, LineSide};
+use crate::common::{LineRange, LineSide, LlmLanguage};
 use crate::ids::{CommentItemId, FlowId, QuestionId, StepId};
+use crate::job::spec::ReasoningEffort;
 
 /// Body of `POST /api/v1/analyses/{id}/steps/{step_id}/questions`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct AskRequest {
     /// The question, at most `AskRequest::MAX_TEXT_CHARS` characters.
     pub text: String,
+    /// Editable context supplied separately from the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context: Option<String>,
+    /// Settings for this new thread; absent means the existing defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub options: Option<AskOptions>,
 }
 
 impl AskRequest {
     /// Longest question accepted, in characters.
     pub const MAX_TEXT_CHARS: usize = 2000;
+    /// Largest attached context, in UTF-8 bytes.
+    pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 }
 
 /// Body of `POST /api/v1/analyses/{id}/questions`: a question with what it is about.
@@ -35,6 +45,23 @@ pub struct AnchoredAskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub parent_id: Option<QuestionId>,
+    /// Editable context supplied separately from the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context: Option<String>,
+    /// Settings for this turn and later follow-ups; absent means inherit the thread's current settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub options: Option<AskOptions>,
+}
+
+/// Per-thread preferences for Ask; null fields use the existing defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AskOptions {
+    /// Preferred language unless the current question explicitly asks for another.
+    pub language: Option<LlmLanguage>,
+    /// Preferred reasoning effort, with the payer's setting as the fallback.
+    pub effort: Option<ReasoningEffort>,
 }
 
 /// What a question is about.
@@ -110,6 +137,14 @@ pub struct AskQuestion {
     pub parent_id: Option<QuestionId>,
     /// The question.
     pub text: String,
+    /// The separately supplied context of this question, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context: Option<String>,
+    /// The thread preferences captured when this turn was submitted; absent for default or older turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub options: Option<AskOptions>,
     /// State.
     pub state: AskState,
     /// The LLM answer once answered.

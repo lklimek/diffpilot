@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { expectTrustWording } from "../../../__tests__/wording";
-import type { AskAnchor, AskQuestion, Tour } from "../../../api/generated/types";
+import type { AskAnchor, AskOptions, AskQuestion, Tour } from "../../../api/generated/types";
 import { seedFor } from "../../../mocks/fixtures";
 import { AskChat, type AskChatProps } from "./AskChat";
 import { subjectOf, threadsOf } from "./model";
@@ -27,6 +27,7 @@ const NOW = Date.parse("2026-11-19T10:10:00Z");
 
 function Harness(over: Partial<AskChatProps> & { questions?: AskQuestion[] }) {
   const [draft, setDraft] = useState("");
+  const [draftOptions, setDraftOptions] = useState<AskOptions>();
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const props: AskChatProps = {
     describe: (anchor) => subjectOf(anchor, tour),
@@ -36,6 +37,8 @@ function Harness(over: Partial<AskChatProps> & { questions?: AskQuestion[] }) {
     placeWhat: "this step",
     draft,
     onDraft: setDraft,
+    draftOptions,
+    onDraftOptions: setDraftOptions,
     replyDrafts,
     onReplyDraft: (id, edit) =>
       setReplyDrafts((all) => ({
@@ -257,7 +260,7 @@ describe("AskChat (proposal AC3–AC10)", () => {
     await user.click(within(thread).getByRole("button", { name: "Follow up on Q2" }));
     expect(within(thread).getByRole("textbox", { name: /^Follow-up to Q2/ })).toHaveValue("And later?");
     await user.keyboard("{Enter}");
-    expect(onReply).toHaveBeenCalledWith(expect.objectContaining({ id: "c" }), "And later?");
+    expect(onReply).toHaveBeenCalledWith(expect.objectContaining({ id: "c" }), "And later?", undefined);
     await user.click(within(older).getByRole("button", { name: "Follow up on Q1" }));
     expect(within(older).getByRole("textbox", { name: /^Follow-up to Q1/ })).toHaveValue("kept on Q1");
     await user.click(field());
@@ -434,4 +437,40 @@ describe("AskChat (proposal AC3–AC10)", () => {
     expect(onSize).toHaveBeenLastCalledWith({ width: 450, height: 540, full: false });
     fireEvent.pointerUp(corner, { pointerId: 1 });
   });
+});
+
+it("uses the submitted thread options after remount and leaves another thread on Default", async () => {
+  const user = userEvent.setup();
+  const onReply = vi.fn();
+  const questions = [
+    q("a", 1, STEP, { options: { language: "pl", effort: "high" } }),
+    q("b", 2, STEP, { parent_id: "a", options: { language: "en", effort: "low" } }),
+    q("c", 3, { kind: "pr" }),
+  ];
+  render(<Harness questions={questions} onReply={onReply} />);
+  const composer = within(chat()).getByRole("form", { name: "New question" });
+  await user.click(within(composer).getByRole("button", { name: "Ask options" }));
+  await user.selectOptions(within(composer).getByLabelText("Answer language"), "ru");
+  await user.selectOptions(within(composer).getByLabelText("Reasoning effort"), "high");
+  expect(within(composer).getByLabelText("Answer language")).toHaveValue("ru");
+  expect(within(composer).getByLabelText("Reasoning effort")).toHaveValue("high");
+  await user.click(within(chat()).getByRole("button", { name: "Show Q1" }));
+  const first = within(chat()).getByRole("listitem", { name: "Question: Question a?" });
+  await user.click(within(first).getByRole("button", { name: "Follow up on Q1" }));
+  await user.click(within(first).getByRole("button", { name: "Ask options" }));
+  expect(within(first).getByLabelText("Answer language")).toHaveValue("en");
+  expect(within(first).getByLabelText("Reasoning effort")).toHaveValue("low");
+  await user.selectOptions(within(first).getByLabelText("Answer language"), "");
+  await user.selectOptions(within(first).getByLabelText("Reasoning effort"), "medium");
+  await user.type(within(first).getByRole("textbox"), "Follow-up question");
+  await user.click(within(first).getByRole("button", { name: "Send follow-up" }));
+  expect(onReply).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }), "Follow-up question", {
+    language: null,
+    effort: "medium",
+  });
+  const second = within(chat()).getByRole("listitem", { name: "Question: Question c?" });
+  await user.click(within(second).getByRole("button", { name: "Follow up on Q2" }));
+  await user.click(within(second).getByRole("button", { name: "Ask options" }));
+  expect(within(second).getByLabelText("Answer language")).toHaveValue("");
+  expect(within(second).getByLabelText("Reasoning effort")).toHaveValue("");
 });

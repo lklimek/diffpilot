@@ -58,6 +58,24 @@
           "description": "The question.",
           "type": "string"
         },
+        "context": {
+          "description": "The separately supplied context of this question, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "The thread preferences captured when this turn was submitted; absent for default or older turns.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "state": {
           "description": "State.",
           "$ref": "#/$defs/AskState"
@@ -283,6 +301,74 @@
       "description": "Identifier of a review-loop item (a PR review comment, review-body item or PR-level question).",
       "type": "string",
       "format": "uuid"
+    },
+    "AskOptions": {
+      "description": "Per-thread preferences for Ask; null fields use the existing defaults.",
+      "type": "object",
+      "properties": {
+        "language": {
+          "description": "Preferred language unless the current question explicitly asks for another.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LlmLanguage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effort": {
+          "description": "Preferred reasoning effort, with the payer's setting as the fallback.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningEffort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "LlmLanguage": {
+      "description": "Language of LLM-written texts.",
+      "oneOf": [
+        {
+          "description": "English (default).",
+          "type": "string",
+          "const": "en"
+        },
+        {
+          "description": "Polish.",
+          "type": "string",
+          "const": "pl"
+        },
+        {
+          "description": "Russian.",
+          "type": "string",
+          "const": "ru"
+        }
+      ]
+    },
+    "ReasoningEffort": {
+      "description": "Reasoning effort of the model.",
+      "oneOf": [
+        {
+          "description": "Low effort.",
+          "type": "string",
+          "const": "low"
+        },
+        {
+          "description": "Medium effort.",
+          "type": "string",
+          "const": "medium"
+        },
+        {
+          "description": "High effort (v1 default for every job kind).",
+          "type": "string",
+          "const": "high"
+        }
+      ]
     },
     "AskState": {
       "description": "State of a question.",

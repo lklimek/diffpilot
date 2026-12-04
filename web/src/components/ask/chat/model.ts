@@ -22,15 +22,35 @@ const linesLabel = (range: LineRange) =>
 /** The quoted lines label when it matches the question's selected anchor. */
 export function remarkLines(text: string, anchor: AskAnchor): string | undefined {
   const range = anchor.kind === "step" ? anchor.lines : anchor.kind === "lines" ? anchor.range : null;
-  const quoted = text.match(remarkQuote)?.[1];
+  const quoted =
+    text.match(remarkQuote)?.[1] ?? text.match(/^LLM remark \([^\n]+?, (lines? \d+(?:–\d+)?)\)\n/)?.[1];
   return range && quoted === linesLabel(range) ? quoted : undefined;
 }
 
-/** The quoted context uses the existing plain-text question contract. */
-export function quoteRemark(remark: Annotation): string {
-  const lines = linesLabel(remark.range);
-  const title = (remark.text || remark.is || remark.was).replace(/\s+/g, " ").trim();
-  return `> LLM remark (${annotationName(remark)}, ${lines}): ${title}\n\n`;
+/** Formats the annotation as editable context, preserving its original anchor and wording. */
+export function quoteRemark(remark: Annotation, anchor: { file: string; side: LineSide }): string {
+  const lines = [
+    `LLM remark (${annotationName(remark)}, ${linesLabel(remark.range)})`,
+    `Anchor: ${anchor.file}:${rangeText(remark.range)} (${anchor.side})`,
+    `Basis: ${remark.basis}`,
+  ];
+  if (remark.type === "behaviour") {
+    lines.push(`Was: ${remark.was}`, `Is: ${remark.is}`);
+  } else if (remark.type === "flag") {
+    lines.push(`Title: ${remark.text ?? ""}`);
+    if (remark.flag?.scenario.length) {
+      lines.push("Scenario:", ...remark.flag.scenario.map((step, index) => `${index + 1}. ${step}`));
+    }
+    if (remark.flag?.not_checked) lines.push(`Not checked: ${remark.flag.not_checked}`);
+  } else {
+    lines.push(remark.text ?? "");
+  }
+  if (remark.evidence.length) {
+    lines.push("Evidence:", ...remark.evidence.map((e) => `- ${e.file}:${e.line} (${e.side})`));
+  } else {
+    lines.push("Evidence: none provided");
+  }
+  return lines.join("\n");
 }
 
 /** A first question with its follow-ups, oldest first. */
@@ -39,7 +59,7 @@ export interface ChatThread {
   followUps: AskQuestion[];
 }
 
-const asked = (a: AskQuestion, b: AskQuestion) => Date.parse(a.created_at) - Date.parse(b.created_at);
+const asked = askOrder;
 
 /** Threads oldest first; a follow-up of a follow-up joins the thread of its first question (one level). */
 export function threadsOf(questions: readonly HistoryQuestion[]): ChatThread[] {

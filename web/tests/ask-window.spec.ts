@@ -171,20 +171,45 @@ for (const view of ["Flows", "Files"] as const) {
     await remark.getByRole("button", { name: "Ask about this remark" }).click();
     const chat = page.getByRole("dialog", { name: "Ask" });
     const field = chat.getByRole("textbox", { name: "Your question" });
+    const context = chat.getByRole("textbox", { name: "Attached context" });
     await expect(field).toBeFocused();
-    await expect(field).toHaveValue(/^> LLM remark \(Red flag, line 99\): .+\n\n$/);
-    const draft = await field.inputValue();
-    expect(await field.evaluate((el: HTMLTextAreaElement) => el.selectionStart)).toBe(draft.length);
+    await expect(field).toHaveValue("");
+    await expect(context).toHaveValue(
+      /^LLM remark \(Red flag, line 99\)\nAnchor: src\/rpc\/client\.rs:99 \(head\)/,
+    );
+    const draft = await context.inputValue();
+    for (const section of ["Basis:", "Title:", "Scenario:", "\n1. ", "\n2. ", "Not checked:", "Evidence:"])
+      expect(draft).toContain(section);
+    expect(await field.evaluate((el: HTMLTextAreaElement) => el.selectionStart)).toBe(0);
     await field.press("Enter");
     await expect(chat.getByRole("alert")).toHaveText("Write a question first.");
     expect(posts).toEqual([]);
-    await field.pressSequentially("Why does it matter?");
+    await field.fill("Why does it matter?");
+    await context.fill(`${draft}\nReviewer context addition.`);
+    await chat.getByRole("button", { name: "Hide the Ask chat" }).click();
+    await marker.click();
+    await remark.getByRole("button", { name: /^Show in Inspector/ }).click();
+    await page
+      .getByRole("complementary", { name: "Inspector" })
+      .locator('[data-annotation-id="f1.5.a1"]')
+      .getByRole("button", { name: "Ask about this remark" })
+      .click();
+    await expect(context).toHaveValue(/^LLM remark \(Behaviour, line 99\)[\s\S]*\nWas:[\s\S]*\nIs:/);
+    await expect(field).toHaveValue("Why does it matter?");
+    await chat.getByRole("button", { name: "Hide the Ask chat" }).click();
+    await marker.click();
+    await remark.getByRole("button", { name: "Ask about this remark" }).click();
+    await expect(context).toHaveValue(draft);
+    await expect(field).toHaveValue("Why does it matter?");
+    expect(posts).toEqual([]);
+    await context.fill(`${draft}\nKeep this edit.`);
     await field.press("Enter");
     await expect
       .poll(() => posts)
       .toEqual([
         {
-          text: `${draft}Why does it matter?`,
+          text: "Why does it matter?",
+          context: `${draft}\nKeep this edit.`,
           anchor:
             view === "Flows"
               ? { kind: "step", step_id: "f1.5", lines: { start_line: 99, end_line: 99 } }
@@ -216,8 +241,51 @@ for (const view of ["Flows", "Files"] as const) {
       .locator(`[data-annotation-id="${id}"]`)
       .getByRole("button", { name: "Ask about this remark" })
       .click();
-    await expect(field).toHaveValue(draft);
+    await expect(context).toHaveValue(draft);
+    await expect(field).toHaveValue("");
     await expect(field).toBeFocused();
     expect(posts).toHaveLength(1);
+  });
+}
+
+for (const location of ["Flows", "Comments without analysis"] as const) {
+  test(`${location}: new question and follow-up options survive reload`, async ({ page }) => {
+    await page.goto(
+      location === "Flows"
+        ? flow
+        : "/pr/acme/node-client/482/comments?item=C11&scenario=comments-no-analysis",
+    );
+    const opener = location === "Flows" ? launcher : "Ask about this comment";
+    await page.getByRole("button", { name: opener }).click();
+    const chat = page.getByRole("dialog", { name: "Ask" });
+    const composer = chat.getByRole("form", { name: "New question" });
+    await composer.getByRole("button", { name: "Ask options" }).press("Enter");
+    await composer.getByLabel("Answer language").selectOption("pl");
+    await composer.getByLabel("Reasoning effort").selectOption("high");
+    const first = "Draft a review comment in English.";
+    const field = composer.getByRole("textbox", { name: "Your question" });
+    await field.fill(first);
+    await field.press("Enter");
+    const thread = chat.getByRole("listitem", { name: `Question: ${first}` });
+    await expect(thread).toBeVisible();
+    await page.reload();
+    const followup = thread.getByRole("button", { name: /^Follow up on / });
+    await followup.click();
+    await thread.getByRole("button", { name: "Ask options" }).click();
+    await expect(thread.getByLabel("Answer language")).toHaveValue("pl");
+    await expect(thread.getByLabel("Reasoning effort")).toHaveValue("high");
+    await thread.getByLabel("Answer language").selectOption("ru");
+    await thread.getByLabel("Reasoning effort").selectOption("");
+    await thread.getByRole("textbox").fill("What about teardown?");
+    await thread.getByRole("button", { name: "Send follow-up" }).click();
+    await expect(thread.getByText("What about teardown?")).toBeVisible();
+    await page.reload();
+    await followup.click();
+    await thread.getByRole("button", { name: "Ask options" }).click();
+    await expect(thread.getByLabel("Answer language")).toHaveValue("ru");
+    await expect(thread.getByLabel("Reasoning effort")).toHaveValue("");
+    await composer.getByRole("button", { name: "Ask options" }).click();
+    await expect(composer.getByLabel("Answer language")).toHaveValue("");
+    await expect(composer.getByLabel("Reasoning effort")).toHaveValue("");
   });
 }

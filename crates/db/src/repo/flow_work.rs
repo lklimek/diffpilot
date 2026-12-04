@@ -1500,6 +1500,8 @@ mod tests {
                         parent_id,
                         user_id: "u1".into(),
                         text: "why?".into(),
+                        context: None,
+                        options: None,
                     },
                     limits,
                     Timestamp::now(),

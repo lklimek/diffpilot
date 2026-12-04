@@ -215,7 +215,8 @@ export const reviewLoopHandlers = [
   route(
     "askPrQuestion",
     forPr(async ({ request }) => {
-      const { text, anchor, parent_id } = (await request.json()) as AnchoredAskRequest;
+      const body = (await request.json()) as AnchoredAskRequest;
+      const { anchor, parent_id } = body;
       if (anchor.kind !== "comment_item")
         return apiError(400, "invalid_request", "Ask here about one review comment of the pull request.");
       if (!listItems().some((i) => i.id === anchor.item))
@@ -225,7 +226,7 @@ export const reviewLoopHandlers = [
       const root = parent?.parent_id ? questions.find((q) => q.id === parent.parent_id) : parent;
       if (parent_id && !root)
         return apiError(404, "not_found", "The question to follow up was not found. Reload the review.");
-      return HttpResponse.json(answerLater(anchor, text, root?.id), { status: 202 });
+      return HttpResponse.json(answerLater({ ...body, parent_id: root?.id }), { status: 202 });
     }),
   ),
   route(

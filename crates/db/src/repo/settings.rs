@@ -143,7 +143,7 @@ pub enum LlmSelectionUpdate {
     JudgeEffort(ReasoningEffort),
 }
 
-async fn read_selection<'e>(
+pub(super) async fn read_selection<'e>(
     executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     user_id: &str,
 ) -> Result<Option<StoredLlmSelection>, DbError> {

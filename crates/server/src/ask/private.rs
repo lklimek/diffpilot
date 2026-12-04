@@ -13,11 +13,11 @@ use db::repo::Db;
 use db::repo::jobs::JobStage;
 use db::repo::questions::QuestionRecord;
 
-use super::job::FollowError;
+use super::job::{FollowError, ask_model, draft_context};
 use crate::github::oauth::endpoint;
 use crate::jobs::claim::ContextPackError;
 use crate::jobs::executor::{JobHandle, JobRequest};
-use crate::model::{ModelContext, select_model_for_payer};
+use crate::model::ModelContext;
 use crate::prompts::{self, ThreadQuestion};
 use crate::review_loop::assess::verify_item;
 use crate::state::AppState;
@@ -46,6 +46,15 @@ pub(super) async fn submit(
         })
         .collect();
     let payer = UserId(record.user_id.clone());
+    let question = &record.question;
+    let language = match question
+        .options
+        .and_then(|options| options.language)
+        .or(record.default_language)
+    {
+        Some(language) => language,
+        None => db.users().get(&record.user_id).await?.language,
+    };
     let spec = JobSpec {
         job_id: JobId::new_random(),
         attempt: 0,
@@ -64,16 +73,17 @@ pub(super) async fn submit(
         }),
         prompt: prompts::ask_comment(
             pr,
-            db.users().get(&record.user_id).await?.language,
+            language,
             &verify_item(&item),
-            &record.question.text,
+            &question.text,
+            draft_context(question, &earlier),
             &thread,
         )?,
         output_schema: agent::output_schema(JobKind::Ask)?,
         flow_file: None,
         assessment: None,
         pr_data: None,
-        model: select_model_for_payer(db, &payer, JobKind::Ask, &ModelContext::default()).await?,
+        model: ask_model(db, &payer, record, &ModelContext::default()).await?,
         limits: JobLimits::default(),
         payer,
         session: None,

@@ -1,10 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type Ref, type SetStateAction } from "react";
-import type { AskAnchor, AskQuestion, Evidence, QuestionId } from "../../../api/generated/types";
-import { busyTip } from "../../button/button";
+import type { AskAnchor, AskOptions, AskQuestion, Evidence, QuestionId } from "../../../api/generated/types";
+import { buttonClass, busyTip } from "../../button/button";
 import { Kbd } from "../../help/Kbd";
 import { assignRef, growField, useAction } from "../../inspector/action";
 import { Tooltip } from "../../tooltip/Tooltip";
-import { remarkLines, remarkQuote, type ChatThread, type Subject } from "./model";
+import { remarkLines, type ChatThread, type Subject } from "./model";
+import { AskOptionsControl } from "./AskOptions";
 import { AskThread, NotSent, notSent, sends } from "./AskThread";
 import { AskWindowHeader, CornerHandle, SizeHandle } from "./AskWindow";
 
@@ -51,6 +52,11 @@ export interface AskChatProps {
   placeWhat: string | null;
   draft: string;
   onDraft: (text: SetStateAction<string>) => void;
+  draftContext?: string;
+  onDraftContext?: (text: string) => void;
+  onRemoveContext?: () => void;
+  draftOptions?: AskOptions;
+  onDraftOptions: (options: AskOptions) => void;
   /** Follow-up drafts by thread (the first question's id); kept by the caller across Hide and reload. */
   replyDrafts: Readonly<Record<QuestionId, string>>;
   onReplyDraft: (root: QuestionId, text: SetStateAction<string>) => void;
@@ -63,7 +69,7 @@ export interface AskChatProps {
   /** Sends a new question about `subject`; a rejection keeps the text and shows its message. */
   onSend: (text: string) => Promise<unknown> | void;
   /** Sends a follow-up in the thread of `root` (same subject; the LLM gets the thread). */
-  onReply: (root: AskQuestion, text: string) => Promise<unknown> | void;
+  onReply: (root: AskQuestion, text: string, options?: AskOptions) => Promise<unknown> | void;
   /** Asks a question without an answer again, in its thread. */
   onAskAgain: (question: AskQuestion) => Promise<unknown> | void;
   onUnanchor: () => void;
@@ -127,7 +133,7 @@ export function AskChat(props: AskChatProps) {
   }
   const threadItems = useRef(new Map<QuestionId, HTMLLIElement>());
   const s = describe(subject);
-  const remark = remarkLines(draft, subject);
+  const remark = remarkLines(props.draftContext ?? draft, subject);
   const chip = remark ? `Remark · ${s.text}` : s.text;
   const cards = threads.map(({ root, followUps }, index) => ({
     root,
@@ -237,7 +243,7 @@ export function AskChat(props: AskChatProps) {
   }, [focusId, focusNonce]);
 
   const send = async () => {
-    if (!draft.replace(remarkQuote, "").trim()) {
+    if (!draft.trim()) {
       setEmpty(true);
       field.current?.focus();
       return;
@@ -469,6 +475,33 @@ export function AskChat(props: AskChatProps) {
             </>
           )}
         </div>
+        {props.draftContext !== undefined && (
+          <div className="mb-1 grid gap-1 text-[12px]">
+            <div className="flex items-center justify-between">
+              <label htmlFor={`${fieldId}-context`}>Attached context</label>
+              <Tooltip tip="Removes the attached context and keeps your question.">
+                <button
+                  type="button"
+                  className={`${buttonClass("plain", true)} min-h-6 min-w-6`}
+                  onClick={() => {
+                    props.onRemoveContext?.();
+                    field.current?.focus();
+                  }}
+                >
+                  Remove context
+                </button>
+              </Tooltip>
+            </div>
+            <textarea
+              id={`${fieldId}-context`}
+              value={props.draftContext}
+              onChange={(event) => props.onDraftContext?.(event.target.value)}
+              rows={3}
+              className="max-h-[20dvh] w-full resize-y rounded-md border border-border bg-surface px-2 py-1"
+            />
+          </div>
+        )}
+        <AskOptionsControl value={props.draftOptions} onChange={props.onDraftOptions} />
         <div className="flex items-end gap-1.5">
           <label htmlFor={fieldId} className="sr-only">
             Your question

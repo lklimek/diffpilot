@@ -1,6 +1,6 @@
 import { HttpResponse } from "msw";
-import type { AskAnchor, AskQuestion, AskRequest, QuestionId } from "../../api/generated/types";
-import { ANSWER_MS, publishQuestion, updateStore } from "../review-store";
+import type { AnchoredAskRequest, AskQuestion, AskRequest } from "../../api/generated/types";
+import { ANSWER_MS, publishQuestion, readStore, updateStore } from "../review-store";
 import { scenario } from "../scenarios";
 import { forAnalysis, route } from "./common";
 
@@ -11,12 +11,17 @@ const ANSWER =
  * Stores a pending question about `anchor` (a follow-up of `parent`'s thread) and answers it after the scenario's
  * delay; returns it pending.
  */
-export function answerLater(anchor: AskAnchor, text: string, parent?: QuestionId): AskQuestion {
+export function answerLater({ anchor, text, context, options, parent_id }: AnchoredAskRequest): AskQuestion {
+  const previous = parent_id
+    ? readStore("questions").findLast((q) => q.id === parent_id || q.parent_id === parent_id)
+    : undefined;
   const question: AskQuestion = {
     id: crypto.randomUUID(),
     anchor,
     ...(anchor.kind === "step" ? { step_id: anchor.step_id } : {}),
-    ...(parent ? { parent_id: parent } : {}),
+    parent_id,
+    context,
+    options: options ?? previous?.options,
     text,
     state: "pending",
     mine: true,
@@ -48,8 +53,11 @@ export function answerLater(anchor: AskAnchor, text: string, parent?: QuestionId
 export const askQuestion = route(
   "askQuestion",
   forAnalysis(async ({ request, params }) => {
-    const { text } = (await request.json()) as AskRequest;
-    const question = answerLater({ kind: "step", step_id: String(params.step_id), lines: null }, text);
+    const body = (await request.json()) as AskRequest;
+    const question = answerLater({
+      ...body,
+      anchor: { kind: "step", step_id: String(params.step_id), lines: null },
+    });
     return HttpResponse.json(question, { status: 202 });
   }),
 );

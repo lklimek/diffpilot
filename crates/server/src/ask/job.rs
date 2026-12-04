@@ -11,14 +11,14 @@ use contracts::api::analyses::{AnalysisState, AnalysisSummary};
 use contracts::api::code::{DiffLineKind, RangeQuery};
 use contracts::api::files::{HunkPart, PartOwner};
 use contracts::api::pr::PrSummary;
-use contracts::api::questions::{AskAnchor, AskState};
+use contracts::api::questions::{AskAnchor, AskQuestion, AskState};
 use contracts::api::tour::{Flow, Step};
 use contracts::common::{LineRange, LineSide};
-use contracts::ids::{AnalysisId, FlowId, JobId, QuestionId, StepId};
+use contracts::ids::{AnalysisId, FlowId, JobId, QuestionId, StepId, UserId};
 use contracts::job::access::AgentAccess;
 use contracts::job::result::{JobOutcome, JobResult};
 use contracts::job::spec::{
-    JobLimits, JobPriority, JobSpec, JobTarget, PullRequestTarget, RepoCheckout,
+    JobLimits, JobPriority, JobSpec, JobTarget, ModelChoice, PullRequestTarget, RepoCheckout,
 };
 use contracts::time::Timestamp;
 use db::error::DbError;
@@ -43,8 +43,9 @@ use crate::pipeline::prepass::PrepassRunError;
 use crate::pipeline::tour::{self, TourLoadError};
 use crate::pipeline::{self, PrDiffError, files};
 use crate::prompts::{
-    self, AnsweredQuestion, AskContext, AskFlowInput, AskInput, AskLinesInput, AskPrInput, Asked,
-    AskedLines, JobContext, Profile, PromptError, StepSummary, ThreadQuestion, TouchedStep,
+    self, AnsweredQuestion, AskContext, AskDraftContext, AskFlowInput, AskInput, AskLinesInput,
+    AskPrInput, Asked, AskedLines, JobContext, Profile, PromptError, StepSummary, ThreadQuestion,
+    TouchedStep,
 };
 use crate::review_loop::assess;
 use crate::state::AppState;
@@ -439,6 +440,42 @@ async fn check(
     }
 }
 
+pub(super) fn draft_context<'a>(
+    question: &'a AskQuestion,
+    earlier: &'a [QuestionRecord],
+) -> Option<AskDraftContext<'a>> {
+    question
+        .context
+        .as_deref()
+        .map(AskDraftContext::Current)
+        .or_else(|| {
+            earlier
+                .first()?
+                .question
+                .context
+                .as_deref()
+                .map(AskDraftContext::Earlier)
+        })
+}
+
+pub(super) async fn ask_model(
+    db: &Db,
+    payer: &UserId,
+    record: &QuestionRecord,
+    context: &ModelContext,
+) -> Result<ModelChoice, DbError> {
+    let mut model = select_model_for_payer(db, payer, JobKind::Ask, context).await?;
+    if let Some(effort) = record
+        .question
+        .options
+        .and_then(|options| options.effort)
+        .or(record.default_effort)
+    {
+        model.reasoning_effort = effort;
+    }
+    Ok(model)
+}
+
 /// Submits the question's `ask` job (idempotent per question). The analysis's session is set at claim and the
 /// context pack built then (`context_pack`).
 async fn submit(
@@ -453,7 +490,10 @@ async fn submit(
     let pr = &summary.pr;
     let job = JobContext {
         pr,
-        language: summary.language,
+        language: question
+            .options
+            .and_then(|options| options.language)
+            .unwrap_or(summary.language),
         sub_agents: prompts::SUB_AGENTS_DEFAULT,
         prepass: &prepass,
     };
@@ -479,6 +519,7 @@ async fn submit(
                 .map(|answer| answer.answer.as_str()),
         })
         .collect();
+    let draft_context = draft_context(question, &earlier);
     let prompt = match &question.anchor {
         AskAnchor::Flow { flow_id } => {
             let flow = stored_flow(&state.db, summary.id, flow_id)
@@ -488,6 +529,7 @@ async fn submit(
                 job,
                 flow: &flow,
                 question: &question.text,
+                draft_context,
                 thread: &thread,
                 profile,
             })?
@@ -507,6 +549,7 @@ async fn submit(
                 pr_context: results.pr_context.as_ref(),
                 item: item.as_ref(),
                 question: &question.text,
+                draft_context,
                 thread: &thread,
                 profile,
             })?
@@ -521,6 +564,7 @@ async fn submit(
                 step: &step,
                 lines: *lines,
                 question: &question.text,
+                draft_context,
                 thread: &thread,
                 profile,
             })?
@@ -561,12 +605,13 @@ async fn submit(
                 facts: &about.facts,
                 steps: &steps,
                 question: &question.text,
+                draft_context,
                 thread: &thread,
                 profile,
             })?
         }
     };
-    let payer = contracts::ids::UserId(record.user_id.clone());
+    let payer = UserId(record.user_id.clone());
     let spec = JobSpec {
         job_id: JobId::new_random(),
         attempt: 0,
@@ -589,10 +634,10 @@ async fn submit(
         flow_file: None,
         assessment: None,
         pr_data: None,
-        model: select_model_for_payer(
+        model: ask_model(
             &state.db,
             &payer,
-            JobKind::Ask,
+            record,
             &ModelContext {
                 changed_lines: changed_line_count(&files),
             },

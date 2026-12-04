@@ -365,7 +365,15 @@ anchor: AskAnchor,
  * A follow-up: a question of the thread it continues (the thread's first question is stored); absent for a new
  * thread.
  */
-parent_id?: QuestionId, };
+parent_id?: QuestionId,
+/**
+ * Editable context supplied separately from the question.
+ */
+context?: string,
+/**
+ * Settings for this turn and later follow-ups; absent means inherit the thread's current settings.
+ */
+options?: AskOptions, };
 
 /**
  * An annotation anchored to lines of a step (same side as the step); its range is a highlight.
@@ -484,6 +492,19 @@ flow_id: FlowId, } | { "kind": "pr" } | { "kind": "comment_item",
 item: CommentItemId, };
 
 /**
+ * Per-thread preferences for Ask; null fields use the existing defaults.
+ */
+export type AskOptions = {
+/**
+ * Preferred language unless the current question explicitly asks for another.
+ */
+language: LlmLanguage | null,
+/**
+ * Preferred reasoning effort, with the payer's setting as the fallback.
+ */
+effort: ReasoningEffort | null, };
+
+/**
  * An LLM answer to a question about a step.
  */
 export type AskOutput = {
@@ -546,6 +567,14 @@ parent_id?: QuestionId,
  */
 text: string,
 /**
+ * The separately supplied context of this question, if any.
+ */
+context?: string,
+/**
+ * The thread preferences captured when this turn was submitted; absent for default or older turns.
+ */
+options?: AskOptions,
+/**
  * State.
  */
 state: AskState,
@@ -578,7 +607,15 @@ export type AskRequest = {
 /**
  * The question, at most `AskRequest::MAX_TEXT_CHARS` characters.
  */
-text: string, };
+text: string,
+/**
+ * Editable context supplied separately from the question.
+ */
+context?: string,
+/**
+ * Settings for this new thread; absent means the existing defaults.
+ */
+options?: AskOptions, };
 
 /**
  * State of a question.
