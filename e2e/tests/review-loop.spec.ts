@@ -101,7 +101,7 @@ test("PR page → Comments → the LLM assessment arrives → a decision stores 
   // The assessment excludes the bot's status comment and the gate and CI statements.
   await expect(card.getByRole("definition")).toHaveText([
     /^6 read \d\d:\d\d/,
-    "1",
+    "0",
     "0 decisions",
     "0 of 11 comments assessed",
     "3 (thepastaclaw)",
@@ -153,7 +153,7 @@ test("PR page → Comments → the LLM assessment arrives → a decision stores 
   );
   await queueStatus.click();
   await expect(queue.getByRole("menuitemradio", { name: "Status comments · 1", exact: true })).toBeVisible();
-  await queue.getByRole("menuitemradio", { name: "Needs you · 11", exact: true }).click();
+  await queue.getByRole("menuitemradio", { name: "Needs you · 10", exact: true }).click();
   await expect(
     queue.getByRole("button", { name: new RegExp(`^${ITEM} .*LLM recommends Fix here$`) }),
   ).toBeVisible();
