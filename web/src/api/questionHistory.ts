@@ -5,8 +5,12 @@ type FirstAsk = Pick<AskQuestion, "id" | "created_at">;
 
 export type HistoryQuestion = AskQuestion & { firstAsk?: FirstAsk };
 
-export const askOrder = (a: FirstAsk, b: FirstAsk): number =>
-  Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id);
+const fraction = (iso: string) => (iso.match(/\.(\d+)/)?.[1] ?? "").padEnd(9, "0");
+const createdOrder = (a: FirstAsk, b: FirstAsk) =>
+  Date.parse(a.created_at) - Date.parse(b.created_at) ||
+  fraction(a.created_at).localeCompare(fraction(b.created_at));
+
+export const askOrder = (a: FirstAsk, b: FirstAsk): number => createdOrder(a, b) || a.id.localeCompare(b.id);
 
 /** Polling interval for questions whose updates do not arrive on an analysis stream. */
 export const QUESTIONS_POLL_MS = 3_000;
@@ -14,7 +18,15 @@ export const QUESTIONS_POLL_MS = 3_000;
 export const awaitsFinalAnswer = (q: AskQuestion) =>
   q.state === "pending" || q.state === "answering" || (q.state === "answered" && q.answered_at === null);
 
-const key = (q: AskQuestion) => JSON.stringify([q.text, q.context ?? null, q.anchor, q.parent_id ?? null]);
+const key = (q: AskQuestion) =>
+  JSON.stringify([
+    q.text,
+    q.context ?? null,
+    q.anchor,
+    q.parent_id ?? null,
+    // A follow-up retry continues the thread with its current preferences.
+    q.parent_id ? null : [q.options?.language ?? null, q.options?.effort ?? null],
+  ]);
 
 /** A later ask of the same question replaces a failure unless it has follow-ups. */
 export function withoutRetried(questions: readonly AskQuestion[]): HistoryQuestion[] {
@@ -23,7 +35,7 @@ export function withoutRetried(questions: readonly AskQuestion[]): HistoryQuesti
   const ordered = [...questions].sort(askOrder);
   const keys = new Map(ordered.map((q) => [q.id, key(q)]));
   const isLaterAsk = (q: AskQuestion, next: AskQuestion) =>
-    Date.parse(next.created_at) > Date.parse(q.created_at) && keys.get(q.id) === keys.get(next.id);
+    createdOrder(next, q) > 0 && keys.get(q.id) === keys.get(next.id);
   const kept = ordered.filter(
     (q) => q.state !== "failed" || parents.has(q.id) || !ordered.some((next) => isLaterAsk(q, next)),
   );

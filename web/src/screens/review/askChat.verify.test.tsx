@@ -73,6 +73,25 @@ describe("Ask chat fix round 1 (Marvin verification)", () => {
     );
   });
 
+  it("keeps the edited attachment when switching a remark question to the whole PR", async () => {
+    await openTour("#f1.5");
+    const main = within(screen.getByRole("main"));
+    const u = user();
+    await u.click(await main.findByRole("button", { name: /^LLM remark at line 99: Red flag/ }));
+    const remark = within(screen.getByRole("dialog", { name: /^LLM remark at line 99: Red flag/ }));
+    await u.click(remark.getByRole("button", { name: "Ask about this remark" }));
+    const form = within(within(chat()).getByRole("form", { name: "New question" }));
+    const attachment = form.getByRole("textbox", { name: "Attached context" });
+    const question = form.getByRole("textbox", { name: "Your question" });
+    await u.clear(attachment);
+    await u.type(attachment, "Edited context to keep");
+    await u.type(question, "Why?");
+    await u.click(form.getByRole("button", { name: "Remove the subject: ask about the whole PR" }));
+    expect(form.getByText("Whole PR")).toBeVisible();
+    expect(form.getByRole("textbox", { name: "Attached context" })).toHaveValue("Edited context to keep");
+    expect(question).toHaveValue("Why?");
+  });
+
   it("a draft handed from Flows to Files is taken once: back and forward do not open it again", async () => {
     server.use(
       http.get("/api/v1/analyses/:id/questions", () =>

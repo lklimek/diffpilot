@@ -442,6 +442,9 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
   const clearContext = () =>
     setDraft((current) => ({ ...current, context: undefined, contextAnchor: undefined }));
 
+  const detachContext = () =>
+    setDraft((current) => (current.contextAnchor ? { ...current, contextAnchor: undefined } : current));
+
   // `a`, an Ask button or Open in chat: the place (or the button's own subject) becomes the subject again.
   const open = (options: OpenAsk = {}) => {
     setWholePr(false);
@@ -459,7 +462,7 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
       }));
       show(undefined, 0);
     } else {
-      if (options.anchor && contextAnchor) clearContext();
+      if (options.anchor) detachContext();
       show(options.thread);
     }
   };
@@ -623,7 +626,7 @@ function ChatShell({ source, children }: { source: ChatSource; children: ReactNo
             })
           }
           onUnanchor={() => {
-            if (contextAnchor) clearContext();
+            detachContext();
             setWholePr(true);
           }}
           wholePrUnavailable={source.wholePrUnavailable}

@@ -36,6 +36,13 @@ describe("threadsOf", () => {
     ]);
   });
 
+  it("orders follow-ups within the same millisecond by their admission time", () => {
+    const root = q("root", 1, step("f1.5"));
+    const early = q("z", 2, root.anchor, { parent_id: root.id, created_at: "2026-11-19T10:02:00.001001Z" });
+    const late = q("a", 2, root.anchor, { parent_id: root.id, created_at: "2026-11-19T10:02:00.001002Z" });
+    expect(threadsOf([late, root, early])[0]?.followUps.map(({ id }) => id)).toEqual(["z", "a"]);
+  });
+
   it("shows a follow-up whose first question is unknown as a thread of its own", () => {
     expect(threadsOf([q("x", 1, { kind: "pr" }, { parent_id: "gone" })]).map((t) => t.root.id)).toEqual([
       "x",

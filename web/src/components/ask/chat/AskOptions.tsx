@@ -25,7 +25,7 @@ export function AskOptionsControl({
           aria-label="Ask options"
           aria-expanded={open}
           aria-controls={id}
-          className={buttonClass("plain", true)}
+          className={`${buttonClass("plain", true)} min-h-6 min-w-6 justify-center`}
           onClick={() => setOpen(!open)}
         >
           <span aria-hidden="true">⚙</span>

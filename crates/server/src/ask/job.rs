@@ -43,8 +43,9 @@ use crate::pipeline::prepass::PrepassRunError;
 use crate::pipeline::tour::{self, TourLoadError};
 use crate::pipeline::{self, PrDiffError, files};
 use crate::prompts::{
-    self, AnsweredQuestion, AskContext, AskFlowInput, AskInput, AskLinesInput, AskPrInput, Asked,
-    AskedLines, JobContext, Profile, PromptError, StepSummary, ThreadQuestion, TouchedStep,
+    self, AnsweredQuestion, AskContext, AskDraftContext, AskFlowInput, AskInput, AskLinesInput,
+    AskPrInput, Asked, AskedLines, JobContext, Profile, PromptError, StepSummary, ThreadQuestion,
+    TouchedStep,
 };
 use crate::review_loop::assess;
 use crate::state::AppState;
@@ -442,21 +443,34 @@ async fn check(
 pub(super) fn draft_context<'a>(
     question: &'a AskQuestion,
     earlier: &'a [QuestionRecord],
-) -> Option<&'a str> {
+) -> Option<AskDraftContext<'a>> {
     question
         .context
         .as_deref()
-        .or_else(|| earlier.first()?.question.context.as_deref())
+        .map(AskDraftContext::Current)
+        .or_else(|| {
+            earlier
+                .first()?
+                .question
+                .context
+                .as_deref()
+                .map(AskDraftContext::Earlier)
+        })
 }
 
 pub(super) async fn ask_model(
     db: &Db,
     payer: &UserId,
-    question: &AskQuestion,
+    record: &QuestionRecord,
     context: &ModelContext,
 ) -> Result<ModelChoice, DbError> {
     let mut model = select_model_for_payer(db, payer, JobKind::Ask, context).await?;
-    if let Some(effort) = question.options.and_then(|options| options.effort) {
+    if let Some(effort) = record
+        .question
+        .options
+        .and_then(|options| options.effort)
+        .or(record.default_effort)
+    {
         model.reasoning_effort = effort;
     }
     Ok(model)
@@ -623,7 +637,7 @@ async fn submit(
         model: ask_model(
             &state.db,
             &payer,
-            question,
+            record,
             &ModelContext {
                 changed_lines: changed_line_count(&files),
             },

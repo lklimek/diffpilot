@@ -24,10 +24,34 @@ describe("withoutRetried: a failed question asked again is replaced by its retry
       state: "failed",
       answer: null,
       failure: "x",
+      options: { language: "pl", effort: "high" },
     });
-    const retriedFollowUp = q("d", 4, step("f1.5"), { parent_id: "b", text: failedFollowUp.text });
+    const retriedFollowUp = q("d", 4, step("f1.5"), {
+      parent_id: "b",
+      text: failedFollowUp.text,
+      options: { language: "en", effort: "low" },
+    });
     expect(withoutRetried([failed, retry, failedFollowUp, retriedFollowUp]).map((x) => x.id)).toEqual([
       "b",
+      "d",
+    ]);
+  });
+
+  it("keeps independent questions whose attached context or options differ", () => {
+    const place = step("f1.5");
+    const options = { language: "pl", effort: "high" } as const;
+    const failed = q("a", 1, place, { state: "failed", context: "Original context", options });
+    const otherOptions = q("b", 2, place, {
+      text: failed.text,
+      context: failed.context,
+      options: { language: "en", effort: "low" },
+    });
+    const otherContext = q("c", 3, place, { text: failed.text, context: "Different context", options });
+    expect(withoutRetried([failed, otherOptions, otherContext]).map(({ id }) => id)).toEqual(["a", "b", "c"]);
+    const retry = q("d", 4, place, { text: failed.text, context: failed.context, options });
+    expect(withoutRetried([failed, otherOptions, otherContext, retry]).map(({ id }) => id)).toEqual([
+      "b",
+      "c",
       "d",
     ]);
   });

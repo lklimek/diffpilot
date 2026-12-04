@@ -254,6 +254,15 @@ pub struct FlowInput<'a> {
     pub calibration: Option<&'a [Calibration<'a>]>,
 }
 
+/// The current attachment or context retained from the first question of a thread.
+#[derive(Clone, Copy, Debug)]
+pub enum AskDraftContext<'a> {
+    /// A separately supplied attachment, included in full.
+    Current(&'a str),
+    /// The first question's attachment, bounded like earlier thread text.
+    Earlier(&'a str),
+}
+
 /// Input of the `ask` prompt.
 #[derive(Clone, Copy, Debug)]
 pub struct AskInput<'a> {
@@ -268,7 +277,7 @@ pub struct AskInput<'a> {
     /// The reviewer's question.
     pub question: &'a str,
     /// Editable context, supplied by the current question or inherited from the thread's first question.
-    pub draft_context: Option<&'a str>,
+    pub draft_context: Option<AskDraftContext<'a>>,
     /// Earlier questions of its thread, oldest first; empty for a first question.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -297,7 +306,7 @@ pub struct AskFlowInput<'a> {
     /// The reviewer's question.
     pub question: &'a str,
     /// Editable context, supplied by the current question or inherited from the thread's first question.
-    pub draft_context: Option<&'a str>,
+    pub draft_context: Option<AskDraftContext<'a>>,
     /// Earlier questions of its thread, oldest first.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -318,7 +327,7 @@ pub struct AskPrInput<'a> {
     /// The reviewer's question.
     pub question: &'a str,
     /// Editable context, supplied by the current question or inherited from the thread's first question.
-    pub draft_context: Option<&'a str>,
+    pub draft_context: Option<AskDraftContext<'a>>,
     /// Earlier questions of its thread, oldest first.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -397,7 +406,7 @@ pub struct AskLinesInput<'a> {
     /// The reviewer's question.
     pub question: &'a str,
     /// Editable context, supplied by the current question or inherited from the thread's first question.
-    pub draft_context: Option<&'a str>,
+    pub draft_context: Option<AskDraftContext<'a>>,
     /// Earlier questions of its thread, oldest first.
     pub thread: &'a [ThreadQuestion<'a>],
     /// Project profile.
@@ -590,8 +599,16 @@ pub fn analyse_flow(input: &FlowInput<'_>) -> Result<String, PromptError> {
     within_budget("analyse_flow", prompt, PROMPT_BUDGET_BYTES)
 }
 
-fn ask_draft_context(context: Option<&str>) -> String {
-    context.map_or_else(String::new, |text| data("attached review context", text))
+fn ask_draft_context(context: Option<AskDraftContext<'_>>) -> Result<String, PromptError> {
+    match context {
+        None => Ok(String::new()),
+        Some(AskDraftContext::Current(text)) => Ok(data("attached review context", text)),
+        Some(AskDraftContext::Earlier(text)) => clipped_data(
+            "earlier attached review context",
+            text,
+            MAX_THREAD_ANSWER_CHARS,
+        ),
+    }
 }
 
 /// The `ask` prompt.
@@ -608,7 +625,7 @@ pub fn ask(input: &AskInput<'_>) -> Result<String, PromptError> {
             lines.start_line, lines.end_line
         ));
     }
-    let attached = ask_draft_context(input.draft_context);
+    let attached = ask_draft_context(input.draft_context)?;
     let task = fill(
         ASK,
         &[
@@ -656,7 +673,7 @@ pub fn ask_lines(input: &AskLinesInput<'_>) -> Result<String, PromptError> {
         ),
     };
     let question = clipped_data("question", input.question, MAX_QUESTION_CHARS)?;
-    let attached = ask_draft_context(input.draft_context);
+    let attached = ask_draft_context(input.draft_context)?;
     let task = fill(
         ASK_LINES,
         &[
@@ -715,7 +732,7 @@ pub fn ask_flow(input: &AskFlowInput<'_>) -> Result<String, PromptError> {
             .collect(),
     };
     let question = clipped_data("question", input.question, MAX_QUESTION_CHARS)?;
-    let attached = ask_draft_context(input.draft_context);
+    let attached = ask_draft_context(input.draft_context)?;
     let task = fill(
         ASK_FLOW,
         &[
@@ -758,7 +775,7 @@ pub fn ask_pr(input: &AskPrInput<'_>) -> Result<String, PromptError> {
         .transpose()?
         .unwrap_or_default();
     let question = clipped_data("question", input.question, MAX_QUESTION_CHARS)?;
-    let attached = ask_draft_context(input.draft_context);
+    let attached = ask_draft_context(input.draft_context)?;
     let task = fill(
         ASK_PR,
         &[
@@ -789,10 +806,10 @@ pub fn ask_comment(
     language: LlmLanguage,
     item: &VerifyItem,
     question: &str,
-    draft_context: Option<&str>,
+    draft_context: Option<AskDraftContext<'_>>,
     thread: &[ThreadQuestion<'_>],
 ) -> Result<String, PromptError> {
-    let attached = ask_draft_context(draft_context);
+    let attached = ask_draft_context(draft_context)?;
     let task = fill(
         ASK_PR,
         &[

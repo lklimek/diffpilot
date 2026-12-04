@@ -737,7 +737,7 @@ async fn ask_rejects_blank_and_too_long_questions() {
 async fn ask_snapshots_thread_options_and_keeps_context_out_of_the_question_limit() {
     let f = fixture(false).await;
     let anchor = json!({"kind": "step", "step_id": "f1.5", "lines": null});
-    let context = format!("{}\nEnd of annotation evidence.", "é".repeat(3_000));
+    let context = format!("{}\nEnd of annotation evidence.", "é".repeat(6_000));
     let question = "Answer in English. Draft a GitHub review comment.";
     let oversized = "x".repeat(AskRequest::MAX_CONTEXT_BYTES + 1);
     let (status, error) = f
@@ -803,7 +803,9 @@ async fn ask_snapshots_thread_options_and_keeps_context_out_of_the_question_limi
             .prompt
             .contains("earlier questions of this thread")
     );
-    assert!(next.spec.prompt.contains(&context));
+    assert!(next.spec.prompt.contains("earlier attached review context"));
+    assert!(next.spec.prompt.contains(&"é".repeat(4_000)));
+    assert!(!next.spec.prompt.contains("End of annotation evidence."));
     let reset = json!({"language": null, "effort": null});
     let (status, body) = f
         .ask_body(json!({
@@ -1452,6 +1454,85 @@ async fn restart_shows_again_a_provisional_answer_whose_attempt_still_runs() {
     {
         assert!(tokio::time::Instant::now() < deadline, "never final");
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn real_queue_claim_preserves_ask_effort_for_analysis_and_standalone_comments() {
+    use contracts::job::spec::{ModelChoice, ReasoningEffort};
+    use db::repo::settings::LlmSelectionUpdate;
+
+    for standalone in [false, true] {
+        let f = if standalone {
+            private_fixture(true).await
+        } else {
+            fixture(true).await
+        };
+        let anchor = if standalone {
+            let item = comment_item(&f.state, "private-effort").await;
+            json!({"kind": "comment_item", "item": item.id})
+        } else {
+            json!({"kind": "step", "step_id": "f1.5", "lines": null})
+        };
+        let model = "gpt-6.2-sol";
+        let settings = f.state.db.settings();
+        let now = Timestamp::now();
+        settings
+            .set_llm_selection(
+                "u1",
+                LlmSelectionUpdate::Model(ModelChoice {
+                    model: model.to_owned(),
+                    reasoning_effort: ReasoningEffort::High,
+                }),
+                now,
+            )
+            .await
+            .expect("payer model");
+        settings
+            .set_llm_selection(
+                "u1",
+                LlmSelectionUpdate::AskEffort(ReasoningEffort::Low),
+                now,
+            )
+            .await
+            .expect("payer Ask effort");
+        for (options, expected_effort) in [
+            (
+                json!({"language": "pl", "effort": "high"}),
+                ReasoningEffort::High,
+            ),
+            (Value::Null, ReasoningEffort::Low),
+        ] {
+            let request = json!({"text": QUESTION, "anchor": anchor, "options": options});
+            let (status, body) = if standalone {
+                ask_on_pr_body(&f, request).await
+            } else {
+                f.ask_body(request).await
+            };
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let id = id_of(&body);
+            let job = f.queued_job(id).await;
+            let claim = f.claim().await.expect("runner claim");
+            assert_eq!(claim.spec.job_id, job);
+            assert_eq!(claim.spec.payer.0, "u1");
+            assert_eq!(
+                claim.spec.target.analysis_id(),
+                (!standalone).then_some(f.analysis)
+            );
+            assert_eq!(claim.spec.model.model, model);
+            assert_eq!(
+                claim.spec.model.reasoning_effort, expected_effort,
+                "standalone: {standalone}"
+            );
+            f.post_result(
+                &claim,
+                JobOutcome::Succeeded {
+                    output: good_answer(),
+                },
+            )
+            .await;
+            f.wait_for(id, |q| q.answered_at.is_some()).await;
+        }
     }
 }
 
@@ -3196,9 +3277,28 @@ async fn private_comment_ask_claim_has_verify_policy_and_reuses_its_private_thre
 
 #[tokio::test]
 async fn private_comment_ask_without_analysis_recovers_after_server_restart() {
+    use contracts::job::spec::ReasoningEffort;
+    use db::repo::settings::LlmSelectionUpdate;
+
     let mut f = private_fixture(true).await;
     let item = comment_item(&f.state, "restart-private").await;
     let id = QuestionId::new_random();
+    f.state
+        .db
+        .settings()
+        .set_language("u1", contracts::common::LlmLanguage::Pl, Timestamp::now())
+        .await
+        .expect("initial language");
+    f.state
+        .db
+        .settings()
+        .set_llm_selection(
+            "u1",
+            LlmSelectionUpdate::AskEffort(ReasoningEffort::Low),
+            Timestamp::now(),
+        )
+        .await
+        .expect("initial effort");
     f.state
         .db
         .questions()
@@ -3222,12 +3322,31 @@ async fn private_comment_ask_without_analysis_recovers_after_server_restart() {
         )
         .await
         .unwrap();
+    f.state
+        .db
+        .settings()
+        .set_language("u1", contracts::common::LlmLanguage::Ru, Timestamp::now())
+        .await
+        .expect("changed language");
+    f.state
+        .db
+        .settings()
+        .set_llm_selection(
+            "u1",
+            LlmSelectionUpdate::AskEffort(ReasoningEffort::High),
+            Timestamp::now(),
+        )
+        .await
+        .expect("changed effort");
     // Stop after durable submission/claim, before storing an answer.
     let state = f.state.clone();
     let follower = tokio::spawn(async move { super::job::run(&state, id).await });
     let job = f.queued_job(id).await;
     let claim = f.claim().await.unwrap();
     assert_eq!(claim.spec.job_id, job);
+    assert!(claim.spec.prompt.contains("default is Polish"));
+    assert_eq!(claim.spec.model.reasoning_effort, ReasoningEffort::Low);
+    assert!(f.question(id).await.options.is_none());
     follower.abort();
     let _ = follower.await;
     let mut config = test_config();

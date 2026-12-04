@@ -59,7 +59,7 @@ export interface ChatThread {
   followUps: AskQuestion[];
 }
 
-const asked = (a: AskQuestion, b: AskQuestion) => Date.parse(a.created_at) - Date.parse(b.created_at);
+const asked = askOrder;
 
 /** Threads oldest first; a follow-up of a follow-up joins the thread of its first question (one level). */
 export function threadsOf(questions: readonly HistoryQuestion[]): ChatThread[] {

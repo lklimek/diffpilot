@@ -47,7 +47,11 @@ pub(super) async fn submit(
         .collect();
     let payer = UserId(record.user_id.clone());
     let question = &record.question;
-    let language = match question.options.and_then(|options| options.language) {
+    let language = match question
+        .options
+        .and_then(|options| options.language)
+        .or(record.default_language)
+    {
         Some(language) => language,
         None => db.users().get(&record.user_id).await?.language,
     };
@@ -79,7 +83,7 @@ pub(super) async fn submit(
         flow_file: None,
         assessment: None,
         pr_data: None,
-        model: ask_model(db, &payer, question, &ModelContext::default()).await?,
+        model: ask_model(db, &payer, record, &ModelContext::default()).await?,
         limits: JobLimits::default(),
         payer,
         session: None,

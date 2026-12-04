@@ -3,14 +3,17 @@
 
 use contracts::agent::ask::AskOutput;
 use contracts::api::questions::{AskAnchor, AskOptions, AskQuestion, AskState};
-use contracts::common::LineRange;
+use contracts::common::{LineRange, LlmLanguage};
 use contracts::ids::{AnalysisId, CommentItemId, FlowId, JobId, QuestionId, StepId};
+use contracts::job::spec::ReasoningEffort;
 use contracts::time::Timestamp;
+use jiff::SignedDuration;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 
 use super::Db;
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
+use super::settings::{DEFAULT_ASK_EFFORT, read_selection};
 use crate::error::DbError;
 
 /// Access to questions.
@@ -112,6 +115,10 @@ pub struct QuestionRecord {
     pub pull_request_id: Option<i64>,
     /// Who asked.
     pub user_id: String,
+    /// The payer's fallback language when a standalone question was accepted.
+    pub default_language: Option<LlmLanguage>,
+    /// The payer's fallback effort when the question was accepted.
+    pub default_effort: Option<ReasoningEffort>,
     /// The `ask` job, once submitted.
     pub job_id: Option<JobId>,
     /// Tour steps the asked lines touch, chosen when the job was submitted; `None` until then (or for a step).
@@ -137,7 +144,8 @@ pub enum QuestionUpdate {
 /// job's paused credential, if still ahead (`?1` = now).
 macro_rules! question_select {
     () => {
-        "SELECT q.id, q.analysis_id, q.pull_request_id, q.item_id, q.step_id, q.path, q.side, q.start_line, q.end_line, q.user_id, q.text, q.context, q.options, q.state, q.answer, q.failure, q.job_id,
+        "SELECT q.id, q.analysis_id, q.pull_request_id, q.item_id, q.step_id, q.path, q.side, q.start_line, q.end_line, q.user_id, q.text, q.context, q.options, q.default_language, q.default_effort,
+             q.state, q.answer, q.failure, q.job_id,
              q.created_at, q.answered_at, q.touched_steps, q.kind, q.flow_id, q.parent_id, u.login AS asked_by,
              CASE WHEN q.state = 'pending' THEN
                  CASE WHEN j.state = 'paused' AND j.resumes_at > ?1 THEN j.resumes_at
@@ -194,6 +202,14 @@ fn record_from_row(row: &SqliteRow) -> Result<QuestionRecord, DbError> {
             .transpose()?,
         pull_request_id: row.try_get("pull_request_id")?,
         user_id: row.try_get("user_id")?,
+        default_language: row
+            .try_get::<Option<String>, _>("default_language")?
+            .map(|language| parse_wire(&language, "questions.default_language"))
+            .transpose()?,
+        default_effort: row
+            .try_get::<Option<String>, _>("default_effort")?
+            .map(|effort| parse_wire(&effort, "questions.default_effort"))
+            .transpose()?,
         job_id: job
             .map(|job| parse_wire(&job, "questions.job_id"))
             .transpose()?,
@@ -306,28 +322,52 @@ fn anchor_columns(anchor: &AskAnchor) -> Result<AnchorColumns<'_>, DbError> {
     })
 }
 
-// The latest admitted turn is the thread preference. Read it under the same write transaction as the insert.
-async fn effective_options(
+struct TurnSettings {
+    options: Option<String>,
+    default_effort: String,
+    created_at: Timestamp,
+}
+
+// Capture defaults and order follow-ups under the same lock as their admission.
+async fn turn_settings(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user: &str,
     parent: Option<QuestionId>,
     submitted: Option<AskOptions>,
-) -> Result<Option<String>, DbError> {
-    if let Some(options) = submitted {
-        return Ok(Some(serde_json::to_string(&options)?));
-    }
-    let Some(parent) = parent else {
-        return Ok(None);
+    now: Timestamp,
+) -> Result<TurnSettings, DbError> {
+    let previous: Option<(Option<String>, String)> = if let Some(parent) = parent {
+        sqlx::query_as(
+            "SELECT options, created_at FROM questions WHERE user_id = ?1 AND (id = ?2 OR parent_id = ?2)
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(user)
+        .bind(parent.to_string())
+        .fetch_optional(&mut **tx)
+        .await?
+    } else {
+        None
     };
-    Ok(sqlx::query_scalar(
-        "SELECT options FROM questions WHERE user_id = ?1 AND (id = ?2 OR parent_id = ?2)
-         ORDER BY rowid DESC LIMIT 1",
-    )
-    .bind(user)
-    .bind(parent.to_string())
-    .fetch_optional(&mut **tx)
-    .await?
-    .flatten())
+    let (inherited, created_at) = match previous {
+        Some((options, at)) => (
+            options,
+            now.max(parse_ts(&at, "questions.created_at")? + SignedDuration::from_micros(1)),
+        ),
+        None => (None, now),
+    };
+    let options = match submitted {
+        Some(options) => Some(serde_json::to_string(&options)?),
+        None => inherited,
+    };
+    let default_effort = read_selection(&mut **tx, user)
+        .await?
+        .and_then(|selection| selection.ask_effort)
+        .unwrap_or(DEFAULT_ASK_EFFORT);
+    Ok(TurnSettings {
+        options,
+        default_effort: wire_name(default_effort)?,
+        created_at,
+    })
 }
 
 impl Questions<'_> {
@@ -340,18 +380,19 @@ impl Questions<'_> {
     ) -> Result<Asked, DbError> {
         let anchor = anchor_columns(&question.anchor)?;
         let mut tx = super::write_tx(self.pool).await?;
-        let options = effective_options(
+        let turn = turn_settings(
             &mut tx,
             &question.user_id,
             question.parent_id,
             question.options,
+            now,
         )
         .await?;
         let inserted = sqlx::query(
             "INSERT INTO questions (id, tenant_id, analysis_id, pull_request_id, step_id, path, side, start_line,
-                 end_line, user_id, text, state, created_at, kind, flow_id, parent_id, item_id, context, options)
+                 end_line, user_id, text, state, created_at, kind, flow_id, parent_id, item_id, context, options, default_effort)
              SELECT ?1, a.tenant_id, a.id, a.pull_request_id, ?2, ?10, ?11, ?12, ?13, ?3, ?4, 'pending', ?5, ?14, ?15,
-                 ?16, ?17, ?18, ?19
+                 ?16, ?17, ?18, ?19, ?20
              FROM analyses a WHERE a.id = ?6
                  AND (SELECT COUNT(*) FROM questions WHERE analysis_id = a.id AND user_id = ?3) < ?7
                  AND (SELECT COUNT(*) FROM questions WHERE user_id = ?3 AND created_at >= ?8) < ?9",
@@ -360,7 +401,7 @@ impl Questions<'_> {
         .bind(anchor.step)
         .bind(&question.user_id)
         .bind(&question.text)
-        .bind(ts(now))
+        .bind(ts(turn.created_at))
         .bind(question.analysis_id.to_string())
         .bind(limits.per_analysis)
         .bind(ts(limits.user_window_start))
@@ -374,7 +415,8 @@ impl Questions<'_> {
         .bind(question.parent_id.map(|parent| parent.to_string()))
         .bind(anchor.item)
         .bind(&question.context)
-        .bind(options)
+        .bind(turn.options)
+        .bind(turn.default_effort)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -588,18 +630,19 @@ impl Questions<'_> {
         private: bool,
     ) -> Result<Asked, DbError> {
         let mut tx = super::write_tx(self.pool).await?;
-        let options = effective_options(
+        let turn = turn_settings(
             &mut tx,
             &question.user_id,
             question.parent_id,
             question.options,
+            now,
         )
         .await?;
         let inserted = sqlx::query(
             "INSERT INTO questions (id, tenant_id, analysis_id, pull_request_id, user_id, text, state, created_at, kind,
-                 parent_id, item_id, private_ask, context, options)
+                 parent_id, item_id, private_ask, context, options, default_effort, default_language)
              SELECT ?1, i.tenant_id, NULL, i.pull_request_id, ?2, ?3, 'pending', ?4, 'comment_item', ?5, i.id, ?11,
-                    ?12, ?13
+                    ?12, ?13, ?14, CASE WHEN ?11 THEN (SELECT language FROM users WHERE id = ?2) END
              FROM comment_items i WHERE i.id = ?6 AND i.pull_request_id = ?7
                  AND (SELECT COUNT(*) FROM questions WHERE pull_request_id = ?7 AND user_id = ?2
                       AND kind = 'comment_item') < ?8
@@ -608,7 +651,7 @@ impl Questions<'_> {
         .bind(question.id.to_string())
         .bind(&question.user_id)
         .bind(&question.text)
-        .bind(ts(now))
+        .bind(ts(turn.created_at))
         .bind(question.parent_id.map(|parent| parent.to_string()))
         .bind(question.item.to_string())
         .bind(question.pull_request_id)
@@ -617,7 +660,8 @@ impl Questions<'_> {
         .bind(limits.per_user)
         .bind(private)
         .bind(&question.context)
-        .bind(options)
+        .bind(turn.options)
+        .bind(turn.default_effort)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -1109,7 +1153,9 @@ mod tests {
         let (other, _) = store(AskAnchor::Pr, None, "the PR?", 1).await;
         let (first, stored) = store(flow.clone(), Some(root), "and then?", 2).await;
         assert_eq!(stored.question.parent_id, Some(root));
-        let (second, _) = store(flow.clone(), Some(root), "and after?", 3).await;
+        // This request started before the other follow-up, but was admitted after it.
+        let (second, last) = store(flow.clone(), Some(root), "and after?", 1).await;
+        assert!(last.question.created_at > stored.question.created_at);
         let texts = |records: Vec<QuestionRecord>| -> Vec<String> {
             records
                 .into_iter()
