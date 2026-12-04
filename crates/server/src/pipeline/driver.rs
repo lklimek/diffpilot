@@ -1,6 +1,6 @@
 //! The driver of one analysis: stages, generations (repair runs), progress and the end of the analysis.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use analysis::diff::FileDiff;
@@ -11,7 +11,7 @@ use contracts::agent::plan::{PlanOutput, PlannedFlow, UnassignedHunk};
 use contracts::agent::pr_context::PrContextOutput;
 use contracts::agent::{self as agent, JobKind};
 use contracts::api::analyses::{AnalysisState, AnalysisSummary, FlowRef};
-use contracts::api::tour::UnexplainedReason;
+use contracts::api::tour::{ThreadsStatus, UnexplainedReason};
 use contracts::common::FileRanges;
 use contracts::ids::{AnalysisId, FlowId, JobId};
 use contracts::job::access::AgentAccess;
@@ -699,26 +699,31 @@ impl Driver<'_> {
                     }
                 }
                 JobStage::PrContext => {
-                    let context: PrContextOutput = self.parse(&stage, output.clone())?;
-                    match verdict::pr_context(Arc::clone(&self.facts), context.clone()).await? {
-                        Ok(()) => {
-                            self.state
-                                .db
-                                .documents()
-                                .put_agent_output(
-                                    self.analysis,
-                                    DocumentKind::PrContext,
-                                    "",
-                                    &context,
-                                    github_access,
-                                    Timestamp::now(),
-                                )
-                                .await?;
-                            self.results.pr_context = Some(context);
-                            self.set_progress().await?;
-                            None
+                    let mut context: PrContextOutput = self.parse(&stage, output.clone())?;
+                    if let Some(issues) = self.fresh_context_issues(&context) {
+                        Some(issues)
+                    } else {
+                        match verdict::pr_context(Arc::clone(&self.facts), context.clone()).await? {
+                            Ok(()) => {
+                                self.finalize_relocations(&mut context).await;
+                                self.state
+                                    .db
+                                    .documents()
+                                    .put_agent_output(
+                                        self.analysis,
+                                        DocumentKind::PrContext,
+                                        "",
+                                        &context,
+                                        github_access,
+                                        Timestamp::now(),
+                                    )
+                                    .await?;
+                                self.results.pr_context = Some(context);
+                                self.set_progress().await?;
+                                None
+                            }
+                            Err(issues) => Some(issues),
                         }
-                        Err(issues) => Some(issues),
                     }
                 }
                 JobStage::Flow(id) => {
@@ -886,6 +891,159 @@ impl Driver<'_> {
         ))
     }
 
+    fn fresh_context_issues(&self, context: &PrContextOutput) -> Option<Vec<VerifyIssue>> {
+        let mut issues = Vec::new();
+        let mut check = |invalid: bool, kind, message: &str| {
+            if invalid {
+                issues.push(VerifyIssue {
+                    kind,
+                    message: message.to_owned(),
+                });
+            }
+        };
+        check(
+            context.fit_assessment.is_none() || !context.fit_questions.is_empty(),
+            VerifyIssueKind::AssessmentMissing,
+            "provide fit_assessment and leave the legacy fit_questions list empty",
+        );
+        let threads = self
+            .snapshot
+            .threads
+            .iter()
+            .take(prompts::MAX_RELOCATION_THREADS);
+        if let Some(assessment) = &context.relocation_assessment {
+            for recommendation in &assessment.recommendations {
+                let source = &recommendation.source;
+                let changed = self.facts.files.iter().any(|file| {
+                    file.path == source.file
+                        && file
+                            .hunks
+                            .iter()
+                            .any(|hunk| hunk.added.contains(&source.line))
+                });
+                let mut discussed = false;
+                for id in &recommendation.review_threads {
+                    let thread = threads.clone().find(|thread| &thread.id == id);
+                    check(
+                        thread.is_none(),
+                        VerifyIssueKind::UnknownThread,
+                        "relocation review_threads must use exact ids from the supplied discussion",
+                    );
+                    discussed |= thread.is_some_and(|thread| {
+                        thread.path == source.file
+                            && !thread.is_outdated
+                            && thread.line.is_none_or(|end| {
+                                thread.side == Some(contracts::common::LineSide::Head)
+                                    && (thread.start_line.unwrap_or(end)..=end)
+                                        .contains(&source.line)
+                            })
+                    });
+                }
+                check(
+                    !changed && !discussed,
+                    VerifyIssueKind::RangeOutsideHunk,
+                    "relocation source must be a changed head line or the head location discussed by a cited review thread",
+                );
+            }
+        } else {
+            check(
+                true,
+                VerifyIssueKind::AssessmentMissing,
+                "provide relocation_assessment with recommendations and coverage limits",
+            );
+        }
+        (!issues.is_empty()).then_some(issues)
+    }
+
+    async fn finalize_relocations(&self, context: &mut PrContextOutput) {
+        let Some(assessment) = &mut context.relocation_assessment else {
+            return;
+        };
+        let matches_location =
+            |repo: &contracts::common::RepoRef,
+             location: &contracts::agent::pr_context::ExternalRelocationLocation| {
+                repo.owner.eq_ignore_ascii_case(&location.repo.owner)
+                    && repo.name.eq_ignore_ascii_case(&location.repo.name)
+            };
+        let mut distinct = HashSet::new();
+        let candidates: Vec<_> = assessment
+            .recommendations
+            .iter()
+            .filter_map(|recommendation| recommendation.destination.external.as_ref())
+            .filter(|location| {
+                self.facts
+                    .prepass
+                    .related_repos
+                    .iter()
+                    .any(|repo| matches_location(repo, location))
+                    || self.dependencies.as_ref().is_some_and(|map| {
+                        map.external.iter().any(|dependency| {
+                            use analysis::deps::CrateSource;
+                            match &dependency.source {
+                                CrateSource::Git {
+                                    repo: Some(repo), ..
+                                }
+                                | CrateSource::Path {
+                                    repo: Some(repo), ..
+                                } => matches_location(repo, location),
+                                _ => false,
+                            }
+                        })
+                    })
+            })
+            .filter(|&location| distinct.insert(location))
+            .cloned()
+            .collect();
+        let verified =
+            crate::github::related::verify_public_lines(&self.state.config.github, candidates)
+                .await;
+        let before = assessment.recommendations.len();
+        assessment.recommendations.retain(|recommendation| {
+            recommendation
+                .destination
+                .external
+                .as_ref()
+                .is_none_or(|location| verified.contains(location))
+        });
+        if assessment.recommendations.len() != before {
+            assessment.limits.push(
+                "Some external destinations could not be confirmed at a public pinned revision."
+                    .to_owned(),
+            );
+        }
+        if self.snapshot.threads_status != ThreadsStatus::Checked
+            || self.snapshot.threads.len() > prompts::MAX_RELOCATION_THREADS
+            || self
+                .snapshot
+                .threads
+                .iter()
+                .any(|thread| thread.comment_count > 1 || thread.excerpt.ends_with('…'))
+        {
+            assessment.limits.push(
+                "Only part of the review discussion was available in the analysis snapshot."
+                    .to_owned(),
+            );
+        }
+        let mut merged: Vec<contracts::agent::pr_context::RelocationRecommendation> = Vec::new();
+        for recommendation in std::mem::take(&mut assessment.recommendations) {
+            if let Some(previous) = merged.iter_mut().find(|previous| {
+                previous.source == recommendation.source
+                    && previous.destination == recommendation.destination
+            }) {
+                previous
+                    .review_threads
+                    .extend(recommendation.review_threads);
+            } else {
+                merged.push(recommendation);
+            }
+        }
+        for recommendation in &mut merged {
+            recommendation.review_threads.sort_unstable();
+            recommendation.review_threads.dedup();
+        }
+        assessment.recommendations = merged;
+    }
+
     /// The stage's prompt: its task, or a repair run of it.
     fn prompt(
         &self,
@@ -943,6 +1101,7 @@ impl Driver<'_> {
                     description: self.snapshot.description.as_deref(),
                     profile,
                     dependencies: view.as_ref(),
+                    relocation_threads: &self.snapshot.threads,
                 };
                 finish(RepairOf::PrContext(&input), &|| prompts::pr_context(&input))?
             }

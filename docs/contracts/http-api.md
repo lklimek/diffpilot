@@ -296,7 +296,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   pull request before the write is `github_unavailable` with nothing sent; any other answer to the write is
   `github_unavailable` (the mark may have changed; read again). One write per user and analysis runs at a time; a
   second one meanwhile is `conflict` before any GitHub call. Nothing is stored locally.
-- **Dependencies** (R15, v1.2; ADR-021). The Cargo map of the head commit: `status` (`available`, or `not_rust`: no
+- **Dependencies** (R15; ADR-021). `relocations` (v1.9) contains `state` (`not_assessed`, `in_progress`,
+  `partial` or `assessed`), `limits` and the LLM's `recommendations` with reviewed source, destination and
+  any originating review threads. The field is independent of the Cargo map. The tree uses the Cargo map of the head commit: `status` (`available`, or `not_rust`: no
   `Cargo.toml` at head, nothing checked), `controlled_owners` (the pull
   request's owner plus Settings, as applied to this response), `limits` (what was cut, not read or not resolved, with paths: `manifests_cut`,
   `manifest_unreadable`, `lock_unreadable`, `no_lock_file`, `workspace_unresolved`, `workspace_entries_cut`, `target_specific`,

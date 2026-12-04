@@ -6,7 +6,7 @@ import { count, hasChangedCrate, type DepsLinks } from "./model";
 
 /** The sentence of a repository without Cargo (brief 2026-11-20: Not available). */
 export const NOT_RUST =
-  "Dependencies: not available — this view reads Cargo (Rust) workspaces only; nothing was checked.";
+  "Cargo dependency tree is unavailable. No Cargo.toml was found at the reviewed revision.";
 
 function limitText(limit: DependencyLimit): string {
   switch (limit.kind) {
@@ -104,14 +104,6 @@ export function DependencyNotices({
           : ". No other organisation is listed in GitHub sync."}{" "}
         {settings}
       </p>
-      {view.notes === "pending" && (
-        <p className="m-0 text-muted">
-          LLM notes are not written yet: they come with the plan of this analysis.
-        </p>
-      )}
-      {view.notes === "not_produced" && (
-        <p className="m-0 text-muted">LLM notes were not produced for this analysis.</p>
-      )}
     </div>
   );
 }

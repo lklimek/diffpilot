@@ -112,51 +112,94 @@
       "why_needed": "Issue #470: the wallet UI hung for 30 s on unreachable peers, and short outages reach wallet users as “offline”.",
       "what_it_gives": "A call is tried up to 3 times and a dead peer is noticed after 5 s instead of 30 s, so one late reply no longer shows the wallet as offline.",
       "related_work": [],
-      "fit_questions": [
+      "fit_questions": [],
+      "fit_assessment": [
         {
-          "question": "Right layer? Retry sits in RpcClient while #479 adds it in HttpTransport; should there be only one?",
-          "topic": "layer_or_repository",
+          "concern": "Does the HTTP transport retry requests already retried by RpcClient?",
+          "topic": "duplicate_mechanism",
+          "status": "ok",
+          "checked": "Read RpcClient::send and HttpTransport::execute at the reviewed commit. Inspected code; tests were not run.",
+          "rationale": "HttpTransport::execute calls the HTTP sender once under a timeout. RpcClient owns the retry loop over that method.",
+          "consequence": null,
+          "missing_evidence": null,
+          "action": null,
           "evidence": [
+            {
+              "file": "src/rpc/client.rs",
+              "side": "head",
+              "line": 97
+            },
             {
               "file": "src/rpc/transport.rs",
               "side": "head",
-              "line": 40
+              "line": 41
+            }
+          ],
+          "related_references": []
+        },
+        {
+          "concern": "Retry ownership between header sync and the RPC client",
+          "topic": "duplicate_mechanism",
+          "status": "needs_changes",
+          "checked": "Traced retry_headers through fetch_headers into RpcClient::send and read the default RetryPolicy. Tests were not run.",
+          "rationale": "retry_headers tries fetch_headers three times. fetch_headers calls RpcClient::send, which retries timeouts up to three attempts under the default policy.",
+          "consequence": "One repeatedly timed-out header request can cause nine sends and compound the wait.",
+          "missing_evidence": null,
+          "action": "Let RpcClient own timeout retries. When it returns RpcError::Exhausted, stop retry_headers and return the error. Add a test asserting three sends for repeated timeouts.",
+          "evidence": [
+            {
+              "file": "src/sync/mod.rs",
+              "side": "head",
+              "line": 90
+            },
+            {
+              "file": "src/sync/mod.rs",
+              "side": "head",
+              "line": 65
             },
             {
               "file": "src/rpc/client.rs",
               "side": "head",
               "line": 99
-            }
-          ]
-        },
-        {
-          "question": "Oversized for the problem? #470 is about the wait time; would the timeout change in src/config.rs:23 alone fix it?",
-          "topic": "size_for_problem",
-          "evidence": [
-            {
-              "file": "src/config.rs",
-              "side": "head",
-              "line": 23
-            }
-          ]
-        },
-        {
-          "question": "Duplicates an existing mechanism? sync::retry_headers already loops on failure; does header sync now retry inside a retry?",
-          "topic": "duplicate_mechanism",
-          "evidence": [
-            {
-              "file": "src/sync/mod.rs",
-              "side": "head",
-              "line": 88
             },
             {
-              "file": "src/sync/mod.rs",
+              "file": "src/rpc/retry.rs",
               "side": "head",
-              "line": 90
+              "line": 17
             }
-          ]
+          ],
+          "related_references": []
+        },
+        {
+          "concern": "Retries inside the concrete HTTP client used by Transport",
+          "topic": "other",
+          "status": "uncertain",
+          "checked": "Read Transport::new and Transport::execute and looked for the HttpClient implementation in the fixture tree. Tests were not run.",
+          "rationale": "Transport passes the request to HttpClient::send once. Any retries inside that call depend on the concrete HTTP client.",
+          "consequence": null,
+          "missing_evidence": "The implementation of HttpClient::send and its default retry configuration were unavailable.",
+          "action": "Inspect the HttpClient version and default retry setting used in production. Confirm whether send retries a connection failure before changing the RPC retry policy.",
+          "evidence": [
+            {
+              "file": "src/rpc/transport.rs",
+              "side": "head",
+              "line": 36
+            },
+            {
+              "file": "src/rpc/transport.rs",
+              "side": "head",
+              "line": 41
+            }
+          ],
+          "related_references": []
         }
-      ]
+      ],
+      "relocation_assessment": {
+        "limits": [
+          "Only part of the review discussion was available in the analysis snapshot."
+        ],
+        "recommendations": []
+      }
     }
   },
   "flows": [

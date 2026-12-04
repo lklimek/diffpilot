@@ -32,6 +32,17 @@
       "description": "Whether the LLM's notes exist for this analysis.",
       "$ref": "#/$defs/NotesState"
     },
+    "relocations": {
+      "description": "Actionable architectural relocations from PR context, independent of the Cargo map.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RelocationsView"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "repositories": {
       "description": "This repository first, then controlled GitHub repositories, other GitHub repositories, other git URLs,\nregistries, paths and unknown sources, holding the direct dependencies of the changed crates.",
       "type": "array",
@@ -305,6 +316,223 @@
         }
       ]
     },
+    "RelocationsView": {
+      "description": "The project-scale relocation assessment shown before the dependency tree.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "description": "Whether this analysis has relocation coverage.",
+          "$ref": "#/$defs/RelocationState"
+        },
+        "limits": {
+          "description": "Specific coverage gaps, when known.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recommendations": {
+          "description": "Verified destinations and their LLM recommendations.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RelocationRecommendation"
+          }
+        }
+      },
+      "required": [
+        "state",
+        "limits",
+        "recommendations"
+      ]
+    },
+    "RelocationState": {
+      "description": "Coverage of the relocation analysis, independent of the Rust dependency map.",
+      "oneOf": [
+        {
+          "description": "Stored output predates relocation analysis, or the job stopped without a result.",
+          "type": "string",
+          "const": "not_assessed"
+        },
+        {
+          "description": "PR context is being prepared or investigated.",
+          "type": "string",
+          "const": "in_progress"
+        },
+        {
+          "description": "Available evidence or review threads covered only part of the assessment.",
+          "type": "string",
+          "const": "partial"
+        },
+        {
+          "description": "The assessment finished without a reported gap.",
+          "type": "string",
+          "const": "assessed"
+        }
+      ]
+    },
+    "RelocationRecommendation": {
+      "description": "A specific responsibility that should move across an architectural boundary.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "The current code location at the reviewed head.",
+          "$ref": "#/$defs/Evidence"
+        },
+        "destination": {
+          "description": "An existing target or the existing boundary for a proposed target.",
+          "$ref": "#/$defs/RelocationDestination"
+        },
+        "responsibility": {
+          "description": "The code responsibility to move.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "What makes the destination the right owner.",
+          "type": "string"
+        },
+        "review_threads": {
+          "description": "Identity of each review thread that originated or supports the recommendation.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "source",
+        "destination",
+        "responsibility",
+        "reason",
+        "review_threads"
+      ]
+    },
+    "Evidence": {
+      "description": "A line the agent actually read and cites as evidence.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "Repository-relative path on that side.",
+          "type": "string"
+        },
+        "side": {
+          "description": "head for the checked-out code; base only for removed code read from the base commit.",
+          "$ref": "#/$defs/LineSide"
+        },
+        "line": {
+          "description": "1-based line number on that side.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "file",
+        "side",
+        "line"
+      ]
+    },
+    "LineSide": {
+      "description": "Commit a line number refers to. Head is the common case (final code); base only for code that no longer\nexists at the head commit (a deleted file, an emptied file, removed lines without a head line to anchor to).",
+      "oneOf": [
+        {
+          "description": "Lines of the head commit.",
+          "type": "string",
+          "const": "head"
+        },
+        {
+          "description": "Lines of the base commit (removed code).",
+          "type": "string",
+          "const": "base"
+        }
+      ]
+    },
+    "RelocationDestination": {
+      "description": "Destination evidence for an architectural relocation.",
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "description": "Existing code or ownership evidence at the reviewed head, including the parent of a proposed component.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Evidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposed": {
+          "description": "Proposed component name, if the recommendation creates a new component. Displayed as text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "external": {
+          "description": "An existing location in a related public GitHub repository. Exclusive with local evidence.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalRelocationLocation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ExternalRelocationLocation": {
+      "description": "A pinned external file and line that the server independently checks before publication.",
+      "type": "object",
+      "properties": {
+        "repo": {
+          "description": "GitHub repository from the supplied project context.",
+          "$ref": "#/$defs/RepoRef"
+        },
+        "revision": {
+          "description": "Pinned full commit hash.",
+          "$ref": "#/$defs/CommitSha"
+        },
+        "file": {
+          "description": "Existing file, relative to that repository.",
+          "type": "string"
+        },
+        "line": {
+          "description": "First evidence line.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "repo",
+        "revision",
+        "file",
+        "line"
+      ]
+    },
+    "RepoRef": {
+      "description": "A GitHub repository.",
+      "type": "object",
+      "properties": {
+        "owner": {
+          "description": "Owner (user or organisation) login.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Repository name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ]
+    },
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    },
     "DependencyRepository": {
       "description": "A repository or other source of crates.",
       "type": "object",
@@ -382,24 +610,6 @@
           "type": "string",
           "const": "unknown"
         }
-      ]
-    },
-    "RepoRef": {
-      "description": "A GitHub repository.",
-      "type": "object",
-      "properties": {
-        "owner": {
-          "description": "Owner (user or organisation) login.",
-          "type": "string"
-        },
-        "name": {
-          "description": "Repository name.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "owner",
-        "name"
       ]
     },
     "DependencyCrate": {
@@ -775,21 +985,6 @@
         "file",
         "side",
         "range"
-      ]
-    },
-    "LineSide": {
-      "description": "Commit a line number refers to. Head is the common case (final code); base only for code that no longer\nexists at the head commit (a deleted file, an emptied file, removed lines without a head line to anchor to).",
-      "oneOf": [
-        {
-          "description": "Lines of the head commit.",
-          "type": "string",
-          "const": "head"
-        },
-        {
-          "description": "Lines of the base commit (removed code).",
-          "type": "string",
-          "const": "base"
-        }
       ]
     },
     "LineRange": {

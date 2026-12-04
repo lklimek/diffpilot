@@ -281,7 +281,11 @@ fn samples() -> Vec<(JobKind, Value)> {
                 "problem": "Timeouts fail the whole call.", "why_needed": "Slow nodes.",
                 "what_it_gives": "Fewer failed payments.",
                 "related_work": [{"reference": "acme/node-client#479", "kind": "competing_solution", "overlap": "Also retries."}],
-                "fit_questions": [{"question": "Should retries live in the transport?", "topic": "layer_or_repository", "evidence": evidence}]
+                "fit_questions": [],
+                "fit_assessment": [{"concern": "Where should retries live?", "topic": "layer_or_repository", "status": "ok",
+                    "checked": "Inspected the caller and service implementation.", "rationale": "The caller owns retry policy.",
+                    "consequence": null, "missing_evidence": null, "action": null, "evidence": evidence, "related_references": []}],
+                "relocation_assessment": {"limits": [], "recommendations": []}
             }),
         ),
         (

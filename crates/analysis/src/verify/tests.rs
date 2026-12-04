@@ -443,6 +443,8 @@ fn pr_context_rejects_empty_texts_and_evidence_outside_the_tree() {
             kind: RelatedWorkKind::CompetingSolution,
             overlap: String::new(),
         }],
+        fit_assessment: None,
+        relocation_assessment: None,
         fit_questions: vec![FitQuestion {
             question: "Is the client the right layer?".to_owned(),
             topic: FitTopic::LayerOrRepository,
@@ -734,6 +736,8 @@ fn each_output_is_verified_with_its_own_bounded_read() {
             why_needed: "w".to_owned(),
             what_it_gives: "g".to_owned(),
             related_work: Vec::new(),
+            fit_assessment: None,
+            relocation_assessment: None,
             fit_questions: Vec::new(),
         },
         flows: &outputs,
@@ -954,7 +958,7 @@ proptest::proptest! {
                 why_needed: "w".to_owned(),
                 what_it_gives: "g".to_owned(),
                 related_work: Vec::new(),
-                fit_questions: Vec::new(),
+                fit_assessment: None,                relocation_assessment: None,                fit_questions: Vec::new(),
             },
             flows: &outputs,
             thread_aliases: &BTreeMap::new(),
@@ -1026,6 +1030,8 @@ fn pr_context_does_not_invent_stacked_relationships() {
             kind: contracts::common::RelatedWorkKind::StackedPr,
             overlap: "Already merged beneath the supplied base.".to_owned(),
         }],
+        fit_assessment: None,
+        relocation_assessment: None,
         fit_questions: vec![],
     };
     assert!(pr_context(&output, &LineFacts::default()).is_err());
@@ -1395,4 +1401,87 @@ fn review_crate_note_hunks_are_unique() {
         .map(|h| h.0.as_str())
         .collect();
     assert_eq!(hunks, ["h1", "h2"]);
+}
+
+#[test]
+fn pr_context_checks_fresh_fit_outcomes_and_existing_relocation_targets() {
+    let mut output = Fixture::new().pr_context;
+    output.fit_questions.clear();
+    let at = |file: &str, line| Evidence {
+        side: LineSide::Head,
+        file: file.into(),
+        line,
+    };
+    let source = at("src/rpc/client.rs", 3);
+    let owner = at("src/rpc/transport.rs", 7);
+    output.fit_assessment = Some(vec![contracts::agent::pr_context::FitAssessment {
+        concern: "Who retries a timeout?".into(),
+        topic: FitTopic::DuplicateMechanism,
+        status: contracts::agent::pr_context::FitStatus::Uncertain,
+        checked: "Inspected the caller and the adapter.".into(),
+        rationale: "The provider owns the retry policy.".into(),
+        consequence: None,
+        missing_evidence: Some("The deployed provider's configuration was unavailable.".into()),
+        action: Some("Inspect max_attempts in the deployed provider's configuration.".into()),
+        evidence: vec![source.clone()],
+        related_references: vec![],
+    }]);
+    output.relocation_assessment = Some(contracts::agent::pr_context::RelocationAssessment {
+        limits: vec![],
+        recommendations: vec![contracts::agent::pr_context::RelocationRecommendation {
+            source,
+            destination: contracts::agent::pr_context::RelocationDestination {
+                evidence: Some(owner),
+                proposed: Some("retry policy module".into()),
+                external: None,
+            },
+            responsibility: "Retry policy".into(),
+            reason: "The transport boundary controls whether a request can safely be retried."
+                .into(),
+            review_threads: vec!["thread-1".into()],
+        }],
+    });
+    let mut facts = LineFacts::default();
+    facts.insert(
+        LineSide::Head,
+        "src/rpc/client.rs",
+        FileFacts {
+            line_count: 10,
+            blank_lines: vec![],
+        },
+    );
+    facts.insert(
+        LineSide::Head,
+        "src/rpc/transport.rs",
+        FileFacts {
+            line_count: 10,
+            blank_lines: vec![],
+        },
+    );
+    assert!(pr_context(&output, &facts).is_ok());
+    assert_eq!(pr_context_files(&output).len(), 2);
+    output.fit_assessment.as_mut().unwrap()[0].action = None;
+    output
+        .relocation_assessment
+        .as_mut()
+        .unwrap()
+        .recommendations[0]
+        .destination
+        .evidence
+        .as_mut()
+        .unwrap()
+        .line = 40;
+    let Err(VerifyError::Rejected(issues)) = pr_context(&output, &facts) else {
+        panic!("a recommendation must specify an action and lead to an existing line");
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.kind == VerifyIssueKind::AssessmentActionMissing)
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.kind == VerifyIssueKind::LineOutOfRange)
+    );
 }

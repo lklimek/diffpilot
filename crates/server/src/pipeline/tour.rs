@@ -537,6 +537,9 @@ pub fn project(input: &Projection<'_>) -> Tour {
         tracing::warn!(analysis = %input.summary.id, items = llm.related_work.len(),
             "related work listed by an agent without GitHub access; it is not shown");
         llm.related_work.clear();
+        for item in llm.fit_assessment.iter_mut().flatten() {
+            item.related_references.clear();
+        }
     }
     Tour {
         analysis: input.summary.clone(),

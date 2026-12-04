@@ -1,12 +1,15 @@
 import type { PrRef } from "../../api/generated/types";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useOutletContext, Navigate, useLocation, useNavigate, useParams } from "react-router";
-import { ApiError, errorText } from "../../api/client";
+import { useQuery } from "@tanstack/react-query";
+import { api, ApiError, errorText } from "../../api/client";
 import { routes } from "../../api/generated/routes";
-import type { AnalysisId, FilesResponse, Tour } from "../../api/generated/types";
+import type { AnalysisId, FilesResponse, RelocationState, Tour } from "../../api/generated/types";
 import { useDependencies, useFiles, useMe, useTour } from "../../api/queries";
 import { buttonClass } from "../../components/button/button";
 import { DependencyNotices } from "../../components/deps/DependencyNotices";
+import { LineLinkTo } from "../../components/deps/LineLinkTo";
+import { Relocations } from "../../components/deps/Relocations";
 import { DependencyTree } from "../../components/deps/DependencyTree";
 import {
   crateFromHash,
@@ -20,10 +23,11 @@ import { filesHash } from "../../components/files/model";
 import { githubLineUrl } from "../../components/github/links";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { Tooltip } from "../../components/tooltip/Tooltip";
+import { inApp } from "../../components/inApp";
 import { ReviewTopBar } from "../shell/ReviewTopBar";
 import { GITHUB_SYNC_SETTINGS_PATH } from "../shell/paths";
 import { checksHref } from "../tour/review";
-import { analysisPath, analysisProgressPath, commentsPath, prPath } from "../pr/paths";
+import { analysisPath, analysisProgressPath, commentsPath, githubThreadPath, prPath } from "../pr/paths";
 
 const SHOW_UNCHANGED = "diffpilot.deps.show-unchanged";
 
@@ -52,7 +56,6 @@ function loadOpen(id: AnalysisId): Record<string, boolean> {
 export function DependenciesScreen() {
   const { analysisId = "" } = useParams();
   const pr = useOutletContext<PrRef>();
-  const location = useLocation();
   const me = useMe();
   const tour = useTour(analysisId);
   const files = useFiles(analysisId);
@@ -60,13 +63,15 @@ export function DependenciesScreen() {
   const notFinished = [tour.error, files.error].some(
     (e) => e instanceof ApiError && e.code === "analysis_not_finished",
   );
-  if (notFinished)
-    return (
-      <Navigate
-        to={{ pathname: analysisProgressPath(pr, analysisId), search: location.search, hash: location.hash }}
-        replace
-      />
-    );
+  const refetchTour = tour.refetch;
+  const refetchFiles = files.refetch;
+  const fetchReady = useCallback(() => {
+    void refetchTour();
+    void refetchFiles();
+  }, [refetchTour, refetchFiles]);
+  if (notFinished) {
+    return <PendingDependencies analysisId={analysisId} pr={pr} login={login} onReady={fetchReady} />;
+  }
   const failed = [tour, files].find((q) => q.isError && !q.data);
   if (failed) {
     return (
@@ -95,6 +100,48 @@ export function DependenciesScreen() {
       files={files.data}
       login={login}
     />
+  );
+}
+
+function PendingDependencies({
+  analysisId,
+  pr,
+  login,
+  onReady,
+}: {
+  analysisId: AnalysisId;
+  pr: PrRef;
+  login: string | null;
+  onReady: () => void;
+}) {
+  const { data, error } = useQuery({
+    queryKey: ["dependencies-analysis", analysisId],
+    queryFn: () => api.getAnalysis(analysisId),
+    refetchInterval: (query) =>
+      query.state.data?.review_ready || query.state.data?.finished_at ? false : 3000,
+  });
+  const ready = data?.review_ready === true || data?.state.state === "finished";
+  useEffect(() => {
+    if (ready) onReady();
+  }, [ready, onReady]);
+  const stopped = data?.state.state === "failed" || data?.state.state === "cancelled";
+  const state: RelocationState = stopped ? "not_assessed" : "in_progress";
+  return (
+    <Shell login={login}>
+      <h1 className="text-[22px] font-bold">Dependencies</h1>
+      {error ? (
+        <StatusMessage kind="error">{errorText(error)}</StatusMessage>
+      ) : data ? (
+        <Relocations
+          view={{ state, limits: [], recommendations: [] }}
+          codeLink={() => null}
+          threadLink={() => null}
+        />
+      ) : (
+        <StatusMessage kind="loading">Loading the dependencies…</StatusMessage>
+      )}
+      <a href={analysisProgressPath(pr, analysisId)}>Analysis progress</a>
+    </Shell>
   );
 }
 
@@ -127,6 +174,8 @@ function DependenciesView({
   const [showUnchanged, setShowUnchanged] = useState(loadShowUnchanged);
   const location = useLocation();
   const target = crateFromHash(location.hash);
+  const [inspectTree, setInspectTree] = useState(false);
+  const showTree = inspectTree || target !== null;
   const unchanged =
     deps.data?.repositories.reduce((total, repo) => total + repo.crates.filter(unchangedCrate).length, 0) ??
     0;
@@ -211,8 +260,36 @@ function DependenciesView({
   } else {
     body = (
       <>
-        <DependencyNotices view={deps.data} prOwner={pr.repo.owner} links={links} />
-        {deps.data.status === "available" && (
+        <Relocations
+          view={deps.data.relocations}
+          codeLink={(line) => <LineLinkTo target={line} links={links} />}
+          threadLink={(id) => {
+            const href = githubThreadPath(pr, id, analysisId);
+            return (
+              <a
+                key={id}
+                href={href}
+                className="w-fit"
+                onClick={(event) => inApp(event, () => void navigate(href))}
+              >
+                Review discussion
+              </a>
+            );
+          }}
+        />
+        <button
+          type="button"
+          className={`${buttonClass("plain")} w-fit`}
+          aria-expanded={showTree}
+          onClick={() => {
+            if (target) void navigate({ ...location, hash: "" }, { replace: true });
+            setInspectTree(!showTree);
+          }}
+        >
+          {showTree ? "Hide dependency tree" : "Inspect dependency tree"}
+        </button>
+        {showTree && <DependencyNotices view={deps.data} prOwner={pr.repo.owner} links={links} />}
+        {showTree && deps.data.status === "available" && (
           <>
             {unchanged > 0 && (
               <label className="flex min-h-6 w-fit cursor-pointer items-center gap-2 text-sm">
@@ -280,10 +357,6 @@ function DependenciesView({
         className="grid max-w-[1400px] content-start gap-3 px-8 py-5"
       >
         <h1 className="text-[22px] font-bold">Dependencies</h1>
-        <p className="m-0 text-muted">
-          Crates this pull request changes, what they depend on in your organisations, and what was added for
-          other crates&apos; types.
-        </p>
         {body}
       </main>
     </div>

@@ -1,6 +1,6 @@
 // Code of the review screen: ranges fetched here and drawn by the code-view components (rule A7).
 import type { UseQueryResult } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { CodeViewProps } from "../../components/code-view/CodeView";
 import { errorText } from "../../api/client";
 import type {
@@ -17,6 +17,7 @@ import type {
   PendingComment,
   PrFile,
   RangeQuery,
+  RelocationRecommendation,
   RiskBand,
 } from "../../api/generated/types";
 import { useDiff, useLines, type CodeRevision } from "../../api/queries";
@@ -25,6 +26,7 @@ import { ClassicDiff } from "../../components/code-view/ClassicDiff";
 import { CodeView } from "../../components/code-view/CodeView";
 import type { MarkerTarget } from "../../components/code-view/markers";
 import type { GithubThreadActions } from "../../components/comments/GithubThreadPreview";
+import { RelocationMarker, relocationKey } from "../../components/deps/Relocations";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { pathOn } from "../../components/files/model";
 import { githubLineUrls, type PrLinkBase } from "../../components/github/links";
@@ -76,6 +78,7 @@ export interface CodeContext {
   analysisId: AnalysisId;
   pr?: PrLinkBase;
   files?: readonly PrFile[];
+  relocations?: readonly RelocationRecommendation[];
   threads: readonly GithubThread[];
   comments: readonly PendingComment[];
   /** The line a comment is being written on (its file only is marked). */
@@ -132,6 +135,21 @@ interface LinesCodeProps extends Pick<
   onSelectAnnotation?: (ids: AnnotationId[]) => void;
 }
 
+function codeRelocations(ctx: Pick<CodeContext, "pr" | "relocations">, path: string) {
+  const pr = ctx.pr;
+  if (!pr || !ctx.relocations?.length) return;
+  const byLine = new Map<string, ReactNode[]>();
+  for (const move of ctx.relocations) {
+    if (move.source.file !== path) continue;
+    const key = `${move.source.side}:${move.source.line}`;
+    byLine.set(key, [
+      ...(byLine.get(key) ?? []),
+      <RelocationMarker key={relocationKey(move)} pr={pr} move={move} />,
+    ]);
+  }
+  return byLine;
+}
+
 /** A code view of fetched lines, or their loading / error state; truncated removed blocks load on demand. */
 export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
   // Removed blocks whose rest the user asked for, by their first base line.
@@ -160,6 +178,7 @@ export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
         githubLine={githubLine}
         {...view}
         threads={ctx.threads}
+        relocations={codeRelocations(ctx, data.path)}
         comments={ctx.comments}
         revealComment={ctx.revealComment}
         onEditComment={ctx.onEditComment}
@@ -369,7 +388,14 @@ export function DiffCode({
   /** The reviewer's pending comments with edit and delete, marked on their lines. */
   comments?: Pick<
     CodeContext,
-    "comments" | "onEditComment" | "onDeleteComment" | "onAskLine" | "askStatus" | "pr" | "files"
+    | "comments"
+    | "onEditComment"
+    | "onDeleteComment"
+    | "onAskLine"
+    | "askStatus"
+    | "pr"
+    | "files"
+    | "relocations"
   >;
 }) {
   const diff = useDiff(revision, query);
@@ -381,6 +407,7 @@ export function DiffCode({
   return (
     <ClassicDiff
       diff={diff.data}
+      relocations={codeRelocations(comments ?? {}, diff.data.path)}
       githubLine={githubLine}
       highlight={highlight}
       comments={comments?.comments}

@@ -6,7 +6,9 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use contracts::agent::plan::PlanOutput;
-use contracts::api::deps::DependencyView;
+use contracts::agent::pr_context::PrContextOutput;
+use contracts::api::analyses::AnalysisState;
+use contracts::api::deps::{DependencyView, RelocationState, RelocationsView};
 use contracts::ids::AnalysisId;
 use contracts::routes::GET_DEPENDENCIES;
 use db::repo::documents::DocumentKind;
@@ -46,11 +48,51 @@ async fn view(
         .controlled_owners(&session.tenant_id)
         .await
         .map_err(failure)?;
-    Ok(Json(deps::project(&ProjectionInput {
+    let context: Option<PrContextOutput> = state
+        .db
+        .documents()
+        .get(id, DocumentKind::PrContext, "")
+        .await
+        .map_err(failure)?;
+    let mut view = deps::project(&ProjectionInput {
         map: &map,
         pr_repo: &summary.pr.repo,
         files: &files,
         plan: plan.as_ref(),
         controlled: &controlled.owners,
-    })))
+    });
+    let relocations = match context {
+        Some(context) => match context.relocation_assessment {
+            Some(assessment) => RelocationsView {
+                state: if assessment.limits.is_empty() {
+                    RelocationState::Assessed
+                } else {
+                    RelocationState::Partial
+                },
+                limits: assessment.limits,
+                recommendations: assessment.recommendations,
+            },
+            None => no_relocations(RelocationState::NotAssessed),
+        },
+        None if matches!(
+            summary.state,
+            AnalysisState::Planning { .. }
+                | AnalysisState::Running { .. }
+                | AnalysisState::Paused { .. }
+        ) =>
+        {
+            no_relocations(RelocationState::InProgress)
+        }
+        None => no_relocations(RelocationState::NotAssessed),
+    };
+    view.relocations = Some(relocations);
+    Ok(Json(view))
+}
+
+fn no_relocations(state: RelocationState) -> RelocationsView {
+    RelocationsView {
+        state,
+        limits: Vec::new(),
+        recommendations: Vec::new(),
+    }
 }

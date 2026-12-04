@@ -22,7 +22,14 @@ afterEach(() => {
 });
 
 const heading = () => screen.findByRole("heading", { level: 1, name: "Dependencies" });
-const repositories = () => screen.findByRole("list", { name: "Repositories" });
+async function openTree() {
+  const button = screen.queryByRole("button", { name: "Hide dependency tree" });
+  if (!button) await userEvent.click(await screen.findByRole("button", { name: "Inspect dependency tree" }));
+}
+const repositories = async () => {
+  await openTree();
+  return screen.findByRole("list", { name: "Repositories" });
+};
 
 describe("Dependencies view (brief 2026-11-20, plan U1–U3)", () => {
   it("is the third view of the review: the menu names it and the tree opens with this repository", async () => {
@@ -124,9 +131,10 @@ describe("Dependencies view (brief 2026-11-20, plan U1–U3)", () => {
   it("not_rust: the sentence only, no tree", async () => {
     setScenario("deps-not-rust");
     renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
+    await openTree();
     expect(
       await screen.findByText(
-        "Dependencies: not available — this view reads Cargo (Rust) workspaces only; nothing was checked.",
+        "Cargo dependency tree is unavailable. No Cargo.toml was found at the reviewed revision.",
       ),
     ).toBeVisible();
     expect(screen.queryByRole("list", { name: "Repositories" })).toBeNull();
@@ -183,6 +191,7 @@ it("starts with unchanged crates hidden and remembers the checkbox", async () =>
   setScenario("deps-multi");
   const route = `/pr/acme/node-client/482/analyses/${ID}/deps`;
   const first = renderRoute(route);
+  await openTree();
   const checkbox = await screen.findByRole("checkbox", { name: /Show unchanged dependencies/ });
   expect(checkbox).not.toBeChecked();
   await userEvent.click(checkbox);
@@ -193,5 +202,80 @@ it("starts with unchanged crates hidden and remembers the checkbox", async () =>
   await act(async () => {
     await first.navigate(route);
   });
+  await openTree();
   expect(await screen.findByRole("checkbox", { name: /Show unchanged dependencies/ })).toBeChecked();
+});
+
+it("opens on relocation recommendations and links to the unchanged owner at the reviewed commit", async () => {
+  const tour = seedFor("default", "tour") as import("../../api/generated/types").Tour;
+  const source = { file: "src/rpc/error.rs", side: "head", line: 12 };
+  const destination = { file: "crates/node-proto/src/event.rs", side: "head", line: 8 };
+  server.use(
+    http.get("/api/v1/analyses/:id/dependencies", () =>
+      HttpResponse.json({
+        status: "available",
+        controlled_owners: ["acme"],
+        limits: [],
+        files_outside_crates: 0,
+        notes: "produced",
+        repositories: [],
+        relocations: {
+          state: "assessed",
+          limits: [],
+          recommendations: [
+            {
+              source,
+              destination: { evidence: destination, proposed: null, external: null },
+              responsibility: "Parse retry hints",
+              reason: "The protocol crate owns the wire format and can validate retry hints for all callers.",
+              review_threads: [tour.threads[0]!.id],
+            },
+          ],
+        },
+      }),
+    ),
+  );
+  renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
+  expect(await screen.findByText("Parse retry hints")).toBeVisible();
+  expect(screen.getByText(/^The protocol crate owns/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "crates/node-proto/src/event.rs:8" })).toHaveAttribute(
+    "href",
+    `https://github.com/acme/node-client/blob/${tour.analysis.pr.head_sha}/crates/node-proto/src/event.rs#L8`,
+  );
+  expect(screen.getByRole("link", { name: "Review discussion" })).toHaveAttribute(
+    "href",
+    expect.stringContaining(`analysis=${ID}`),
+  );
+  expect(screen.queryByRole("list", { name: "Repositories" })).not.toBeInTheDocument();
+});
+
+it.each([
+  ["assessed", "No relocation recommendations from this assessment."],
+  ["partial", "Relocation assessment has partial coverage."],
+  ["in_progress", "Relocation assessment is in progress."],
+  ["not_assessed", "Relocations have not been assessed."],
+])("distinguishes an empty %s result from a complete assessment", async (state, message) => {
+  server.use(
+    http.get("/api/v1/analyses/:id/dependencies", () =>
+      HttpResponse.json({
+        status: "available",
+        controlled_owners: ["acme"],
+        limits: [],
+        files_outside_crates: 0,
+        notes: "produced",
+        repositories: [],
+        relocations: { state, limits: [], recommendations: [] },
+      }),
+    ),
+  );
+  renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
+  expect(await screen.findByText(message!)).toBeVisible();
+  expect(screen.queryByText(/LLM notes on what changed/)).not.toBeInTheDocument();
+});
+
+it("shows relocation progress while the Tour and Files endpoints are still preparing", async () => {
+  setScenario("running");
+  const router = renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
+  expect(await screen.findByText("Relocation assessment is in progress.")).toBeVisible();
+  expect(router.state.location.pathname).toBe(`/pr/acme/node-client/482/analyses/${ID}/deps`);
 });

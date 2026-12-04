@@ -9,11 +9,10 @@ import { CHECKS_LINK_TIP, ciText } from "../section/ci";
 import { MemcanStatusLine } from "../section/MemcanStatusLine";
 import { CodeText } from "../section/CodeText";
 import { plural, testLines } from "../quiet/labels";
-import { EvidenceLinks } from "../section/EvidenceLinks";
+import { FitAssessment } from "./FitAssessment";
 import { useId, type ReactNode } from "react";
 import type {
   Evidence,
-  FitTopic,
   PrContextBlock as PrContext,
   PrSummary,
   ProjectProfileStatus,
@@ -42,14 +41,8 @@ interface PrContextBlockProps {
   checksHref?: string;
   /** Opens the Ask chat about the whole PR; no button without it. */
   onAsk?: () => void;
+  onAskFit?: (draft: string) => void;
 }
-
-const FIT_TOPIC: Record<FitTopic, string> = {
-  layer_or_repository: "Right layer or repository?",
-  size_for_problem: "Oversized for the problem?",
-  duplicate_mechanism: "Duplicates an existing mechanism?",
-  other: "Fit",
-};
 
 const RELATED_KIND: Record<RelatedWorkKind, string> = {
   duplicate: "Duplicate",
@@ -126,6 +119,7 @@ export function PrContextBlock({
   modelsUsed,
   checksHref,
   onAsk,
+  onAskFit,
 }: PrContextBlockProps) {
   const headingId = useId();
   const { facts, llm } = context;
@@ -174,36 +168,14 @@ export function PrContextBlock({
               ))}
             </ul>
           )}
-          {llm.fit_questions.length > 0 && <Subhead>Fit questions to check</Subhead>}
-          {llm.fit_questions.length === 0 ? null : (
-            <ul className="m-0 list-none p-0">
-              {llm.fit_questions.map((q) => (
-                <li key={q.question} className={CARD}>
-                  <span className="block text-[11px] text-muted">{FIT_TOPIC[q.topic]}</span>
-                  <CodeText text={q.question} />{" "}
-                  {q.evidence[0] && onEvidence && (
-                    <Tooltip tip="Open the PR source lines this fit question concerns.">
-                      <button
-                        type="button"
-                        className="cursor-pointer text-left text-accent underline"
-                        onClick={() => onEvidence(q.evidence[0]!)}
-                      >
-                        <span className="inline-block min-h-6 text-xs">
-                          {q.evidence[0].file}:{q.evidence[0].line}
-                        </span>
-                      </button>
-                    </Tooltip>
-                  )}
-                  {q.evidence.length > 0 && (
-                    <div className="text-muted">
-                      {" "}
-                      <EvidenceLinks evidence={q.evidence} onEvidence={onEvidence} />
-                    </div>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
+          <FitAssessment
+            pr={pr}
+            results={llm.fit_assessment}
+            legacy={llm.fit_questions}
+            links={facts.related_work_links ?? []}
+            onAsk={onAskFit}
+            onLegacyEvidence={onEvidence}
+          />
         </Section>
         <Section title="Facts" subtitle="From GitHub and the diff; no LLM.">
           <ul className="m-0 list-none p-0">

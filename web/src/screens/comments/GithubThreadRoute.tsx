@@ -3,7 +3,8 @@ import { useEffect } from "react";
 import { Link, Navigate, useLocation } from "react-router";
 import { api, ApiError, errorText } from "../../api/client";
 import type { PrRef } from "../../api/generated/types";
-import { useMe } from "../../api/queries";
+import { useMe, useTour } from "../../api/queries";
+import { RelocationMarker, relocationKey } from "../../components/deps/Relocations";
 import { usePrTabSubject } from "../../app/tabStatus";
 import { CommentConversation } from "../../components/comments/CommentConversation";
 import { prGithubUrl } from "../../components/github/links";
@@ -24,13 +25,25 @@ export function GithubThreadRoute({ pr, id }: { pr: PrRef; id: string }) {
   });
   usePrTabSubject(pr);
   const detail = thread.data;
-  const { hash } = useLocation();
+  const { hash, search } = useLocation();
+  const analysisId = new URLSearchParams(search).get("analysis");
+  const tour = useTour(analysisId ?? "", analysisId !== null).data;
+  const reviewedPr = tour?.analysis.pr;
+  const relocations =
+    reviewedPr &&
+    reviewedPr.number === pr.number &&
+    reviewedPr.repo.owner.toLowerCase() === pr.repo.owner.toLowerCase() &&
+    reviewedPr.repo.name.toLowerCase() === pr.repo.name.toLowerCase()
+      ? (tour?.pr_context.llm.relocation_assessment?.recommendations.filter((move) =>
+          move.review_threads.includes(id),
+        ) ?? [])
+      : [];
   const linkedAnnotation = hash.startsWith("#agent-comment-");
   useEffect(() => {
     if (linkedAnnotation && detail)
       document.getElementById(hash.slice(1))?.scrollIntoView?.({ block: "nearest" });
   }, [hash, linkedAnnotation, detail]);
-  if (detail?.item_no != null && !linkedAnnotation)
+  if (detail?.item_no != null && !linkedAnnotation && !analysisId)
     return <Navigate replace to={itemPath(pr, detail.item_no)} />;
   const failure =
     thread.error instanceof ApiError && thread.error.status === 404
@@ -57,6 +70,12 @@ export function GithubThreadRoute({ pr, id }: { pr: PrRef; id: string }) {
           <StatusMessage kind="loading">Reading the GitHub thread…</StatusMessage>
         ) : (
           <>
+            {reviewedPr &&
+              relocations.map((move) => (
+                <div key={relocationKey(move)}>
+                  <RelocationMarker pr={reviewedPr} move={move} />
+                </div>
+              ))}
             <CommentConversation
               heading={
                 detail.pr_level ? (

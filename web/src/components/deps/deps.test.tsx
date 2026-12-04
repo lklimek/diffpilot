@@ -54,7 +54,7 @@ describe("DependencyNotices (brief 2026-11-20: Not available, limits, controlled
   it("not_rust: says the view is not available and nothing was checked, never that there are no dependencies", () => {
     render(<DependencyNotices prOwner="acme" view={mockDependenciesNotRust()} links={links()} />);
     expect(document.body).toHaveTextContent(
-      "Dependencies: not available — this view reads Cargo (Rust) workspaces only; nothing was checked.",
+      "Cargo dependency tree is unavailable. No Cargo.toml was found at the reviewed revision.",
     );
     expect(document.body).not.toHaveTextContent(/no dependencies/i);
     expectTrustWording(document.body.textContent ?? "");
@@ -214,16 +214,16 @@ describe("DependencyNotices (brief 2026-11-20: Not available, limits, controlled
     expect(document.body).toHaveTextContent("Yours: acme (this pull request's owner), dashpay.");
   });
 
-  it.each([
-    ["pending", "LLM notes are not written yet: they come with the plan of this analysis."],
-    ["not_produced", "LLM notes were not produced for this analysis."],
-  ] as const)("notes %s: one line for the whole view", (notes, text) => {
-    render(<DependencyNotices prOwner="acme" view={mockDependenciesNotes(notes)} links={links()} />);
-    expect(document.body).toHaveTextContent(text);
-  });
+  it.each(["pending", "not_produced"] as const)(
+    "keeps legacy notes status %s out of the map notices",
+    (notes) => {
+      render(<DependencyNotices prOwner="acme" view={mockDependenciesNotes(notes)} links={links()} />);
+      expect(document.body).not.toHaveTextContent("LLM notes");
+    },
+  );
 });
 
-describe("DependencyTree (repository → crate → facts and notes, disclosure buttons)", () => {
+describe("DependencyTree (repository → crate → conversion facts, disclosure buttons)", () => {
   it("repositories in order as disclosure buttons in nested lists, not an ARIA tree; this repository open", () => {
     render(<Tree view={mockDependenciesMulti()} />);
     expect(screen.queryByRole("tree")).toBeNull();
@@ -391,7 +391,6 @@ describe("DependencyTree (repository → crate → facts and notes, disclosure b
     expect(screen.getByRole("list", { name: "Repositories" })).toBeVisible();
     expect(screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
       "node-client: Conversions added for other crates' types",
-      "node-client: LLM notes on what changed",
     ]);
   });
 

@@ -14,9 +14,12 @@ Flow transport is superseded by [ADR-014](ADR-014-flow-file-output.md); the cano
 - **plan:** flows with `id` (`f<n>`), title, classification, `importance_rank`, intent, hunk selections
   (`hunk_id` from the server pre-pass, optional head sub-range) and `depends_on`; `unassigned` hunks with a
   reason. Huge PRs: several `plan` jobs over directory batches with the same schema.
-- **pr_context:** problem, why needed, what it gives, related work, fit questions with evidence and no `basis`
-  (a question is never a fact). The project profile is built by the server (file on the base ref ∪ MemCan,
-  file wins) and given in the prompt; its status is a deterministic fact.
+- **pr_context:** problem, why needed, what it gives, related work, per-concern fit assessment and relocation
+  recommendations. Fit reports an evidence-scoped OK, Needs changes or Uncertain result after investigating.
+  Needs changes includes a consequence and concrete action. Uncertain lists the missing evidence and how to get it.
+  Existing question-only records remain unassessed and can be investigated in Ask. The project profile is built
+  by the server (file on the base ref ∪ MemCan, file wins) and given in the prompt. Its status is a deterministic fact.
+  ADR-021 describes relocation evidence and coverage.
 - **analyse_flow:**
   - Steps carry a short `title` (step header and diagram label); array order is the step order. Step ids are
     agent-local; the server assigns API ids `"<flow>.<n>"` and annotation ids `"<step>.a<n>"`.

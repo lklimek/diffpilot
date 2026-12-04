@@ -611,6 +611,7 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
     navigate: (href) => void navigate(href),
   };
   const ctx: CodeContext = {
+    relocations: tour.pr_context.llm.relocation_assessment?.recommendations,
     askStatus,
     hideContextChanges,
     analysisId,
@@ -866,6 +867,10 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
     block = (
       <PrContextBlock
         onAsk={() => chat.open()}
+        onAskFit={(context) => {
+          const draft = { anchor: { kind: "pr" as const }, context };
+          chat.open(draft);
+        }}
         usage={tour.analysis.usage}
         modelsUsed={tour.analysis.models_used}
         onEvidence={showEvidence}

@@ -18,7 +18,7 @@ use std::path::Path;
 use contracts::agent::analyse_flow::FlowAnalysisOutput;
 use contracts::agent::ask::AskOutput;
 use contracts::agent::plan::{PlanCrateNote, PlanOutput, PlannedFlow};
-use contracts::agent::pr_context::PrContextOutput;
+use contracts::agent::pr_context::{FitStatus, PrContextOutput};
 use contracts::api::tour::{FlowGraph, MoveFact};
 use contracts::common::{Evidence, FileRanges, LineSide};
 use contracts::ids::{CommitSha, FlowId, StepId};
@@ -346,6 +346,108 @@ pub fn pr_context(output: &PrContextOutput, facts: &LineFacts) -> Result<(), Ver
         issues.text(&format!("{at}.question"), &question.question);
         issues.evidence(facts, &at, &question.evidence);
     }
+    for (index, item) in output.fit_assessment.iter().flatten().enumerate() {
+        let at = format!("fit_assessment[{index}]");
+        issues.text(&format!("{at}.concern"), &item.concern);
+        issues.text(&format!("{at}.checked"), &item.checked);
+        issues.text(&format!("{at}.rationale"), &item.rationale);
+        let fields = [
+            (
+                "consequence",
+                item.consequence.as_deref(),
+                item.status == FitStatus::NeedsChanges,
+            ),
+            (
+                "missing_evidence",
+                item.missing_evidence.as_deref(),
+                item.status == FitStatus::Uncertain,
+            ),
+            (
+                "action",
+                item.action.as_deref(),
+                item.status != FitStatus::Ok,
+            ),
+        ];
+        for (field, text, required) in fields {
+            match (required, text) {
+                (true, Some(text)) => issues.text(&format!("{at}.{field}"), text),
+                (true, None) => issues.push(
+                    VerifyIssueKind::AssessmentActionMissing,
+                    format!("{at}.{field} is required for this outcome"),
+                ),
+                (false, Some(_)) => issues.push(
+                    VerifyIssueKind::RemarkMismatch,
+                    format!("{at}.{field} must be null for this outcome"),
+                ),
+                (false, None) => {}
+            }
+        }
+        if item.evidence.is_empty() {
+            issues.push(
+                VerifyIssueKind::FactWithoutEvidence,
+                format!("{at} must cite the checked code"),
+            );
+        }
+        issues.evidence(facts, &at, &item.evidence);
+        for reference in &item.related_references {
+            if !output
+                .related_work
+                .iter()
+                .any(|work| work.reference == *reference)
+            {
+                issues.push(
+                    VerifyIssueKind::UnknownReference,
+                    format!("{at}.related_references must cite related_work entries"),
+                );
+            }
+        }
+    }
+    if let Some(assessment) = &output.relocation_assessment {
+        for (index, gap) in assessment.limits.iter().enumerate() {
+            issues.text(&format!("relocation_assessment.limits[{index}]"), gap);
+        }
+        for (index, recommendation) in assessment.recommendations.iter().enumerate() {
+            let at = format!("relocation_assessment.recommendations[{index}]");
+            issues.text(
+                &format!("{at}.responsibility"),
+                &recommendation.responsibility,
+            );
+            issues.text(&format!("{at}.reason"), &recommendation.reason);
+            if let Some(name) = &recommendation.destination.proposed {
+                issues.text(&format!("{at}.destination.proposed"), name);
+            }
+            for (field, item) in std::iter::once(("source", &recommendation.source)).chain(
+                recommendation
+                    .destination
+                    .evidence
+                    .as_ref()
+                    .map(|evidence| ("destination.evidence", evidence)),
+            ) {
+                let field = format!("{at}.{field}");
+                if item.side != LineSide::Head {
+                    issues.push(
+                        VerifyIssueKind::BaseSideMisused,
+                        format!("{field} must cite the reviewed head"),
+                    );
+                }
+                issues.location(facts, &field, item.side, &item.file, (item.line, item.line));
+            }
+            if recommendation.destination.evidence.is_some()
+                == recommendation.destination.external.is_some()
+            {
+                issues.push(
+                    VerifyIssueKind::FactWithoutEvidence,
+                    format!("{at}.destination must specify exactly one local or external location"),
+                );
+            }
+            if recommendation.destination.evidence.as_ref() == Some(&recommendation.source) {
+                issues.push(
+                    VerifyIssueKind::RemarkMismatch,
+                    format!("{at}.destination must cite a different boundary from the source"),
+                );
+            }
+        }
+    }
     issues.finish(())
 }
 
@@ -414,9 +516,27 @@ pub fn flow_files(
 
 /// The (side, path) pairs whose [`LineFacts`] verifying a `pr_context` output needs.
 pub fn pr_context_files(output: &PrContextOutput) -> Vec<(LineSide, String)> {
-    let questions = output.fit_questions.iter();
-    let files: BTreeSet<_> = questions
-        .flat_map(|question| question.evidence.iter().map(evidence_file))
+    let files: BTreeSet<_> = output
+        .fit_questions
+        .iter()
+        .flat_map(|question| &question.evidence)
+        .chain(
+            output
+                .fit_assessment
+                .iter()
+                .flatten()
+                .flat_map(|item| &item.evidence),
+        )
+        .chain(
+            output
+                .relocation_assessment
+                .iter()
+                .flat_map(|assessment| &assessment.recommendations)
+                .flat_map(|move_| {
+                    std::iter::once(&move_.source).chain(move_.destination.evidence.as_ref())
+                }),
+        )
+        .map(evidence_file)
         .collect();
     files.into_iter().collect()
 }

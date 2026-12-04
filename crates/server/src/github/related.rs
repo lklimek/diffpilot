@@ -115,6 +115,105 @@ pub async fn verify(config: &GithubConfig, token: &SecretString, links: &mut [Re
     .await;
 }
 
+/// Checks that a public external relocation line exists at a pinned GitHub commit. No credentials or redirects.
+pub async fn verify_public_lines(
+    config: &GithubConfig,
+    locations: Vec<contracts::agent::pr_context::ExternalRelocationLocation>,
+) -> std::collections::HashSet<contracts::agent::pr_context::ExternalRelocationLocation> {
+    use futures::{StreamExt, stream};
+
+    let Ok(client) = Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return Default::default();
+    };
+    stream::iter(locations.into_iter().take(12))
+        .map(|location| async {
+            public_line(&client, config, &location)
+                .await
+                .then_some(location)
+        })
+        .buffer_unordered(4)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
+async fn public_line(
+    client: &Client,
+    config: &GithubConfig,
+    location: &contracts::agent::pr_context::ExternalRelocationLocation,
+) -> bool {
+    if !is_valid_repo(&location.repo)
+        || location.revision.0.len() != 40
+        || !location
+            .revision
+            .0
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || location.line == 0
+        || location.file.len() > 1024
+        || location.file.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | "..")
+                || part.chars().any(|ch| ch == '\\' || ch.is_control())
+        })
+    {
+        return false;
+    }
+    let mut url = endpoint(
+        &config.api_url,
+        &format!(
+            "repos/{}/{}/contents",
+            location.repo.owner, location.repo.name
+        ),
+    );
+    if let Ok(mut parts) = url.path_segments_mut() {
+        parts.extend(location.file.split('/'));
+    } else {
+        return false;
+    }
+    url.query_pairs_mut()
+        .append_pair("ref", &location.revision.0);
+    let Ok(mut response) = client
+        .get(url)
+        .header("Accept", "application/vnd.github.raw+json")
+        .header("User-Agent", "diffpilot")
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if response.status() != reqwest::StatusCode::OK
+        || !response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|kind| {
+                kind.starts_with("application/vnd.github.raw")
+                    || kind.starts_with("application/octet-stream")
+                    || kind.starts_with("text/plain")
+            })
+    {
+        return false;
+    }
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut contents = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if contents.len().saturating_add(chunk.len()) <= MAX_BYTES => {
+                contents.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    std::str::from_utf8(&contents)
+        .is_ok_and(|text| !text.contains('\0') && text.lines().count() >= location.line as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +286,46 @@ mod tests {
         assert!(links[0].verified);
         assert_eq!(links[0].kind, RelatedWorkTargetKind::Issue);
         assert!(!links[1].verified);
+    }
+    #[tokio::test]
+    async fn verify_public_lines_accepts_only_existing_lines_at_a_full_commit() {
+        use contracts::agent::pr_context::ExternalRelocationLocation;
+        use contracts::ids::CommitSha;
+        use wiremock::matchers::{header, query_param};
+
+        let server = MockServer::start().await;
+        let revision = "8".repeat(40);
+        Mock::given(method("GET"))
+            .and(path("/api/repos/acme/node/contents/src/policy.rs"))
+            .and(query_param("ref", revision.as_str()))
+            .and(header("accept", "application/vnd.github.raw+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("first\nsecond\n", "text/plain"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let valid = ExternalRelocationLocation {
+            repo: repo(),
+            revision: CommitSha(revision),
+            file: "src/policy.rs".to_owned(),
+            line: 2,
+        };
+        let beyond_end = ExternalRelocationLocation {
+            line: 3,
+            ..valid.clone()
+        };
+        let traversal = ExternalRelocationLocation {
+            file: "../policy.rs".to_owned(),
+            ..valid.clone()
+        };
+        let unpinned = ExternalRelocationLocation {
+            revision: CommitSha("main".to_owned()),
+            ..valid.clone()
+        };
+        let verified = verify_public_lines(
+            &github_config(&server),
+            vec![valid.clone(), beyond_end, traversal, unpinned],
+        )
+        .await;
+        assert_eq!(verified, [valid].into_iter().collect());
     }
 }

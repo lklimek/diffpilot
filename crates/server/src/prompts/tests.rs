@@ -206,6 +206,7 @@ fn render_all(language: LlmLanguage) -> Vec<(String, String)> {
         batch: None,
     };
     let context_input = PrContextInput {
+        relocation_threads: &[],
         job,
         description: Some(DESCRIPTION),
         profile: profile(f),
@@ -801,6 +802,7 @@ fn hostile_pr_text_stays_inside_its_block() {
             ..job(f, LlmLanguage::En)
         };
         let input = PrContextInput {
+            relocation_threads: &[],
             job,
             description: Some(description),
             profile: profile(f),
@@ -914,6 +916,7 @@ fn instruction_files_get_the_t14_notice_in_every_prompt() {
         batch: None,
     };
     let context_input = PrContextInput {
+        relocation_threads: &[],
         job,
         description: None,
         profile: profile(f),
@@ -1173,6 +1176,7 @@ fn profile_union_file_wins() {
     let f = &*FIXTURE;
     let render = |profile: Profile<'_>| {
         let input = PrContextInput {
+            relocation_threads: &[],
             job: job(f, LlmLanguage::En),
             description: None,
             profile,
@@ -1445,6 +1449,8 @@ fn related_work_only_with_github_tools() {
         )
     );
     assert!(instructions.contains("Without read-only `gh`: []."));
+    assert!(instructions.contains("Investigate each fit concern and report its scoped outcome"));
+    assert!(!instructions.contains("Suspected defects are phrased as questions to check"));
     assert!(
         instructions.contains("If read-only `gh` is unavailable, say nothing about related work.")
     );
@@ -1460,6 +1466,7 @@ fn sub_agents_are_a_parameter_default_off() {
             ..job(f, LlmLanguage::En)
         };
         pr_context(&PrContextInput {
+            relocation_threads: &[],
             job,
             description: None,
             profile: profile(f),
@@ -2091,6 +2098,7 @@ fn dependency_view_with(changed: &str, dependency: &str) -> contracts::api::deps
 fn pr_context_with(view: &contracts::api::deps::DependencyView) -> Result<String, PromptError> {
     let f = &*FIXTURE;
     pr_context(&PrContextInput {
+        relocation_threads: &[],
         job: job(f, LlmLanguage::En),
         description: None,
         profile: profile(f),

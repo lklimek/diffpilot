@@ -24,6 +24,10 @@ async function openDeps(page: Page, scenario: string | null, width = 1600) {
   await page.setViewportSize({ width, height: 900 });
   await page.goto(scenario ? `${DEPS}?scenario=${scenario}` : DEPS);
   await expect(page.getByRole("heading", { level: 1, name: "Dependencies" })).toBeVisible();
+  const tree = page.getByRole("button", { name: "Inspect dependency tree" });
+  const result = tree.or(page.getByRole("alert"));
+  await expect(result).toBeVisible();
+  if (await tree.isVisible()) await tree.click();
 }
 
 /** Opens every closed level, deepest last, so the whole tree is on the page. */
@@ -68,8 +72,8 @@ test("no serious axe violations in any state, wide and narrow, light and dark; t
           page
             .getByRole("list", { name: "Repositories" })
             .or(page.getByRole("alert"))
-            .or(page.getByText("No dependency is changed and none has notes or facts."))
-            .or(page.getByText(/^Dependencies: not available/)),
+            .or(page.getByText("No dependency is changed and none has conversion facts."))
+            .or(page.getByText(/^Cargo dependency tree is unavailable/)),
         ).toBeVisible();
         await openAll(page);
         expect(await seriousViolations(page, width), `${scenario} ${width} ${colorScheme}`).toEqual([]);
@@ -108,6 +112,7 @@ test("keyboard: levels toggle with Enter and Space and show a focus ring", async
   // The open state survives a reload.
   await page.keyboard.press("Space");
   await page.reload();
+  await page.getByRole("button", { name: "Inspect dependency tree" }).click();
   await expect(page.getByRole("button", { name: /^acme\/node-sdk/ })).toHaveAttribute(
     "aria-expanded",
     "true",
@@ -128,13 +133,18 @@ test("a fact's line opens the Files view at that line; the breadcrumb leads back
   await expect(page.getByRole("heading", { level: 1, name: "Dependencies" })).toBeVisible();
 });
 
-test("the facts say what the token rules cover; LLM notes carry the LLM label", async ({ page }) => {
+test("the dependency tree preserves facts and the relocation section carries the LLM label", async ({
+  page,
+}) => {
   await openDeps(page, null);
   const crate = page.getByRole("button", { name: /^node-client/ }).locator("xpath=ancestor::li[1]");
   await expect(crate).toContainText("No finding here is not evidence that none exist.");
-  const note = crate.getByRole("listitem").filter({ hasText: "retry with backoff" });
-  await expect(note.locator("[data-provenance=llm]")).toHaveAccessibleDescription(/written by the LLM/);
-  await expect(crate).toContainText("+3 more notes, not listed.");
+  const relocations = page.getByRole("region", { name: "Architectural relocations" });
+  await expect(relocations.locator("[data-provenance=llm]")).toHaveAccessibleDescription(
+    /written by the LLM/,
+  );
+  await expect(relocations).toContainText("Relocations have not been assessed.");
+  await expect(crate).not.toContainText("LLM notes on what changed");
 });
 
 test("unchanged crates start hidden, a direct link reveals its crate, and the checkbox persists", async ({
@@ -154,7 +164,7 @@ test("unchanged crates start hidden, a direct link reveals its crate, and the ch
   await expect(tokio).toBeFocused();
   await expect(show).not.toBeChecked();
   await show.check();
-  await page.goto(`${DEPS}?scenario=deps-multi`);
+  await openDeps(page, "deps-multi");
   await expect(show).toBeChecked();
   await expect(page.getByRole("button", { name: /^crates.io/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /^\.\.\/vendored\/hdrhist/ })).toBeVisible();

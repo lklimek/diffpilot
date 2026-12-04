@@ -208,6 +208,8 @@ pub struct PrContextInput<'a> {
     pub profile: Profile<'a>,
     /// The Dependencies view of the head (ADR-021), if computed.
     pub dependencies: Option<&'a DependencyView>,
+    /// Bounded snapshot of submitted review discussion, treated as untrusted data.
+    pub relocation_threads: &'a [GithubThread],
 }
 
 /// A GitHub review thread listed for a flow under its alias (`t1`, …).
@@ -1315,8 +1317,36 @@ fn pr_context_task(input: &PrContextInput<'_>) -> Result<String, PromptError> {
             ),
             ("dependency_files", &dependency_files),
             ("dependencies", &dependencies(input.dependencies)?),
+            (
+                "relocation_threads",
+                &relocation_threads(input.relocation_threads)?,
+            ),
         ],
     )
+}
+
+/// Largest number of GitHub review threads supplied for relocation assessment.
+pub const MAX_RELOCATION_THREADS: usize = 20;
+
+fn relocation_threads(review: &[GithubThread]) -> Result<String, PromptError> {
+    let mut output = String::new();
+    for thread in review.iter().take(MAX_RELOCATION_THREADS) {
+        let entry = serde_json::json!({
+            "id": thread.id,
+            "file": thread.path,
+            "side": thread.side,
+            "line": thread.line,
+            "start_line": thread.start_line,
+            "outdated": thread.is_outdated,
+            "resolved": thread.is_resolved,
+            "first_comment": thread.excerpt,
+        });
+        output.push_str(&data(
+            "review thread for relocation assessment",
+            &serde_json::to_string(&entry)?,
+        ));
+    }
+    Ok(output)
 }
 
 /// The changed crates of `view` as one-line JSON entries, and the controlled dependency repositories to look in;
@@ -1517,6 +1547,8 @@ pub(crate) fn read_only_rules() -> Result<String, PromptError> {
             ("file_permission", ""),
             ("output_instruction", ""),
             ("defect_form", ""),
+            ("decision_scope", ""),
+            ("uncertainty_form", ""),
         ],
     )?;
     Ok(rules
@@ -1606,6 +1638,7 @@ fn frame_inner(
         part("sub_agents_off")?
     };
     let file_job = job.contains("analyse_flow");
+    let fit_job = job.ends_with("pr_context");
     let output_instruction = if file_job {
         "Write the tagged flow document to out/flow.md in the job directory. Run `sr-check format` for the grammar and `sr-check catalog out/flow.md` for file/hunk ids. Run `sr-check flow out/flow.md`; edit the file to fix every problem, rerun until ok, then finish with one line: Flow file ready. Never return the document in the final message."
     } else {
@@ -1616,6 +1649,8 @@ fn frame_inner(
         "A suspected defect is an LLM statement of risk: a short title naming the risk class, prefixed \"Potential\", a numbered scenario (who acts, the order of events, the outcome and its cost) and one closing line saying what was not reproduced or checked."
     } else if file_job {
         "A suspected defect is a `flag` annotation: a concrete risk scenario, never a question or a verdict."
+    } else if fit_job {
+        "Investigate each fit concern and report its scoped outcome, evidence and limits."
     } else {
         "Suspected defects are phrased as questions to check, each ending with \"?\"."
     };
@@ -1640,6 +1675,22 @@ fn frame_inner(
             ("file_permission", file_permission),
             ("output_instruction", output_instruction),
             ("defect_form", defect_form),
+            (
+                "decision_scope",
+                if fit_job {
+                    "Give an outcome only for the specific concern supported by the evidence. Leave approval of the pull request to the reviewer."
+                } else {
+                    "No verdicts, no approval."
+                },
+            ),
+            (
+                "uncertainty_form",
+                if fit_job {
+                    "state what the available evidence establishes and identify the specific missing evidence."
+                } else {
+                    "state concrete code/runtime questions instead."
+                },
+            ),
         ],
     )?;
     let Some(prepass) = prepass else {

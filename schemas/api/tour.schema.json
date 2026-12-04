@@ -1487,11 +1487,32 @@
           }
         },
         "fit_questions": {
-          "description": "Questions about the fit of the change, never verdicts.",
+          "description": "Legacy questions retained for stored analyses. Empty on fresh output.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/FitQuestion"
           }
+        },
+        "fit_assessment": {
+          "description": "Per-concern results. Absent or null on question-only stored analyses.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/FitAssessment"
+          }
+        },
+        "relocation_assessment": {
+          "description": "Relocation recommendations and known gaps. Absent or null on older analyses.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelocationAssessment"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1644,6 +1665,221 @@
           "type": "string",
           "const": "base"
         }
+      ]
+    },
+    "FitAssessment": {
+      "description": "An investigation of one specific PR fit concern.",
+      "type": "object",
+      "properties": {
+        "concern": {
+          "description": "The concrete concern under investigation.",
+          "type": "string"
+        },
+        "topic": {
+          "description": "Project-scale fit lens.",
+          "$ref": "#/$defs/FitTopic"
+        },
+        "status": {
+          "description": "The scoped result of this investigation.",
+          "$ref": "#/$defs/FitStatus"
+        },
+        "checked": {
+          "description": "What was inspected, distinguishing test execution from inspection.",
+          "type": "string"
+        },
+        "rationale": {
+          "description": "How the evidence resolves the concern or what is already established.",
+          "type": "string"
+        },
+        "consequence": {
+          "description": "A concrete consequence for needs_changes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "missing_evidence": {
+          "description": "What would settle an uncertain result and is unavailable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action": {
+          "description": "A concrete fix or reviewer action for needs_changes and uncertain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "description": "Repository code lines supporting this result.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Evidence"
+          }
+        },
+        "related_references": {
+          "description": "References to related_work that informed this result.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "concern",
+        "topic",
+        "status",
+        "checked",
+        "rationale",
+        "evidence",
+        "related_references"
+      ]
+    },
+    "FitStatus": {
+      "description": "The result for one fit concern, scoped to the evidence.",
+      "oneOf": [
+        {
+          "description": "The checked evidence settles this concern.",
+          "type": "string",
+          "const": "ok"
+        },
+        {
+          "description": "The evidence identified a concrete issue and follow-up.",
+          "type": "string",
+          "const": "needs_changes"
+        },
+        {
+          "description": "Specific missing evidence keeps the concern open.",
+          "type": "string",
+          "const": "uncertain"
+        }
+      ]
+    },
+    "RelocationAssessment": {
+      "description": "Architecture recommendations from project-scale inspection.",
+      "type": "object",
+      "properties": {
+        "limits": {
+          "description": "Gaps in the assessment reported by the model or the server.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recommendations": {
+          "description": "Evidence-backed moves recommended by the model.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RelocationRecommendation"
+          }
+        }
+      },
+      "required": [
+        "limits",
+        "recommendations"
+      ]
+    },
+    "RelocationRecommendation": {
+      "description": "A specific responsibility that should move across an architectural boundary.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "The current code location at the reviewed head.",
+          "$ref": "#/$defs/Evidence"
+        },
+        "destination": {
+          "description": "An existing target or the existing boundary for a proposed target.",
+          "$ref": "#/$defs/RelocationDestination"
+        },
+        "responsibility": {
+          "description": "The code responsibility to move.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "What makes the destination the right owner.",
+          "type": "string"
+        },
+        "review_threads": {
+          "description": "Identity of each review thread that originated or supports the recommendation.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "source",
+        "destination",
+        "responsibility",
+        "reason",
+        "review_threads"
+      ]
+    },
+    "RelocationDestination": {
+      "description": "Destination evidence for an architectural relocation.",
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "description": "Existing code or ownership evidence at the reviewed head, including the parent of a proposed component.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Evidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proposed": {
+          "description": "Proposed component name, if the recommendation creates a new component. Displayed as text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "external": {
+          "description": "An existing location in a related public GitHub repository. Exclusive with local evidence.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalRelocationLocation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ExternalRelocationLocation": {
+      "description": "A pinned external file and line that the server independently checks before publication.",
+      "type": "object",
+      "properties": {
+        "repo": {
+          "description": "GitHub repository from the supplied project context.",
+          "$ref": "#/$defs/RepoRef"
+        },
+        "revision": {
+          "description": "Pinned full commit hash.",
+          "$ref": "#/$defs/CommitSha"
+        },
+        "file": {
+          "description": "Existing file, relative to that repository.",
+          "type": "string"
+        },
+        "line": {
+          "description": "First evidence line.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "repo",
+        "revision",
+        "file",
+        "line"
       ]
     },
     "Flow": {
