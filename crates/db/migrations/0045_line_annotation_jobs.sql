@@ -10,6 +10,7 @@ CREATE TABLE line_annotation_runs (
     language        TEXT NOT NULL CHECK (language IN ('en', 'pl', 'ru')),
     created_at      TEXT NOT NULL,
     UNIQUE (pull_request_id, base_sha, head_sha, language),
+    UNIQUE (id, tenant_id),
     UNIQUE (id, tenant_id, pull_request_id),
     FOREIGN KEY (pull_request_id, tenant_id) REFERENCES pull_requests (id, tenant_id) ON DELETE CASCADE
 ) STRICT;
