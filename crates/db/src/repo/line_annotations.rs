@@ -540,13 +540,12 @@ mod tests {
             .unwrap();
         migrate(&pool, MIGRATIONS.len()).await.unwrap();
         assert_eq!(db.jobs().get(claimed.id).await.unwrap(), claimed);
-        assert_eq!(
-            db.line_annotations()
-                .snapshot(revision, "u1", None)
-                .await
-                .unwrap(),
-            prior
-        );
+        let after = db
+            .line_annotations()
+            .snapshot(revision, "u1", None)
+            .await
+            .unwrap();
+        assert_eq!(json!(after), json!(prior));
         assert!(
             sqlx::query("PRAGMA foreign_key_check")
                 .fetch_all(&pool)
