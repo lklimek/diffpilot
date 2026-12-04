@@ -319,11 +319,10 @@ fn protected_literals(text: &str) -> Result<Vec<&str>, TranslationError> {
                 return None;
             }
             // A final sentence period after a directory slash can be part of the match.
-            if let Some(after_separator) = literal
-                .strip_suffix("/.")
-                .or_else(|| literal.strip_suffix("\\."))
+            if text[hit.end()..].trim().is_empty()
+                && (literal.ends_with("/.") || literal.ends_with("\\."))
             {
-                return Some(&literal[..after_separator.len() + 1]);
+                return literal.strip_suffix('.');
             }
             if matches!(literal.rsplit(['/', '\\']).next(), Some("." | "..")) {
                 Some(literal)

@@ -93,6 +93,14 @@ fn moving_a_directory_to_the_end_keeps_the_same_protected_path() {
             translation
         );
     }
+    let source = "Sprawdź /tmp/. przed testem.";
+    assert!(
+        validated(
+            source,
+            json!({"already_english": false, "text": "Check /tmp/ before the test."})
+        )
+        .is_err()
+    );
 }
 
 #[test]
