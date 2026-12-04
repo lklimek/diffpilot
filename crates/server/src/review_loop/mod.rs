@@ -1597,6 +1597,9 @@ impl Loaded {
         rows.iter()
             .map(|row| {
                 let record = self.item(row.item_no)?;
+                if matches!(question_of(record), Some((PrQuestion::Merge, _))) {
+                    return Err(LoopError::NotApplicable);
+                }
                 let kind = row.decision.kind.into();
                 if kind == DecisionKind::NotAReviewPoint {
                     if record.revision != row.decision.item_revision {

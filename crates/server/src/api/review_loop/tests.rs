@@ -544,6 +544,11 @@ async fn decided_legacy_merge_questions_remain_in_history() {
     assert_eq!(log["decisions"][0]["effects"][0]["kind"], "follow_up_pr");
     assert_eq!(log["open_effects"], 1);
 
+    let mut request = decision("another_round");
+    request["item_revision"] = historical["revision"].clone();
+    let (status, body) = w.decide(item.no.into(), request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
     let action = json!({"item_revision": historical["revision"]});
     let (status, body) = w
         .post(
