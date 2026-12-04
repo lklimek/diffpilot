@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Tour } from "../../api/generated/types";
 import { expectTrustWording } from "../../__tests__/wording";
 import { FIXTURE_STATES, seedFor } from "../../mocks/fixtures";
+import { REAL_TOURS } from "../../mocks/real";
 import { PrContextBlock, type PrContextView } from "./PrContextBlock";
 
 const tour = seedFor("default", "tour") as Tour;
@@ -34,7 +35,7 @@ describe("PrContextBlock", () => {
     expect(llm).toHaveTextContent(tour.pr_context.llm.why_needed);
     expect(within(llm).getByText("acme/node-client#479")).toBeInTheDocument();
     expect(within(llm).getAllByRole("listitem").length).toBeGreaterThanOrEqual(6);
-    expect(llm).toHaveTextContent("src/config.rs:23");
+    expect(within(llm).getByRole("link", { name: "src/sync/mod.rs:90" })).toBeVisible();
     // Facts
     expect(facts).toHaveTextContent(
       "Check runs: 3 passed, 1 failed, 1 skipped, 1 neutral. Statuses: 1 pending.",
@@ -149,7 +150,7 @@ describe("PrContextBlock", () => {
     const t = structuredClone(tour);
     t.pr_context.llm.related_work = [{ reference, kind: "competing_solution", overlap: "Overlaps." }];
     t.pr_context.facts.related_work_links = [];
-    t.pr_context.llm.fit_questions = [];
+    t.pr_context.llm.fit_assessment = [];
     renderBlock(t);
     const llm = screen.getByRole("region", { name: "LLM analysis" });
     expect(within(llm).getByText(reference)).toBeInTheDocument();
@@ -275,11 +276,17 @@ it.each([
 
 it("shows a question-only result as unassessed and offers an Ask draft", async () => {
   const onAskFit = vi.fn();
+  const oldTour = REAL_TOURS["real-tiny"];
   render(
-    <PrContextBlock {...{ onAskFit }} pr={tour.analysis.pr} context={tour.pr_context} threadCount={0} />,
+    <PrContextBlock
+      {...{ onAskFit }}
+      pr={oldTour.analysis.pr}
+      context={oldTour.pr_context}
+      threadCount={0}
+    />,
   );
   const section = screen.getByRole("region", { name: "Fit assessment" });
-  const legacy = tour.pr_context.llm.fit_questions[0]!;
+  const legacy = oldTour.pr_context.llm.fit_questions[0]!;
   expect(section).toHaveTextContent("Unassessed");
   expect(section).toHaveTextContent(legacy.question);
   await userEvent.click(within(section).getAllByRole("button", { name: /Ask/ })[0]!);

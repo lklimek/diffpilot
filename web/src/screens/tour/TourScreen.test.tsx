@@ -357,7 +357,17 @@ describe("Tour screen (brief §4.3)", () => {
     expect(blockHeading()).not.toHaveTextContent("Retry allowed?");
   });
 
-  it("opens structured fit evidence as code when no step shows it", async () => {
+  it("opens legacy fit evidence as code when no step shows it", async () => {
+    const tour = structuredClone(seedFor("default", "tour") as Tour);
+    tour.pr_context.llm.fit_assessment = null;
+    tour.pr_context.llm.fit_questions = [
+      {
+        question: "Does the shorter timeout address the reported wait?",
+        topic: "size_for_problem",
+        evidence: [{ file: "src/config.rs", side: "head", line: 23 }],
+      },
+    ];
+    server.use(http.get("/api/v1/analyses/:id/tour", () => HttpResponse.json(tour)));
     renderRoute(`/pr/acme/node-client/482/analyses/${ID}#pr_context`);
     await user().click(await screen.findByRole("button", { name: "Show src/config.rs:23" }));
     expect(await within(main()).findByRole("button", { name: "Comment on line 23" })).toBeVisible();
