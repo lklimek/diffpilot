@@ -235,8 +235,8 @@ impl LineAnnotationRepo<'_> {
             let sponsor: Option<(String, String)> = sqlx::query_as(
                 "SELECT r.user_id,r.model_choice FROM line_annotation_requests r
                  JOIN llm_credentials c ON c.user_id=r.user_id
-                 WHERE r.run_id=? AND c.state='linked' AND (c.paused_until IS NULL OR c.paused_until<=?)
-                 ORDER BY r.user_id LIMIT 1",
+                 WHERE r.run_id=? AND c.state='linked'
+                 ORDER BY COALESCE(c.paused_until>?,0), r.user_id LIMIT 1",
             )
             .bind(&run)
             .bind(ts(now))
@@ -532,10 +532,6 @@ mod tests {
             allowance.detail.as_deref(),
             Some("Waiting for the Codex usage limit to reset.")
         );
-        sqlx::query("UPDATE llm_credentials SET paused_until=NULL WHERE user_id IN ('u1','bob')")
-            .execute(&db.pool)
-            .await
-            .unwrap();
         assert_eq!(
             db.jobs()
                 .activity(DEFAULT_TENANT, "u1")
@@ -570,6 +566,18 @@ mod tests {
                 2
             ]
         );
+        assert_eq!(
+            repo.snapshot(revision, remaining, None)
+                .await
+                .unwrap()
+                .detail
+                .as_deref(),
+            Some("Waiting for the Codex usage limit to reset.")
+        );
+        sqlx::query("UPDATE llm_credentials SET paused_until=NULL WHERE user_id IN ('u1','bob')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
         assert_eq!(
             db.jobs()
                 .activity(DEFAULT_TENANT, "u1")
