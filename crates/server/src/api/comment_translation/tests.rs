@@ -1,5 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use contracts::time::Timestamp;
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -129,6 +130,25 @@ fn prose_abbreviations_can_change_without_exempting_paths_or_code() {
 }
 
 #[test]
+fn plain_pascal_case_references_must_survive_translation() {
+    for name in ["JobResult", "HTTPResponse", "GitHub", "IPv6Address"] {
+        let source = format!("Czytaj {name}.");
+        assert!(
+            validated(
+                &source,
+                json!({"already_english": false, "text": "Read Object."})
+            )
+            .is_err()
+        );
+        let target = format!("Read {name}.");
+        assert_eq!(
+            validated(&source, json!({"already_english": false, "text": target})).unwrap(),
+            target
+        );
+    }
+}
+
+#[test]
 fn english_draft_is_returned_byte_for_byte() {
     let source = "Please check `user_id`.\r\n\r\n";
     assert_eq!(
@@ -142,15 +162,15 @@ fn english_draft_is_returned_byte_for_byte() {
 }
 
 #[tokio::test]
-async fn translation_uses_authenticated_payer_and_discards_draft_after_response() {
+async fn translation_uses_authenticated_payer_and_keeps_draft_out_of_online_backups() {
     use contracts::job::result::JobResult;
     use contracts::job::spec::{ModelChoice, ReasoningEffort};
-    use db::repo::jobs::ClaimParams;
     use db::repo::settings::LlmSelectionUpdate;
     use http_body_util::BodyExt;
-    use jiff::SignedDuration;
 
-    let state = test_state().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::repo::testing::file_backed(dir.path()).await.unwrap();
+    let state = AppState::with_queue(crate::config::tests::test_config(), db);
     let cookie = crate::test_support::other_user_cookie(&state).await;
     let app = crate::api::router(state.clone());
     let request = |csrf: Option<&str>, text: &str| {
@@ -193,29 +213,11 @@ async fn translation_uses_authenticated_payer_and_discards_draft_after_response(
         .unwrap();
     let response = tokio::spawn(
         app.clone()
-            .oneshot(request(Some("csrf"), "Sprawdź `user_id`.")),
+            .oneshot(request(Some("csrf"), "Sprawdź szkicmarker `user_id`.")),
     );
-    let job = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some(job) = state
-                .db
-                .jobs()
-                .claim_linked(ClaimParams {
-                    payer_ids: &["u2".into()],
-                    job_token_hash: &[0; 32],
-                    lease_until: now + SignedDuration::from_secs(60),
-                    now,
-                })
-                .await
-                .unwrap()
-            {
-                break job;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let claim = claim_translation(&state).await;
+    let job = state.db.jobs().get(claim.spec.job_id).await.unwrap();
+    assert!(job.spec.prompt.is_empty());
     assert_eq!(job.kind, KIND);
     assert_eq!(job.spec.payer, UserId("u2".into()));
     assert_eq!(job.spec.model, expected_model);
@@ -223,7 +225,12 @@ async fn translation_uses_authenticated_payer_and_discards_draft_after_response(
     assert!(job.spec.target.checkout().is_none());
     assert!(job.spec.session.is_none());
     assert!(job.spec.skills.is_empty());
-    assert!(job.spec.prompt.ends_with("\"Sprawdź `user_id`.\""));
+    assert!(
+        claim
+            .spec
+            .prompt
+            .ends_with("\"Sprawdź szkicmarker `user_id`.\"")
+    );
     assert_eq!(
         app.oneshot(request(Some("csrf"), "Kolejny szkic."))
             .await
@@ -231,11 +238,32 @@ async fn translation_uses_authenticated_payer_and_discards_draft_after_response(
             .status(),
         StatusCode::CONFLICT
     );
+    let events = contracts::routes::RUNNER_EVENTS
+        .path
+        .replace("{id}", &job.id.to_string());
+    let ready = contracts::routes::RUNNER_OUTPUT
+        .path
+        .replace("{id}", &job.id.to_string());
+    let token = claim.job_token.expose();
+    let (status, _) = runner_post(&state, &events, token, json!({
+        "attempt": job.attempt, "events": [{"seq": 1, "at": now, "activity": "command", "summary": "eventmarker"}]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = runner_post(
+        &state,
+        &ready,
+        token,
+        json!({"attempt": job.attempt, "output":"earlymarker"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    check_backup(&state, &dir.path().join("active.db")).await;
+    assert!(!format!("{state:?}").contains("szkicmarker"));
     let result = JobResult {
         job_id: job.id,
         attempt: job.attempt,
         outcome: JobOutcome::Succeeded {
-            output: json!({"already_english": false, "text": "Check `user_id`."}),
+            output: json!({"already_english": false, "text": "Check replymarker `user_id`."}),
         },
         assessment: None,
         report: None,
@@ -244,19 +272,19 @@ async fn translation_uses_authenticated_payer_and_discards_draft_after_response(
         skills_commit: None,
         llm_call: None,
     };
-    state
-        .db
-        .jobs()
-        .complete(&result, Timestamp::now())
-        .await
-        .unwrap();
+    let uri = contracts::routes::RUNNER_RESULT
+        .path
+        .replace("{id}", &job.id.to_string());
+    let (status, _) = runner_post(&state, &uri, claim.job_token.expose(), json!(result)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     let response = response.await.unwrap().unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes())
             .unwrap(),
-        json!({"text": "Check `user_id`."}),
+        json!({"text": "Check replymarker `user_id`."}),
     );
+    check_backup(&state, &dir.path().join("finished.db")).await;
     let stored = state.db.jobs().get(job.id).await.unwrap();
     assert!(stored.spec.prompt.is_empty());
     assert_eq!(
@@ -265,4 +293,148 @@ async fn translation_uses_authenticated_payer_and_discards_draft_after_response(
             output: Value::Null
         }
     );
+}
+
+async fn check_backup(state: &AppState, path: &std::path::Path) {
+    db::repo::testing::backup(&state.db, path).await.unwrap();
+    let backup = std::fs::read(path).unwrap();
+    assert!(backup.starts_with(b"SQLite format 3"));
+    let database = std::fs::read(path.with_file_name("diffpilot.sqlite")).unwrap();
+    let wal = std::fs::read(path.with_file_name("diffpilot.sqlite-wal")).unwrap();
+    for marker in ["szkicmarker", "replymarker", "eventmarker", "earlymarker"] {
+        for bytes in [&backup, &database, &wal] {
+            assert!(
+                !bytes.windows(marker.len()).any(|s| s == marker.as_bytes()),
+                "{marker}"
+            );
+        }
+    }
+}
+
+async fn runner_post(state: &AppState, uri: &str, token: &str, body: Value) -> (StatusCode, Value) {
+    use http_body_util::BodyExt;
+    let request = Request::post(uri)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = crate::api::runner_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+async fn claim_translation(state: &AppState) -> contracts::job::protocol::Claim {
+    use contracts::job::protocol::ClaimResponse;
+    use secrecy::ExposeSecret;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, response) = runner_post(
+                state,
+                contracts::routes::RUNNER_CLAIM.path,
+                state.config.runner_secret.expose_secret(),
+                json!({"runner_id":"synthetic-runner", "retired":[], "accept_job": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            if let Some(claim) = serde_json::from_value::<ClaimResponse>(response)
+                .unwrap()
+                .claim
+            {
+                break claim;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn start_translation(state: &AppState) -> tokio::task::JoinHandle<axum::response::Response> {
+    let cookie = crate::test_support::other_user_cookie(state).await;
+    let request = Request::post(TRANSLATE_COMMENT.path)
+        .header("content-type", "application/json")
+        .header("cookie", cookie)
+        .header("x-csrf-token", "csrf")
+        .body(Body::from(r#"{"text":"Przykład."}"#))
+        .unwrap();
+    let app = crate::api::router(state.clone());
+    tokio::spawn(async move { app.oneshot(request).await.unwrap() })
+}
+
+async fn wait_for_cancellation(state: &AppState, job: JobId) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !state.db.jobs().get(job).await.unwrap().cancel_requested {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn translation_disconnect_cancels_claim_and_discards_late_success() {
+    let state = test_state().await;
+    let response = start_translation(&state).await;
+    let claim = claim_translation(&state).await;
+    let job = claim.spec.job_id;
+    response.abort();
+    assert!(response.await.unwrap_err().is_cancelled());
+    assert!(state.translations.prompt(job).is_none());
+    wait_for_cancellation(&state, job).await;
+    let uri = contracts::routes::RUNNER_RESULT
+        .path
+        .replace("{id}", &job.to_string());
+    let (status, _) = runner_post(&state, &uri, claim.job_token.expose(), json!({
+        "job_id":job, "attempt":claim.spec.attempt, "outcome":{"outcome":"succeeded","output":"late reply"}
+    })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        state
+            .db
+            .jobs()
+            .get(job)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .outcome,
+        JobOutcome::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn translation_queue_timeout_cancels_without_a_runner() {
+    let state = test_state().await;
+    let response = start_translation(&state).await;
+    let job = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let activity = state
+                .db
+                .jobs()
+                .activity(db::repo::DEFAULT_TENANT, "u2")
+                .await
+                .unwrap();
+            if let Some(own) = activity.jobs.into_iter().find_map(|job| job.own) {
+                break own.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(REQUEST_BUDGET + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(
+        response.await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    wait_for_cancellation(&state, job).await;
+    let stored = state.db.jobs().get(job).await.unwrap();
+    assert_eq!(stored.result.unwrap().outcome, JobOutcome::Cancelled);
+    assert!(state.translations.prompt(job).is_none());
 }

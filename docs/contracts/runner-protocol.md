@@ -20,6 +20,16 @@ Errors use `ApiError`: 401 wrong secret or token (compared in constant time agai
 job; 409 `conflict` for a stale attempt, a job that is no longer claimed or running, or a different output for
 the same attempt; 400 malformed body.
 
+## Private comment translation
+
+A `translate_comment` job uses the payer's shared tool-free workspace and an ephemeral thread.
+The authorized claim takes its prompt from the active browser request. Each admitted translation
+allows one execution attempt. The runner may retry delivery of its result. It sends only heartbeats and a final result. The server
+accepts event batches for lease renewal, discards their text, and rejects provisional output with 409.
+It delivers the accepted final answer once, to the originating request, after the attempt and cancellation
+checks. A server restart cancels interrupted translations. Active runner leases retain their slot
+until the runner acknowledges cancellation or the lease expires.
+
 ## Claim
 - The runner polls `claim` every 1 s while idle (5 s after a failed claim), reporting successfully retired PRs
   in `retired`. `accept_job` defaults to true; false requests housekeeping and retirement only.

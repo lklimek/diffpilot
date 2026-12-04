@@ -7,3 +7,4 @@ pub mod github_tokens;
 pub mod payer;
 pub mod progress;
 pub mod queue;
+pub(crate) mod translations;

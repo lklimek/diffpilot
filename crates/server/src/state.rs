@@ -26,6 +26,7 @@ pub struct AppState {
     pub db: Db,
     /// Runs agent jobs (v1: `QueueExecutor`).
     pub executor: Arc<dyn JobExecutor>,
+    pub(crate) translations: crate::jobs::translations::Translations,
     /// Per-analysis progress channels behind the SSE stream (CCR-J1).
     pub progress: ProgressHub,
     /// Refreshed GitHub token pairs not stored yet because the database was busy.
@@ -79,6 +80,7 @@ impl AppState {
             config: Arc::new(config),
             db,
             executor,
+            translations: Default::default(),
             progress: ProgressHub::default(),
             pending_pairs: PendingPairs::default(),
             stopping: tokio::sync::watch::Sender::new(false),

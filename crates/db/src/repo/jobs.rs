@@ -287,6 +287,8 @@ pub enum Completion {
 /// The job-token hash with the claim it was issued for, read in one statement so they belong together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobAuthorization {
+    /// Immutable job kind selecting the protocol for this attempt.
+    pub kind: JobKind,
     /// Hash of the current claim's job token; none before a claim and after a lease expiry.
     pub token_hash: Option<Vec<u8>>,
     /// The attempt the token was issued for.
@@ -388,7 +390,7 @@ macro_rules! job_columns {
 fn carry_judge_usage(row: &SqliteRow, result: &mut JobResult) -> Result<(), DbError> {
     let spent = |usage: Usage| usage.input_tokens != 0 || usage.output_tokens != 0;
     if !result.usage.is_some_and(spent) {
-        result.usage = optional_json::<Usage>(row, "judge_usage")?
+        result.usage = optional_json::<Usage>(row, "prior_usage")?
             .filter(|usage| spent(*usage))
             .or(result.usage);
     }
@@ -477,6 +479,25 @@ fn job_from_row(row: &SqliteRow) -> Result<JobRecord, DbError> {
         created_at: parse_ts(&created_at, "jobs.created_at")?,
         finished_at: optional_ts(row, "finished_at")?,
     })
+}
+
+/// Keep only typed accounting and a fixed status message for a private translation.
+fn retain_translation_accounting(result: &mut JobResult) {
+    const FAILED: &str = "Translation failed.";
+    match &mut result.outcome {
+        JobOutcome::Succeeded { output } => *output = Value::Null,
+        JobOutcome::Failed { message, .. } => *message = FAILED.into(),
+        JobOutcome::Cancelled | JobOutcome::UsageLimited { .. } => {}
+    }
+    result.report = None;
+    result.assessment = None;
+    result.session = None;
+    result.skills_commit = None;
+    if let Some(call) = &mut result.llm_call
+        && let LlmCallStatus::NotWorking { message } = &mut call.status
+    {
+        *message = FAILED.into();
+    }
 }
 
 /// Credential effects of a runner result; they follow the runner's outcome even when cancel wins, since a usage
@@ -653,7 +674,7 @@ async fn current(tx: &mut SqliteConnection, job: JobId) -> Result<(Current, Sqli
     let row = sqlx::query(
         "SELECT kind, tenant_id, state, attempt, cancel_requested, max_attempts, ready_output, ready_output_attempt, payer_id, spec, pull_request_id,
              json_extract(result, '$.attempt') AS result_attempt,
-             CASE WHEN kind = 'judge_work' THEN json_extract(result, '$.usage') END AS judge_usage
+             CASE WHEN kind IN ('judge_work','translate_comment') THEN json_extract(result, '$.usage') END AS prior_usage
          FROM jobs WHERE id = ?",
     )
     .bind(job.to_string())
@@ -740,6 +761,9 @@ impl Jobs<'_> {
             }
         }
         // The stored spec never holds a credential (threat model T3b); access is filled at claim.
+        if spec.kind == JobKind::TranslateComment && !spec.prompt.is_empty() {
+            return Err(DbError::Conflict);
+        }
         spec.access = AgentAccess::default();
         spec.attempt = 0;
         let (flow_id, question_id) = match &job.stage {
@@ -925,6 +949,12 @@ impl Jobs<'_> {
         } else {
             current.started()?
         };
+        // Answer-only translations renew their lease and can report activity, but never store free text.
+        let events = if row.try_get::<&str, _>("kind")? == JobKind::TranslateComment.as_str() {
+            &[]
+        } else {
+            events
+        };
         for event in events {
             sqlx::query(
                 "INSERT OR IGNORE INTO job_events (job_id, tenant_id, attempt, seq, at, body)
@@ -977,6 +1007,9 @@ impl Jobs<'_> {
         let mut tx = super::write_tx(self.pool).await?;
         let (current, row) = current(&mut tx, job).await?;
         current.accepts(attempt)?;
+        if row.try_get::<&str, _>("kind")? == JobKind::TranslateComment.as_str() {
+            return Err(DbError::Conflict);
+        }
         let stored_attempt: Option<u32> = row.try_get("ready_output_attempt")?;
         let recorded = if stored_attempt == Some(attempt) {
             let stored: Option<Value> = optional_json(&row, "ready_output")?;
@@ -1027,6 +1060,11 @@ impl Jobs<'_> {
         let mut stored = result.clone();
         let kind: String = row.try_get("kind")?;
         let judge = kind == JobKind::JudgeWork.as_str();
+        if kind == JobKind::TranslateComment.as_str() {
+            retain_translation_accounting(&mut stored);
+        }
+        // Credential effects describe the actual call even when cancellation wins the job transition.
+        apply_credential_effects(&mut tx, &credential, &stored, now).await?;
         if judge {
             // The daily cap also counts tokens reported before a pause and re-claim of this job.
             carry_judge_usage(&row, &mut stored)?;
@@ -1080,7 +1118,6 @@ impl Jobs<'_> {
         .bind(current.cancel_requested || compaction_unconfirmed)
         .execute(&mut *tx)
         .await?;
-        apply_credential_effects(&mut tx, &credential, result, now).await?;
         let tenant: String = row.try_get("tenant_id")?;
         let explain = kind == JobKind::ExplainLines.as_str();
         if explain && let JobOutcome::Succeeded { output } = &stored.outcome {
@@ -1149,33 +1186,26 @@ impl Jobs<'_> {
         Ok(Completion::Applied { state })
     }
 
-    /// Discards private translation content and abandons unfinished work. On startup, all old requests are gone.
-    pub async fn discard_comment_translation(
-        &self,
-        job: Option<JobId>,
-        now: Timestamp,
-    ) -> Result<(), DbError> {
-        let tenants: Vec<String> = sqlx::query_scalar(
-            "UPDATE jobs SET
-                 spec = json_set(spec, '$.prompt', ''), ready_output = NULL, ready_output_attempt = NULL,
-                 result = CASE json_extract(result, '$.outcome.outcome')
-                     WHEN 'succeeded' THEN json_set(result, '$.outcome.output', NULL)
-                     WHEN 'failed' THEN json_set(result, '$.outcome.message', 'Translation failed.')
-                     ELSE result END,
-                 state = CASE WHEN state IN ('queued', 'paused') THEN 'cancelled' ELSE state END,
-                 cancel_requested = CASE WHEN state IN ('queued', 'paused', 'claimed', 'running') THEN 1 ELSE cancel_requested END,
-                 finished_at = CASE WHEN state IN ('queued', 'paused') THEN ?1 ELSE finished_at END,
-                 resumes_at = NULL
-             WHERE kind = 'translate_comment' AND (?2 IS NULL OR id = ?2)
-                 AND json_extract(spec, '$.prompt') <> '' RETURNING tenant_id",
-        )
-        .bind(ts(now))
-        .bind(job.map(|id| id.to_string()))
-        .fetch_all(self.pool)
-        .await?;
-        for tenant in tenants {
-            self.changes.publish(&tenant);
+    /// Abandons translations whose browser requests ended on restart. A running lease stays occupied.
+    pub async fn recover_comment_translations(&self, now: Timestamp) -> Result<(), DbError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE kind = 'translate_comment' AND state IN ('queued','paused','claimed','running')",
+        ).fetch_all(self.pool).await?;
+        for id in ids {
+            self.request_cancel(parse_wire(&id, "jobs.id")?, now)
+                .await?;
         }
+        self.prune_comment_translations(now).await
+    }
+
+    /// Retains every translation covering the current calendar month's payer totals and result retries.
+    pub async fn prune_comment_translations(&self, now: Timestamp) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM jobs WHERE kind = 'translate_comment' AND finished_at < ? AND state IN ('succeeded','failed','cancelled')",
+        )
+        .bind(ts(now - SignedDuration::from_hours(32 * 24)))
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1185,10 +1215,13 @@ impl Jobs<'_> {
         let (current, row) = current(&mut tx, job).await?;
         match current.state {
             JobState::Queued | JobState::Paused => {
-                let judge = row.try_get::<&str, _>("kind")? == JobKind::JudgeWork.as_str();
+                let kind: &str = row.try_get("kind")?;
+                let judge = kind == JobKind::JudgeWork.as_str();
                 let mut result = server_result(job, current.attempt, JobOutcome::Cancelled);
                 if judge {
                     carry_judge_usage(&row, &mut result)?;
+                } else if kind == JobKind::TranslateComment.as_str() {
+                    result.usage = optional_json(&row, "prior_usage")?;
                 }
                 sqlx::query(
                     "UPDATE jobs SET state = 'cancelled', cancel_requested = 1, result = ?, finished_at = ?,
@@ -1225,7 +1258,7 @@ impl Jobs<'_> {
         let mut tx = super::write_tx(self.pool).await?;
         let rows = sqlx::query(
             "SELECT id, tenant_id, kind, state, attempt, max_attempts, cancel_requested,
-                CASE WHEN kind = 'judge_work' THEN json_extract(result, '$.usage') END AS judge_usage
+                CASE WHEN kind = 'judge_work' THEN json_extract(result, '$.usage') END AS prior_usage
              FROM jobs
              WHERE state IN ('claimed', 'running') AND lease_expires_at < ?
              ORDER BY lease_expires_at, rowid",
@@ -1598,13 +1631,14 @@ impl Jobs<'_> {
     /// The token hash together with the attempt, state and lease it belongs to (one consistent read).
     pub async fn authorization(&self, job: JobId) -> Result<JobAuthorization, DbError> {
         let row = sqlx::query(
-            "SELECT job_token_hash, attempt, state, lease_expires_at, cancel_requested FROM jobs WHERE id = ?",
+            "SELECT kind, job_token_hash, attempt, state, lease_expires_at, cancel_requested FROM jobs WHERE id = ?",
         )
         .bind(job.to_string())
         .fetch_one(self.pool)
         .await?;
         let state: String = row.try_get("state")?;
         Ok(JobAuthorization {
+            kind: parse_wire(row.try_get("kind")?, "jobs.kind")?,
             token_hash: row.try_get("job_token_hash")?,
             attempt: row.try_get("attempt")?,
             state: parse_wire(&state, "jobs.state")?,
@@ -1885,6 +1919,196 @@ mod tests {
             stage: JobStage::Flow(FlowId(flow.to_owned())),
             generation: 0,
         }
+    }
+
+    async fn seed_translation_payer(db: &Db) -> AnalysisId {
+        let analysis = seed_analysis(db).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO memberships (tenant_id,user_id,created_at) VALUES ('default','u1','t');
+             INSERT INTO llm_credentials (tenant_id,user_id,state) VALUES ('default','u1','linked');"
+        ).execute(&db.pool).await.unwrap();
+        analysis
+    }
+
+    async fn enqueue_translation(db: &Db, analysis: AnalysisId) -> JobId {
+        let mut job = new_job(analysis, "unused", JobPriority::Interactive);
+        job.spec.kind = JobKind::TranslateComment;
+        job.spec.target = JobTarget::CommentTranslation {
+            tenant_id: "default".into(),
+        };
+        job.spec.prompt.clear();
+        job.stage = JobStage::CommentTranslation;
+        db.jobs().enqueue(job, at(0)).await.unwrap().id
+    }
+
+    #[tokio::test]
+    async fn translation_restart_and_retention_keep_usage_and_active_leases() {
+        let db = db().await;
+        let analysis = seed_translation_payer(&db).await;
+        let jobs = db.jobs();
+        let queued = enqueue_translation(&db, analysis).await;
+        jobs.recover_comment_translations(at(1)).await.unwrap();
+        assert_eq!(jobs.get(queued).await.unwrap().state, JobState::Cancelled);
+
+        let paused = enqueue_translation(&db, analysis).await;
+        claim(&db, 2).await.unwrap();
+        let mut limited = result(
+            paused,
+            1,
+            JobOutcome::UsageLimited {
+                resets_at: Some(at(4)),
+            },
+        );
+        limited.usage = Some(Usage {
+            input_tokens: 8,
+            ..Default::default()
+        });
+        jobs.complete(&limited, at(3)).await.unwrap();
+        jobs.recover_comment_translations(at(4)).await.unwrap();
+        let recovered = jobs.get(paused).await.unwrap();
+        assert_eq!(recovered.state, JobState::Cancelled);
+        assert_eq!(recovered.result.unwrap().usage, limited.usage);
+
+        let mut terminal = vec![queued, paused];
+        for outcome in [
+            JobOutcome::Succeeded {
+                output: json!("synthetic reply"),
+            },
+            JobOutcome::Failed {
+                kind: JobFailureKind::ProviderFailed,
+                message: "private diagnostic".into(),
+            },
+        ] {
+            let job = enqueue_translation(&db, analysis).await;
+            claim(&db, 5).await.unwrap();
+            let mut reported = result(job, 1, outcome);
+            reported.usage = Some(Usage {
+                input_tokens: 11,
+                ..Default::default()
+            });
+            reported.llm_call = Some(LlmCallOutcome {
+                at: at(6),
+                status: LlmCallStatus::NotWorking {
+                    message: "private diagnostic".into(),
+                },
+            });
+            jobs.complete(&reported, at(6)).await.unwrap();
+            let stored = jobs.get(job).await.unwrap().result.unwrap();
+            assert_eq!(stored.usage, reported.usage);
+            assert!(!format!("{stored:?}").contains("synthetic reply"));
+            assert!(!format!("{stored:?}").contains("private diagnostic"));
+            assert_eq!(
+                db.llm_credentials()
+                    .get(CREDENTIAL)
+                    .await
+                    .unwrap()
+                    .last_call,
+                Some(LlmCallOutcome {
+                    at: at(6),
+                    status: LlmCallStatus::NotWorking {
+                        message: "Translation failed.".into()
+                    }
+                })
+            );
+            terminal.push(job);
+        }
+
+        let running = enqueue_translation(&db, analysis).await;
+        claim(&db, 7).await.unwrap();
+        jobs.record_events(running, 1, &[event(1)], at(67))
+            .await
+            .unwrap();
+        jobs.recover_comment_translations(at(8)).await.unwrap();
+        assert!(jobs.get(running).await.unwrap().cancel_requested);
+        let late = result(
+            running,
+            1,
+            JobOutcome::Succeeded {
+                output: json!("late reply"),
+            },
+        );
+        jobs.complete(&late, at(9)).await.unwrap();
+        assert_eq!(
+            jobs.get(running).await.unwrap().result.unwrap().outcome,
+            JobOutcome::Cancelled
+        );
+        terminal.push(running);
+
+        let active = enqueue_translation(&db, analysis).await;
+        claim(&db, 10).await.unwrap();
+        let flow = enqueue(&db, analysis, "durable", 11).await;
+        jobs.prune_comment_translations(at(0) + SignedDuration::from_hours(31 * 24))
+            .await
+            .unwrap();
+        for job in &terminal {
+            assert!(jobs.get(*job).await.unwrap().state.is_terminal());
+        }
+        jobs.prune_comment_translations(at(0) + SignedDuration::from_hours(33 * 24))
+            .await
+            .unwrap();
+        for job in terminal {
+            assert!(matches!(jobs.get(job).await, Err(DbError::NotFound)));
+        }
+        assert_eq!(jobs.get(active).await.unwrap().state, JobState::Claimed);
+        assert_eq!(
+            jobs.get(flow).await.unwrap().spec.prompt,
+            "Analyse the flow."
+        );
+    }
+
+    #[tokio::test]
+    async fn translation_migration_removes_legacy_payloads_even_when_prompt_is_already_empty() {
+        use crate::repo::{MIGRATIONS, migrate, migration_count_through};
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .in_memory(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        migrate(&pool, migration_count_through(49)).await.unwrap();
+        let db = Db::from_pool(pool.clone());
+        let analysis = seed_translation_payer(&db).await;
+        let terminal = enqueue_translation(&db, analysis).await;
+        let mut old = result(
+            terminal,
+            1,
+            JobOutcome::Succeeded {
+                output: json!("old reply"),
+            },
+        );
+        old.skills_commit = Some("old diagnostic".into());
+        old.usage = Some(Usage {
+            input_tokens: 7,
+            ..Default::default()
+        });
+        sqlx::query("UPDATE jobs SET state='succeeded', finished_at=?, result=?, ready_output=?, ready_output_attempt=1 WHERE id=?")
+            .bind(ts(at(1))).bind(json!(old).to_string()).bind(json!("old ready").to_string())
+            .bind(terminal.to_string()).execute(&pool).await.unwrap();
+        let interrupted = enqueue_translation(&db, analysis).await;
+        sqlx::query("UPDATE jobs SET spec=json_set(spec,'$.prompt','old source') WHERE id=?")
+            .bind(interrupted.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        migrate(&pool, MIGRATIONS.len()).await.unwrap();
+        db.jobs().recover_comment_translations(at(2)).await.unwrap();
+        let row = db.jobs().get(terminal).await.unwrap();
+        assert_eq!(row.ready_output, None);
+        let fixed = row.result.unwrap();
+        assert_eq!(fixed.usage, old.usage);
+        assert_eq!(fixed.skills_commit, None);
+        assert_eq!(
+            fixed.outcome,
+            JobOutcome::Succeeded {
+                output: Value::Null
+            }
+        );
+        let abandoned = db.jobs().get(interrupted).await.unwrap();
+        assert!(abandoned.spec.prompt.is_empty());
+        assert_eq!(abandoned.state, JobState::Cancelled);
     }
 
     async fn enqueue(db: &Db, analysis: AnalysisId, flow: &str, second: i64) -> JobId {

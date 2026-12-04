@@ -271,6 +271,14 @@ pub(crate) async fn tick(state: AppState) -> Result<Tick, DbError> {
     {
         tracing::warn!(%error, "expired sessions and token pairs could not be swept; the next evaluation tries again");
     }
+    if let Err(error) = state
+        .db
+        .jobs()
+        .prune_comment_translations(Timestamp::now())
+        .await
+    {
+        tracing::warn!(%error, "expired translation accounting could not be pruned; the next evaluation tries again");
+    }
     let now = state.dashboard.now();
     if let Err(error) = state.db.dashboard().prune_sends(now).await {
         tracing::warn!(%error, "old dashboard sends could not be pruned; the next evaluation tries again");

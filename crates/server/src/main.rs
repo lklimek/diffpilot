@@ -127,6 +127,12 @@ async fn run(dotenv: Result<PathBuf, dotenvy::Error>) -> Result<(), StartError> 
     let runner = bind(RUNNER_LISTEN_ADDR, config.runner_listen_addr).await?;
     let webhook = bind(WEBHOOK_LISTEN_ADDR, config.webhook_listen_addr).await?;
     let state = AppState::with_queue(config, db);
+    state
+        .db
+        .jobs()
+        .recover_comment_translations(contracts::time::Timestamp::now())
+        .await
+        .map_err(StartError::DiscardTranslations)?;
     tokio::spawn(server::jobs::github_tokens::run_worker(
         state.db.clone(),
         state.config.clone(),
@@ -139,12 +145,6 @@ async fn run(dotenv: Result<PathBuf, dotenvy::Error>) -> Result<(), StartError> 
     server::pipeline::control::recover_cancellations(&state)
         .await
         .map_err(StartError::Recover)?;
-    state
-        .db
-        .jobs()
-        .discard_comment_translation(None, contracts::time::Timestamp::now())
-        .await
-        .map_err(StartError::DiscardTranslations)?;
     server::pipeline::resume_unfinished(&state)
         .await
         .map_err(StartError::Resume)?;

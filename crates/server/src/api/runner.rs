@@ -8,6 +8,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use axum::{Json, Router};
+use contracts::agent::JobKind;
 use contracts::api::error::ApiErrorCode;
 use contracts::ids::JobId;
 use contracts::job::event::JobEvent;
@@ -74,6 +75,9 @@ pub enum RunnerError {
     /// The queue rejected or failed the request.
     #[error("the job queue rejected the request")]
     Db(#[from] DbError),
+    /// The task settling a private result stopped before it could acknowledge the runner.
+    #[error("private translation settlement was interrupted")]
+    SettlementInterrupted,
     /// The attempt's installation token could not be read for scrubbing.
     #[error("the job's installation token could not be read")]
     InstallationToken(#[from] TokenStoreError),
@@ -97,7 +101,8 @@ impl ApiErrorSource for RunnerError {
                 | ClaimError::ContextPack(_)
                 | ClaimError::StaleFlowContext { .. },
             )
-            | Self::InstallationToken(_) => ApiErrorCode::Internal,
+            | Self::InstallationToken(_)
+            | Self::SettlementInterrupted => ApiErrorCode::Internal,
         }
     }
 
@@ -119,7 +124,8 @@ impl ApiErrorSource for RunnerError {
                 | ClaimError::ContextPack(_)
                 | ClaimError::StaleFlowContext { .. },
             )
-            | Self::InstallationToken(_) => {
+            | Self::InstallationToken(_)
+            | Self::SettlementInterrupted => {
                 Cow::Borrowed("Something went wrong on the server. Try again later.")
             }
         }
@@ -196,6 +202,7 @@ fn authorize_runner(state: &AppState, headers: &HeaderMap) -> Result<(), RunnerE
 /// A request authorised by a job token, bound to the attempt that token was issued for.
 #[derive(Debug)]
 struct Authorized {
+    kind: JobKind,
     job: JobId,
     attempt: u32,
     cancel_requested: bool,
@@ -232,6 +239,7 @@ async fn authorize_job(
         return Err(RunnerError::Unauthenticated);
     }
     Ok(Authorized {
+        kind: claim.kind,
         job,
         attempt: claim.attempt,
         cancel_requested: claim.cancel_requested,
@@ -356,9 +364,33 @@ async fn claim_job(
     let packs = StoredPacks {
         db: state.db.clone(),
     };
-    let response = claim::claim(&state.db, &state.config, &packs, &request, Timestamp::now())
+    let mut response = claim::claim(&state.db, &state.config, &packs, &request, Timestamp::now())
         .await
         .map_err(RunnerError::from)?;
+    if let Some(claim) = &mut response.claim
+        && claim.spec.kind == JobKind::TranslateComment
+    {
+        let job = claim.spec.job_id;
+        if let Some(prompt) = state.translations.prompt(job) {
+            claim.spec.prompt = prompt;
+        } else {
+            // The browser left between admission and dispatch. No runner received this lease.
+            let now = Timestamp::now();
+            state
+                .db
+                .jobs()
+                .request_cancel(job, now)
+                .await
+                .map_err(RunnerError::from)?;
+            state
+                .db
+                .jobs()
+                .release_claim(job, claim.spec.attempt, now)
+                .await
+                .map_err(RunnerError::from)?;
+            response.claim = None;
+        }
+    }
     if let Some(analysis) = response
         .claim
         .as_ref()
@@ -457,7 +489,14 @@ async fn post_result(
     let Path(job) = path.map_err(RunnerError::from)?;
     let auth = authorize_job(&state, &headers, job).await?;
     let Json(result) = body.map_err(RunnerError::from)?;
-    apply_result(&state, &auth, result).await?;
+    if auth.kind == JobKind::TranslateComment {
+        // Finish the commit and one-shot delivery together even if the runner loses its HTTP connection.
+        tokio::spawn(async move { apply_result(&state, &auth, result).await })
+            .await
+            .map_err(|_| RunnerError::SettlementInterrupted)??;
+    } else {
+        apply_result(&state, &auth, result).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -493,6 +532,12 @@ async fn apply_result(
     }
     let completion = state.db.jobs().complete(&result, now).await?;
     if let Completion::Applied { state: job_state } = completion {
+        if auth.kind == JobKind::TranslateComment
+            && job_state == JobState::Succeeded
+            && let JobOutcome::Succeeded { output } = &mut result.outcome
+        {
+            state.translations.deliver(auth.job, output.take());
+        }
         tracing::info!(
             job = %auth.job,
             attempt = result.attempt,
@@ -512,10 +557,11 @@ async fn apply_result(
                 "job token usage");
         }
         // The provider's raw text (already scrubbed) is for operators: users see a plain sentence by its kind.
-        if let Some(LlmCallOutcome {
-            status: LlmCallStatus::NotWorking { message },
-            ..
-        }) = &result.llm_call
+        if auth.kind != JobKind::TranslateComment
+            && let Some(LlmCallOutcome {
+                status: LlmCallStatus::NotWorking { message },
+                ..
+            }) = &result.llm_call
         {
             tracing::warn!(job = %auth.job, attempt = result.attempt, %message, "LLM call failed");
         }
