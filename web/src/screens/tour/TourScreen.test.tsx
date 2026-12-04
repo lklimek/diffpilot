@@ -359,7 +359,7 @@ describe("Tour screen (brief §4.3)", () => {
 
   it("opens legacy fit evidence as code when no step shows it", async () => {
     const tour = structuredClone(seedFor("default", "tour") as Tour);
-    tour.pr_context.llm.fit_assessment = null;
+    delete tour.pr_context.llm.fit_assessment;
     tour.pr_context.llm.fit_questions = [
       {
         question: "Does the shorter timeout address the reported wait?",
