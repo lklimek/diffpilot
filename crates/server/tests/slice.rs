@@ -1264,8 +1264,8 @@ async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary
     Mock::given(method("POST"))
         .and(path("/api/graphql"))
         .and(body_string_contains("reviewThreads"))
-        .with_priority(1)
         .respond_with(ResponseTemplate::new(200).set_body_json(threads))
+        .with_priority(1)
         .mount(&h.github)
         .await;
     let mut context = agent_output("pr_context");
