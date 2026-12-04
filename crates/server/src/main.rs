@@ -56,6 +56,8 @@ enum StartError {
     },
     #[error("could not finish the clean-up of cancelled analyses")]
     Recover(#[source] server::pipeline::control::ControlError),
+    #[error("could not discard translations interrupted by restart")]
+    DiscardTranslations(#[source] DbError),
     #[error("could not resume the unfinished analyses")]
     Resume(#[source] DbError),
     #[error("could not follow the open questions")]
@@ -137,6 +139,12 @@ async fn run(dotenv: Result<PathBuf, dotenvy::Error>) -> Result<(), StartError> 
     server::pipeline::control::recover_cancellations(&state)
         .await
         .map_err(StartError::Recover)?;
+    state
+        .db
+        .jobs()
+        .discard_comment_translation(None, contracts::time::Timestamp::now())
+        .await
+        .map_err(StartError::DiscardTranslations)?;
     server::pipeline::resume_unfinished(&state)
         .await
         .map_err(StartError::Resume)?;

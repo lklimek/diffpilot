@@ -11,6 +11,7 @@ pub mod judge_work;
 pub mod plan;
 pub mod pr_context;
 pub mod strict;
+pub mod translate_comment;
 pub mod verify_comments;
 
 pub use strict::StrictSchemaError;
@@ -36,11 +37,13 @@ pub enum JobKind {
     VerifyComments,
     /// Explain a bounded batch of changed lines in Files.
     ExplainLines,
+    /// Translate a private review draft to English.
+    TranslateComment,
 }
 
 impl JobKind {
     /// Every job kind, in pipeline order, then the dashboard's and the review loop's.
-    pub const ALL: [JobKind; 7] = [
+    pub const ALL: [JobKind; 8] = [
         Self::Plan,
         Self::PrContext,
         Self::AnalyseFlow,
@@ -48,6 +51,7 @@ impl JobKind {
         Self::JudgeWork,
         Self::VerifyComments,
         Self::ExplainLines,
+        Self::TranslateComment,
     ];
 
     /// The claudius skills a job of this kind is given and needs (ADR-002); the runner gives only skills
@@ -56,13 +60,19 @@ impl JobKind {
     pub fn required_skills(self) -> &'static [&'static str] {
         match self {
             Self::Plan | Self::PrContext | Self::AnalyseFlow | Self::Ask => &ANALYSIS_SKILLS,
-            Self::JudgeWork | Self::VerifyComments | Self::ExplainLines => &[],
+            Self::JudgeWork
+            | Self::VerifyComments
+            | Self::ExplainLines
+            | Self::TranslateComment => &[],
         }
     }
 
     /// Jobs that use an ephemeral workspace without model tools or credentials in the prompt.
     pub const fn uses_tool_free_workspace(self) -> bool {
-        matches!(self, Self::JudgeWork | Self::ExplainLines)
+        matches!(
+            self,
+            Self::JudgeWork | Self::ExplainLines | Self::TranslateComment
+        )
     }
 
     /// The snake_case name used on the wire and in file names.
@@ -75,6 +85,7 @@ impl JobKind {
             Self::JudgeWork => "judge_work",
             Self::VerifyComments => "verify_comments",
             Self::ExplainLines => "explain_lines",
+            Self::TranslateComment => "translate_comment",
         }
     }
 }
@@ -106,6 +117,9 @@ pub fn output_schema(kind: JobKind) -> Result<Value, StrictSchemaError> {
             strict::output_schema_for::<verify_comments::VerifyCommentsOutput>()
         }
         JobKind::ExplainLines => strict::output_schema_for::<explain_lines::ExplainLinesOutput>(),
+        JobKind::TranslateComment => {
+            strict::output_schema_for::<translate_comment::TranslationOutput>()
+        }
     }
 }
 

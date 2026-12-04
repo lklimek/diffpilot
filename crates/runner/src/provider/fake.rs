@@ -384,6 +384,9 @@ fn stream(kind: JobKind, prompt: &str) -> Result<String, ProviderError> {
         JobKind::JudgeWork => Ok(answer_stream(&judge_answer(prompt)?)),
         JobKind::VerifyComments => Ok(answer_stream(&verify_answer(prompt)?)),
         JobKind::ExplainLines => Ok(answer_stream(&explain_answer(prompt)?)),
+        JobKind::TranslateComment => {
+            Ok(answer_stream(&json!({"already_english": true, "text": ""})))
+        }
         _ => recorded(kind, prompt).map(str::to_owned),
     }
 }
@@ -478,7 +481,11 @@ fn recorded(kind: JobKind, prompt: &str) -> Result<&'static str, ProviderError> 
         JobKind::Plan => "plan".to_owned(),
         JobKind::PrContext => "pr-context".to_owned(),
         JobKind::AnalyseFlow => format!("analyse-flow-{}", flow_number(prompt).unwrap_or(1)),
-        JobKind::Ask | JobKind::JudgeWork | JobKind::VerifyComments | JobKind::ExplainLines => {
+        JobKind::Ask
+        | JobKind::JudgeWork
+        | JobKind::VerifyComments
+        | JobKind::ExplainLines
+        | JobKind::TranslateComment => {
             return Err(ProviderError::Failed {
                 message: "the fake provider has no stored recording for this kind of job"
                     .to_owned(),

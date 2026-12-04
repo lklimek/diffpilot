@@ -282,7 +282,7 @@ impl Executor {
         let call = ProviderCall {
             job_spec: Box::new(spec.clone()),
         };
-        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+        let (tx, mut rx) = mpsc::channel(EVENT_BUFFER);
         let run = async {
             let session = self.provider.run(&call, tx);
             tokio::pin!(session);
@@ -318,7 +318,15 @@ impl Executor {
             }
             Err(error)
         };
-        let (outcome, ()) = tokio::join!(run, pump(rx, sink, &scrubber));
+        let relay = async {
+            if spec.kind == JobKind::TranslateComment {
+                // A translation's only public output is its final response to the requesting user.
+                while rx.recv().await.is_some() {}
+            } else {
+                pump(rx, sink, &scrubber).await;
+            }
+        };
+        let (outcome, ()) = tokio::join!(run, relay);
         let session_outcome = outcome
             .as_ref()
             .ok()
@@ -388,9 +396,11 @@ fn misfit(spec: &JobSpec) -> Option<&'static str> {
     let dashboard = matches!(spec.target, JobTarget::Dashboard { .. });
     let comments = matches!(spec.target, JobTarget::PullRequestComments(_));
     let annotations = matches!(spec.target, JobTarget::LineAnnotations { .. });
+    let translation = matches!(spec.target, JobTarget::CommentTranslation { .. });
     if dashboard != (spec.kind == JobKind::JudgeWork)
         || comments != (spec.kind == JobKind::VerifyComments)
         || annotations != (spec.kind == JobKind::ExplainLines)
+        || translation != (spec.kind == JobKind::TranslateComment)
     {
         return Some("the job kind does not match its target");
     }
@@ -478,7 +488,11 @@ fn to_result(
         },
         Err(error) => {
             let (error, usage, session) = error.into_details();
-            let message = clip(&scrubber.text(&error.to_string()), MESSAGE_MAX_CHARS);
+            let message = if spec.kind == JobKind::TranslateComment {
+                "The draft translation failed.".to_owned()
+            } else {
+                clip(&scrubber.text(&error.to_string()), MESSAGE_MAX_CHARS)
+            };
             let outcome = match error {
                 ProviderError::Metered { .. } | ProviderError::Checkpoint { .. } => {
                     failure(JobFailureKind::Internal, &message)

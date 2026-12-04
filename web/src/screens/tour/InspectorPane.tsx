@@ -1,4 +1,4 @@
-import { errorText } from "../../api/client";
+import { api, errorText } from "../../api/client";
 import type { UseQueryResult } from "@tanstack/react-query";
 import type { ReactNode, RefObject } from "react";
 import type {
@@ -20,6 +20,7 @@ import {
   useFeedback,
   useDeleteFeedback,
   usePostFeedback,
+  useMe,
   useQuestions,
   type useCommentActions,
 } from "../../api/queries";
@@ -116,6 +117,7 @@ const permalink = (tour: Tour, target: CommentTarget): string =>
 export function InspectorPane(props: InspectorPaneProps) {
   const { analysisId, tour, block, step, annotationId, pending, comments, commentLine } = props;
   const questions = useQuestions(analysisId);
+  const scope = useMe().data?.sessionScope;
   const chat = useAskChat();
   const files = props.files;
   const feedback = useFeedback(analysisId);
@@ -198,6 +200,9 @@ export function InspectorPane(props: InspectorPaneProps) {
       comments={pending.data.comments}
       emptyHint={props.files?.commentHint}
       onCreate={comments.create}
+      onTranslate={
+        scope === undefined ? undefined : (text, signal) => api.translateComment(text, signal, scope)
+      }
       onEdit={comments.edit}
       onDelete={comments.remove}
       onCancel={props.onCancelComment}

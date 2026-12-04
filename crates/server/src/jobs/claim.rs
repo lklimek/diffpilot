@@ -291,6 +291,7 @@ async fn prepare_spec(
         JobTarget::PullRequestAsk(target) => (None, target.pull_request_id),
         JobTarget::Dashboard { .. }
         | JobTarget::LineAnnotations { .. }
+        | JobTarget::CommentTranslation { .. }
         | JobTarget::PullRequestComments(_) => {
             return Err(DbError::NotFound.into());
         }
@@ -437,7 +438,9 @@ async fn github_access(
                 .pr
                 .repo
         }
-        JobTarget::Dashboard { .. } | JobTarget::LineAnnotations { .. } => {
+        JobTarget::Dashboard { .. }
+        | JobTarget::LineAnnotations { .. }
+        | JobTarget::CommentTranslation { .. } => {
             return Err(DbError::NotFound.into());
         }
     };

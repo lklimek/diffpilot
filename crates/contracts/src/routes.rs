@@ -285,6 +285,13 @@ pub const GET_PENDING_REVIEW: Route = route(
     "/api/v1/analyses/{id}/pending-review",
     READ,
 );
+/// Translates an editable review comment to English.
+pub const TRANSLATE_COMMENT: Route = route(
+    "translateComment",
+    Post,
+    "/api/v1/comment-translation",
+    SessionCsrf,
+);
 /// Adds a comment to the pending review.
 pub const CREATE_COMMENT: Route = route(
     "createComment",
@@ -952,6 +959,7 @@ pub const ROUTES: &[Route] = &[
     DELETE_FEEDBACK,
     GET_PENDING_REVIEW,
     CREATE_COMMENT,
+    TRANSLATE_COMMENT,
     UPDATE_COMMENT,
     DELETE_COMMENT,
     GET_SETTINGS,

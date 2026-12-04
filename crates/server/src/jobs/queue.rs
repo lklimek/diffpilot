@@ -184,6 +184,22 @@ impl JobExecutor for QueueExecutor {
                 JobTarget::PullRequestComments(target) => {
                     return self.submit_verify(target.pass_id, request).await;
                 }
+                JobTarget::CommentTranslation { .. } => {
+                    let job = self
+                        .db
+                        .jobs()
+                        .enqueue_linked(
+                            NewJob {
+                                spec: request.spec,
+                                priority: request.priority,
+                                stage: request.stage,
+                                generation: request.generation,
+                            },
+                            Timestamp::now(),
+                        )
+                        .await?;
+                    return Ok(JobHandle { job_id: job.id });
+                }
                 JobTarget::LineAnnotations { .. } => return Err(DbError::Conflict.into()),
             };
             let stage = request.stage.clone();

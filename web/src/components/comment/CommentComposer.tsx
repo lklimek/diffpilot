@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type Ref } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type {
   CommentTarget,
   CreateCommentRequest,
@@ -11,7 +11,7 @@ import { assignRef, codeOf, growField, messageOf, useAction } from "../inspector
 import { GithubLink } from "../inspector/text";
 import { Tooltip } from "../tooltip/Tooltip";
 import type { CommentPlacement } from "./placement";
-import { appendDraft } from "./prefill";
+import { answerComment, appendDraft, appendSuggestion, suggestionBody } from "./prefill";
 import { COMMENTING_UNAVAILABLE, COMMENTING_UNAVAILABLE_WHY } from "./unavailable";
 
 /** The displayed line a comment is written on. */
@@ -36,6 +36,8 @@ export interface CommentComposerProps {
   comments: readonly PendingComment[];
   /** Creates the comment (POST …/pending-review/comments); a failed request is retried with the same key and payload. */
   onCreate: (request: CreateCommentRequest) => Promise<CreateCommentResponse>;
+  /** Translates editable draft text through the current user's model. */
+  onTranslate?: (text: string, signal: AbortSignal) => Promise<string>;
   /** Replaces a pending comment's text on GitHub (PATCH). */
   onEdit: (commentId: string, body: string) => Promise<unknown> | void;
   /** Deletes a pending comment on GitHub (DELETE). */
@@ -248,23 +250,9 @@ function OwnComment({
 /** Comment on any displayed line into the user's GitHub pending review (brief §4.3 Dock, ADR-006). */
 export function CommentComposer(props: CommentComposerProps) {
   const { available, line, onCreate, unresolved, onUnresolvedChange: setUnresolved, drafts } = props;
-  const { prefill, onPrefilled } = props;
   const id = useId();
-  // A prefill goes into the kept draft; the draft field is mounted again to show it.
-  const [revision, setRevision] = useState(0);
-  const prefilled = useRef<{ text: string } | null>(null);
-  const prefillKey = line && identity(line.target);
-  // Unconfirmed posts live with the screen (props): after a failure the server may have created the comment,
-  // so the only ways on are Retry with the same key and payload, or Discard — also after a remount.
+  // Unconfirmed posts live with the screen, including after a remount.
   const inFlight = useRef(new Set<string>());
-  useEffect(() => {
-    if (!prefill || !prefillKey || prefilled.current === prefill) return;
-    prefilled.current = prefill;
-    drafts.set(prefillKey, appendDraft(drafts.get(prefillKey), prefill.text));
-    // While a post is unsettled the field shows the post; the kept draft joins the text once it settles.
-    if (!inFlight.current.has(prefillKey) && !unresolved[prefillKey]) setRevision((n) => n + 1);
-    onPrefilled?.();
-  }, [prefill, prefillKey, drafts, onPrefilled, unresolved]);
 
   const heading = (
     <h3 id={`${id}-h`} className="text-[10.5px] font-bold tracking-wide text-muted uppercase">
@@ -322,11 +310,12 @@ export function CommentComposer(props: CommentComposerProps) {
     // Draft, error and confirmation belong to one target: another target starts afresh, an old outcome is dropped.
     body = (
       <Draft
-        key={`${key}#${revision}`}
+        key={key}
         {...props}
         line={line}
         post={unresolved[key] ?? null}
         draft={drafts.get(key)}
+        draftScope={drafts}
         kept={() => drafts.get(key)}
         onDraft={(text) => drafts.set(key, text)}
         send={send}
@@ -351,6 +340,8 @@ interface DraftProps extends Omit<CommentComposerProps, "unresolved" | "drafts">
   post: UnresolvedPost | null;
   /** The kept unsent text of this target. */
   draft: string;
+  /** Identity of the draft store for the current review and user. */
+  draftScope: CommentDrafts;
   /** The kept text now (a prefill may arrive while a post is unsettled). */
   kept: () => string;
   onDraft: (text: string) => void;
@@ -368,14 +359,25 @@ function Draft({
   reanalyseHref,
   post: unresolved,
   draft,
+  draftScope,
   kept,
   onDraft,
   send,
   discard,
+  prefill,
+  onPrefilled,
+  onTranslate,
 }: DraftProps) {
   const id = useId();
   const field = useRef<HTMLTextAreaElement | null>(null);
   const [text, setTextState] = useState(draft);
+  const [scope, setScope] = useState(draftScope);
+  const [translation, setTranslation] = useState<{ busy: boolean; error?: string }>();
+  if (scope !== draftScope) {
+    setScope(draftScope);
+    setTextState(draft);
+    setTranslation(undefined);
+  }
   const setText = (value: string) => {
     setTextState(value);
     onDraft(value);
@@ -384,6 +386,74 @@ function Draft({
   const [done, setDone] = useState<CreateCommentResponse | null>(null);
   const [settled, setSettled] = useState<string | null>(null);
   const [headMoved, setHeadMoved] = useState(false);
+
+  const active = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    return () => {
+      active.current?.abort();
+      active.current = null;
+    };
+  }, [draftScope]);
+
+  const stopTranslation = () => {
+    active.current?.abort();
+    active.current = null;
+    setTranslation(undefined);
+  };
+
+  const translateDraft = async (input: string, expected: string, apply: (text: string) => string) => {
+    if (!onTranslate || !input.trim()) return;
+    active.current?.abort();
+    const request = new AbortController();
+    active.current = request;
+    setTranslation({ busy: true });
+    try {
+      const translated = await onTranslate(input, request.signal);
+      if (request.signal.aborted) return;
+      if (kept() === expected) {
+        setText(apply(translated));
+        requestAnimationFrame(() => growField(field.current));
+      }
+      setTranslation(undefined);
+    } catch (error) {
+      if (!request.signal.aborted) {
+        setTranslation({
+          busy: false,
+          error: codeOf(error)
+            ? messageOf(error)
+            : "Could not translate the draft. Try again or keep editing.",
+        });
+      }
+    } finally {
+      if (active.current === request) active.current = null;
+    }
+  };
+
+  const prefilled = useRef<{ text: string } | null>(null);
+  const applyPrefill = useEffectEvent((incoming: { text: string }) => {
+    if (prefilled.current === incoming) return;
+    prefilled.current = incoming;
+    const previous = kept();
+    const next = appendSuggestion(previous, incoming.text);
+    onPrefilled?.();
+    if (next === previous) return;
+    stopTranslation();
+    setText(next);
+    setEmpty(false);
+    field.current?.focus();
+    const input = suggestionBody(incoming.text);
+    void translateDraft(input, next, (translated) => appendSuggestion(previous, answerComment(translated)));
+  });
+  useEffect(() => {
+    if (!prefill || line.placement === "not_in_diff") return;
+    let current = true;
+    queueMicrotask(() => {
+      if (current) applyPrefill(prefill);
+    });
+    return () => {
+      current = false;
+    };
+  }, [prefill, draftScope, line.placement]);
 
   // A newly chosen line takes the focus (click on a line number, or `c`).
   useEffect(() => field.current?.focus(), []);
@@ -417,6 +487,7 @@ function Draft({
       field.current?.focus();
       return;
     }
+    stopTranslation();
     setEmpty(false);
     setDone(null);
     setSettled(null);
@@ -501,6 +572,7 @@ function Draft({
           aria-describedby={error ? `${id}-e` : undefined}
           placeholder="Your comment"
           onChange={(event) => {
+            stopTranslation();
             setText(event.target.value);
             setEmpty(false);
             growField(event.target);
@@ -513,6 +585,16 @@ function Draft({
         {error && (
           <p id={`${id}-e`} role="alert" className="text-[12px] text-high">
             {error}
+          </p>
+        )}
+        {translation?.busy && (
+          <p role="status" className="text-[12px]">
+            Translating…
+          </p>
+        )}
+        {translation?.error && (
+          <p role="alert" className="text-[12px] text-high">
+            {translation.error}
           </p>
         )}
         {headMoved && !empty && reanalyseHref && (
@@ -536,6 +618,7 @@ function Draft({
                 <button
                   type="button"
                   onClick={() => {
+                    stopTranslation();
                     setText(appendDraft(unresolved.request.body, kept()));
                     discard();
                   }}
@@ -556,11 +639,23 @@ function Draft({
             <span className="text-[11.5px] text-muted">
               The first comment creates the pending review; you submit it on GitHub.
             </span>
-            <Tooltip className="ml-auto" tip={busyTip(TIP.add, pending)}>
-              <button type="submit" aria-disabled={pending || undefined} className={PRIMARY}>
-                {pending ? "Adding…" : "Add to GitHub pending review"}
-              </button>
-            </Tooltip>
+            <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              {onTranslate && !locked && (
+                <button
+                  type="button"
+                  disabled={translation?.busy || !text.trim()}
+                  onClick={() => void translateDraft(text, text, (value) => value)}
+                  className={`${BUTTON} disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  Translate to English
+                </button>
+              )}
+              <Tooltip tip={busyTip(TIP.add, pending)}>
+                <button type="submit" aria-disabled={pending || undefined} className={PRIMARY}>
+                  {pending ? "Adding…" : "Add to GitHub pending review"}
+                </button>
+              </Tooltip>
+            </span>
           </p>
         )}
         {done && (

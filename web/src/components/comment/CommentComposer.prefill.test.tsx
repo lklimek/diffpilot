@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import {
   type CommentLine,
   type UnresolvedPosts,
 } from "./CommentComposer";
+import { answerComment } from "./prefill";
 
 const target: CommentTarget = { path: "src/rpc/client.rs", side: "head", start_line: 96, line: 99 };
 const line: CommentLine = {
@@ -27,17 +28,21 @@ function Harness({
   drafts,
   onPrefilled,
   onCreate = vi.fn<() => Promise<CreateCommentResponse>>(),
+  onTranslate,
+  activeLine = line,
 }: {
   prefill: { text: string } | null;
   drafts: CommentDrafts;
   onPrefilled: () => void;
   onCreate?: () => Promise<CreateCommentResponse>;
+  onTranslate?: (text: string, signal: AbortSignal) => Promise<string>;
+  activeLine?: CommentLine;
 }) {
   const [unresolved, setUnresolved] = useState<UnresolvedPosts>({});
   return (
     <CommentComposer
       available
-      line={line}
+      line={activeLine}
       comments={[]}
       onCreate={onCreate}
       onEdit={() => {}}
@@ -48,13 +53,109 @@ function Harness({
       drafts={drafts}
       prefill={prefill}
       onPrefilled={onPrefilled}
+      onTranslate={onTranslate}
     />
   );
 }
 
 const field = () => screen.getByRole("textbox", { name: /^Comment on src\/rpc\/client\.rs/ });
+const translate = () => screen.getByRole("button", { name: "Translate to English" });
 
-it("a prefill opens as an editable draft on the line, focused, and is never sent by itself", () => {
+it("translates a new draft in place without submitting it", async () => {
+  const user = userEvent.setup();
+  const onCreate = vi.fn();
+  const onTranslate = vi.fn().mockResolvedValue("Please check the result.");
+  render(
+    <Harness
+      prefill={null}
+      drafts={store()}
+      onPrefilled={() => {}}
+      onTranslate={onTranslate}
+      onCreate={onCreate}
+    />,
+  );
+  expect(translate()).toBeDisabled();
+  await user.type(field(), "Sprawdź wynik.");
+  await user.click(translate());
+  expect(onTranslate).toHaveBeenCalledWith("Sprawdź wynik.", expect.any(AbortSignal));
+  expect(field()).toHaveValue("Please check the result.");
+  await user.type(field(), " Thanks.");
+  expect(field()).toHaveValue("Please check the result. Thanks.");
+  expect(onCreate).not.toHaveBeenCalled();
+});
+
+it("translates only the incoming suggestion and retains attribution and escaped references", async () => {
+  const drafts = store();
+  const user = userEvent.setup();
+  let resolve!: (text: string) => void;
+  const onTranslate = vi.fn(() => new Promise<string>((done) => (resolve = done)));
+  const { rerender } = render(
+    <Harness prefill={null} drafts={drafts} onPrefilled={() => {}} onTranslate={onTranslate} />,
+  );
+  await user.type(field(), "Moja uwaga.  ");
+  rerender(
+    <Harness
+      prefill={{ text: answerComment("Sprawdź @alice i owner/repo#42.") }}
+      drafts={drafts}
+      onPrefilled={() => {}}
+      onTranslate={onTranslate}
+    />,
+  );
+  expect(await screen.findByRole("status")).toHaveTextContent("Translating");
+  expect(onTranslate).toHaveBeenCalledWith("Sprawdź `@alice` i `owner/repo#42`.", expect.any(AbortSignal));
+  expect(field()).toHaveValue(`Moja uwaga.  \n\n${answerComment("Sprawdź @alice i owner/repo#42.")}`);
+  await act(async () => resolve("Check `@alice` and `owner/repo#42`."));
+  expect(field()).toHaveValue(`Moja uwaga.  \n\n${answerComment("Check @alice and owner/repo#42.")}`);
+});
+
+it("keeps a failed translation editable and lets the user retry", async () => {
+  const user = userEvent.setup();
+  const onTranslate = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("Service unavailable"))
+    .mockResolvedValue("Check.");
+  render(<Harness prefill={null} drafts={store()} onPrefilled={() => {}} onTranslate={onTranslate} />);
+  await user.type(field(), "Sprawdź.");
+  await user.click(translate());
+  expect(await screen.findByRole("alert")).toHaveTextContent(/try again/i);
+  expect(field()).toHaveValue("Sprawdź.");
+  await user.click(translate());
+  expect(field()).toHaveValue("Check.");
+});
+
+it.each(["typing", "changing target"])("ignores an old translation after %s", async (change) => {
+  const drafts = store();
+  const user = userEvent.setup();
+  let resolve!: (text: string) => void;
+  const onTranslate = vi.fn(() => new Promise<string>((done) => (resolve = done)));
+  const { rerender } = render(
+    <Harness prefill={null} drafts={drafts} onPrefilled={() => {}} onTranslate={onTranslate} />,
+  );
+  await user.type(field(), "Sprawdź.");
+  await user.click(translate());
+  if (change === "typing") {
+    await user.type(field(), " Nowa uwaga.");
+  } else {
+    const other = { ...line, target: { ...target, start_line: 101, line: 101 } };
+    rerender(
+      <Harness
+        prefill={null}
+        drafts={drafts}
+        onPrefilled={() => {}}
+        onTranslate={onTranslate}
+        activeLine={other}
+      />,
+    );
+    await user.type(field(), "Other line.");
+  }
+  await act(async () => resolve("Check."));
+  expect(field()).toHaveValue(change === "typing" ? "Sprawdź. Nowa uwaga." : "Other line.");
+  expect(drafts.get(JSON.stringify([target.path, target.side, target.start_line, target.line]))).toBe(
+    change === "typing" ? "Sprawdź. Nowa uwaga." : "Sprawdź.",
+  );
+});
+
+it("a prefill opens as an editable draft on the line, focused, and is never sent by itself", async () => {
   const onPrefilled = vi.fn();
   render(
     <Harness
@@ -63,7 +164,7 @@ it("a prefill opens as an editable draft on the line, focused, and is never sent
       onPrefilled={onPrefilled}
     />,
   );
-  expect(field()).toHaveValue("LLM-suggested — review before posting\n\nX");
+  await waitFor(() => expect(field()).toHaveValue("LLM-suggested — review before posting\n\nX"));
   expect(field()).toHaveFocus();
   expect(onPrefilled).toHaveBeenCalledOnce();
 });
@@ -74,7 +175,7 @@ it("appends to a draft already open on the line after a blank line", async () =>
   const { default: userEvent } = await import("@testing-library/user-event");
   await userEvent.type(field(), "My own note");
   rerender(<Harness prefill={{ text: "Suggested" }} drafts={drafts} onPrefilled={() => {}} />);
-  expect(field()).toHaveValue("My own note\n\nSuggested");
+  await waitFor(() => expect(field()).toHaveValue("My own note\n\nSuggested"));
 });
 
 describe("a prefill while a post on the line is unsettled is kept (shown once the post settles)", () => {

@@ -131,7 +131,8 @@ fn container(spec: &JobSpec) -> Result<ContainerId, ProviderError> {
     }
     Ok(match (&spec.target, spec.kind) {
         (JobTarget::Dashboard { .. }, JobKind::JudgeWork)
-        | (JobTarget::LineAnnotations { .. }, JobKind::ExplainLines) => ContainerId::Judge {
+        | (JobTarget::LineAnnotations { .. }, JobKind::ExplainLines)
+        | (JobTarget::CommentTranslation { .. }, JobKind::TranslateComment) => ContainerId::Judge {
             payer: spec.payer.clone(),
         },
         (JobTarget::PullRequest(target), kind) if !kind.uses_tool_free_workspace() => {
@@ -423,7 +424,10 @@ impl AppserverProvider {
         clean: &mut bool,
     ) -> Result<ProviderOutcome, ProviderError> {
         let session = match spec.kind {
-            JobKind::VerifyComments | JobKind::JudgeWork | JobKind::ExplainLines => None,
+            JobKind::VerifyComments
+            | JobKind::JudgeWork
+            | JobKind::ExplainLines
+            | JobKind::TranslateComment => None,
             _ => spec
                 .working_session
                 .as_ref()
@@ -638,7 +642,11 @@ impl AppserverProvider {
                 Ok(outcome)
             }
             Err(error) => {
-                tracing::warn!(method = "execute_job", step = "attempt result", error = %error, "container job attempt failed");
+                if spec.kind == JobKind::TranslateComment {
+                    tracing::warn!(job = %spec.job_id, "translation attempt failed");
+                } else {
+                    tracing::warn!(method = "execute_job", step = "attempt result", error = %error, "container job attempt failed");
+                }
                 let error = match checkpoint {
                     Some(session) => ProviderError::Checkpoint {
                         error: Box::new(error),

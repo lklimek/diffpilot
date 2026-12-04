@@ -15,7 +15,8 @@ use crate::api::analyses::{AnalysisSummary, CreateAnalysisRequest, MyAnalyses, M
 use crate::api::auth::{LogoutRequest, MeResponse};
 use crate::api::code::{DiffResponse, LinesResponse, RangeQuery};
 use crate::api::comments::{
-    CreateCommentRequest, CreateCommentResponse, PendingReview, UpdateCommentRequest,
+    CreateCommentRequest, CreateCommentResponse, PendingReview, TranslateCommentRequest,
+    TranslateCommentResponse, UpdateCommentRequest,
 };
 use crate::api::dashboard::{
     DashboardEvent, DashboardSettings, DashboardSettingsView, DashboardSummary, ItemPage,
@@ -410,6 +411,8 @@ fn typescript_types() -> Result<String, GenerateError> {
     collector.visit::<Feedback>();
     collector.visit::<PendingReview>();
     collector.visit::<CreateCommentRequest>();
+    collector.visit::<TranslateCommentRequest>();
+    collector.visit::<TranslateCommentResponse>();
     collector.visit::<CreateCommentResponse>();
     collector.visit::<UpdateCommentRequest>();
     collector.visit::<Settings>();

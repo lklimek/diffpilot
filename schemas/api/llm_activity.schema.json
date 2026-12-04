@@ -166,6 +166,11 @@
           "const": "line_annotations"
         },
         {
+          "description": "Translation of a private review draft.",
+          "type": "string",
+          "const": "comment_translation"
+        },
+        {
           "description": "An Ask question.",
           "type": "string",
           "const": "ask"

@@ -26,7 +26,7 @@ macro_rules! judge_capacity_sql {
     ($payer:literal) => {
         concat!(
             "SELECT CASE
-                 WHEN COUNT(*) FILTER (WHERE j.kind IN ('judge_work','explain_lines')) > 0 THEN 'occupied'
+                 WHEN COUNT(*) FILTER (WHERE j.kind IN ('judge_work','explain_lines','translate_comment')) > 0 THEN 'occupied'
                  WHEN COUNT(j.id) < u.llm_job_slots THEN 'available'
                  WHEN COUNT(*) FILTER (WHERE j.kind NOT IN ('plan', 'pr_context', 'analyse_flow'))
                       < u.llm_job_slots THEN 'waiting_for_analysis'
@@ -105,6 +105,8 @@ pub enum JobStage {
     Verify(PassId),
     /// An answer-only batch of changed lines of a PR revision.
     LineAnnotations(u32),
+    /// A private review draft submitted for translation.
+    CommentTranslation,
 }
 
 impl JobStage {
@@ -119,13 +121,16 @@ impl JobStage {
             Self::Judge { refresh, batch } => format!("judge:{refresh}:{batch}"),
             Self::Verify(pass) => format!("verify:{pass}"),
             Self::LineAnnotations(batch) => format!("line_annotations:{batch}"),
+            Self::CommentTranslation => "comment_translation".to_owned(),
         }
     }
 
     /// Parses a stored key; `None` for anything [`JobStage::key`] does not produce.
     pub fn parse(key: &str) -> Option<Self> {
-        if key == "pr_context" {
-            return Some(Self::PrContext);
+        match key {
+            "pr_context" => return Some(Self::PrContext),
+            "comment_translation" => return Some(Self::CommentTranslation),
+            _ => {}
         }
         let (prefix, rest) = key.split_once(':')?;
         match prefix {
@@ -160,6 +165,7 @@ impl JobStage {
             Self::Judge { .. } => JobKind::JudgeWork,
             Self::Verify(_) => JobKind::VerifyComments,
             Self::LineAnnotations(_) => JobKind::ExplainLines,
+            Self::CommentTranslation => JobKind::TranslateComment,
         }
     }
 }
@@ -743,7 +749,8 @@ impl Jobs<'_> {
             | JobStage::PrContext
             | JobStage::Judge { .. }
             | JobStage::Verify(_)
-            | JobStage::LineAnnotations(_) => (None, None),
+            | JobStage::LineAnnotations(_)
+            | JobStage::CommentTranslation => (None, None),
         };
         let (sql, owner) = match &spec.target {
             JobTarget::PullRequest(target) => (
@@ -780,6 +787,14 @@ impl Jobs<'_> {
                  RETURNING tenant_id",
                 target.pass_id.to_string(),
             ),
+            JobTarget::CommentTranslation { tenant_id } => (
+                "INSERT INTO jobs (id, tenant_id, kind, priority, state, spec, payer_id, pull_request_id, stage,
+                     generation, flow_id, question_id, created_at, max_attempts)
+                 SELECT ?1, tenant_id, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1 FROM memberships
+                 WHERE tenant_id = ?12 AND user_id = ?5
+                 RETURNING tenant_id",
+                tenant_id.clone(),
+            ),
             // Written with the run, its requesters and its batches in one transaction.
             JobTarget::LineAnnotations { .. } => return Err(DbError::Conflict),
         };
@@ -793,7 +808,7 @@ impl Jobs<'_> {
                 JobTarget::PullRequest(t) => Some(t.pull_request_id),
                 JobTarget::PullRequestComments(t) => Some(t.pull_request_id),
                 JobTarget::PullRequestAsk(t) => Some(t.pull_request_id),
-                JobTarget::Dashboard { .. } => None,
+                JobTarget::Dashboard { .. } | JobTarget::CommentTranslation { .. } => None,
                 JobTarget::LineAnnotations {
                     pull_request_id, ..
                 } => Some(*pull_request_id),
@@ -862,7 +877,7 @@ impl Jobs<'_> {
         query.push(
             ") AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.state IN ('claimed', 'running')
                    AND r.payer_id = j.payer_id AND (r.pull_request_id = j.pull_request_id
-                       OR (r.kind IN ('judge_work','explain_lines') AND j.kind IN ('judge_work','explain_lines'))))
+                       OR (r.kind IN ('judge_work','explain_lines','translate_comment') AND j.kind IN ('judge_work','explain_lines','translate_comment'))))
                AND (SELECT COUNT(*) FROM jobs r WHERE r.payer_id = j.payer_id AND r.state IN ('claimed', 'running'))
                    < (SELECT llm_job_slots FROM users WHERE id = j.payer_id)
                AND NOT EXISTS (SELECT 1 FROM llm_credentials c WHERE c.user_id = j.payer_id
@@ -1072,7 +1087,11 @@ impl Jobs<'_> {
             super::line_annotations::accept(&mut tx, result.job_id, output).await?;
         }
         // These jobs have no persistent session to update.
-        if judge || explain || kind == JobKind::VerifyComments.as_str() {
+        if judge
+            || explain
+            || kind == JobKind::VerifyComments.as_str()
+            || kind == JobKind::TranslateComment.as_str()
+        {
             commit_job_transition(tx, result.job_id, judge, state, now).await?;
             self.changes.publish(&tenant);
             return Ok(Completion::Applied { state });
@@ -1128,6 +1147,36 @@ impl Jobs<'_> {
         tx.commit().await?;
         self.changes.publish(&tenant);
         Ok(Completion::Applied { state })
+    }
+
+    /// Discards private translation content and abandons unfinished work. On startup, all old requests are gone.
+    pub async fn discard_comment_translation(
+        &self,
+        job: Option<JobId>,
+        now: Timestamp,
+    ) -> Result<(), DbError> {
+        let tenants: Vec<String> = sqlx::query_scalar(
+            "UPDATE jobs SET
+                 spec = json_set(spec, '$.prompt', ''), ready_output = NULL, ready_output_attempt = NULL,
+                 result = CASE json_extract(result, '$.outcome.outcome')
+                     WHEN 'succeeded' THEN json_set(result, '$.outcome.output', NULL)
+                     WHEN 'failed' THEN json_set(result, '$.outcome.message', 'Translation failed.')
+                     ELSE result END,
+                 state = CASE WHEN state IN ('queued', 'paused') THEN 'cancelled' ELSE state END,
+                 cancel_requested = CASE WHEN state IN ('queued', 'paused', 'claimed', 'running') THEN 1 ELSE cancel_requested END,
+                 finished_at = CASE WHEN state IN ('queued', 'paused') THEN ?1 ELSE finished_at END,
+                 resumes_at = NULL
+             WHERE kind = 'translate_comment' AND (?2 IS NULL OR id = ?2)
+                 AND json_extract(spec, '$.prompt') <> '' RETURNING tenant_id",
+        )
+        .bind(ts(now))
+        .bind(job.map(|id| id.to_string()))
+        .fetch_all(self.pool)
+        .await?;
+        for tenant in tenants {
+            self.changes.publish(&tenant);
+        }
+        Ok(())
     }
 
     /// Cancels a queued or paused job at once, or flags a claimed or running one; returns the state after.

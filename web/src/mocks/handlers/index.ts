@@ -121,6 +121,10 @@ export const handlers = [
   deleteFeedback,
   getPendingReview,
   createComment,
+  route("translateComment", async ({ request }) => {
+    const { text } = (await request.json()) as { text: string };
+    return HttpResponse.json({ text });
+  }),
   updateComment,
   deleteComment,
   analysisEvents,

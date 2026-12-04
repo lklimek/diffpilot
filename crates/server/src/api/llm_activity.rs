@@ -56,6 +56,7 @@ pub(super) async fn snapshot(state: &AppState, reader: &Session) -> Result<LlmAc
             JobKind::JudgeWork => LlmJobKind::Ranking,
             JobKind::VerifyComments => LlmJobKind::CommentAssessment,
             JobKind::ExplainLines => LlmJobKind::LineAnnotations,
+            JobKind::TranslateComment => LlmJobKind::CommentTranslation,
             JobKind::Ask => LlmJobKind::Ask,
         };
         match job.own {

@@ -476,6 +476,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn comment_translation_migration_preserves_existing_annotation_batches_and_leases() {
+        use crate::repo::{MIGRATIONS, migrate, migration_count_through};
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .in_memory(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        migrate(&pool, migration_count_through(46)).await.unwrap();
+        let db = Db::from_pool(pool.clone());
+        let analysis = seed_analysis(&db).await.unwrap();
+        sqlx::query("INSERT INTO llm_credentials (user_id,tenant_id,state) VALUES ('u1','default','linked')")
+            .execute(&pool).await.unwrap();
+        let pinned = db.analyses().get(analysis).await.unwrap();
+        let revision = AnnotationRevision {
+            tenant: DEFAULT_TENANT,
+            pr_id: 1,
+            base: &pinned.base_sha,
+            head: &pinned.head_sha,
+            language: LlmLanguage::En,
+        };
+        let now = Timestamp::now();
+        db.line_annotations()
+            .request(
+                revision,
+                "u1",
+                vec![AnnotationBatch {
+                    file: "one.rs".to_owned(),
+                    path: "one.rs".to_owned(),
+                    side: LineSide::Head,
+                    expected: vec![3],
+                    prompt: "fake excerpt".to_owned(),
+                }],
+                ModelChoice {
+                    model: "fake".to_owned(),
+                    reasoning_effort: ReasoningEffort::Low,
+                },
+                json!({}),
+                now,
+            )
+            .await
+            .unwrap();
+        let claimed = db
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u1".to_owned()],
+                job_token_hash: &[0; 32],
+                lease_until: now + jiff::SignedDuration::from_secs(30),
+                now,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let prior = db
+            .line_annotations()
+            .snapshot(revision, "u1", None)
+            .await
+            .unwrap();
+        migrate(&pool, MIGRATIONS.len()).await.unwrap();
+        assert_eq!(db.jobs().get(claimed.id).await.unwrap(), claimed);
+        assert_eq!(
+            db.line_annotations()
+                .snapshot(revision, "u1", None)
+                .await
+                .unwrap(),
+            prior
+        );
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_demands_share_batches_and_last_withdrawal_spares_claimed_work() {
         let db = Db::in_memory().await.unwrap();
         let analysis = seed_analysis(&db).await.unwrap();

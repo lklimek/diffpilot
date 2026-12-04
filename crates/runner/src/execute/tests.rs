@@ -115,6 +115,28 @@ async fn container_execution_does_not_create_a_host_checkout() {
 }
 
 #[tokio::test]
+async fn comment_translation_returns_only_final_output_and_rejects_agent_access() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Executor::new(Arc::new(Stub::default()), dirs(root.path()));
+    let mut job = spec(JobKind::TranslateComment, shared_repo());
+    job.target = JobTarget::CommentTranslation {
+        tenant_id: "tenant".to_owned(),
+    };
+    job.skills.clear();
+    let (result, events) = collect(&executor, job.clone()).await;
+    assert!(matches!(result.outcome, JobOutcome::Succeeded { .. }));
+    assert!(events.is_empty());
+
+    job.access.memcan = Some(contracts::job::access::McpHttpEndpoint {
+        url: "http://memcan.fake/mcp".to_owned(),
+        token: contracts::job::access::Secret::new("fake-memcan"),
+        allow_write: false,
+    });
+    let (result, _) = collect(&executor, job).await;
+    assert!(matches!(result.outcome, JobOutcome::Failed { .. }));
+}
+
+#[tokio::test]
 async fn events_and_output_are_numbered_scrubbed_and_clipped() {
     let root = tempfile::tempdir().unwrap();
     let executor = Executor::new(Arc::new(Stub::default()), dirs(root.path()));

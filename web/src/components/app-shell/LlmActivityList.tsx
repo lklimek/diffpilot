@@ -12,6 +12,7 @@ const KIND: Record<LlmJobKind, string> = {
   ranking: "Ranking",
   comment_assessment: "Comment assessment",
   line_annotations: "Line annotations",
+  comment_translation: "Draft translation",
   ask: "Ask",
 };
 
