@@ -195,9 +195,9 @@ export function QuestionsScreen() {
     if (first) selectItem(itemId(first));
   };
 
-  const contextItem = !rest && single?.location && single.kind !== "pr_question" ? single.no : null;
+  const contextItem = !rest && single?.location && single.kind !== "pr_question" ? single : null;
   useAskPlace(single && single.kind !== "pr_question" ? { kind: "comment_item", item: single.id } : null);
-  const range = lines.item === contextItem ? lines : { from: null, to: null };
+  const range = lines.item === contextItem?.no ? lines : { from: null, to: null };
   const relocationRevision = single?.kind === "thread" ? overview.relocation_revision : undefined;
   const context = useCommentContext(pr, contextItem, overview.head, relocationRevision, {
     from: range.from,

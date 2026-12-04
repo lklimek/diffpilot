@@ -326,6 +326,82 @@ describe("V1 Questions (US3, US4, US11)", () => {
     expect(getTour).not.toHaveBeenCalled();
   });
 
+  it("refreshes the mounted bot card when its finding is reattached to a replacement thread", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const data = context(14, null, null)!;
+    const card = listItems().find((i) => i.no === 14)!;
+    const firstThread = {
+      id: "T14",
+      responsibility: "Timeout handling",
+      url: card.url,
+      revision: card.revision,
+    };
+    const nextThread = {
+      id: "T91",
+      responsibility: "Retry policy",
+      url: "https://github.com/acme/node-client/pull/482#discussion_r91",
+      revision: card.revision + 1,
+    };
+    let thread = firstThread;
+    let finishRead!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finishRead = resolve;
+    });
+    const contextRead = vi.fn();
+    const getTour = vi.fn();
+    server.use(
+      http.get("/api/v1/prs/acme/node-client/482/questions", () => HttpResponse.json([])),
+      http.get("/api/v1/analyses/:id/tour", () => {
+        getTour();
+        return new HttpResponse(null, { status: 404 });
+      }),
+      http.get("/api/v1/prs/acme/node-client/482/comments", () =>
+        HttpResponse.json({ ...overview(), head: data.head, relocation_revision: "analysis-a:ready" }),
+      ),
+      http.get("/api/v1/prs/acme/node-client/482/comments/items", () =>
+        HttpResponse.json(
+          listItems().map((item) =>
+            item.no === card.no
+              ? { ...item, stable_key: "rpc-retry-resend", revision: thread.revision, url: thread.url }
+              : item,
+          ),
+        ),
+      ),
+      http.get("/api/v1/prs/acme/node-client/482/comments/items/C14/context", async () => {
+        contextRead(thread.id);
+        if (thread === nextThread) await pending;
+        return HttpResponse.json({
+          ...data,
+          relocations: [
+            {
+              source: { file: "src/rpc/client.rs", side: "head", line: 91 },
+              destination: { evidence: { file: "src/rpc/transport.rs", side: "head", line: 40 } },
+              review_threads: [thread.id],
+              responsibility: thread.responsibility,
+              reason: "Transport owns retries.",
+            },
+          ],
+        });
+      }),
+    );
+    renderRoute(`${PR}/comments?item=C14`, client);
+    const original = { name: "LLM relocation recommendation for Timeout handling" };
+    expect(await screen.findByRole("button", original)).toBeVisible();
+    thread = nextThread;
+    await act(() => client.invalidateQueries({ queryKey: ["comment-items"] }));
+    try {
+      await waitFor(() => expect(contextRead).toHaveBeenCalledWith("T91"));
+      expect(screen.queryByRole("button", original)).toBeNull();
+    } finally {
+      finishRead();
+    }
+    expect(
+      await screen.findByRole("button", { name: "LLM relocation recommendation for Retry policy" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", original)).toBeNull();
+    expect(getTour).not.toHaveBeenCalled();
+  });
+
   it("?item=C14 opens it; a decision is stored and the next question opens with an announcement", async () => {
     renderRoute(`${PR}/comments?item=C14`);
     expect(await screen.findByRole("heading", { name: /C14 · Retry may resend/ })).toBeVisible();

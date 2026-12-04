@@ -78,15 +78,24 @@ export const useImportedCommentItems = (pr: PrRef, enabled: boolean) =>
 /** The code an item (`C<no>`) discusses, its flows and notes elsewhere (RC5); none without an item. */
 export const useCommentContext = (
   pr: PrRef,
-  no: number | null,
+  item: Pick<CommentItem, "no" | "revision"> | null,
   head: string,
   relocationRevision: string | undefined,
   query: ContextQuery,
 ) =>
   useQuery({
-    queryKey: ["comment-context", ...prKey(pr), no, head, relocationRevision ?? null, query.from, query.to],
-    queryFn: () => api.getCommentContext(pr, no!, query),
-    enabled: no !== null,
+    queryKey: [
+      "comment-context",
+      ...prKey(pr),
+      item?.no,
+      item?.revision,
+      head,
+      relocationRevision ?? null,
+      query.from,
+      query.to,
+    ],
+    queryFn: () => api.getCommentContext(pr, item!.no, query),
+    enabled: item !== null,
   });
 
 /** Decision log and feed state (RC10). */

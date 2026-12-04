@@ -333,26 +333,30 @@ fn protected_literals(text: &str) -> Result<Vec<&str>, TranslationError> {
             let alternatives = ["and/or", "i/lub"]
                 .iter()
                 .any(|word| literal.eq_ignore_ascii_case(word));
-            // Standalone inflected developer abbreviations can translate into a different word or phrase.
-            let inflected_acronym = matches!(
-                literal,
-                "PRy"
-                    | "PRa"
-                    | "PRem"
-                    | "PRze"
-                    | "PRami"
-                    | "PRach"
-                    | "PRs"
-                    | "URLe"
-                    | "URLa"
-                    | "URLu"
-                    | "URLem"
-                    | "URLs"
-                    | "APIa"
-                    | "APIs"
-                    | "IDki"
-                    | "IDs"
-            );
+            // In prose an uppercase acronym can take an English plural or a Polish case ending.
+            let suffix = literal.trim_start_matches(|ch: char| ch.is_ascii_uppercase());
+            let inflected_acronym = literal.len() - suffix.len() >= 2
+                && matches!(
+                    suffix,
+                    "s" | "a"
+                        | "ach"
+                        | "ami"
+                        | "e"
+                        | "em"
+                        | "ie"
+                        | "ka"
+                        | "kach"
+                        | "kami"
+                        | "ki"
+                        | "kiem"
+                        | "kom"
+                        | "ku"
+                        | "om"
+                        | "owi"
+                        | "u"
+                        | "y"
+                        | "ze"
+                );
             if abbreviation || alternatives || inflected_acronym {
                 return None;
             }

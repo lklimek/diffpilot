@@ -153,6 +153,40 @@ fn inflected_acronyms_translate_in_prose_and_stay_literal_in_code() {
 }
 
 #[test]
+fn plain_acronym_suffixes_translate_only_in_prose() {
+    for (source, target) in [
+        ("Zaktualizuj oba zestawy SDK.", "Update both SDKs."),
+        ("Uruchom dwie maszyny wirtualne.", "Start two VMs."),
+        (
+            "Sprawdź JSONa i pole w JSONie.",
+            "Check the JSON and its field.",
+        ),
+        (
+            "Użyj SDKa i sprawdź PRki.",
+            "Use the SDK and check the pull requests.",
+        ),
+        ("Dołącz IDka z HTMLu.", "Include the ID from the HTML."),
+    ] {
+        assert_eq!(
+            validated(source, json!({"already_english":false, "text":target})).unwrap(),
+            target
+        );
+    }
+    for (source, changed) in [
+        ("Sprawdź `SDK`.", "Check `SDKs`."),
+        ("Sprawdź sdk::VMs.", "Check sdk::VM."),
+        ("Sprawdź src/SDKs.", "Check src/SDK."),
+        ("Sprawdź SDKClient.", "Check SDKs."),
+        ("Sprawdź IPv6.", "Check IPv4."),
+        ("Sprawdź `JSONie`.", "Check `JSON`."),
+        ("Sprawdź core::JSONie.", "Check core::JSON."),
+        ("Sprawdź src/SDKa.", "Check src/SDK."),
+    ] {
+        assert!(validated(source, json!({"already_english":false, "text":changed})).is_err());
+    }
+}
+
+#[test]
 fn plain_pascal_case_references_must_survive_translation() {
     for name in ["JobResult", "HTTPResponse", "GitHub", "IPv6Address"] {
         let source = format!("Czytaj {name}.");
