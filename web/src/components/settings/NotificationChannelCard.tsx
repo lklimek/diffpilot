@@ -236,6 +236,16 @@ export function NotificationChannelCard(props: NotificationChannelCardProps) {
         <div className="flex flex-wrap items-center justify-end gap-2">
           {channel && (
             <>
+              <Tooltip className="mr-auto" tip="Removes this channel and its stored secret.">
+                <button
+                  type="button"
+                  aria-disabled={props.busy || undefined}
+                  onClick={() => !props.busy && props.onRemove()}
+                  className={buttonClass("danger", true)}
+                >
+                  Remove channel
+                </button>
+              </Tooltip>
               <Tooltip tip="Sends one test message now (one attempt, no retry).">
                 <button
                   type="button"
@@ -244,16 +254,6 @@ export function NotificationChannelCard(props: NotificationChannelCardProps) {
                   className={buttonClass("plain", true)}
                 >
                   Send test
-                </button>
-              </Tooltip>
-              <Tooltip tip="Removes this channel and its stored secret.">
-                <button
-                  type="button"
-                  aria-disabled={props.busy || undefined}
-                  onClick={() => !props.busy && props.onRemove()}
-                  className={buttonClass("danger", true)}
-                >
-                  Remove channel
                 </button>
               </Tooltip>
             </>

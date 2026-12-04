@@ -13,8 +13,7 @@ export interface AskLauncherProps {
 }
 
 /**
- * Bottom-right "Ask" while the chat is hidden (proposal AC1): the count of new answers and a spinner while an answer
- * is being written. Its name is its visible text plus the hidden detail (WCAG 2.5.3).
+ * Bottom-right "Ask" while the chat is hidden: the count of new answers and a queued or running indicator. Its name is its visible text plus the hidden detail (WCAG 2.5.3).
  */
 export function AskLauncher({ unread, busy, queued = false, onOpen }: AskLauncherProps) {
   return (

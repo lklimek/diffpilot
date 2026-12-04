@@ -280,10 +280,7 @@ export function AnalysisProgress({
                   : "Opens the review. Starts nothing."
               }
             >
-              <a
-                href={reviewHref}
-                className="font-semibold whitespace-nowrap text-accent no-underline hover:underline"
-              >
+              <a href={reviewHref} className={buttonClass("primary", true)}>
                 Open review <span aria-hidden="true">→</span>
               </a>
             </Tooltip>

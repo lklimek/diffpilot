@@ -196,10 +196,7 @@ function HunkList({ ctx, hunks }: { ctx: FilesPanelContext; hunks: readonly File
             </Tooltip>
             <span className="text-[12px] text-muted">{hunkOwners(ctx, hunk)}</span>
             {remarks > 0 && (
-              <span className="text-llm">
-                <span aria-hidden>{"◆".repeat(Math.min(remarks, 8))}</span>
-                <span className="sr-only">{`${remarks} LLM ${remarks === 1 ? "remark" : "remarks"}`}</span>
-              </span>
+              <span className="text-llm">{`${remarks} LLM ${remarks === 1 ? "remark" : "remarks"}`}</span>
             )}
           </li>
         );

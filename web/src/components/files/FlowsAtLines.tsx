@@ -98,11 +98,7 @@ function StepRow({
         {linesText(at)}
         {at.role === "also" && ": shown as context; another part explains them"}
         {remarks > 0 && (
-          <span className="text-llm">
-            {" "}
-            <span aria-hidden>{"◆".repeat(Math.min(remarks, 5))}</span>
-            <span className="sr-only">{`${remarks} LLM ${remarks === 1 ? "remark" : "remarks"}`}</span>
-          </span>
+          <span className="text-llm"> {`${remarks} LLM ${remarks === 1 ? "remark" : "remarks"}`}</span>
         )}
       </span>
       {step.llm.decides.trim() && (

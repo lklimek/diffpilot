@@ -9,7 +9,7 @@ const LOOK: Record<ButtonVariant, string> = {
   primary: "border-accent bg-accent font-semibold text-on-accent",
   danger: "border-high-bd bg-surface text-high hover:bg-high-bg",
   secondary: SECONDARY,
-  plain: SECONDARY,
+  plain: SECONDARY, // Alias for existing callers of the secondary style.
 };
 
 /**
