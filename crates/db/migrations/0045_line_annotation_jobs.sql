@@ -15,9 +15,12 @@ CREATE TABLE line_annotation_runs (
 ) STRICT;
 
 CREATE TABLE line_annotation_requests (
-    run_id  TEXT NOT NULL REFERENCES line_annotation_runs (id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    PRIMARY KEY (run_id, user_id)
+    run_id       TEXT NOT NULL,
+    tenant_id    TEXT NOT NULL,
+    user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    model_choice TEXT NOT NULL CHECK (json_valid(model_choice)),
+    PRIMARY KEY (run_id, user_id),
+    FOREIGN KEY (run_id, tenant_id) REFERENCES line_annotation_runs (id, tenant_id) ON DELETE CASCADE
 ) STRICT;
 
 -- Keep the existing child tables and their data, including encrypted tokens and active leases.
@@ -193,7 +196,8 @@ WHEN OLD.assessment_pass_id IS NOT NULL OR NEW.assessment_pass_id IS NOT NULL
 BEGIN SELECT RAISE(ABORT,'assessment job identity is frozen'); END;
 
 CREATE TABLE line_annotation_batches (
-    run_id     TEXT NOT NULL REFERENCES line_annotation_runs (id) ON DELETE CASCADE,
+    run_id     TEXT NOT NULL,
+    tenant_id  TEXT NOT NULL,
     batch      INTEGER NOT NULL CHECK (batch >= 0),
     file       TEXT NOT NULL,
     path       TEXT NOT NULL,
@@ -201,7 +205,8 @@ CREATE TABLE line_annotation_batches (
     expected   TEXT NOT NULL CHECK (json_valid(expected) AND json_type(expected) = 'array'),
     accepted   TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(accepted) AND json_type(accepted) = 'array'),
     job_id     TEXT UNIQUE REFERENCES jobs (id),
-    PRIMARY KEY (run_id, batch)
+    PRIMARY KEY (run_id, batch),
+    FOREIGN KEY (run_id, tenant_id) REFERENCES line_annotation_runs (id, tenant_id) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX line_annotation_batches_by_file ON line_annotation_batches (run_id, file);
 

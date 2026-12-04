@@ -1730,6 +1730,16 @@ async fn cancelling_the_rerun_of_a_finished_analysis_keeps_its_results() {
             .is_some_and(|m| m.ends_with("Analyse this flow again.")),
         "{f1}"
     );
+    // The failed rerun has no stored flow. A fresh request must still resume it.
+    h.executor.script("flow:f1", Script::Pending);
+    let (status, body) = h
+        .post(
+            &format!("/api/v1/analyses/{id}/flows/f1/request"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"]["state"], "running", "{body}");
 }
 
 /// "Analyse all remaining flows" also runs again a stored flow that today's checks reject.

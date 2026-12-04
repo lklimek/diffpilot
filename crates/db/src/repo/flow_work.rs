@@ -479,7 +479,7 @@ async fn rerun(
 
 /// After `flow` was requested: other flows' queued jobs withdrawn, and a `finished` analysis `running` again (it
 /// has a flow to analyse).
-async fn demanded(
+pub(super) async fn demanded(
     tx: &mut sqlx::SqliteConnection,
     id: AnalysisId,
     flow: &FlowId,

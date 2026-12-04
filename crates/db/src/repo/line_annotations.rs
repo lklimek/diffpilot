@@ -116,10 +116,11 @@ impl LineAnnotationRepo<'_> {
         for (index, batch) in (0u32..).zip(batches) {
             if existing.is_none() {
                 sqlx::query(
-                    "INSERT INTO line_annotation_batches (run_id,batch,file,path,side,expected)
-                    VALUES (?,?,?,?,?,?)",
+                    "INSERT INTO line_annotation_batches (run_id,tenant_id,batch,file,path,side,expected)
+                    VALUES (?,?,?,?,?,?,?)",
                 )
                 .bind(&run_key)
+                .bind(revision.tenant)
                 .bind(index)
                 .bind(&batch.file)
                 .bind(&batch.path)
@@ -141,22 +142,34 @@ impl LineAnnotationRepo<'_> {
                 }
             }
         }
-        if !due.is_empty() {
-            let linked: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM llm_credentials WHERE user_id=? AND state='linked')",
-            )
-            .bind(user)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !linked {
-                return Err(DbError::CredentialUnlinked);
-            }
+        let linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM llm_credentials WHERE user_id=? AND state='linked')",
+        )
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !due.is_empty() && !linked {
+            return Err(DbError::CredentialUnlinked);
         }
-        sqlx::query("INSERT OR IGNORE INTO line_annotation_requests (run_id,user_id) VALUES (?,?)")
+        let model = serde_json::to_string(&choice)?;
+        sqlx::query("INSERT INTO line_annotation_requests (run_id,tenant_id,user_id,model_choice) VALUES (?,?,?,?)
+            ON CONFLICT(run_id,user_id) DO UPDATE SET model_choice=excluded.model_choice")
             .bind(&run_key)
+            .bind(revision.tenant)
             .bind(user)
+            .bind(&model)
             .execute(&mut *tx)
             .await?;
+        if linked {
+            // An explicit request can sponsor batches blocked on a previous payer's missing or paused plan.
+            sqlx::query("UPDATE jobs AS j SET payer_id=?2, spec=json_set(spec,'$.payer',?2,'$.model',json(?3))
+                WHERE line_annotation_run_id=?1 AND state='queued' AND attempt=0 AND payer_id<>?2
+                  AND EXISTS (SELECT 1 FROM llm_credentials c WHERE c.user_id=?2 AND c.state='linked'
+                              AND (c.paused_until IS NULL OR c.paused_until<=?4))
+                  AND NOT EXISTS (SELECT 1 FROM llm_credentials c WHERE c.user_id=j.payer_id AND c.state='linked'
+                                  AND (c.paused_until IS NULL OR c.paused_until<=?4))")
+                .bind(&run_key).bind(user).bind(&model).bind(ts(now)).execute(&mut *tx).await?;
+        }
         for (index, prompt) in due {
             let spec = JobSpec {
                 assessment: None,
@@ -219,12 +232,28 @@ impl LineAnnotationRepo<'_> {
                 .await?
                 .rows_affected();
         if deleted != 0 {
+            let sponsor: Option<(String, String)> = sqlx::query_as(
+                "SELECT r.user_id,r.model_choice FROM line_annotation_requests r
+                 JOIN llm_credentials c ON c.user_id=r.user_id
+                 WHERE r.run_id=? AND c.state='linked' AND (c.paused_until IS NULL OR c.paused_until<=?)
+                 ORDER BY r.user_id LIMIT 1",
+            )
+            .bind(&run)
+            .bind(ts(now))
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((payer, model)) = sponsor {
+                sqlx::query("UPDATE jobs SET payer_id=?3, spec=json_set(spec,'$.payer',?3,'$.model',json(?4))
+                    WHERE line_annotation_run_id=?1 AND payer_id=?2 AND state='queued' AND attempt=0")
+                    .bind(&run).bind(user).bind(payer).bind(model).execute(&mut *tx).await?;
+            }
             let rows = sqlx::query(
                 "SELECT id, attempt FROM jobs
                 WHERE line_annotation_run_id=?1 AND state='queued' AND attempt=0
-                  AND NOT EXISTS (SELECT 1 FROM line_annotation_requests WHERE run_id=?1)",
+                  AND (payer_id=?2 OR NOT EXISTS (SELECT 1 FROM line_annotation_requests WHERE run_id=?1))",
             )
             .bind(&run)
+            .bind(user)
             .fetch_all(&mut *tx)
             .await?;
             super::flow_work::withdraw(&mut tx, rows, now).await?;
@@ -478,7 +507,7 @@ mod tests {
                     })
                     .collect(),
                 ModelChoice {
-                    model: "fake".into(),
+                    model: format!("fake-{user}"),
                     reasoning_effort: ReasoningEffort::Low,
                 },
                 json!({}),
@@ -516,7 +545,31 @@ mod tests {
                 .len(),
             2
         );
-        repo.withdraw(revision, "u1", now).await.unwrap();
+        let payer: String =
+            sqlx::query_scalar("SELECT DISTINCT payer_id FROM jobs WHERE kind='explain_lines'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        let remaining = if payer == "u1" { "bob" } else { "u1" };
+        repo.withdraw(revision, &payer, now).await.unwrap();
+        let sponsored: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT payer_id,json_extract(spec,'$.payer'),json_extract(spec,'$.model.model')
+                FROM jobs WHERE kind='explain_lines' ORDER BY rowid",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            sponsored,
+            vec![
+                (
+                    remaining.to_owned(),
+                    remaining.to_owned(),
+                    format!("fake-{remaining}")
+                );
+                2
+            ]
+        );
         assert_eq!(
             db.jobs()
                 .activity(DEFAULT_TENANT, "u1")
@@ -537,7 +590,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        repo.withdraw(revision, "bob", now).await.unwrap();
+        repo.withdraw(revision, remaining, now).await.unwrap();
         assert_eq!(
             db.jobs()
                 .activity(DEFAULT_TENANT, "u1")

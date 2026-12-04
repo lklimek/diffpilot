@@ -164,6 +164,22 @@ impl PrAnalysisDemand<'_> {
         record_request(&mut tx, subject, user, kind, requested, now).await?;
         if let (DemandKind::Flow(flow), Some(id)) = (kind, analysis) {
             reconcile(&mut tx, id, flow, now).await?;
+            if requested {
+                if let Some(flow) = flow {
+                    let changed = sqlx::query("UPDATE flow_work AS w SET requested_at=?1
+                        WHERE analysis_id=?2 AND flow_id=?3 AND requested_at IS NOT NULL
+                          AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.analysis_id=?2 AND d.kind='flow' AND d.key=?3)")
+                        .bind(ts(now)).bind(id.to_string()).bind(&flow.0).execute(&mut *tx).await?;
+                    if changed.rows_affected() != 0 {
+                        super::flow_work::demanded(&mut tx, id, flow, now).await?;
+                    }
+                } else {
+                    sqlx::query("UPDATE analyses SET state='running' WHERE id=?1 AND state='finished'
+                        AND EXISTS (SELECT 1 FROM flow_work w WHERE w.analysis_id=?1 AND w.requested_at IS NOT NULL
+                           AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.analysis_id=?1 AND d.kind='flow' AND d.key=w.flow_id))")
+                        .bind(id.to_string()).execute(&mut *tx).await?;
+                }
+            }
         }
         if withdrawing {
             match (kind, analysis) {

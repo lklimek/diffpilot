@@ -315,7 +315,17 @@ async fn set_flows(
             .publish_analysis(&state.db, id)
             .await
             .map_err(AnalysisApiError::from)?;
-        if selected && record.is_some_and(|record| control::is_live(&record.state)) {
+        if selected
+            && control::is_live(
+                &state
+                    .db
+                    .analyses()
+                    .get(id)
+                    .await
+                    .map_err(AnalysisApiError::from)?
+                    .state,
+            )
+        {
             pipeline::start(state, id);
         }
     } else {
