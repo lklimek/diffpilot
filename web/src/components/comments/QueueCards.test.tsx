@@ -5,7 +5,7 @@ import { Planned, type Plan } from "../../__tests__/planned";
 import { expectTagsWithTips } from "../../__tests__/provenance";
 import { expectTrustWording } from "../../__tests__/wording";
 import type { CommentItem, DecisionBatchRow, PlannedEffect } from "../../api/generated/types";
-import { decideRestList, listItems, resetReviewLoop } from "../../mocks/review-loop";
+import { addLegacyMergeQuestion, decideRestList, listItems, resetReviewLoop } from "../../mocks/review-loop";
 import type { EffectsPreviewState } from "./decisions";
 import { CommentsTable } from "./CommentsTable";
 import { DecideRestCard, EmptyQueueCard, GroupCard, PrQuestionCard } from "./QueueCards";
@@ -388,6 +388,7 @@ describe("DecideRestCard (US7)", () => {
 });
 
 describe("PrQuestionCard (US11, US12)", () => {
+  beforeEach(addLegacyMergeQuestion);
   const card = (item: CommentItem, handlers: { onDecide: () => void; onSkip: () => void }, plan: Plan) => (
     <PrQuestionCard
       item={item}

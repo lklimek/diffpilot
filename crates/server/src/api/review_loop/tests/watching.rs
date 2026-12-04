@@ -702,6 +702,7 @@ async fn concurrent_settles_write_questions_ready_once() {
             .expect("decided");
         }
     }
+    seed_pr_question(&w, "pr:4:dismiss", "Dismiss stale bot reviews?").await;
     let now = Timestamp::now();
     rl.set_pass_due("u1", pr, Some(now)).await.expect("due");
     let (first, second) =
@@ -732,6 +733,7 @@ async fn a_due_change_assessed_on_demand_still_notifies_the_watcher() {
             .expect("decided");
         }
     }
+    seed_pr_question(&w, "pr:4:dismiss", "Dismiss stale bot reviews?").await;
     let now = Timestamp::now();
     for _ in 0..2 {
         rl.set_pass_due("u1", pr, Some(now)).await.expect("due");

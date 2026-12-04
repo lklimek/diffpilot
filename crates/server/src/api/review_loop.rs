@@ -102,6 +102,7 @@ impl ApiErrorSource for ReviewLoopApiError {
                 | LoopError::BadRange => ApiErrorCode::InvalidRequest,
                 LoopError::SubmissionConflict => ApiErrorCode::Conflict,
                 LoopError::NotApplicable
+                | LoopError::RetiredMergeQuestion
                 | LoopError::AssessmentRunning
                 | LoopError::FollowerClaimed(_) => ApiErrorCode::Conflict,
                 LoopError::WatchLimitReached => ApiErrorCode::WatchLimitReached,
@@ -169,6 +170,9 @@ impl ApiErrorSource for ReviewLoopApiError {
                 LoopError::FollowerClaimed(no) => Cow::Owned(format!(
                     "An agent has claimed the effects of duplicate C{no}. Try again after the claim ends."
                 )),
+                LoopError::RetiredMergeQuestion => Cow::Borrowed(
+                    "This merge question was retired. Previous decisions remain in the decision log.",
+                ),
                 LoopError::NotApplicable => Cow::Borrowed(
                     "This does not apply to the comment now: it has no standing decision, or an agent claimed \
                      its effects.",
@@ -367,7 +371,9 @@ async fn items(
     let Query(query) = query?;
     mark_present(&state, &session);
     let handle = handle_of(&state, &session, path).await?;
-    Ok(Json(views::items(&state, &session, handle, &query).await?))
+    Ok(Json(
+        views::items(&state, &session, handle, &query, None).await?,
+    ))
 }
 
 async fn context(
@@ -583,8 +589,9 @@ async fn act(
 ) -> ApiResult<Json<CommentItem>> {
     let Json(request) = body?;
     let (handle, no) = item_of(&state, &session, path).await?;
-    review_loop::act(&state, &session, &handle, no, request.item_revision, action).await?;
-    item_json(&state, &session, handle, no).await
+    let changed =
+        review_loop::act(&state, &session, &handle, no, request.item_revision, action).await?;
+    item_json(&state, &session, handle, no, Some(changed)).await
 }
 
 async fn item_json(
@@ -592,8 +599,9 @@ async fn item_json(
     session: &Session,
     handle: PrHandle,
     no: u32,
+    changed: Option<db::repo::review_loop::ItemRecord>,
 ) -> ApiResult<Json<CommentItem>> {
-    let mut found = views::items(state, session, handle, &ItemsQuery::default()).await?;
+    let mut found = views::items(state, session, handle, &ItemsQuery::default(), changed).await?;
     found.retain(|item| item.no == no);
     Ok(Json(found.pop().ok_or(LoopError::NotFound)?))
 }
@@ -646,7 +654,7 @@ async fn mark_gate(
         request.item_revision,
     )
     .await?;
-    item_json(&state, &session, handle, no).await
+    item_json(&state, &session, handle, no, None).await
 }
 
 async fn preview(

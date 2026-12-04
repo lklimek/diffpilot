@@ -235,13 +235,13 @@ describe("V1 Questions (US3, US4, US11)", () => {
     else expect(await screen.findByRole("alert")).toHaveTextContent("Overview unavailable.");
   });
 
-  it("opens the first question of Needs you; PR-level questions come last; j moves to the next", async () => {
+  it("opens the first question of Needs you; j moves to the next", async () => {
     const router = renderRoute(`${PR}/comments`);
     expect(await screen.findByRole("heading", { name: /C21 · Retry cap is checked/ })).toHaveFocus();
     expect(await screen.findByText("Why you are asked again")).toBeVisible();
     const queue = within(screen.getByRole("navigation", { name: "Queue" }));
-    expect(queue.getByRole("button", { name: /^Status: Needs you · 11/ })).toBeVisible();
-    expect(queue.getAllByRole("listitem").at(-1)).toHaveTextContent("P24");
+    expect(queue.getByRole("button", { name: /^Status: Needs you · 10/ })).toBeVisible();
+    expect(queue.queryByRole("button", { name: /^P24/ })).toBeNull();
     fireEvent.keyDown(document.body, { key: "j" });
     await waitFor(() => expect(router.state.location.search).toBe("?item=C12"));
   });
@@ -268,16 +268,13 @@ describe("V1 Questions (US3, US4, US11)", () => {
     ).toBeVisible();
   });
 
-  it("after a group the entry after it opens; after the last entry the first one still waiting", async () => {
+  it("after the last group the first entry still waiting opens", async () => {
     renderRoute(`${PR}/comments?item=C18`);
     expect(await screen.findByRole("heading", { name: /Same recommendation: Reject/ })).toBeVisible();
     const decideGroup = screen.getByRole("button", { name: /Reject all 2/ });
     await waitFor(() => expect(decideGroup).not.toHaveAttribute("aria-disabled"));
     await userEvent.click(decideGroup);
-    expect(await screen.findByRole("heading", { name: "Merge now, or another round?" })).toBeVisible();
-    // P24 is the last entry; "Merge with follow-ups" hands the non-gate items to one follow-up PR.
-    await decideWhenPlanned();
-    expect(await screen.findByRole("heading", { name: /C14 · Retry may resend/ })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: /C21 · Retry cap is checked/ })).toBeVisible();
   });
 
   it("Undo takes a single decision back while no agent claimed it; the comment is asked again", async () => {
@@ -496,16 +493,16 @@ describe("v1.4 review status", () => {
     renderRoute(PR);
     const panel = await screen.findByRole("region", { name: "Process PR comments" });
     await waitFor(() =>
-      expect(within(panel).getByText("Needs you").nextElementSibling).toHaveTextContent(/^11/),
+      expect(within(panel).getByText("Needs you").nextElementSibling).toHaveTextContent(/^10/),
     );
     await userEvent.click(within(panel).getByRole("link", { name: "Open Comments →" }));
     const queue = within(await screen.findByRole("navigation", { name: "Queue" }));
-    expect(queue.getByRole("button", { name: "Status: Needs you · 11, 4 gates" })).toBeVisible();
-    expect(screen.getByRole("link", { name: "Questions, 11 need you" })).toBeVisible();
+    expect(queue.getByRole("button", { name: "Status: Needs you · 10, 4 gates" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Questions, 10 need you" })).toBeVisible();
     expect(
       within(screen.getByRole("complementary", { name: "PR panel" })).getByText("Needs you")
         .nextElementSibling,
-    ).toHaveTextContent(/^11$/);
+    ).toHaveTextContent(/^10$/);
   });
 
   it.each([PR, `${PR}/comments`])(
@@ -641,7 +638,7 @@ describe("reviewing duplicates and deferred questions", () => {
     });
     renderRoute(`${PR}/comments?item=C14`);
     const queue = within(await screen.findByRole("navigation", { name: "Queue" }));
-    expect(queue.getByRole("button", { name: "Status: Needs you · 13, 3 gates" })).toBeVisible();
+    expect(queue.getByRole("button", { name: "Status: Needs you · 12, 3 gates" })).toBeVisible();
     expect(screen.queryByText(/Deciding C14 decides them too/)).toBeNull();
     await userEvent.click(queue.getByRole("button", { name: /^C30/ }));
     const question = await screen.findByRole("article", { name: /^C30 ·/ });

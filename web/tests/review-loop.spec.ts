@@ -67,7 +67,7 @@ test("table_row_opens_question", async ({ page }) => {
 test("decide_from_the_middle_opens_the_next_question", async ({ page }) => {
   await page.goto(`${PR}/comments`);
   const queue = page.getByRole("navigation", { name: "Queue" });
-  await expect(queue.getByRole("listitem").last()).toContainText("P24");
+  await expect(queue.getByRole("button", { name: /^P24/ })).toHaveCount(0);
   await queue.getByRole("button", { name: /^C15(?!\d)/ }).click();
   await expect(page.getByRole("heading", { level: 2, name: /C15 · Debug log prints/ })).toBeFocused();
   const row = queue.getByRole("button", { name: /^C15(?!\d)/ });
@@ -91,7 +91,7 @@ test("Skipped questions can be opened by keyboard without deciding the current q
   const next = page.getByRole("heading", { name: /C11 · Backoff cap is not configurable/ });
   await expect(next).toBeVisible();
   const queue = page.getByRole("navigation", { name: "Queue" });
-  await expect(queue.getByRole("button", { name: /^Status: Needs you · 10/ })).toBeVisible();
+  await expect(queue.getByRole("button", { name: /^Status: Needs you · 9/ })).toBeVisible();
   const skipped = queue.getByRole("group", { name: "Skipped" });
   await skipped.getByText("Skipped (1)").press("Enter");
   await expect(next).toBeVisible();
@@ -230,8 +230,8 @@ test("v1.4 queue filters, duplicate decisions, and GitHub provenance", async ({ 
   await page.goto(`${PR}/comments?scenario=comments-v14&item=C14`);
   const queue = page.getByRole("navigation", { name: "Queue" });
   const status = queue.getByRole("button", { name: /^Status:/ });
-  await expect(status).toHaveText(/Needs you · 11.*2 gates/);
-  await expect(page.getByRole("link", { name: "Questions, 11 need you" })).toBeVisible();
+  await expect(status).toHaveText(/Needs you · 10.*2 gates/);
+  await expect(page.getByRole("link", { name: "Questions, 10 need you" })).toBeVisible();
   await expect(page.getByRole("heading", { name: /C14 · Retry may resend.*LLM/ })).toBeVisible();
   await expect(queue.getByRole("button", { name: /^C30/ })).toHaveCount(0);
   await queue.getByText(/\+2 same point/).click();
@@ -240,7 +240,7 @@ test("v1.4 queue filters, duplicate decisions, and GitHub provenance", async ({ 
     page.getByRole("link", { name: /C30 \(coderabbit/ }).locator('[data-icon="github"]'),
   ).toBeVisible();
   await page.getByRole("button", { name: "Decide", exact: true }).click();
-  await expect(status).toHaveText(/Needs you · 10.*1 gate/);
+  await expect(status).toHaveText(/Needs you · 9.*1 gate/);
 
   await status.press("ArrowDown");
   const menu = page.getByRole("menu");
@@ -306,14 +306,14 @@ test("v1.4 assessment dismissal, status and Watch work on a dark phone", async (
 
 test("v1.4 dashboard, PR panel and queue agree on Needs you", async ({ page }) => {
   await page.goto("/?scenario=comments-v14");
-  const tally = page.getByRole("link", { name: /11 need you: comments of #482/ });
+  const tally = page.getByRole("link", { name: /10 need you: comments of #482/ });
   await expect(tally).toBeVisible();
   await tally.click();
-  await expect(page.getByRole("link", { name: "Questions, 11 need you" })).toBeVisible();
-  await expect(page.getByRole("button", { name: /^Status: Needs you · 11/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Questions, 10 need you" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Status: Needs you · 10/ })).toBeVisible();
   await page.goto(`${PR}?scenario=comments-v14`);
   const panel = page.getByRole("region", { name: "Process PR comments" });
-  await expect(panel.getByText("Needs you").locator("xpath=following-sibling::dd[1]")).toContainText("11");
+  await expect(panel.getByText("Needs you").locator("xpath=following-sibling::dd[1]")).toContainText("10");
   await expect(panel.getByRole("button", { name: "Watch" })).toBeVisible();
 });
 
@@ -331,12 +331,12 @@ test("queue filter count and Undo restores Needs you", async ({ page }) => {
   await page.goto(`${PR}/comments?scenario=comments-v14&item=C22`);
   const queue = page.getByRole("navigation", { name: "Queue" });
   const status = queue.getByRole("button", { name: /^Status:/ });
-  await expect(status).toHaveText(/Needs you · 11/);
+  await expect(status).toHaveText(/Needs you · 10/);
   await page.getByRole("radio", { name: "Not a review point" }).check();
   const decide = page.getByRole("button", { name: "Decide", exact: true });
   await expect(decide).not.toHaveAttribute("aria-disabled", "true");
   await decide.click();
-  await expect(status).toHaveText(/Needs you · 10/);
+  await expect(status).toHaveText(/Needs you · 9/);
   await status.click();
   await page.getByRole("menuitemradio", { name: "Not a review point (1)" }).click();
   await expect(queue.getByRole("button", { name: /^C22/ })).toContainText("Not a review point");
@@ -346,7 +346,7 @@ test("queue filter count and Undo restores Needs you", async ({ page }) => {
   await expectAccessible(page);
   await entry.getByRole("button", { name: "Undo mark on C22" }).click();
   await expect(entry).toContainText(/Undone .* by alice/);
-  await page.getByRole("link", { name: "Questions, 11 need you" }).click();
+  await page.getByRole("link", { name: "Questions, 10 need you" }).click();
   await expect(queue.getByRole("button", { name: /^C22/ })).toBeVisible();
 });
 

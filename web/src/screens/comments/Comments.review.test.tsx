@@ -25,7 +25,7 @@ describe("Skipping a question", () => {
       await screen.findByRole("heading", { name: /C11 · Backoff cap is not configurable/ }),
     ).toBeVisible();
     await waitFor(() =>
-      expect(within(queue).getByRole("button", { name: /^Status: Needs you · 10/ })).toBeVisible(),
+      expect(within(queue).getByRole("button", { name: /^Status: Needs you · 9/ })).toBeVisible(),
     );
     const skipped = within(queue).getByRole("group", { name: "Skipped" });
     await userEvent.click(within(skipped).getByText("Skipped (1)"));
