@@ -1303,6 +1303,46 @@ async fn pr_context_relocation_cites_the_review_thread_and_an_unchanged_boundary
     );
 }
 
+#[tokio::test]
+async fn pr_context_relocation_repairs_an_unrelated_thread_on_a_changed_line() {
+    let h = harness().await;
+    let mut repaired = agent_output("pr_context");
+    let recommendation = json!({
+        "source": {"file": "src/rpc/client.rs", "side": "head", "line": 99},
+        "destination": {
+            "evidence": {"file": "src/rpc/transport.rs", "side": "head", "line": 40},
+            "proposed": "Transport retry policy", "external": null,
+        },
+        "responsibility": "Wire timeout retry decisions",
+        "reason": "The transport decides which failures happened before a request reached the peer.",
+        "review_threads": [],
+    });
+    repaired["relocation_assessment"]["recommendations"] = json!([recommendation.clone()]);
+    let mut mismatched = repaired.clone();
+    mismatched["relocation_assessment"]["recommendations"][0]["review_threads"] =
+        json!(["PRRT_fixture482_t1", "PRRT_fixture482_t2"]);
+    h.executor.script("pr_context", Script::Output(mismatched));
+    h.executor.script("pr_context#1", Script::Output(repaired));
+
+    let id = h.create_fixture_analysis().await;
+    h.wait_until_finished(&id).await;
+    let specs = h.executor.specs_of("pr_context");
+    assert!(specs[0].1.prompt.contains("PRRT_fixture482_t2"));
+    assert_eq!(specs.len(), 2, "the unrelated citation must trigger repair");
+    assert!(
+        specs[1]
+            .1
+            .prompt
+            .contains("must point to the relocation source")
+    );
+    let (status, response) = h.get(&format!("/api/v1/analyses/{id}/dependencies")).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["relocations"]["recommendations"],
+        json!([recommendation])
+    );
+}
+
 /// The analysis's one MemCan profile lookup reaches every prompt (fenced as data) and the Tour's facts.
 #[tokio::test]
 async fn memcan_profile_lookup_reaches_every_prompt_and_the_tour() {

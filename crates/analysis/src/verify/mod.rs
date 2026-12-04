@@ -135,6 +135,8 @@ pub enum VerifyIssueKind {
     BaseSideMisused,
     /// A thread alias that was not listed.
     UnknownThread,
+    /// A cited thread is outside the recommendation's source at the reviewed head.
+    ThreadAnchorMismatch,
     /// A path that is not a file of the pinned tree on its side.
     UnknownFile,
     /// A required text that is empty or whitespace only.
@@ -190,6 +192,7 @@ impl VerifyIssueKind {
             Self::RemarkMismatch => "remark_mismatch",
             Self::BaseSideMisused => "base_side_misused",
             Self::UnknownThread => "unknown_thread",
+            Self::ThreadAnchorMismatch => "thread_anchor_mismatch",
             Self::UnknownFile => "unknown_file",
             Self::EmptyText => "empty_text",
             Self::MoveClaimMismatch => "move_claim_mismatch",

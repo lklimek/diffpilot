@@ -923,21 +923,26 @@ impl Driver<'_> {
                 });
                 let mut discussed = false;
                 for id in &recommendation.review_threads {
-                    let thread = threads.clone().find(|thread| &thread.id == id);
+                    let Some(thread) = threads.clone().find(|thread| &thread.id == id) else {
+                        check(
+                            true,
+                            VerifyIssueKind::UnknownThread,
+                            "relocation review_threads must use exact ids from the supplied discussion",
+                        );
+                        continue;
+                    };
+                    let matches_source = thread.path == source.file
+                        && !thread.is_outdated
+                        && thread.line.is_none_or(|end| {
+                            thread.side == Some(contracts::common::LineSide::Head)
+                                && (thread.start_line.unwrap_or(end)..=end).contains(&source.line)
+                        });
                     check(
-                        thread.is_none(),
-                        VerifyIssueKind::UnknownThread,
-                        "relocation review_threads must use exact ids from the supplied discussion",
+                        !matches_source,
+                        VerifyIssueKind::ThreadAnchorMismatch,
+                        "each cited review thread must point to the relocation source at the reviewed head",
                     );
-                    discussed |= thread.is_some_and(|thread| {
-                        thread.path == source.file
-                            && !thread.is_outdated
-                            && thread.line.is_none_or(|end| {
-                                thread.side == Some(contracts::common::LineSide::Head)
-                                    && (thread.start_line.unwrap_or(end)..=end)
-                                        .contains(&source.line)
-                            })
-                    });
+                    discussed |= matches_source;
                 }
                 check(
                     !changed && !discussed,
