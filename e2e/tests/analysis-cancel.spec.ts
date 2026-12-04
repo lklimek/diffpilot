@@ -55,7 +55,7 @@ test("failure before any flow: plain description; Retry runs a new round to the 
   await expect(page.getByRole("link", { name: "Open review", exact: true })).toHaveCount(0);
   await checkScreen(page);
 
-  await page.getByRole("button", { name: "Retry" }).click();
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
   // Flows run on request only: opt in to all of them once the plan is ready.
   await analyseAllRemainingFlows(page);
   await expect(page.getByText(/^[1-4] of 5 flows analysed/)).toBeVisible({ timeout: 60_000 });

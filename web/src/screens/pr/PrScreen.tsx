@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { Link, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import { errorText } from "../../api/client";
 import { useMe, useResolvePr } from "../../api/queries";
@@ -31,6 +32,9 @@ export function PrScreen() {
   const me = useMe();
   const login = me.data?.user?.login ?? null;
   const check = useResolvePr(prGithubUrl(pr), login !== null);
+  const warningId = useId();
+  const sizeWarning = check.data?.size_warning ?? undefined;
+  const sizeWarningId = sizeWarning ? warningId : undefined;
   const watch = useWatchPr(pr);
   const read = useReadComments(pr);
   const navigate = useNavigate();
@@ -109,7 +113,8 @@ export function PrScreen() {
               <PrAnalysisTable
                 page={data}
                 fallback={check.data?.analysis ?? data.analysis}
-                sizeWarning={check.data?.size_warning ?? undefined}
+                sizeWarning={sizeWarning}
+                sizeWarningId={sizeWarningId}
               />
               <div className="grid items-start gap-3.5 lg:grid-cols-2">
                 <CollapsibleSection
@@ -126,6 +131,7 @@ export function PrScreen() {
                     progressId={progressId}
                     previous={data.analysis}
                     displayedHead={data.head}
+                    sizeWarningId={sizeWarningId}
                   />
                 </CollapsibleSection>
                 <ProcessCommentsCard

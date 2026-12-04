@@ -63,6 +63,7 @@ function WorkRow({
   expanded,
   child,
   action,
+  describedBy,
 }: {
   name: string;
   status: PrWorkRow | undefined;
@@ -72,6 +73,7 @@ function WorkRow({
   expanded?: ReactNode;
   child?: boolean;
   action?: string;
+  describedBy?: string;
 }) {
   const retry = status?.state === "failed" || (status?.selected && status.state === "idle");
   const actionLabel = action ?? (retry ? "Retry" : undefined);
@@ -86,6 +88,7 @@ function WorkRow({
         <input
           type="checkbox"
           aria-label={name}
+          aria-describedby={describedBy}
           aria-checked={mixed ? "mixed" : undefined}
           ref={(control) => {
             if (control) control.indeterminate = mixed;
@@ -137,10 +140,12 @@ export function PrAnalysisTable({
   page,
   fallback,
   sizeWarning,
+  sizeWarningId,
 }: {
   page: PrPage;
   fallback: AnalysisSummary | null;
   sizeWarning?: Warning;
+  sizeWarningId?: string;
 }) {
   const pr = page.pr;
   const { read, request } = usePrAnalysisWork(pr, prGithubUrl(pr));
@@ -194,7 +199,7 @@ export function PrAnalysisTable({
           The PR head changed. Reload this page before requesting analysis.
         </StatusMessage>
       )}
-      {sizeWarning && <SizeWarning warning={sizeWarning} />}
+      {sizeWarning && <SizeWarning warning={sizeWarning} id={sizeWarningId} />}
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-sm" aria-label="Analysis requests">
           <thead>
@@ -212,6 +217,7 @@ export function PrAnalysisTable({
               status={work?.initial}
               busy={busy}
               onSelect={toggle({ kind: "initial" })}
+              describedBy={sizeWarningId}
             />
             <WorkRow
               name="Flow analysis"

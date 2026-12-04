@@ -147,13 +147,10 @@ describe("Pull requests and Review the code (U59–U61)", () => {
     const router = renderRoute("/prs");
     await analyze();
     const result = await card();
-    expect(within(result).getByRole("note")).toHaveTextContent(
-      "Large PR: 27 081 changed lines in 371 files.",
-    );
+    const warning = screen.getByRole("note");
+    expect(warning).toHaveTextContent("Large PR: 27 081 changed lines in 371 files.");
     const start = within(result).getByRole("button", { name: /^Start analysis$/ });
-    expect(
-      within(result).getByRole("note").compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    expect(warning.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(router.state.location.pathname).toBe(PR);
     await userEvent.click(start);
     await within(await card()).findByText("Connecting…");

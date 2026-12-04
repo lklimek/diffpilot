@@ -12,9 +12,9 @@ export function estimateText(estimate: AnalysisEstimate): string {
 }
 
 /** A pre-start heads-up above "Start analysis"; it never prevents starting. */
-export function SizeWarning({ warning }: { warning: Warning }) {
+export function SizeWarning({ warning, id }: { warning: Warning; id?: string }) {
   return (
-    <p role="note" className="mt-2 text-sm text-muted">
+    <p id={id} role="note" className="mt-2 text-sm text-muted">
       Large PR: {grouped(warning.changed_lines)} changed lines in {grouped(warning.changed_files)} files.{" "}
       {warning.estimate ? (
         <>

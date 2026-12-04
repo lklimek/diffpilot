@@ -10,7 +10,6 @@ import { COMMENTING_UNAVAILABLE_WHY } from "../../components/comment/unavailable
 import { prGithubUrl } from "../../components/github/links";
 import { LANGUAGE_OPTION, LanguageTag } from "../../components/language-tag/LanguageTag";
 import { PrCheckCard } from "../../components/pr-check/PrCheckCard";
-import { SizeWarning } from "../../components/pr-form/SizeWarning";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { Tooltip } from "../../components/tooltip/Tooltip";
 import { GITHUB_SYNC_SETTINGS_PATH } from "../shell/paths";
@@ -25,6 +24,7 @@ export function PrReviewPanel({
   progressId,
   previous,
   displayedHead,
+  sizeWarningId,
 }: {
   check: ReturnType<typeof useResolvePr>;
   pr: PrRef;
@@ -32,6 +32,7 @@ export function PrReviewPanel({
   progressId?: AnalysisId;
   previous: AnalysisSummary | null;
   displayedHead?: string;
+  sizeWarningId?: string;
 }) {
   const url = prGithubUrl(pr);
   const start = useCreateAnalysis();
@@ -100,7 +101,7 @@ export function PrReviewPanel({
       <button
         type="button"
         aria-disabled={start.isPending || headChanged || undefined}
-        aria-describedby={describedBy}
+        aria-describedby={sizeWarningId ? `${describedBy} ${sizeWarningId}` : describedBy}
         onClick={analyze}
         className={buttonClass(primary ? "primary" : "plain")}
       >
@@ -123,7 +124,6 @@ export function PrReviewPanel({
         </>
       )}
     >
-      {result.size_warning && <SizeWarning warning={result.size_warning} />}
       {result.commenting_available ? (
         <p className="text-sm text-muted">Commenting available through the GitHub App.</p>
       ) : (

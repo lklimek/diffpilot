@@ -21,7 +21,7 @@ test("usage appears in progress, PR-context facts and Settings with its provider
   await expectAccessible(page);
 });
 
-test("large PR warns in the check card and starts only on Start analysis anyway", async ({ page }) => {
+test("large PR has one warning before analysis starts", async ({ page }) => {
   await page.goto("/prs?scenario=large-pr");
   await analyze(page);
   await expect(page.getByRole("note")).toContainText("Large PR: 27 081 changed lines in 371 files.");
@@ -29,10 +29,13 @@ test("large PR warns in the check card and starts only on Start analysis anyway"
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page).toHaveURL("/pr/acme/node-client/482?scenario=large-pr");
   await expect(page.getByRole("region", { name: "Analysis progress" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Start analysis anyway" })).toHaveAccessibleDescription(
+  await expect(page.getByRole("button", { name: "Start analysis", exact: true })).toHaveAccessibleDescription(
     /27 081 changed lines/,
   );
-  await startAnalysis(page, "Start analysis anyway");
+  await expect(page.getByRole("checkbox", { name: "Initial analysis" })).toHaveAccessibleDescription(
+    /27 081 changed lines/,
+  );
+  await startAnalysis(page);
   await expect(page).toHaveURL("/pr/acme/node-client/482?scenario=large-pr");
 });
 
@@ -41,5 +44,5 @@ test("without history the large-PR note makes no timing claim", async ({ page })
   await analyze(page);
   await expect(page.getByRole("note")).toContainText("No time estimate yet.");
   await expect(page.getByRole("note")).not.toContainText("Based on recent runs");
-  await expect(page.getByRole("button", { name: "Start analysis anyway", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Start analysis", exact: true })).toBeEnabled();
 });
