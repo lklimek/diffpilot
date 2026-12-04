@@ -50,7 +50,8 @@ output against the schema, then verifies it (`analysis::verify`), then projects 
   the diff. A `proposed` component cites its existing parent ownership boundary. New Fit and local relocation
   evidence point to lines in regular UTF-8 text files at the pinned revision. External destinations require a
   vetted related public GitHub repository, full commit SHA, file and line. The server drops unconfirmed external
-  destinations and merges repeated source/destination pairs, retaining their originating threads. Coverage stays
+  destinations and merges repeated source/destination pairs, retaining their originating threads. External identities
+  fold ASCII case in the GitHub owner, repository and hexadecimal commit ID. File paths are case-sensitive. Coverage stays
   partial because review discussion input samples first comments in code review threads. PR conversation and
   thread replies are outside that sample.
 - `fit_assessment` and `relocation_assessment` are required for new jobs. Older stored results can omit them.

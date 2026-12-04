@@ -76,9 +76,15 @@ export const useImportedCommentItems = (pr: PrRef, enabled: boolean) =>
   });
 
 /** The code an item (`C<no>`) discusses, its flows and notes elsewhere (RC5); none without an item. */
-export const useCommentContext = (pr: PrRef, no: number | null, head: string, query: ContextQuery) =>
+export const useCommentContext = (
+  pr: PrRef,
+  no: number | null,
+  head: string,
+  relocationRevision: string | undefined,
+  query: ContextQuery,
+) =>
   useQuery({
-    queryKey: ["comment-context", ...prKey(pr), no, head, query.from, query.to],
+    queryKey: ["comment-context", ...prKey(pr), no, head, relocationRevision ?? null, query.from, query.to],
     queryFn: () => api.getCommentContext(pr, no!, query),
     enabled: no !== null,
   });

@@ -198,7 +198,11 @@ export function QuestionsScreen() {
   const contextItem = !rest && single?.location && single.kind !== "pr_question" ? single.no : null;
   useAskPlace(single && single.kind !== "pr_question" ? { kind: "comment_item", item: single.id } : null);
   const range = lines.item === contextItem ? lines : { from: null, to: null };
-  const context = useCommentContext(pr, contextItem, overview.head, { from: range.from, to: range.to });
+  const relocationRevision = single?.kind === "thread" ? overview.relocation_revision : undefined;
+  const context = useCommentContext(pr, contextItem, overview.head, relocationRevision, {
+    from: range.from,
+    to: range.to,
+  });
   const contextState: ContextState = !contextItem
     ? { state: "none" }
     : context.isError
@@ -529,6 +533,7 @@ export function QuestionsScreen() {
           {undoError && <span className="text-high">{undoError}</span>}
         </div>
         {contextItem !== null &&
+          relocationRevision &&
           context.data?.head === overview.head &&
           context.data.relocations?.map((move) => (
             <div key={relocationKey(move)}>

@@ -125,7 +125,7 @@ pub struct RelocationDestination {
 }
 
 /// A pinned external file and line that the server independently checks before publication.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ExternalRelocationLocation {
     /// GitHub repository from the supplied project context.
     pub repo: RepoRef,
@@ -135,4 +135,25 @@ pub struct ExternalRelocationLocation {
     pub file: String,
     /// First evidence line.
     pub line: u32,
+}
+
+// GitHub repository names and hexadecimal object IDs are case-insensitive. Git paths are not.
+impl PartialEq for ExternalRelocationLocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.repo.owner.eq_ignore_ascii_case(&other.repo.owner)
+            && self.repo.name.eq_ignore_ascii_case(&other.repo.name)
+            && self.revision.0.eq_ignore_ascii_case(&other.revision.0)
+            && self.file == other.file
+            && self.line == other.line
+    }
+}
+
+impl std::hash::Hash for ExternalRelocationLocation {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.repo.owner.to_ascii_lowercase().hash(state);
+        self.repo.name.to_ascii_lowercase().hash(state);
+        self.revision.0.to_ascii_lowercase().hash(state);
+        self.file.hash(state);
+        self.line.hash(state);
+    }
 }

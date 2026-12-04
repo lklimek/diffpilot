@@ -960,6 +960,8 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 ### Rules
 - **Comment context (RC5).** Optional `relocations` contains saved recommendations citing the selected item’s
   GitHub thread in a review-ready analysis of the snapshot’s `head`. The selection prefers the reader’s language.
+  RC2 includes its opaque `relocation_revision` when the selected PR context exists. Refresh the selected
+  card’s context when this value changes, including when a new assessment completes on the same head.
 - **GitHub thread detail (RC18).** The server reads the exact node with the reader's GitHub token and checks its
   pull request. Submitted comments retain their original bodies and appear in conversation order. The response
   reports an incomplete read if GitHub still has replies after 10 pages. A stored review card is matched by

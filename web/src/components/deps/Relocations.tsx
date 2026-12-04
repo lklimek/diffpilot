@@ -52,7 +52,7 @@ function Move({ move, codeLink }: { move: RelocationRecommendation; codeLink: Co
             <span className="font-mono">
               {external.repo.owner}/{external.repo.name}
             </span>{" "}
-            {pinnedLine(external.repo, external.revision, external)}
+            {pinnedLine(external.repo, external.revision.toLowerCase(), external)}
           </>
         )}
       </span>

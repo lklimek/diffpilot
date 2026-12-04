@@ -1429,15 +1429,17 @@ async fn pr_context_relocation_filters_external_targets_and_reports_sample_limit
     let revision = "a".repeat(40);
     for (repo, requests) in [("transport", 2), ("unrelated", 0)] {
         let root = format!("/api/repos/acme/{repo}/contents/src");
-        let listing = json!([{
-            "type": "file", "path": "src/lib.rs",
-            "html_url": format!("https://github.com/acme/{repo}/blob/{revision}/src/lib.rs")
-        }]);
+        let listing = ["lib.rs", "Lib.rs"].map(|file| {
+            json!({
+                "type": "file", "path": format!("src/{file}"),
+                "html_url": format!("https://github.com/acme/{repo}/blob/{revision}/src/{file}")
+            })
+        });
         Mock::given(method("GET"))
             .and(path(root.clone()))
             .and(wiremock::matchers::query_param("ref", revision.as_str()))
             .respond_with(ResponseTemplate::new(200).set_body_json(listing))
-            .expect(requests)
+            .expect(if repo == "transport" { 3 } else { 0 })
             .mount(&h.github)
             .await;
         Mock::given(method("GET"))
@@ -1450,6 +1452,13 @@ async fn pr_context_relocation_filters_external_targets_and_reports_sample_limit
             .mount(&h.github)
             .await;
     }
+    Mock::given(method("GET"))
+        .and(path("/api/repos/acme/transport/contents/src/Lib.rs"))
+        .and(wiremock::matchers::query_param("ref", revision.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("pub struct Policy;\n", "text/plain"))
+        .expect(1)
+        .mount(&h.github)
+        .await;
     let recommendation = |repo, line, ids: &[&str]| {
         json!({
             "source": {"file":"src/rpc/client.rs","side":"head","line":99},
@@ -1458,10 +1467,16 @@ async fn pr_context_relocation_filters_external_targets_and_reports_sample_limit
             "responsibility":"Retry policy", "reason":"The transport owns retries.", "review_threads":ids
         })
     };
+    let mut first = recommendation("Transport", 1, &["T1"]);
+    first["destination"]["external"]["repo"]["owner"] = json!("AcMe");
+    first["destination"]["external"]["revision"] = json!(revision.to_ascii_uppercase());
+    let mut distinct_path = recommendation("transport", 1, &[]);
+    distinct_path["destination"]["external"]["file"] = json!("src/Lib.rs");
     let mut context = agent_output("pr_context");
     context["relocation_assessment"]["recommendations"] = json!([
-        recommendation("transport", 1, &["T1"]),
-        recommendation("transport", 1, &["T1", "T2"]),
+        first.clone(),
+        recommendation("transport", 1, &["T2"]),
+        distinct_path.clone(),
         recommendation("transport", 2, &[]),
         recommendation("unrelated", 1, &[])
     ]);
@@ -1491,9 +1506,10 @@ async fn pr_context_relocation_filters_external_targets_and_reports_sample_limit
     let (status, response) = h.get(&format!("/api/v1/analyses/{id}/dependencies")).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let result = &response["relocations"];
+    first["review_threads"] = json!(["T1", "T2"]);
     assert_eq!(
         result["recommendations"],
-        json!([recommendation("transport", 1, &["T1", "T2"])]),
+        json!([first, distinct_path]),
         "{result}"
     );
     assert_eq!(result["state"], "partial");
@@ -1530,9 +1546,6 @@ async fn comment_context_projects_only_cited_relocations_at_the_snapshot_head() 
     )
     .await
     .unwrap();
-    docs.put(id, DocumentKind::PrContext, "", &context, Timestamp::now())
-        .await
-        .unwrap();
     for (marker, file) in [
         ("reviewDecision", "pr"),
         ("reviewThreads(first:100", "review-threads"),
@@ -1569,6 +1582,33 @@ async fn comment_context_projects_only_cited_relocations_at_the_snapshot_head() 
     let comments = "/api/v1/prs/acme/node-client/482/comments";
     let (status, overview) = h.get(comments).await;
     assert_eq!(status, StatusCode::OK, "{overview}");
+    assert!(overview.get("relocation_revision").is_none());
+    let saved = Timestamp::now();
+    docs.put(id, DocumentKind::PrContext, "", &context, saved)
+        .await
+        .unwrap();
+    let (status, ready) = h.get(comments).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    let revision = ready["relocation_revision"]
+        .as_str()
+        .expect("ready document version");
+    let (_, unchanged) = h.get(comments).await;
+    assert_eq!(unchanged["relocation_revision"], revision);
+    docs.put(
+        id,
+        DocumentKind::PrContext,
+        "",
+        &context,
+        saved + SignedDuration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let (_, rerun) = h.get(comments).await;
+    assert!(
+        rerun["relocation_revision"]
+            .as_str()
+            .is_some_and(|updated| updated != revision)
+    );
     let (status, items) = h.get(&format!("{comments}/items")).await;
     assert_eq!(status, StatusCode::OK, "{items}");
     let item = items

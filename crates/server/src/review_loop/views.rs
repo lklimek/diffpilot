@@ -849,6 +849,10 @@ pub async fn overview(
                 .len(),
         ));
     }
+    let head = CommitSha(snapshot.head.clone());
+    let relocation_revision = ready_comment_analysis(state, session, loaded.handle.id, &head)
+        .await?
+        .and_then(|analysis| analysis.context_revision);
     Ok(CommentsOverview {
         watch: watch.map(|watch| super::watch::view(watch, badge.clone())),
         pr: loaded.handle.pr.clone(),
@@ -858,7 +862,8 @@ pub async fn overview(
         } else {
             snapshot.url.clone()
         },
-        head: CommitSha(snapshot.head.clone()),
+        head,
+        relocation_revision,
         purpose: loaded.row.purpose.clone(),
         read: read_view(state, session, &loaded).await?,
         counts,
@@ -1242,6 +1247,20 @@ pub async fn context(
     })
 }
 
+async fn ready_comment_analysis(
+    state: &AppState,
+    session: &Session,
+    pr: i64,
+    head: &CommitSha,
+) -> Result<Option<db::repo::analyses::ReadyAnalysis>, DbError> {
+    let language = state.db.users().get(&session.user_id).await?.language;
+    state
+        .db
+        .analyses()
+        .review_ready_for_revision(&session.tenant_id, pr, None, head, language)
+        .await
+}
+
 /// Only recommendations citing this exact thread at the Comments snapshot's head.
 async fn thread_relocations(
     state: &AppState,
@@ -1250,19 +1269,17 @@ async fn thread_relocations(
     head: &CommitSha,
     thread: &str,
 ) -> Result<Vec<RelocationRecommendation>, DbError> {
-    let language = state.db.users().get(&session.user_id).await?.language;
-    let Some(id) = state
-        .db
-        .analyses()
-        .review_ready_for_revision(&session.tenant_id, pr, None, head, language)
-        .await?
-    else {
+    let Some(analysis) = ready_comment_analysis(state, session, pr, head).await? else {
         return Ok(Vec::new());
     };
     let context: Option<PrContextOutput> = state
         .db
         .documents()
-        .get(id, db::repo::documents::DocumentKind::PrContext, "")
+        .get(
+            analysis.id,
+            db::repo::documents::DocumentKind::PrContext,
+            "",
+        )
         .await?;
     let Some(mut assessment) = context.and_then(|context| context.relocation_assessment) else {
         return Ok(Vec::new());

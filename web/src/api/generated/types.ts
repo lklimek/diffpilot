@@ -2161,6 +2161,10 @@ badge: PrBadgeView,
  */
 analysis: AnalysisId | null,
 /**
+ * Opaque version of the review-ready context supplying this head's relocation recommendations.
+ */
+relocation_revision?: string,
+/**
  * Review-ready analysis of the current head used by Ask, absent if only standalone questions are available.
  */
 ask_analysis?: AnalysisId, };

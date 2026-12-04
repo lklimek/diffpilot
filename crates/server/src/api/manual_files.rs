@@ -461,6 +461,7 @@ async fn matching_analysis(
                 reader.language,
             )
             .await
+            .map(|found| found.map(|analysis| analysis.id))
     }
     .await
     .map_err(|error: db::error::DbError| failure(AnalysisApiError::from(error)))

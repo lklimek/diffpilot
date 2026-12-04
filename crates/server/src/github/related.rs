@@ -264,14 +264,15 @@ async fn public_contents(
         &config.api_url,
         &format!(
             "repos/{}/{}/contents",
-            location.repo.owner, location.repo.name
+            location.repo.owner.to_ascii_lowercase(),
+            location.repo.name.to_ascii_lowercase()
         ),
     );
     if !path.is_empty() {
         url.path_segments_mut().ok()?.extend(path.split('/'));
     }
     url.query_pairs_mut()
-        .append_pair("ref", &location.revision.0);
+        .append_pair("ref", &location.revision.0.to_ascii_lowercase());
     let response = client
         .get(url)
         .header("Accept", accept)

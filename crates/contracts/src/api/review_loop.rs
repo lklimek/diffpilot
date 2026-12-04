@@ -1455,6 +1455,10 @@ pub struct CommentsOverview {
     pub badge: PrBadgeView,
     /// Latest analysis of this PR, if any (the view menu needs one for Flows, Files and Dependencies).
     pub analysis: Option<AnalysisId>,
+    /// Opaque version of the review-ready context supplying this head's relocation recommendations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub relocation_revision: Option<String>,
     /// Review-ready analysis of the current head used by Ask, absent if only standalone questions are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
