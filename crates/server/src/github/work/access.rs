@@ -1001,15 +1001,22 @@ mod tests {
     #[test]
     fn partial_privacy_observation_preserves_an_internal_identity() {
         let item = ItemRef::new("Acme", "Wallet", 100).unwrap();
-        for (private, changes) in [(true, false), (false, true)] {
+        for (class, visibility, private, changes) in [
+            ("INTERNAL", None, false, false),
+            ("INTERNAL", None, true, false),
+            ("INTERNAL", Some("INTERNAL"), false, false),
+            ("INTERNAL", Some("INTERNAL"), true, false),
+            ("PUBLIC", None, true, true),
+            ("PRIVATE", None, false, true),
+        ] {
             let mut bindings = Bindings::default();
-            bindings.bind(&item, 42, Some("INTERNAL"), None);
+            bindings.bind(&item, 42, Some(class), None);
             let mut receipt = Receipt::default();
             bindings.observe(
                 (1, None, 2),
                 &item.repo,
                 None,
-                &json!({"id":"node", "isPrivate":private}),
+                &json!({"id":"node", "nameWithOwner":"Acme/Wallet", "visibility":visibility, "isPrivate":private}),
                 Evidence::Complete,
                 &mut receipt,
             );
@@ -1017,7 +1024,8 @@ mod tests {
                 receipt
                     .denied
                     .contains(&PrivateSource::Repository(42).marker()),
-                changes
+                changes,
+                "{class} {visibility:?} {private}"
             );
         }
     }
