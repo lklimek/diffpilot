@@ -813,6 +813,8 @@ fn binding(
             } else if scope.kind() == "block" {
                 return Err(());
             } else {
+                // A glob can supply both a replacement derive and a fallback type.
+                glob_may_win |= item_attributes(work, child, s).expansion != Expansion::None;
                 local = true;
             }
         }
@@ -1692,17 +1694,20 @@ fn matches_in(
                 .is_some_and(|m| same_path(work, &m.segments, &q.module))
         {
             let gate = conditional(work, n, s, origin);
-            let mut declaration = Nominal::declaration(work, n, s, gate);
-            if matches!(q.kind, CallKind::Qualified | CallKind::Associated)
-                && gate != Gate::Inactive
-            {
-                if may_be_rewritten(work, path, n, s) {
-                    // A macro can introduce a tuple variant that shadows the associated function.
-                    incomplete = true;
-                } else if has_value_constructor(work, n, s, &q.name) {
-                    declaration = Nominal::ValueConstructor;
-                }
+            if gate == Gate::Inactive {
+                continue;
             }
+            let declaration = if may_be_rewritten(work, path, n, s) {
+                // Expansion can change generic parameters or introduce a competing constructor.
+                incomplete = true;
+                Nominal::Unproven
+            } else if matches!(q.kind, CallKind::Qualified | CallKind::Associated)
+                && has_value_constructor(work, n, s, &q.name)
+            {
+                Nominal::ValueConstructor
+            } else {
+                Nominal::declaration(work, n, s, gate)
+            };
             nominal.include(declaration);
         }
         if function(n) {

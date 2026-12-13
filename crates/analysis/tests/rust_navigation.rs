@@ -675,6 +675,57 @@ fn opaque_callers_can_rewrite_the_type_of_a_method_receiver() {
 }
 
 #[test]
+fn rewritten_nominal_parameters_cannot_exclude_a_trait_method() {
+    for (attributes, arguments, exact) in [
+        ("#[add_param]", "u8, i32", false),
+        (
+            "use rewrite::attr as derive; #[derive(Debug)]",
+            "u8, i32",
+            false,
+        ),
+        ("#[derive(Debug)]", "u8", true),
+        ("#[cfg_attr(any(), add_param)]", "u8", true),
+    ] {
+        let source = format!(
+            "{attributes} struct Wallet<T>(T);
+             trait Open {{ fn open(&self) -> u8; }}
+             impl Open for Wallet<{arguments}> {{ fn open(&self) -> u8 {{ 2 }} }}
+             impl<T> Wallet<T> {{ fn open(&self) -> u8 {{ 1 }} }}
+             fn run(w: &Wallet<{arguments}>) -> u8 {{ w.open() }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "open() }")
+            .unwrap()
+            .resolve([]);
+        assert_eq!(complete, exact, "{attributes}: {found:?}");
+        assert!(found.iter().any(|d| d.label == "Wallet::open"));
+        assert_eq!(
+            found.iter().any(|d| d.label == "<Wallet as Open>::open"),
+            !exact
+        );
+    }
+}
+
+#[test]
+fn erased_nominal_items_cannot_hide_a_glob_receiver() {
+    for declaration in [
+        "struct Selected;",
+        "enum Selected { A }",
+        "union Selected { a: u8 }",
+    ] {
+        let source = format!(
+            "mod fallback {{ pub struct Selected; impl Selected {{ pub fn pick(self) {{}} }} }}
+             use crate::fallback::*; #[erase::item] {declaration}
+             trait Pick {{ fn pick(self); }} impl Pick for Selected {{ fn pick(self) {{}} }}
+             fn run(x: Selected) {{ x.pick(); }}"
+        );
+        assert!(
+            lookup("src/lib.rs", &source, "pick();").is_none(),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
 fn opaque_nominal_attributes_can_introduce_a_competing_constructor() {
     for (attr, exact) in [
         ("rewrite::constructor", false),
