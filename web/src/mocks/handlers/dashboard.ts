@@ -896,11 +896,20 @@ export const wakeDashboardItem = route("wakeDashboardItem", ({ params }) => {
   return new HttpResponse(null, { status: 204 });
 });
 
+function p0SnapshotRows(key: string) {
+  const view = current();
+  return {
+    ranked: view.items.items.find((row) => row.key === key),
+    excluded: view.summary.snapshot?.exclusions?.items?.find((row) => row.key === key),
+  };
+}
+
 export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) => {
   const key = String(params.key);
-  const item = withV14(fromScript()).items.items.find((row) => row.key === key);
-  if (!item) return apiError(404, "not_found", "The requested item was not found.");
-  if (!suppressedAlarms.has(key) && !item.p0_suppressed && item.score.tier !== "p0")
+  const { ranked, excluded } = p0SnapshotRows(key);
+  if (!ranked && !excluded) return apiError(404, "not_found", "The requested item was not found.");
+  const suppressed = suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
+  if (!suppressed && ranked?.score.tier !== "p0")
     return apiError(409, "conflict", "This item no longer has a P0 alarm.");
   suppressedAlarms.add(key);
   return new HttpResponse(null, { status: 204 });
@@ -908,8 +917,8 @@ export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) => 
 
 export const restoreDashboardP0 = route("restoreDashboardP0", ({ params }) => {
   const key = String(params.key);
-  if (!fromScript().items.items.some((row) => row.key === key))
-    return apiError(404, "not_found", "The requested item was not found.");
+  const { ranked, excluded } = p0SnapshotRows(key);
+  if (!ranked && !excluded) return apiError(404, "not_found", "The requested item was not found.");
   suppressedAlarms.delete(key);
   return new HttpResponse(null, { status: 204 });
 });

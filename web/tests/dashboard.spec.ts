@@ -81,6 +81,24 @@ test.describe("My work (msw)", () => {
     await expect(removed).toHaveCount(0);
   });
 
+  test("P0 preferences distinguish excluded snapshot rows from unknown rows", async ({ page }) => {
+    await open(page, "v14");
+    const statuses = await page.evaluate(async () => {
+      const request = (key: string, method: "PUT" | "DELETE") =>
+        fetch(`/api/v1/dashboard/items/${key}/p0-suppression`, {
+          method,
+          headers: { "X-CSRF-Token": "fixture-csrf-token-482" },
+        }).then((response) => response.status);
+      return Promise.all([
+        request("acme~wallet-ui~pr~330", "PUT"),
+        request("acme~wallet-ui~pr~330", "DELETE"),
+        request("outside~snapshot~issue~1", "PUT"),
+        request("outside~snapshot~issue~1", "DELETE"),
+      ]);
+    });
+    expect(statuses).toEqual([409, 204, 404, 404]);
+  });
+
   test("restoring a snoozed P0 by keyboard preserves its original wake time", async ({ page }) => {
     await open(page, "v14");
     const alarm = main(page).getByRole("group", { name: "P0 alarm PLAT-1187" });
