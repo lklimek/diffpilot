@@ -75,6 +75,8 @@ export const routes = {
   hideDashboardMention: { method: "POST", path: "/api/v1/dashboard/mentions/{id}/hide", auth: "session_csrf" },
   snoozeDashboardItem: { method: "PUT", path: "/api/v1/dashboard/items/{key}/snooze", auth: "session_csrf" },
   wakeDashboardItem: { method: "DELETE", path: "/api/v1/dashboard/items/{key}/snooze", auth: "session_csrf" },
+  suppressDashboardP0: { method: "PUT", path: "/api/v1/dashboard/items/{key}/p0-suppression", auth: "session_csrf" },
+  restoreDashboardP0: { method: "DELETE", path: "/api/v1/dashboard/items/{key}/p0-suppression", auth: "session_csrf" },
   startDashboardRefresh: { method: "POST", path: "/api/v1/dashboard/refreshes", auth: "session_csrf" },
   rejudgeDashboardItem: { method: "POST", path: "/api/v1/dashboard/items/{key}/rejudge", auth: "session_csrf" },
   getDashboardRefresh: { method: "GET", path: "/api/v1/dashboard/refreshes/{id}", auth: "read" },

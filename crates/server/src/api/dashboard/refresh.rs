@@ -15,7 +15,7 @@ use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use contracts::api::dashboard::{
     CommentTally, DashboardEvent, DashboardSummary, ItemKey, ItemKind, ItemPage, ItemQuery,
     RefreshStatus, RefreshTrigger, ReviewLink, ScheduleStatus, ScheduledRun, StartRefreshRequest,
@@ -80,6 +80,9 @@ pub enum DashboardError {
     /// The item cannot be re-judged in its current state.
     #[error("the item's judgement is not outdated")]
     NotOutdated,
+    /// Only a currently ranked P0 alarm can be removed.
+    #[error("the item has no active P0 alarm")]
+    NoAlarm,
     /// The user's daily ranking cap has been reached.
     #[error("today's ranking limit has been reached")]
     RankingCap,
@@ -118,7 +121,9 @@ impl ApiErrorSource for DashboardError {
             Self::Db(error) => error.code(),
             Self::Running => ApiErrorCode::RefreshRunning,
             Self::RateLimited { .. } => ApiErrorCode::GithubRateLimited,
-            Self::NotAllowed | Self::NotOutdated | Self::RankingCap => ApiErrorCode::Conflict,
+            Self::NotAllowed | Self::NotOutdated | Self::NoAlarm | Self::RankingCap => {
+                ApiErrorCode::Conflict
+            }
             Self::Cursor(CursorError::Expired) => ApiErrorCode::CursorExpired,
         }
     }
@@ -139,6 +144,7 @@ impl ApiErrorSource for DashboardError {
                 "The refresh does not allow this in its current state. Reload and try again.",
             ),
             Self::NotOutdated => Cow::Borrowed("The item's judgement is not outdated."),
+            Self::NoAlarm => Cow::Borrowed("This item no longer has a P0 alarm."),
             Self::RankingCap => Cow::Borrowed("Today's ranking limit has been reached."),
             Self::Cursor(CursorError::Expired) => Cow::Borrowed(
                 "The list changed since this page was read. Read it again from the start.",
@@ -173,6 +179,10 @@ pub fn routes() -> Router<AppState> {
         .route(HIDE_DASHBOARD_MENTION.path, post(hide_mention))
         .route(LIST_DASHBOARD_ITEMS.path, get(items))
         .route(REJUDGE_DASHBOARD_ITEM.path, post(rejudge))
+        .route(
+            contracts::routes::SUPPRESS_DASHBOARD_P0.path,
+            put(set_p0_suppression).delete(set_p0_suppression),
+        )
         .route(START_DASHBOARD_REFRESH.path, post(start))
         .route(GET_DASHBOARD_REFRESH.path, get(refresh_status))
         .route(CANCEL_DASHBOARD_REFRESH.path, post(cancel))
@@ -573,6 +583,38 @@ async fn start(
     )
     .await?;
     Ok((StatusCode::CREATED, Json(status)))
+}
+
+async fn set_p0_suppression(
+    State(state): State<AppState>,
+    SessionCsrf(session): SessionCsrf,
+    path: Result<Path<ItemKey>, PathRejection>,
+    method: axum::http::Method,
+) -> DashboardResult<StatusCode> {
+    let Path(key) = path?;
+    let scope = scope(&session);
+    let _writer = state.dashboard.readers().writer(&scope).await;
+    let (_, snapshot, view, _, _) = current_view(&state, &scope)
+        .await?
+        .ok_or(DbError::NotFound)?;
+    if !crate::dashboard::snooze::holds(&snapshot, &key) {
+        return Err(DbError::NotFound.into());
+    }
+    let suppressed = method == axum::http::Method::PUT;
+    if suppressed
+        && !snapshot.p0_suppressions.contains(&key)
+        && !view.items.iter().any(|entry| {
+            entry.item.key == key && entry.item.score.tier == contracts::api::dashboard::Tier::P0
+        })
+    {
+        return Err(DashboardError::NoAlarm);
+    }
+    state
+        .db
+        .dashboard()
+        .set_p0_suppressed(&scope.tenant_id, &scope.user_id, &key, suppressed)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn rejudge(

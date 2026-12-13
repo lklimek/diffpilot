@@ -430,6 +430,20 @@ pub const HIDE_DASHBOARD_MENTION: Route = route(
     SessionCsrf,
 );
 
+/// Suppresses the current P0 alarm for the signed-in reader.
+pub const SUPPRESS_DASHBOARD_P0: Route = route(
+    "suppressDashboardP0",
+    Put,
+    "/api/v1/dashboard/items/{key}/p0-suppression",
+    SessionCsrf,
+);
+/// Restores this reader's ordinary alarm handling.
+pub const RESTORE_DASHBOARD_P0: Route = route(
+    "restoreDashboardP0",
+    Delete,
+    "/api/v1/dashboard/items/{key}/p0-suppression",
+    SessionCsrf,
+);
 /// R12: snoozes one ranked item of the signed-in browser user for a number of days (`SnoozeRequest`).
 pub const SNOOZE_DASHBOARD_ITEM: Route = route(
     "snoozeDashboardItem",
@@ -987,6 +1001,8 @@ pub const ROUTES: &[Route] = &[
     HIDE_DASHBOARD_MENTION,
     SNOOZE_DASHBOARD_ITEM,
     WAKE_DASHBOARD_ITEM,
+    SUPPRESS_DASHBOARD_P0,
+    RESTORE_DASHBOARD_P0,
     START_DASHBOARD_REFRESH,
     REJUDGE_DASHBOARD_ITEM,
     GET_DASHBOARD_REFRESH,

@@ -81,7 +81,7 @@ describe("ExcludedItems", () => {
     );
     expect(screen.getByText("merged into PLAT-6")).toBeTruthy();
     expect(screen.getByRole("group", { name: "Another rule: 249" })).toBeTruthy();
-    expect(screen.getByText("Listed: the first 2 of 250.")).toBeTruthy();
+    expect(screen.getByText("Showing 2 of 250.")).toBeTruthy();
   });
 
   it("snoozed items show when they wake and Wake now, which is unavailable while it runs", async () => {
@@ -120,6 +120,26 @@ describe("ExcludedItems", () => {
     expect(busy).toHaveAttribute("aria-disabled", "true");
     await userEvent.click(busy);
     expect(onWake).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a snoozed item's P0 by keyboard without waking it and guards a pending restore", async () => {
+    const row = item(8, "snoozed", { p0_suppressed: true });
+    const exclusions: Exclusions = { total: 1, counts: [{ reason: "snoozed", count: 1 }], items: [row] };
+    const onWake = vi.fn();
+    const onRestoreP0 = vi.fn();
+    const props = { exclusions, onWake, onRestoreP0 };
+    const { rerender } = render(<ExcludedItems {...props} />);
+    const restore = screen.getByRole("button", { name: "Restore P0 PLAT-8" });
+    screen.getByRole("button", { name: "Wake now PLAT-8" }).focus();
+    await userEvent.tab();
+    expect(restore).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(onRestoreP0).toHaveBeenCalledWith(row.key);
+    rerender(<ExcludedItems {...props} p0PendingKeys={[row.key]} />);
+    expect(restore).toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard(" ");
+    expect(onRestoreP0).toHaveBeenCalledTimes(1);
+    expect(onWake).not.toHaveBeenCalled();
   });
 
   it("a snapshot without the record says so instead of 0; none excluded is a fact too", () => {

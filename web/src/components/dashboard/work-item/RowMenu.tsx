@@ -10,6 +10,8 @@ import { httpUrl } from "../common/OpenExternal";
 import { SnoozePanel } from "../snooze-menu/SnoozePanel";
 
 export interface RowActions {
+  onSetP0Suppressed?: (suppressed: boolean) => void;
+  changingP0?: boolean;
   onWatch?: (watching: boolean) => void;
   watched?: boolean;
   watching?: boolean;
@@ -20,6 +22,8 @@ export interface RowActions {
 export function RowMenu({
   item,
   onWatch,
+  onSetP0Suppressed,
+  changingP0,
   watched = false,
   watching,
   onSnooze,
@@ -36,7 +40,8 @@ export function RowMenu({
     trigger.current?.focus();
   };
   useOutsidePress(snooze, wrapper, () => setSnooze(false));
-  if (!canWatch && !onSnooze && !github) return null;
+  const canRestore = item.p0_suppressed && onSetP0Suppressed;
+  if (!canRestore && !canWatch && !onSnooze && !github) return null;
 
   return (
     <div
@@ -62,6 +67,14 @@ export function RowMenu({
             watching={watched}
             onChange={onWatch}
             disabledReason={item.private ? "Watch reads comments from public repositories." : undefined}
+          />
+        )}
+        {canRestore && (
+          <MenuItem
+            label="Restore P0"
+            description="Show the alarm if the current assessment still raises it."
+            disabledReason={changingP0 ? BUSY_NOTE : undefined}
+            onSelect={() => onSetP0Suppressed(false)}
           />
         )}
         {onSnooze && (

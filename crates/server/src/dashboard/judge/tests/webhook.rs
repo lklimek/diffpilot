@@ -835,6 +835,55 @@ async fn event_never_submits_rejudge_of_existing_item() {
 }
 
 #[tokio::test]
+async fn webhook_reread_keeps_removed_p0_until_restore() {
+    use axum::http::{Method, StatusCode};
+    let (h, _) = setup("alice", 1, 4000).await;
+    let id = h.rank("u1", &snapshot(prs(1), vec![], vec![])).await;
+    h.serve(|i| {
+        let mut answer = neutral(i);
+        answer["items"][0]["alarm"] = json!("Active incident.");
+        succeeded(answer)
+    })
+    .await;
+    h.ranked("u1", id).await;
+    let key = key(1);
+    let uri = format!("/api/v1/dashboard/items/{}/p0-suppression", key.as_str());
+    assert_eq!(
+        h.request("u1", Method::PUT, &uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    let mut dispatcher = Dispatcher::default();
+    let start = Instant::now();
+    enqueue(&h, &mut dispatcher, start, candidate(1)).await;
+    flush(&h, &mut dispatcher, start + WINDOW).await;
+    let snap = read(&h, "u1").await;
+    assert_eq!(snap.pull_requests[0].facts.title, "Changed pull request 1");
+    assert_eq!(
+        h.judgements("u1", &snap).await[&key].judgement.freshness,
+        Freshness::Inherited
+    );
+    let page = h
+        .request("u1", Method::GET, "/api/v1/dashboard/items", None)
+        .await
+        .1;
+    let row = &page["items"][0];
+    assert_eq!(row["p0_suppressed"], true);
+    assert_ne!(row["score"]["tier"], "p0");
+    assert!(row["llm"]["alarm"].is_null());
+    assert_eq!(
+        h.request("u1", Method::DELETE, &uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let alarm_page = h
+        .request("u1", Method::GET, "/api/v1/dashboard/items?tier=p0", None)
+        .await
+        .1;
+    assert_eq!(alarm_page["items"][0]["llm"]["alarm"], "Active incident.");
+    assert_eq!(h.jobs(id).await.len(), 1);
+}
+
+#[tokio::test]
 async fn new_item_at_zero_room_submits_no_job() {
     let (h, _) = setup("alice", 1, 4000).await;
     for batch in 0..3 {

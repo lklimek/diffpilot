@@ -23,6 +23,8 @@ interface ExcludedItemsProps {
   onWake?: (key: string) => void;
   /** Keys of the snoozed items being woken. */
   wakingKeys?: string[];
+  onRestoreP0?: (key: string) => void;
+  p0PendingKeys?: string[];
 }
 
 interface ReasonText {
@@ -93,14 +95,7 @@ export function exclusionDescription(exclusions: Exclusions | null | undefined):
 }
 
 /** The excluded snapshot items by reason, with links to evidence and Wake now for snoozes. */
-export function ExcludedItems({
-  exclusions,
-  guideOrigin,
-  onNavigate,
-  prHref,
-  onWake,
-  wakingKeys = [],
-}: ExcludedItemsProps) {
+export function ExcludedItems({ exclusions, ...options }: ExcludedItemsProps) {
   if (!exclusions?.total)
     return (
       <p className="py-2 text-xs text-muted">
@@ -116,16 +111,12 @@ export function ExcludedItems({
           text={textOf(reason)}
           count={count}
           items={items.filter((item) => item.reason === reason)}
-          guideOrigin={guideOrigin}
-          onNavigate={onNavigate}
-          prHref={prHref}
-          onWake={onWake}
-          wakingKeys={wakingKeys}
+          {...options}
         />
       ))}
       {items.length < exclusions.total && (
         <p className="text-xs text-muted">
-          Listed: the first {items.length} of {exclusions.total}.
+          Showing {items.length} of {exclusions.total}.
         </p>
       )}
     </div>
@@ -140,16 +131,13 @@ function Group({
   onNavigate,
   prHref,
   onWake,
-  wakingKeys,
-}: {
+  wakingKeys = [],
+  onRestoreP0,
+  p0PendingKeys = [],
+}: Omit<ExcludedItemsProps, "exclusions"> & {
   text: ReasonText;
   count: number;
   items: ExcludedItem[];
-  guideOrigin?: string;
-  onNavigate?: Navigate;
-  prHref?: (pr: PrRef) => string | undefined;
-  onWake?: (key: string) => void;
-  wakingKeys: string[];
 }) {
   const label = `${text.title}: ${count}`;
   const guideHref = text.setting && helpHref(text.setting.topic, guideOrigin);
@@ -196,10 +184,21 @@ function Group({
                 <span className="shrink-0 text-muted">Snoozed until {dateTimeText(item.snoozed_until)}</span>
               )}
               {item.reason === "snoozed" && onWake && (
-                <WakeButton
+                <ActionButton
                   item={item}
-                  waking={wakingKeys.includes(item.key)}
-                  onWake={() => onWake(item.key)}
+                  label="Wake now"
+                  tip="Ends the snooze: the item is back in your list now."
+                  busy={wakingKeys.includes(item.key)}
+                  onClick={() => onWake(item.key)}
+                />
+              )}
+              {item.reason === "snoozed" && item.p0_suppressed && onRestoreP0 && (
+                <ActionButton
+                  item={item}
+                  label="Restore P0"
+                  tip="Show the alarm if the current assessment still raises it. Keep the snooze."
+                  busy={p0PendingKeys.includes(item.key)}
+                  onClick={() => onRestoreP0(item.key)}
                 />
               )}
             </li>
@@ -210,19 +209,31 @@ function Group({
   );
 }
 
-function WakeButton({ item, waking, onWake }: { item: ExcludedItem; waking: boolean; onWake: () => void }) {
+function ActionButton({
+  item,
+  label,
+  tip,
+  busy,
+  onClick,
+}: {
+  item: ExcludedItem;
+  label: string;
+  tip: string;
+  busy: boolean;
+  onClick: () => void;
+}) {
   return (
-    <Tooltip tip={busyTip("Ends the snooze: the item is back in your list now.", waking)}>
+    <Tooltip tip={busyTip(tip, busy)}>
       <button
         type="button"
-        aria-label={`Wake now ${item.id}`}
-        aria-disabled={waking || undefined}
+        aria-label={`${label} ${item.id}`}
+        aria-disabled={busy || undefined}
         onClick={() => {
-          if (!waking) onWake();
+          if (!busy) onClick();
         }}
         className={`${buttonClass("plain", true)} shrink-0`}
       >
-        Wake now
+        {label}
       </button>
     </Tooltip>
   );

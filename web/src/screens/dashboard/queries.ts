@@ -425,6 +425,23 @@ export function useWatchItem() {
   return { ...mutation, pendingKeys, failure, dismissError: () => setFailure(null) };
 }
 
+/** Changes the reader's P0 alarm preference and reloads the affected ordering and counts. */
+export function useP0Suppression() {
+  const client = useQueryClient();
+  const pendingKeys = usePendingKeys("p0-suppression");
+  const mutation = useMutation({
+    mutationKey: ["p0-suppression"],
+    mutationFn: ({ key, suppressed }: { key: string; suppressed: boolean }) =>
+      api.setP0Suppressed(key, suppressed),
+    onSettled: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: SUMMARY_KEY }),
+        client.invalidateQueries({ queryKey: ["dashboard-items"] }),
+      ]),
+  });
+  return { ...mutation, pendingKeys };
+}
+
 /** Snooze of a ranked item (R12, owner SN1): persists server-side; the summary is read again. */
 export function useSnoozeItem() {
   const client = useQueryClient();

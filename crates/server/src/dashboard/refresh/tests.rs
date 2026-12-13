@@ -884,6 +884,7 @@ async fn full_refresh_stores_the_expected_snapshot() {
             reason: ExclusionReason::ExcludedAuthor,
             merged_into: None,
             snoozed_until: None,
+            p0_suppressed: false,
         }]
     );
     assert_eq!(summary.latest_refresh.as_ref().map(|r| r.id), Some(done.id));

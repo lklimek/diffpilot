@@ -328,6 +328,7 @@ const changed = new Map<string, RefreshStatus>();
 const hiddenMentions = new Set<string>();
 /** Snoozed item keys with the time they wake (R12); they persist across mock refreshes. */
 const snoozed = new Map<string, string>();
+const suppressedAlarms = new Set<string>();
 /** Pull requests watched from My work (RW1, keys); their rows count the comments the watch read (none). */
 const watchedPrs = new Map<string, boolean>();
 const rejudgedAt = new Map<string, number>();
@@ -343,6 +344,7 @@ export function resetDashboard(): void {
   changed.clear();
   hiddenMentions.clear();
   snoozed.clear();
+  suppressedAlarms.clear();
   watchedPrs.clear();
   rejudgedAt.clear();
   timeZone = null;
@@ -472,10 +474,41 @@ function findRefresh(id: unknown): RefreshStatus | undefined {
   return FIXTURE_REFRESHES.find((r) => r.id === id);
 }
 
+function withP0Suppressions(view: Base): Base {
+  const snapshot = view.summary.snapshot;
+  if (!snapshot || !suppressedAlarms.size) return view;
+  const counts = { ...snapshot.item_counts };
+  const items = view.items.items.map((row): WorkItem => {
+    if (!suppressedAlarms.has(row.key)) return row;
+    let tier = row.score.tier;
+    if (tier === "p0") {
+      tier = row.score.total_tenths >= 650 ? "p1" : row.score.total_tenths >= 350 ? "p2" : "p3";
+      counts.p0--;
+      counts[tier]++;
+    }
+    return {
+      ...row,
+      score: { ...row.score, tier },
+      llm: row.llm && { ...row.llm, alarm: null },
+      p0_suppressed: true,
+    };
+  });
+  items.sort(
+    (a, b) =>
+      Number(b.score.tier === "p0") - Number(a.score.tier === "p0") ||
+      b.score.total_tenths - a.score.total_tenths,
+  );
+  const revision = `${view.items.revision}-p0${hashOf([...suppressedAlarms].sort())}`;
+  return {
+    summary: { ...view.summary, revision, snapshot: { ...snapshot, item_counts: counts } },
+    items: { ...view.items, revision, items },
+  };
+}
+
 /** Summary and items of the current snapshot: a scripted refresh's once it scanned, else the scenario's. */
 /** The scripted summary and items with the snoozed items moved to Excluded (reason `snoozed`, owner SN1). */
 function current(): Base {
-  const view = withV14(fromScript());
+  const view = withP0Suppressions(withV14(fromScript()));
   const now = Date.now();
   for (const [key, until] of snoozed) if (Date.parse(until) <= now) snoozed.delete(key);
   const snapshot = view.summary.snapshot;
@@ -495,6 +528,7 @@ function current(): Base {
     reason: "snoozed",
     merged_into: null,
     snoozed_until: snoozed.get(item.key)!,
+    p0_suppressed: item.p0_suppressed,
   }));
   const items = view.items.items.filter((item) => !asleep.includes(item));
   const { status_counts } = dashboardCoverage(items, exclusions.total + asleep.length, null);
@@ -851,5 +885,22 @@ export const snoozeDashboardItem = route("snoozeDashboardItem", async ({ params,
 /** `DELETE /api/v1/dashboard/items/{key}/snooze` (R13): ends the snooze; 204 also when there was none. */
 export const wakeDashboardItem = route("wakeDashboardItem", ({ params }) => {
   snoozed.delete(String(params.key));
+  return new HttpResponse(null, { status: 204 });
+});
+
+export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) => {
+  const item = current().items.items.find((row) => row.key === params.key);
+  if (!item) return apiError(404, "not_found", "The requested item was not found.");
+  if (!item.p0_suppressed && item.score.tier !== "p0")
+    return apiError(409, "conflict", "This item no longer has a P0 alarm.");
+  suppressedAlarms.add(item.key);
+  return new HttpResponse(null, { status: 204 });
+});
+
+export const restoreDashboardP0 = route("restoreDashboardP0", ({ params }) => {
+  const key = String(params.key);
+  if (!fromScript().items.items.some((row) => row.key === key))
+    return apiError(404, "not_found", "The requested item was not found.");
+  suppressedAlarms.delete(key);
   return new HttpResponse(null, { status: 204 });
 });

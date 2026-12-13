@@ -215,7 +215,7 @@ pub fn build(
         let item = scored_with(key.as_ref(), judgements, |j| {
             score::score_pr(&rules, &pr.facts, j, at)
         });
-        let item = item.map(|item| snoozed(item, &snapshot.snoozes));
+        let item = item.map(|item| apply_item_preferences(item, snapshot));
         push(item, Source::Pr(pr), &mut scored, &mut sources);
     }
     for issue in &snapshot.issues {
@@ -226,7 +226,7 @@ pub fn build(
         let item = scored_with(key.as_ref(), judgements, |j| {
             score::score_issue(&rules, &issue.facts, j, at)
         });
-        let item = item.map(|item| snoozed(item, &snapshot.snoozes));
+        let item = item.map(|item| apply_item_preferences(item, snapshot));
         push(item, Source::Issue(issue), &mut scored, &mut sources);
     }
     for todo in &snapshot.todos {
@@ -238,7 +238,7 @@ pub fn build(
         let item = scored_with(key.as_ref(), judgements, |j| {
             score::score_todo(&todo.facts, id.clone(), j, at)
         });
-        let item = item.map(|item| snoozed(item, &snapshot.snoozes));
+        let item = item.map(|item| apply_item_preferences(item, snapshot));
         push(item, Source::Todo(todo), &mut scored, &mut sources);
     }
     let ranking = score::rank(scored);
@@ -271,6 +271,12 @@ pub fn build(
         });
         let mut view_item = work_item(&rules, &look_back, item, source, text, memcan_ui);
         view_item.item.judgement = judgement;
+        if snapshot.p0_suppressions.contains(&view_item.item.key) {
+            view_item.item.p0_suppressed = true;
+            if let Some(text) = &mut view_item.item.llm {
+                text.alarm = None;
+            }
+        }
         if let Source::Pr(pr) = source {
             view_item.item.plugin_notes = overlay.notes(&pr.facts.repo, pr.facts.number);
         }
@@ -293,7 +299,7 @@ pub fn build(
         items,
         repository_counts: (0, 0),
         item_counts: counts,
-        exclusions: exclusions(ranking.excluded, &sources, &snapshot.snoozes, memcan_ui),
+        exclusions: exclusions(ranking.excluded, &sources, snapshot, memcan_ui),
         awaiting,
         ready_to_merge,
         merge_state_pending,
@@ -341,8 +347,15 @@ fn judgement_for(
     }
 }
 
-/// Leaves a snoozed item the rules would rank out of the ranking (owner SN1); another rule's exclusion wins, and a
-/// P0 alarm stays listed (a snooze never hides an alarm).
+/// Suppress only the alarm, preserving full-precision points for the ordinary tier and sort order.
+fn apply_item_preferences(mut item: Scored, snapshot: &Snapshot) -> Scored {
+    if item.score.tier == Tier::P0 && snapshot.p0_suppressions.contains(&item.key) {
+        item.score.tier = score::tier(item.points);
+    }
+    snoozed(item, &snapshot.snoozes)
+}
+
+/// A snooze never hides an active alarm or replaces another exclusion.
 fn snoozed(mut item: Scored, snoozes: &[Snooze]) -> Scored {
     if item.exclusion.is_none()
         && item.score.tier != Tier::P0
@@ -354,16 +367,21 @@ fn snoozed(mut item: Scored, snoozes: &[Snooze]) -> Scored {
     item
 }
 
-/// Counts per rule and the first [`EXCLUDED_ITEMS_LIMIT`] items by rule, then display id (B4).
+/// Counts per rule and a bounded preview in rule and display-id order (B4).
 fn exclusions(
     mut left_out: Vec<score::Excluded>,
     sources: &HashMap<ItemKey, Source<'_>>,
-    snoozes: &[Snooze],
+    snapshot: &Snapshot,
     memcan_ui: Option<&str>,
 ) -> Exclusions {
     left_out.sort_by_key(|e| e.rule);
+    let restorable = |item: &score::Excluded| {
+        item.rule == ExclusionReason::Snoozed && snapshot.p0_suppressions.contains(&item.key)
+    };
     let mut counts: Vec<ExclusionCount> = Vec::new();
+    let mut restore_count = 0;
     for item in &left_out {
+        restore_count += usize::from(restorable(item));
         match counts.last_mut() {
             Some(last) if last.reason == item.rule => last.count = last.count.saturating_add(1),
             _ => counts.push(ExclusionCount {
@@ -372,14 +390,14 @@ fn exclusions(
             }),
         }
     }
+    // Reserve room for Restore P0 without changing the order of the rows shown.
+    let mut ordinary_slots = 0..EXCLUDED_ITEMS_LIMIT.saturating_sub(restore_count);
     let items = left_out
         .into_iter()
+        .filter(|item| restorable(item) || ordinary_slots.next().is_some())
         .filter_map(|e| {
             let source = sources.get(&e.key)?;
-            let until = (e.rule == ExclusionReason::Snoozed)
-                .then(|| snoozes.iter().find(|s| s.key == e.key).map(|s| s.until))
-                .flatten();
-            Some(excluded_item(e, source, until, memcan_ui))
+            Some(excluded_item(e, source, snapshot, memcan_ui))
         })
         .take(EXCLUDED_ITEMS_LIMIT)
         .collect();
@@ -393,7 +411,7 @@ fn exclusions(
 fn excluded_item(
     e: score::Excluded,
     source: &Source<'_>,
-    snoozed_until: Option<Timestamp>,
+    snapshot: &Snapshot,
     memcan_ui: Option<&str>,
 ) -> ExcludedItem {
     let (kind, repo, number, url, title, author) = match source {
@@ -428,6 +446,18 @@ fn excluded_item(
             None,
         ),
     };
+    let (snoozed_until, p0_suppressed) = if e.rule == ExclusionReason::Snoozed {
+        (
+            snapshot
+                .snoozes
+                .iter()
+                .find(|s| s.key == e.key)
+                .map(|s| s.until),
+            snapshot.p0_suppressions.contains(&e.key),
+        )
+    } else {
+        (None, false)
+    };
     ExcludedItem {
         key: e.key,
         kind,
@@ -440,6 +470,7 @@ fn excluded_item(
         reason: e.rule,
         merged_into: e.merged_into,
         snoozed_until,
+        p0_suppressed,
     }
 }
 
@@ -618,6 +649,7 @@ fn work_item(
     };
     ViewItem {
         item: WorkItem {
+            p0_suppressed: false,
             judgement: None,
             live: None,
             stack,

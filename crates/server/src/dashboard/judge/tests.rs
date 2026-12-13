@@ -190,6 +190,7 @@ fn snapshot(prs: Vec<StoredPr>, issues: Vec<StoredIssue>, todos: Vec<StoredTodo>
         private_generation: Some(0),
         todos_hidden: false,
         snoozes: Vec::new(),
+        p0_suppressions: Default::default(),
     }
 }
 
@@ -4346,6 +4347,123 @@ async fn rejected_shared_work_releases_a_waiting_reader_to_judge_the_pr() {
     let (retry, input) = h.claim_input("u2").await;
     h.complete(&retry, succeeded(neutral(&input))).await;
     assert_eq!(h.ranked("u2", second).await.judged, 1);
+}
+
+#[tokio::test]
+async fn remove_and_restore_p0_follow_the_current_judgement_with_no_send() {
+    use axum::http::Method;
+    let h = harness().await;
+    let excluded: Vec<_> = (1..=201).map(|n| issue(n, "Skipped issue")).collect();
+    let mut snap = snapshot(prs(2), excluded, vec![]);
+    snap.settings.skip_authors.push("bob".to_owned());
+    let first = h.rank("u1", &snap).await;
+    h.serve(|i| {
+        let mut answer = neutral(i);
+        answer["items"][0]["alarm"] = json!("Active incident.");
+        succeeded(answer)
+    })
+    .await;
+    h.ranked("u1", first).await;
+    let p0 = async |user: &str| {
+        h.request(user, Method::GET, "/api/v1/dashboard/items?tier=p0", None)
+            .await
+            .1
+    };
+    let before = p0("u1").await;
+    let alarm = &before["items"][0];
+    let key = alarm["key"].as_str().unwrap();
+    let uri = format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    let request = async |user: &str, method| h.request(user, method, &uri, None).await.0;
+    let points = &alarm["score"]["total_tenths"];
+    let tier = crate::dashboard::score::tier(f64::from(points.as_i64().unwrap() as i32) / 10.0);
+    let ordinary = serde_json::to_value(tier).unwrap();
+    assert_eq!(request("u2", Method::PUT).await, StatusCode::NOT_FOUND);
+    let second_user = h.rank("u2", &snap).await;
+    h.ranked("u2", second_user).await;
+    assert_eq!(request("u1", Method::PUT).await, StatusCode::NO_CONTENT);
+    assert_eq!(request("u1", Method::PUT).await, StatusCode::NO_CONTENT);
+    let items = async || {
+        h.request("u1", Method::GET, "/api/v1/dashboard/items", None)
+            .await
+            .1
+    };
+    let pg = items().await;
+    let find_row = |page: &Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == key)
+            .unwrap()
+            .clone()
+    };
+    let row = find_row(&pg);
+    assert_eq!(
+        (&row["score"]["tier"], &row["score"]["total_tenths"]),
+        (&ordinary, points)
+    );
+    assert_ne!(pg["revision"], before["revision"]);
+    assert_eq!(row["p0_suppressed"], true);
+    assert!(row["llm"]["alarm"].is_null());
+    let summary = h
+        .request("u1", Method::GET, "/api/v1/dashboard", None)
+        .await
+        .1;
+    assert_eq!(summary["snapshot"]["item_counts"]["p0"], 0);
+    assert_eq!(p0("u1").await["items"], json!([]));
+    assert_eq!(p0("u2").await["items"][0]["key"], key);
+    assert_eq!(h.jobs(first).await.len(), 1);
+    let (fresh, status) = h.rank_all("u1", &snap).await;
+    assert_eq!(status.judged, 0);
+    assert_eq!(p0("u1").await["items"], json!([]));
+    let snooze_uri = format!("/api/v1/dashboard/items/{key}/snooze");
+    assert_eq!(
+        h.request("u1", Method::PUT, &snooze_uri, Some(r#"{"days":3}"#))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let snoozed_row = async || {
+        let (_, summary) = h
+            .request("u1", Method::GET, "/api/v1/dashboard?excluded=true", None)
+            .await;
+        let exclusions = &summary["snapshot"]["exclusions"];
+        assert_eq!(exclusions["total"], 202);
+        assert_eq!(
+            exclusions["items"].as_array().unwrap().len(),
+            contracts::api::dashboard::EXCLUDED_ITEMS_LIMIT
+        );
+        find_row(exclusions)
+    };
+    let snoozed = snoozed_row().await;
+    assert_eq!(snoozed["reason"], "snoozed");
+    assert_eq!(snoozed["p0_suppressed"], true);
+    assert!(snoozed["snoozed_until"].is_string());
+    assert_eq!(request("u1", Method::DELETE).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        p0("u1").await["items"][0]["llm"]["alarm"],
+        "Active incident."
+    );
+    assert!(h.jobs(fresh).await.is_empty());
+
+    assert_eq!(request("u1", Method::PUT).await, StatusCode::NO_CONTENT);
+    assert_eq!(snoozed_row().await, snoozed);
+    assert_eq!(
+        h.request("u1", Method::DELETE, &snooze_uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let mut changed = snap.clone();
+    for pr in &mut changed.pull_requests {
+        pr.facts.title.push_str(" after remediation");
+    }
+    let next = h.rank_mode("u1", &changed, RankMode::ScanWithRejudge).await;
+    h.serve(|i| succeeded(neutral(i))).await;
+    h.ranked("u1", next).await;
+    assert_eq!(find_row(&items().await)["p0_suppressed"], true);
+    assert_eq!(request("u1", Method::DELETE).await, StatusCode::NO_CONTENT);
+    assert_eq!(request("u1", Method::PUT).await, StatusCode::CONFLICT);
+    assert_eq!(p0("u1").await["items"], json!([]));
+    assert_eq!(h.jobs(next).await.len(), 1);
 }
 
 fn private_pair(at: Timestamp) -> Snapshot {

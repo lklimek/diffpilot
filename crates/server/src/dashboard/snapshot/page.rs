@@ -56,6 +56,9 @@ pub fn revision(record: &RefreshRecord, snapshot: &Snapshot, view: &View) -> Str
     if let Some(at) = snapshot.last_event_at {
         source.push_str(&format!("|webhook {at}"));
     }
+    if !snapshot.p0_suppressions.is_empty() {
+        source.push_str(&format!("|p0_suppressed {:?}", snapshot.p0_suppressions));
+    }
     if !snapshot.snoozes.is_empty() {
         let snoozed: Vec<_> = snapshot
             .snoozes

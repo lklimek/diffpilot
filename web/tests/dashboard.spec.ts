@@ -68,6 +68,54 @@ test.describe("My work (msw)", () => {
   };
   const strip = (page: Page) => main(page).getByRole("region", { name: "Refreshing from GitHub and MemCan" });
 
+  test("Remove P0 moves an alarm into the ordinary tier and Restore P0 brings it back", async ({ page }) => {
+    await open(page, "v14");
+    const alarm = main(page).getByRole("group", { name: "P0 alarm PLAT-1187" });
+    const removed = main(page).locator('[data-item="acme~platform~issue~1187"]');
+    await alarm.getByRole("button", { name: "Remove P0" }).click();
+    await expect(alarm).toHaveCount(0);
+    await expect(removed).toBeVisible();
+    await removed.getByRole("button", { name: "More actions for PLAT-1187" }).click();
+    await page.getByRole("menuitem", { name: "Restore P0" }).click();
+    await expect(alarm).toBeVisible();
+    await expect(removed).toHaveCount(0);
+  });
+
+  test("restoring a snoozed P0 by keyboard preserves its original wake time", async ({ page }) => {
+    await open(page, "v14");
+    const alarm = main(page).getByRole("group", { name: "P0 alarm PLAT-1187" });
+    await alarm.getByRole("button", { name: "Remove P0" }).click();
+    await main(page).getByRole("button", { name: "More actions for PLAT-1187" }).click();
+    await page.getByRole("menuitem", { name: "Snooze…" }).click();
+    await page.getByRole("button", { name: "3 days" }).click();
+    await expect(main(page).getByRole("button", { name: "More actions for PLAT-1187" })).toHaveCount(0);
+    await chooseStatus(page, /^Excluded and snoozed/);
+    const snoozed = main(page).getByRole("group", { name: "Snoozed: 1" });
+    const wakeTime = snoozed.getByText(/^Snoozed until /);
+    const original = await wakeTime.innerText();
+    await snoozed.getByRole("button", { name: "Wake now PLAT-1187" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(snoozed.getByRole("button", { name: "Restore P0 PLAT-1187" })).toBeFocused();
+    await page.evaluate(() => {
+      const originalFetch = window.fetch;
+      window.fetch = async (input, init) => {
+        if (init?.method !== "DELETE" || !String(input).endsWith("/p0-suppression")) {
+          return originalFetch(input, init);
+        }
+        window.fetch = originalFetch;
+        return new Response(null, { status: 503 });
+      };
+    });
+    await page.keyboard.press("Enter");
+    await expect(main(page).getByRole("alert")).toContainText("Could not update this P0 alarm.");
+    await expect(wakeTime).toHaveText(original);
+    await page.keyboard.press("Enter");
+    await expect(alarm).toBeVisible();
+    await expect(snoozed).toHaveCount(0);
+    await alarm.getByRole("button", { name: "Remove P0" }).click();
+    await expect(wakeTime).toHaveText(original);
+  });
+
   test("normal: shell, ranked list with every kind on, side panel, keyboard tooltips", async ({ page }) => {
     await open(page);
     await expect(

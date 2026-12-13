@@ -606,6 +606,8 @@ export function createApiClient(baseUrl = "") {
     listDashboardItems: (query: ItemQuery, etag: string | null = null) =>
       conditional<ItemPage>("listDashboardItems", { query: itemQueryParams(query) }, etag),
     hideDashboardMention: (id: string) => call<void>("hideDashboardMention", { params: { id } }),
+    setP0Suppressed: (key: string, suppressed: boolean) =>
+      call<void>(suppressed ? "suppressDashboardP0" : "restoreDashboardP0", { params: { key } }),
     /** Snoozes one ranked item for `days` (1–365, R12); a later snooze replaces it. */
     snoozeDashboardItem: (key: string, days: number) =>
       call<void>("snoozeDashboardItem", { params: { key }, body: { days } satisfies SnoozeRequest }),

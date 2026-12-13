@@ -526,6 +526,10 @@ pub struct ExcludedItem {
     pub reason: ExclusionReason,
     /// Display id of the item it was merged into (`merged_into_another` only).
     pub merged_into: Option<String>,
+    /// The reader suppressed this snoozed item's P0 alarm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub p0_suppressed: bool,
     /// When the snooze ends (`snoozed` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -816,6 +820,10 @@ pub enum ItemKind {
 /// One ranked item.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct WorkItem {
+    /// This reader has removed the P0 alarm for this item. Restore clears the preference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub p0_suppressed: bool,
     /// Judgement state when this item can be judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

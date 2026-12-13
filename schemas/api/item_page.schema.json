@@ -188,6 +188,10 @@
       "description": "One ranked item.",
       "type": "object",
       "properties": {
+        "p0_suppressed": {
+          "description": "This reader has removed the P0 alarm for this item. Restore clears the preference.",
+          "type": "boolean"
+        },
         "judgement": {
           "description": "Judgement state when this item can be judged.",
           "anyOf": [

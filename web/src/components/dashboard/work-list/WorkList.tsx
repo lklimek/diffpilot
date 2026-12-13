@@ -74,6 +74,8 @@ interface WorkListProps {
   /** State of the MemCan TODOs in the snapshot (marks TODO rows MemCan could not refresh). */
   todos?: TodosState;
   empty?: ReactNode;
+  onSetP0Suppressed?: (key: string, suppressed: boolean) => void;
+  p0PendingKeys?: string[];
   /** P0 alarms are never snoozed. */
   onSnooze?: (item: WorkItem, days: number) => void;
   /** Keys of the items whose snooze is being saved. */
@@ -145,6 +147,8 @@ export function WorkList({
   stale,
   todos,
   empty,
+  onSetP0Suppressed,
+  p0PendingKeys = [],
   onSnooze,
   snoozingKeys = [],
   now,
@@ -255,6 +259,9 @@ export function WorkList({
     else targets.current.delete(key);
   };
   const rowProps = (item: WorkItem) => ({
+    onSetP0Suppressed:
+      onSetP0Suppressed && ((suppressed: boolean) => onSetP0Suppressed(item.key, suppressed)),
+    changingP0: p0PendingKeys.includes(item.key),
     commentsHref: item.kind === "pr" ? commentsHref?.(item) : undefined,
     onWatch: onWatch && ((watching: boolean) => onWatch(item, watching)),
     watched: Boolean(item.watched),
@@ -408,6 +415,8 @@ export function WorkList({
             guideOrigin={guideOrigin}
             onWake={onWake}
             wakingKeys={wakingKeys}
+            onRestoreP0={onSetP0Suppressed && ((key) => onSetP0Suppressed(key, false))}
+            p0PendingKeys={p0PendingKeys}
             onNavigate={onNavigate}
             prHref={prHref}
           />
