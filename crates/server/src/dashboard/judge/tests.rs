@@ -2556,22 +2556,8 @@ async fn unclaimed_judge_job_ends_the_ranking() {
     let long_ago = tokio::time::Instant::now()
         .checked_sub(UNCLAIMED_LIMIT)
         .expect("uptime");
-    let mut ranking = Ranking {
-        state: &h.state,
-        run: &run,
-        counts: JudgeCounts::default(),
-        live: RankingState::Running,
-        zone: jiff::tz::TimeZone::UTC,
-        language: LlmLanguage::En,
-        left_provisional_keys: Vec::new(),
-        bulk_rejudge_keys: Vec::new(),
-        reader_only: HashMap::new(),
-        repairs: HashMap::new(),
-        private_access: Default::default(),
-        unclaimed_since: Some(long_ago),
-        provisional: None,
-        left_provisional_by: None,
-    };
+    let mut ranking = Ranking::new(&h.state, &run);
+    ranking.unclaimed_since = Some(long_ago);
     let input = JudgeWorkInput {
         items: vec![candidates(&snap, LlmLanguage::En)[0].item.clone()],
     };
@@ -2710,22 +2696,8 @@ async fn unclaimed_judge_timeout_starts_when_the_payer_has_a_slot() {
     let long_ago = tokio::time::Instant::now()
         .checked_sub(UNCLAIMED_LIMIT)
         .expect("uptime");
-    let mut ranking = Ranking {
-        state: &h.state,
-        run: &run,
-        counts: JudgeCounts::default(),
-        live: RankingState::Running,
-        zone: jiff::tz::TimeZone::UTC,
-        language: LlmLanguage::En,
-        left_provisional_keys: Vec::new(),
-        bulk_rejudge_keys: Vec::new(),
-        reader_only: HashMap::new(),
-        repairs: HashMap::new(),
-        private_access: Default::default(),
-        unclaimed_since: Some(long_ago),
-        provisional: None,
-        left_provisional_by: None,
-    };
+    let mut ranking = Ranking::new(&h.state, &run);
+    ranking.unclaimed_since = Some(long_ago);
     let input = JudgeWorkInput {
         items: vec![candidates(&snap, LlmLanguage::En)[0].item.clone()],
     };
@@ -2836,22 +2808,8 @@ async fn unclaimed_judge_timeout_counts_while_analysis_leaves_its_payer_a_slot()
         let long_ago = tokio::time::Instant::now()
             .checked_sub(UNCLAIMED_LIMIT)
             .unwrap();
-        let mut ranking = Ranking {
-            state: &h.state,
-            run: &run,
-            counts: JudgeCounts::default(),
-            live: RankingState::Running,
-            zone: jiff::tz::TimeZone::UTC,
-            language: LlmLanguage::En,
-            left_provisional_keys: Vec::new(),
-            bulk_rejudge_keys: Vec::new(),
-            reader_only: HashMap::new(),
-            repairs: HashMap::new(),
-            private_access: Default::default(),
-            unclaimed_since: Some(long_ago),
-            provisional: None,
-            left_provisional_by: None,
-        };
+        let mut ranking = Ranking::new(&h.state, &run);
+        ranking.unclaimed_since = Some(long_ago);
         let input = JudgeWorkInput {
             items: vec![candidates(&snap, LlmLanguage::En)[0].item.clone()],
         };
@@ -2981,22 +2939,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
         mode: RankMode::Scan,
         attempt: 0,
     };
-    let mut old = Ranking {
-        state: &h.state,
-        run: &run,
-        counts: JudgeCounts::default(),
-        live: RankingState::Running,
-        zone: jiff::tz::TimeZone::UTC,
-        language: LlmLanguage::En,
-        left_provisional_keys: Vec::new(),
-        bulk_rejudge_keys: Vec::new(),
-        reader_only: HashMap::new(),
-        repairs: HashMap::new(),
-        private_access: Default::default(),
-        unclaimed_since: None,
-        provisional: None,
-        left_provisional_by: None,
-    };
+    let mut old = Ranking::new(&h.state, &run);
     let dashboard = h.db().dashboard();
     let job = JobId::new_random();
     h.reserve(id, job, now()).await;
@@ -3751,22 +3694,7 @@ async fn failed_submit_releases_its_reservation() {
         mode: RankMode::Scan,
         attempt: 0,
     };
-    let mut ranking = Ranking {
-        state: &h.state,
-        run: &run,
-        counts: JudgeCounts::default(),
-        live: RankingState::Running,
-        zone: TimeZone::UTC,
-        language: LlmLanguage::En,
-        left_provisional_keys: Vec::new(),
-        bulk_rejudge_keys: Vec::new(),
-        reader_only: HashMap::new(),
-        repairs: HashMap::new(),
-        private_access: Default::default(),
-        unclaimed_since: None,
-        provisional: None,
-        left_provisional_by: None,
-    };
+    let mut ranking = Ranking::new(&h.state, &run);
     let items = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
         .await
         .unwrap();
@@ -4589,7 +4517,12 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
     for number in 1..=401 {
         let key = key(number);
         dashboard
-            .set_p0_suppressed(DEFAULT_TENANT, "u1", &key, true)
+            .set_p0_suppressed(
+                DEFAULT_TENANT,
+                "u1",
+                &db::repo::dashboard::AlarmIdentity::github(&format!("PR_{number}")).unwrap(),
+                true,
+            )
             .await
             .unwrap();
         dashboard
@@ -4658,7 +4591,7 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
         .await
         .unwrap();
     assert_eq!(kept.len(), 400);
-    assert!(!kept.contains(&key(401)));
+    assert!(!kept.contains(&db::repo::dashboard::AlarmIdentity::github("PR_401").unwrap()));
     assert_eq!(
         dashboard.snoozes(DEFAULT_TENANT, "u1").await.unwrap().len(),
         401
@@ -4814,9 +4747,108 @@ async fn suppressed_alarm_can_be_restored_after_the_pr_becomes_an_excluded_draft
             .p0_suppressions(DEFAULT_TENANT, "u2")
             .await
             .unwrap()
-            .contains(&key)
+            .contains(&db::repo::dashboard::AlarmIdentity::github("PR_501").unwrap())
     );
     assert!(h.jobs(latest).await.is_empty());
+}
+
+#[tokio::test]
+async fn p0_suppression_follows_the_github_node_across_rename_and_transfer() {
+    use axum::http::Method;
+    let h = harness().await;
+    let mut snap = snapshot(prs(1), vec![], vec![]);
+    let id = h.rank("u1", &snap).await;
+    h.serve(|i| {
+        let mut answer = neutral(i);
+        answer["items"][0]["alarm"] = json!("Active incident.");
+        succeeded(answer)
+    })
+    .await;
+    h.ranked("u1", id).await;
+    let alarm_path = |key: &str| format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    let old = alarm_path(key(1).as_str());
+    assert_eq!(
+        h.request("u1", Method::PUT, &old, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    let dashboard = h.db().dashboard();
+    let rows = async || {
+        h.request("u1", Method::GET, "/api/v1/dashboard/items", None)
+            .await
+            .1
+    };
+    let mut replacement = snap.pull_requests[0].clone();
+    replacement.node_id = Some("PR_other".into());
+    replacement.repository_id = Some(99);
+    snap.pull_requests.push(replacement);
+    for (owner, name) in [("acme", "renamed"), ("another-owner", "renamed")] {
+        snap.pull_requests[0].facts.repo = RepoRef {
+            owner: owner.into(),
+            name: name.into(),
+        };
+        dashboard
+            .replace_current_snapshot(DEFAULT_TENANT, "u1", id, &snap)
+            .await
+            .unwrap();
+        let page = rows().await;
+        let locate = |key: &str| {
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == key)
+                .unwrap()
+        };
+        let moved = format!("{owner}~{name}~pr~1");
+        assert_eq!(locate(&moved)["p0_suppressed"], true);
+        assert!(locate(key(1).as_str())["p0_suppressed"].is_null());
+        assert_eq!(
+            h.request("u1", Method::DELETE, &old, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    let moved = alarm_path("another-owner~renamed~pr~1");
+    snap.pull_requests[0].node_id = None;
+    dashboard
+        .replace_current_snapshot(DEFAULT_TENANT, "u1", id, &snap)
+        .await
+        .unwrap();
+    assert!(
+        rows().await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["p0_suppressed"].is_null())
+    );
+    assert_eq!(
+        h.request("u1", Method::DELETE, &moved, None).await.0,
+        StatusCode::CONFLICT
+    );
+    snap.pull_requests[0].node_id = Some("PR_1".into());
+    dashboard
+        .replace_current_snapshot(DEFAULT_TENANT, "u1", id, &snap)
+        .await
+        .unwrap();
+    assert!(
+        rows().await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["p0_suppressed"] == true)
+    );
+    assert_eq!(
+        h.request("u1", Method::DELETE, &moved, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        rows().await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["p0_suppressed"].is_null())
+    );
 }
 
 #[tokio::test]
@@ -6081,6 +6113,62 @@ async fn replacement_issue_starts_without_a_personal_judgement() {
     assert!(input.items[0].previous.is_none());
     h.complete(&job, succeeded(neutral(&input))).await;
     assert_eq!(h.ranked("u1", run).await.reused, 0);
+}
+
+#[tokio::test]
+async fn catalogue_denial_removes_only_the_last_dashboard_rows_release_score() {
+    use axum::http::Method;
+    let h = harness().await;
+    let mut last = issue(501, "Check release");
+    last.facts.updated_at = now() - SignedDuration::from_hours(24 * 30);
+    last.facts.milestone = crate::dashboard::score::Milestone::Assigned("v1.0".into());
+    last.facts.milestone_context.release_tags = Some(vec!["v3.2.1".into()]);
+    last.facts.milestone_context.reader_access = Some(catalogue_observed(now()));
+    let snap = snapshot(prs(500), vec![last], vec![]);
+    h.stored("u1", &snap).await;
+
+    let pages = async || {
+        let path = "/api/v1/dashboard/items?limit=500";
+        let (status, first) = h.request("u1", Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let (status, last) = h
+            .request("u1", Method::GET, &format!("{path}&cursor={cursor}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(last["next_cursor"].is_null());
+        assert_eq!(last["items"].as_array().unwrap().len(), 1);
+        let row = &last["items"][0];
+        assert_eq!(row["key"], "acme~wallet-ui~issue~501");
+        assert_eq!(row["score"]["state"], "unjudged");
+        let bonus = row["score"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["component"] == "milestone_bonus")
+            .unwrap()
+            .clone();
+        (first, row["score"]["total_tenths"].as_i64().unwrap(), bonus)
+    };
+    let (before, points, bonus) = pages().await;
+    assert_eq!(before["items"].as_array().unwrap().len(), 500);
+    assert_eq!(bonus["points_tenths"], 200);
+    assert!(bonus["basis"].as_str().unwrap().contains("3.2.1"));
+    h.db()
+        .queue_source_denials(
+            DEFAULT_TENANT,
+            "u1",
+            [db::repo::dashboard::PrivateSource::Catalogue(42).marker()].into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (after, remaining, bonus) = pages().await;
+    assert_eq!(before["items"], after["items"]);
+    assert_eq!(remaining, points - 200);
+    assert_eq!(bonus["status"], "pending");
+    assert!(bonus["points_tenths"].is_null());
+    assert!(!bonus["basis"].as_str().unwrap().contains("3.2.1"));
 }
 
 #[tokio::test]

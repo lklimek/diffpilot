@@ -828,8 +828,9 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   and settings are keyed by user; another user's refresh id answers `not_found` (threat model T16). Private
   repository items appear only for the user whose token read them.
 - **Revision and polling.** `DashboardSummary.revision` is opaque and changes whenever the stored snapshot or its
-  ranking changes; `ItemPage.revision` names the revision a page belongs to. Agents poll R1 and read R1b only when
-  `revision` changed. R1b also sends a weak `ETag` (hash of the body) and answers `If-None-Match` with 304.
+  ranking changes; `ItemPage.revision` names the revision a page belongs to. Reader access and review counts can change
+  a projected row within one revision. Clients polling R1b validate each page with its own weak `ETag` (hash of
+  the response body). A 304 validates only the requested page.
   `Cache-Control: no-store` stays on every API response.
 - **Items (R1b).** Rank order of the current snapshot. Filters, all optional: `tier`; `kind` = `pr` | `issue`
   (absent = pull requests and issues together; TODO items, plan §G, are listed whatever `kind` says while the user
@@ -1168,8 +1169,8 @@ Cards show only the frozen primary; secondary results are comparison-only.
 |---|---|---|---|---|
 | POST | `/webhooks/github` | github_signature | GitHub delivery | 202 when accepted, including deliveries dropped for untracked repositories, and 200 for ping or a duplicate |
 | POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | `RejudgeQuery` | 202 for an accepted click, an exact language hit or an item already judging, 404 outside the current snapshot, 409 `conflict` for a current item, an exhausted daily allowance or an issue requiring a fresh access check |
-| PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204 when suppressed, 404 outside the reader's snapshot, 409 if the current item has no active alarm |
-| DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204, including an already restored item, 404 outside the reader's snapshot |
+| PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204 when suppressed, 404 outside the reader's snapshot, 409 if the current item has no active alarm or its identity needs a fresh scan |
+| DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204, including an already restored item, 404 outside the reader's snapshot, 409 if its identity needs a fresh scan |
 | GET | `/api/v1/settings/repository-installations` | read | – | `RepositoryInstallations` |
 | GET | `/api/v1/settings/github-webhook` | read | – | `GithubWebhook` |
 | GET | `/api/v1/llm/activity` | read | – | `LlmActivity` |
@@ -1242,6 +1243,9 @@ Cards show only the frozen primary; secondary results are comparison-only.
   Requesting its missing language changes its state to `localizing` during ranking. In both states it contributes provisional
   component points and counts under not judged. Generated text, bases, alarm and eligibility are omitted. Requesting this one item with `?localize=true` accepts a concurrent exact-language hit before reserving any
   allowance. Automatic ranking and bulk rejudgement do not request localization.
+- Alarm preferences follow the GitHub item’s global node ID across repository renames and transfers, or the MemCan task’s UUID.
+  GitHub items without a node ID require a fresh scan before either mutation. Their stored preferences are retained
+  and apply again when the scan identifies the item.
 - `WorkItem.p0_suppressed` is true while this reader's alarm override is active. The item uses its usual
   full-precision points, tier, ordering and eligibility. Restore exposes the alarm only if the current judgement
   raises one and the item is eligible. Every excluded item reports the same optional `p0_suppressed`

@@ -84,6 +84,9 @@ pub enum DashboardError {
     /// An issue needs a fresh authenticated observation before it can be rejudged.
     #[error("refresh the dashboard to confirm access to this issue")]
     RefreshIssue,
+    /// An older snapshot lacks the immutable item identity needed for an alarm preference.
+    #[error("refresh the dashboard to confirm this item’s identity")]
+    UnverifiedAlarmTarget,
     /// Only a currently ranked P0 alarm can be removed.
     #[error("the item has no active P0 alarm")]
     NoAlarm,
@@ -128,6 +131,7 @@ impl ApiErrorSource for DashboardError {
             Self::NotAllowed
             | Self::NotOutdated
             | Self::RefreshIssue
+            | Self::UnverifiedAlarmTarget
             | Self::NoAlarm
             | Self::RankingCap => ApiErrorCode::Conflict,
             Self::Cursor(CursorError::Expired) => ApiErrorCode::CursorExpired,
@@ -152,6 +156,9 @@ impl ApiErrorSource for DashboardError {
             Self::NotOutdated => Cow::Borrowed("The item's judgement is not outdated."),
             Self::RefreshIssue => Cow::Borrowed(
                 "Refresh the dashboard to confirm access to this issue, then try again.",
+            ),
+            Self::UnverifiedAlarmTarget => Cow::Borrowed(
+                "Refresh the dashboard to confirm this item’s identity, then try again.",
             ),
             Self::NoAlarm => Cow::Borrowed("This item no longer has a P0 alarm."),
             Self::RankingCap => Cow::Borrowed("Today's ranking limit has been reached."),
@@ -625,9 +632,11 @@ async fn set_p0_suppression(
     let (_, snapshot, view, _, _) = current_view(&state, &scope, 0)
         .await?
         .ok_or(DbError::NotFound)?;
-    if !crate::dashboard::snooze::holds(&snapshot, &key) {
-        return Err(DbError::NotFound.into());
-    }
+    let (_, identity) = snapshot
+        .alarm_targets()
+        .find(|(locator, _)| locator == &key)
+        .ok_or(DbError::NotFound)?;
+    let identity = identity.ok_or(DashboardError::UnverifiedAlarmTarget)?;
     let suppressed = method == axum::http::Method::PUT;
     if suppressed
         && !snapshot.p0_suppressions.contains(&key)
@@ -640,7 +649,7 @@ async fn set_p0_suppression(
     state
         .db
         .dashboard()
-        .set_p0_suppressed(&scope.tenant_id, &scope.user_id, &key, suppressed)
+        .set_p0_suppressed(&scope.tenant_id, &scope.user_id, &identity, suppressed)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -166,7 +166,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The schema migrations in order, as `(version, description, SQL)`: the initial schema, then additive
 /// changes that upgrade an existing database in place.
-const MIGRATIONS: [(i64, &str, &str); 54] = [
+const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "init", include_str!("../../migrations/0001_init.sql")),
     (
         2,
@@ -433,6 +433,11 @@ const MIGRATIONS: [(i64, &str, &str); 54] = [
         "dashboard_credential_denials",
         include_str!("../../migrations/0058_dashboard_credential_denials.sql"),
     ),
+    (
+        59,
+        "dashboard_p0_identities",
+        include_str!("../../migrations/0059_dashboard_p0_identities.sql"),
+    ),
 ];
 
 /// Starts a transaction that may write: `BEGIN IMMEDIATE` takes the write lock at once and waits on the busy
@@ -464,20 +469,32 @@ fn migration_count_through(version: i64) -> usize {
 
 /// Applies the first `count` of [`MIGRATIONS`] that the database does not have yet.
 async fn migrate(pool: &SqlitePool, count: usize) -> Result<(), DbError> {
-    let migrations = MIGRATIONS
-        .iter()
-        .take(count)
-        .map(|(version, description, sql)| {
-            Migration::new(
-                *version,
-                (*description).into(),
-                MigrationType::Simple,
-                sql.into_sql_str(),
-                false,
-            )
-        })
-        .collect();
-    Migrator::with_migrations(migrations).run(pool).await?;
+    let migrator = |identity_variant: bool| {
+        let migrations = MIGRATIONS
+            .iter()
+            .take(count)
+            .map(|&(version, description, sql)| {
+                let sql = if identity_variant && version == 52 {
+                    include_str!("../../legacy/0052_dashboard_p0_identities.sql")
+                } else {
+                    sql
+                };
+                Migration::new(
+                    version,
+                    description.into(),
+                    MigrationType::Simple,
+                    sql.into_sql_str(),
+                    false,
+                )
+            })
+            .collect();
+        Migrator::with_migrations(migrations)
+    };
+    match migrator(false).run(pool).await {
+        // An integration build used immutable identities at version 52. Accept only its exact SQLx checksum.
+        Err(sqlx::migrate::MigrateError::VersionMismatch(52)) => migrator(true).run(pool).await?,
+        result => result?,
+    }
     Ok(())
 }
 

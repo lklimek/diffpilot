@@ -504,23 +504,38 @@ impl StoredJudgement {
     }
 }
 
+/// Persistent identity of a reader's alarm preference across repository renames and transfers.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, sqlx::Type)]
+#[sqlx(transparent)]
+pub struct AlarmIdentity(String);
+
+impl AlarmIdentity {
+    /// GitHub's global item node from the reader's snapshot.
+    pub fn github(node: &str) -> Option<Self> {
+        (!node.trim().is_empty()).then(|| Self(format!("github:{node}")))
+    }
+
+    /// MemCan's stable task UUID.
+    pub fn todo(id: uuid::Uuid) -> Self {
+        Self(format!("memcan:{id}"))
+    }
+}
+
 impl Dashboard<'_> {
     /// Item alarms the reader has suppressed until explicitly restored.
     pub async fn p0_suppressions(
         &self,
         tenant: &str,
         user: &str,
-    ) -> Result<std::collections::BTreeSet<ItemKey>, DbError> {
-        let keys: Vec<String> = sqlx::query_scalar(
-            "SELECT item_key FROM dashboard_p0_suppressions WHERE tenant_id = ? AND user_id = ?",
+    ) -> Result<std::collections::BTreeSet<AlarmIdentity>, DbError> {
+        let identities = sqlx::query_scalar(
+            "SELECT item_identity FROM dashboard_p0_suppressions WHERE tenant_id = ? AND user_id = ?",
         )
         .bind(tenant)
         .bind(user)
         .fetch_all(self.pool)
         .await?;
-        keys.iter()
-            .map(|k| ItemKey::parse(k).map_err(|_| DbError::Corrupt { column: "item_key" }))
-            .collect()
+        Ok(identities.into_iter().collect())
     }
 
     /// Sets the reader's P0 suppression. Repeated remove or restore operations are idempotent.
@@ -528,18 +543,18 @@ impl Dashboard<'_> {
         &self,
         tenant: &str,
         user: &str,
-        key: &ItemKey,
+        identity: &AlarmIdentity,
         suppressed: bool,
     ) -> Result<(), DbError> {
         let sql = if suppressed {
-            "INSERT INTO dashboard_p0_suppressions (tenant_id,user_id,item_key) VALUES (?,?,?) ON CONFLICT DO NOTHING"
+            "INSERT INTO dashboard_p0_suppressions (tenant_id,user_id,item_identity) VALUES (?,?,?) ON CONFLICT DO NOTHING"
         } else {
-            "DELETE FROM dashboard_p0_suppressions WHERE tenant_id = ? AND user_id = ? AND item_key = ?"
+            "DELETE FROM dashboard_p0_suppressions WHERE tenant_id = ? AND user_id = ? AND item_identity = ?"
         };
         sqlx::query(sql)
             .bind(tenant)
             .bind(user)
-            .bind(key.as_str())
+            .bind(identity)
             .execute(self.pool)
             .await?;
         Ok(())
@@ -2489,8 +2504,8 @@ mod tests {
         sqlx::query("INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't'), ('other', 'u1', 't'), (?, 'u2', 't')")
             .bind(T).bind(T).execute(&db.pool).await.unwrap();
         let dash = db.dashboard();
-        let first = key(1);
-        let second = key(2);
+        let first = AlarmIdentity::github("PR_1").unwrap();
+        let second = AlarmIdentity::todo(uuid::Uuid::from_u128(2));
         dash.set_p0_suppressed(T, "u1", &first, true).await.unwrap();
         assert!(
             dash.p0_suppressions("other", "u1")
