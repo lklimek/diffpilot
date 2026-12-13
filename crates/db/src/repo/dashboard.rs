@@ -23,7 +23,8 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transaction};
 
 mod shared;
-pub use shared::{PrivateProof, Publication, SharedPrAssessment};
+pub(super) use shared::PendingDenials;
+pub use shared::{PrivateImport, PrivateProof, PrivateSource, Publication, SharedPrAssessment};
 
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
 use super::{Db, write_tx};
@@ -131,6 +132,7 @@ pub struct Snooze {
 #[derive(Debug)]
 pub struct Dashboard<'a> {
     pool: &'a SqlitePool,
+    pending: &'a PendingDenials,
     job_changes: &'a super::jobs::JobChanges,
 }
 
@@ -139,6 +141,7 @@ impl Db {
     pub fn dashboard(&self) -> Dashboard<'_> {
         Dashboard {
             pool: &self.pool,
+            pending: &self.pending_denials,
             job_changes: &self.job_changes,
         }
     }
@@ -1514,7 +1517,7 @@ impl Dashboard<'_> {
         let update =
             ranking_update(&mut tx, tenant_id, user_id, id, attempt, write.counts, rows).await?;
         if update == RankingUpdate::Applied {
-            shared::save(&mut tx, tenant_id, user_id, write.shared, now).await?;
+            shared::save(self.pending, &mut tx, tenant_id, user_id, write.shared, now).await?;
             for judgement in write.judgements {
                 upsert_judgement(&mut tx, tenant_id, user_id, judgement).await?;
             }
@@ -4010,15 +4013,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = file_backed(dir.path()).await.unwrap();
         seed_users(&db).await;
-        sqlx::query("INSERT INTO memberships (tenant_id,user_id,created_at) VALUES (?, 'u2','t')")
+        sqlx::query("INSERT INTO memberships (tenant_id,user_id,created_at) VALUES (?1, 'u1','t'), (?1, 'u2','t'), (?1, 'u3','t')")
             .bind(T)
             .execute(&db.pool)
             .await
             .unwrap();
         let dash = db.dashboard();
         let refresh = ranking(&db, "u1", 0).await;
-        let mut row = judgement(1, "private-v1-synthetic", at(0));
+        let mut row = judgement(1, "private-v1-42-synthetic", at(0));
         row.job_id = None;
+        let key = |n: u32| ItemKey::parse(&format!("acme~pr~pr~{n}")).unwrap();
+        row.item_key = key(1);
         let proof = PrivateProof {
             generation: 0,
             expires_at: at(10),
@@ -4031,7 +4036,7 @@ mod tests {
             item_key: row.item_key.clone(),
             family: row.input_fingerprint.clone(),
             variant: "variant".into(),
-            body: json!({"sources":{(key(1).as_str()):"a",(key(2).as_str()):"b"},"answer":row.body}),
+            body: json!({"sources":{(key(1).as_str()):"private-v1-42-a",(key(2).as_str()):"private-v1-42-b"},"answer":row.body}),
             model: row.model.clone(),
             judged_at: row.judged_at,
         };
@@ -4045,7 +4050,7 @@ mod tests {
         };
         let publish = async |db: &Db| {
             let mut tx = write_tx(&db.pool).await.unwrap();
-            shared::save(&mut tx, T, "u1", sources, || at(0))
+            shared::save(&db.pending_denials, &mut tx, T, "u1", sources, || at(0))
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
@@ -4080,7 +4085,39 @@ mod tests {
             [row.clone()]
         );
 
-        dash.deny_sources(T, "u2", &[key(2)].into()).await.unwrap();
+        db.queue_source_denials(T, "u2", [PrivateSource::Pull(42, 2).marker()].into())
+            .await
+            .unwrap()
+            .unwrap();
+        db.queue_source_denials(
+            T,
+            "u3",
+            [
+                PrivateSource::Repository(99).marker(),
+                PrivateSource::Pull(42, 999).marker(),
+            ]
+            .into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // A cancelled reader can lose its flush task while SQLite still holds the writer. Its
+        // synchronously registered observation must already block both admission paths.
+        let held = write_tx(&db.pool).await.unwrap();
+        let writer =
+            db.queue_source_denials(T, "u1", [PrivateSource::Repository(42).marker()].into());
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        held.commit().await.unwrap();
+        assert!(
+            dash.import_assessments(T, "u1", None, &rows, || at(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        publish(&db).await;
+        assert_eq!(dash.assessment_watermark().await.unwrap(), current);
+        assert!(dash.reader_generation(T, "u1").await.unwrap() > 0);
         db.pool.close().await;
         let db = file_backed(dir.path()).await.unwrap();
         let dash = db.dashboard();
@@ -4102,7 +4139,15 @@ mod tests {
             !import(T, "u2", current, 0).await,
             "denied sibling survives restart"
         );
-        assert!(import(T, "u3", current, 0).await, "independent membership");
+        assert!(
+            import(T, "u3", current, 0).await,
+            "other repositories and numbered PRs remain independent"
+        );
+        assert!(
+            !import(T, "u1", current, 0).await,
+            "immutable repository marker survives restart and ignores the spelling in the manifest"
+        );
+
         assert!(!import("other", "u2", current, 0).await);
         assert!(!import(T, "u2", current - 1, 0).await, "a replaced version");
         let later = dash.denial_generation().await.unwrap();
@@ -4115,6 +4160,21 @@ mod tests {
             .await
             .unwrap();
         publish(&db).await;
+        assert_eq!(
+            dash.assessment_watermark().await.unwrap(),
+            0,
+            "publisher remains fenced after restart"
+        );
+        let mut fresh = sources[0].clone();
+        fresh.version.proof = Some(PrivateProof {
+            generation: later,
+            ..proof
+        });
+        let mut tx = write_tx(&db.pool).await.unwrap();
+        shared::save(&db.pending_denials, &mut tx, T, "u1", &[fresh], || at(0))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         assert!(dash.assessment_watermark().await.unwrap() > current);
         assert!(
             !import(T, "u3", current, later).await,

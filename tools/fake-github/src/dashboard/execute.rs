@@ -322,6 +322,20 @@ impl Executor<'_> {
                     )
                 })
             }
+            ("Repository", "releases") => {
+                let key = name_with_owner(parent).to_ascii_lowercase();
+                let rows = world.rest.releases.get(&key).into_iter().flatten().map(|r| json!({
+                    "__typename":"Release", "tagName":r["tag_name"], "isDraft":r["draft"], "isPrerelease":r["prerelease"]
+                })).collect();
+                connection(rows, field)
+            }
+            ("Repository", "milestones") => {
+                let key = name_with_owner(parent).to_ascii_lowercase();
+                let rows = world.rest.milestones.get(&key).into_iter().flatten().map(|m| json!({
+                    "__typename":"Milestone", "title":m["title"]
+                })).collect();
+                connection(rows, field)
+            }
             ("Repository", "pullRequests" | "issues") => {
                 let repository = name_with_owner(parent);
                 let nodes = if field.name == "issues" { &world.issues } else { &world.pull_requests };

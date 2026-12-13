@@ -459,6 +459,7 @@ pub const DEFAULT_TENANT: &str = "default";
 pub struct Db {
     pool: SqlitePool,
     job_changes: Arc<jobs::JobChanges>,
+    pending_denials: Arc<dashboard::PendingDenials>,
 }
 
 impl fmt::Debug for Db {
@@ -511,6 +512,7 @@ impl Db {
         Self {
             pool,
             job_changes: Arc::default(),
+            pending_denials: Arc::default(),
         }
     }
 
