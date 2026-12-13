@@ -11,6 +11,7 @@ import { useOutsidePress } from "./useOutsidePress";
 interface Options {
   align?: "start" | "end";
   gap?: number;
+  floatingAnchor?: HTMLElement | null;
   anchorRef?: RefObject<HTMLButtonElement | null>;
 }
 
@@ -19,6 +20,7 @@ export function useAnchoredPanel<P extends HTMLElement>({
   align = "start",
   gap = 4,
   anchorRef,
+  floatingAnchor,
 }: Options = {}) {
   const root = useRef<HTMLDivElement>(null);
   const ownAnchor = useRef<HTMLButtonElement>(null);
@@ -28,10 +30,11 @@ export function useAnchoredPanel<P extends HTMLElement>({
   useOutsidePress(open, root, () => setOpen(false));
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open && !floatingAnchor) return;
     const place = () => {
-      if (!anchor.current || !panel.current) return;
-      const { left, right, top, bottom } = anchor.current.getBoundingClientRect();
+      const trigger = floatingAnchor ?? anchor.current;
+      if (!trigger || !panel.current) return;
+      const { left, right, top, bottom } = trigger.getBoundingClientRect();
       const margin = 8;
       const above = top - gap - margin;
       const below = window.innerHeight - bottom - gap - margin;
@@ -46,13 +49,16 @@ export function useAnchoredPanel<P extends HTMLElement>({
       });
     };
     place();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(place);
+    if (panel.current) observer?.observe(panel.current);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [align, anchor, gap, open]);
+  }, [align, anchor, floatingAnchor, gap, open]);
 
   const closeAndFocus = () => {
     setOpen(false);

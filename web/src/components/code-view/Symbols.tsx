@@ -1,3 +1,4 @@
+import { useAnchoredPanel } from "../popover/useAnchoredPanel";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LineSide, SymbolCandidate } from "../../api/generated/types";
@@ -87,6 +88,38 @@ function colored(text: string, tokens: Token[] | undefined, from: number, to: nu
   return <CodeText text={piece} tokens={clipped} />;
 }
 
+// Mask trivia without moving UTF-16 indices. Strings interrupt a call suffix; comments act as whitespace.
+function* callableWords(text: string) {
+  if (text.length > 4096) return;
+  const tokens =
+    /(?:br|cr|r)(#{0,255})"|"(?:\\.|[^"\\])*"?|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\])'|\/\/.*|\/\*/gu;
+  const delimiters = /\/\*|\*\//g;
+  let from = 0,
+    code = "";
+  for (let token; (token = tokens.exec(text));) {
+    const comment = token[0].startsWith("/");
+    if (token[1] !== undefined) {
+      const close = '"' + token[1];
+      const at = text.indexOf(close, tokens.lastIndex);
+      tokens.lastIndex = at < 0 ? text.length : at + close.length;
+    } else if (token[0] === "/*") {
+      let depth = 1;
+      delimiters.lastIndex = tokens.lastIndex;
+      while (depth) {
+        const mark = delimiters.exec(text);
+        if (!mark) break;
+        depth += mark[0] === "/*" ? 1 : -1;
+      }
+      tokens.lastIndex = depth ? text.length : delimiters.lastIndex;
+    }
+    code += text.slice(from, token.index) + (comment ? " " : "~").repeat(tokens.lastIndex - token.index);
+    from = tokens.lastIndex;
+  }
+  yield* (code + text.slice(from)).matchAll(
+    /(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*(?=\s*(?:\(|::<|<|$))/gu,
+  );
+}
+
 export function SymbolText({
   text,
   tokens,
@@ -107,7 +140,7 @@ export function SymbolText({
       : null;
   const seq = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const panel = useRef<HTMLDivElement>(null);
+  const { panel } = useAnchoredPanel<HTMLDivElement>({ floatingAnchor: active?.anchor });
   const clear = () => clearTimeout(timer.current);
   useEffect(
     () => () => {
@@ -143,11 +176,7 @@ export function SymbolText({
   const rendered: ReactNode[] = [];
   let from = 0;
   const exact = tokens?.map((t) => t.content).join("") === text ? tokens : undefined;
-  const words =
-    text.length <= 4096
-      ? text.matchAll(/(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*(?=\s*(?:\(|::<|<|$))/gu)
-      : [];
-  for (const word of words) {
+  for (const word of callableWords(text)) {
     if (rendered.length >= 96) break;
     const at = word.index!;
     const name = word[0];
@@ -200,13 +229,10 @@ export function SymbolText({
   }
   if (from < text.length)
     rendered.push(<Fragment key={`t${from}`}>{colored(text, exact, from, text.length)}</Fragment>);
-  const rect = active?.anchor.getBoundingClientRect();
-  const above = rect && rect.bottom > window.innerHeight * 0.55;
   return (
     <>
       {rendered}
       {active &&
-        rect &&
         createPortal(
           <div
             role="dialog"
@@ -222,11 +248,6 @@ export function SymbolText({
                 active.anchor.focus();
                 close();
               }
-            }}
-            style={{
-              left: Math.max(4, Math.min(rect.left, window.innerWidth - 360)),
-              ...(above ? { bottom: window.innerHeight - rect.top } : { top: rect.bottom }),
-              maxHeight: "45vh",
             }}
             className="fixed z-50 w-max max-w-[min(34rem,95vw)] overflow-auto rounded border border-border bg-surface p-3 font-sans text-sm whitespace-normal shadow-lg"
           >
