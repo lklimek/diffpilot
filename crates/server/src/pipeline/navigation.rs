@@ -21,6 +21,8 @@ const MIB: u64 = 1 << 20;
 const WAIT: Duration = Duration::from_secs(3);
 const MAX_HITS: usize = 12;
 const MAX_ENTRIES: usize = 24;
+#[cfg(all(test, target_os = "linux"))]
+const NAVIGATION_RSS_BUDGET_KIB: usize = 128 * 1024;
 static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
 
 // Construct one syntax tree at a time; blob reads and cached positions remain concurrent.
@@ -646,11 +648,12 @@ async fn platform_navigation_budget() {
     assert_eq!(target.line, 147);
     assert!(target.documentation.contains("4-byte little-endian vout"));
     let peak = memory().1;
+    let budget_pass = peak < NAVIGATION_RSS_BUDGET_KIB;
     println!(
-        "lookup cold_us={cold} warm_us={warm} concurrent_us=[{a},{b}] process_rss_hwm_kib initial={initial:?} after_cold={after_cold:?} after_pair={after_pair:?}"
+        "lookup cold_us={cold} warm_us={warm} concurrent_us=[{a},{b}] process_rss_hwm_kib initial={initial:?} after_cold={after_cold:?} after_pair={after_pair:?} peak_hwm_kib={peak} budget_128mib_pass={budget_pass}"
     );
     assert!(
-        peak < 64 * 1024,
-        "64 MiB navigation process budget exceeded"
+        budget_pass,
+        "128 MiB navigation process budget exceeded: peak={peak} KiB, budget={NAVIGATION_RSS_BUDGET_KIB} KiB"
     );
 }

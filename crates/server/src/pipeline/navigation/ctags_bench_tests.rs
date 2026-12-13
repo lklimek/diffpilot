@@ -5,6 +5,8 @@
 //! - `DIFFPILOT_NAV_CORPUS=/data/tmp/platform-pin-cache cargo test -p server --lib pipeline::navigation::ctags_bench_tests::platform_baseline_benchmark -- --ignored --nocapture`
 //! - `DIFFPILOT_NAV_CORPUS=/data/tmp/platform-pin-cache DIFFPILOT_CTAGS_BIN=/path/to/ctags-universal cargo test -p server --lib pipeline::navigation::ctags_bench_tests::platform_ctags_hybrid_benchmark -- --ignored --nocapture`
 
+#[cfg(target_os = "linux")]
+use super::NAVIGATION_RSS_BUDGET_KIB;
 use super::package::{load_blobs, prepare_manifests};
 use super::{
     Found, Key, LinesError, LookupPermit, MAX_HITS, MIB, Visibility, finish, limits, mirror,
@@ -1840,9 +1842,14 @@ async fn platform_baseline_benchmark() {
     run_platform_workload(&dir, None).await;
     let s = sampler.finish();
     let cache_len = super::CACHE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let budget_pass = s.aggregate_peak_rss_kib < NAVIGATION_RSS_BUDGET_KIB;
     println!(
-        "BASELINE_RSS_SUMMARY {s:?} cache_entries={cache_len} budget_64mib_pass={}",
-        s.aggregate_peak_rss_kib < 64 * 1024
+        "BASELINE_RSS_SUMMARY {s:?} cache_entries={cache_len} budget_128mib_pass={budget_pass}"
+    );
+    assert!(
+        budget_pass,
+        "128 MiB navigation aggregate RSS budget exceeded: aggregate_peak_rss_kib={} limit={NAVIGATION_RSS_BUDGET_KIB}",
+        s.aggregate_peak_rss_kib
     );
 }
 
@@ -1877,10 +1884,15 @@ async fn platform_ctags_hybrid_benchmark() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .len();
+    let budget_pass = s.aggregate_peak_rss_kib < NAVIGATION_RSS_BUDGET_KIB;
     println!(
-        "HYBRID_RSS_SUMMARY {s:?} final_aggregate_rss_kib={} index_cache_entries={} index_heap_bytes={heap} result_cache_entries={res_len} budget_64mib_pass={}",
+        "HYBRID_RSS_SUMMARY {s:?} final_aggregate_rss_kib={} index_cache_entries={} index_heap_bytes={heap} result_cache_entries={res_len} budget_128mib_pass={budget_pass}",
         s.final_self_rss_kib + s.final_child_rss_kib,
         idxs.len(),
-        s.aggregate_peak_rss_kib < 64 * 1024
+    );
+    assert!(
+        budget_pass,
+        "128 MiB navigation aggregate RSS budget exceeded: aggregate_peak_rss_kib={} limit={NAVIGATION_RSS_BUDGET_KIB}",
+        s.aggregate_peak_rss_kib
     );
 }
