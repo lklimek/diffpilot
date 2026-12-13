@@ -1568,18 +1568,16 @@ impl<'a> Ranking<'a> {
         let model = spec.model.model;
         let now = self.state.dashboard.now();
         let (tenant, user) = self.scope();
-        let sources = self
+        let mut sources = self
             .state
             .db
             .dashboard()
             .reserved_sources(tenant, user, job)
-            .await?;
-        let (mut pulls, todos) = sources
-            .map(|s| (s.pulls, Some(s.todos)))
-            .unwrap_or_default();
+            .await?
+            .ok_or(RankError::DifferentJob)?;
         if valid
             .iter()
-            .any(|(q, _)| q.neutral.is_some() && !pulls.contains_key(&q.item.key))
+            .any(|(q, _)| q.neutral.is_some() && !sources.pulls.contains_key(&q.item.key))
         {
             return Err(RankError::DifferentJob);
         }
@@ -1589,11 +1587,11 @@ impl<'a> Ranking<'a> {
             .map(|(queued, answer)| {
                 let mut body = Body::of(answer, &queued.item, self.language);
                 body.todo_source.clone_from(&singleton_todo);
-                if let Some(pull) = pulls.remove(&queued.item.key) {
+                if let Some(pull) = sources.pulls.remove(&queued.item.key) {
                     body.pull_identity = Some(pull.identity);
                     body.pull_proof = pull.proof;
                 }
-                body.todo_sources.clone_from(&todos);
+                body.todo_sources = Some(sources.todos.clone());
                 let body = serde_json::to_value(body)?;
                 if (public_sources.is_some() || private_sources.is_some())
                     && let Some(n) = &queued.neutral

@@ -668,7 +668,7 @@ impl Harness {
                     refresh,
                     0,
                     JudgeSend {
-                        private_sources: None,
+                        private_sources: Some((&Default::default(), &|| true)),
                         job_id,
                         items: 1,
                         sent_at,
@@ -2984,6 +2984,8 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
         left_provisional_by: None,
     };
     let dashboard = h.db().dashboard();
+    let job = JobId::new_random();
+    h.reserve(id, job, now()).await;
     let cancelled = dashboard
         .cancel_ranking(DEFAULT_TENANT, "u1", id, 0, h.state.dashboard.now())
         .await
@@ -3028,7 +3030,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
         items: vec![queued.item.clone()],
     };
     let job = old
-        .submit(JobId::new_random(), 1, 0, &input, None)
+        .submit(job, 1, 0, &input, None)
         .await
         .expect("submit")
         .job_id;
@@ -5984,7 +5986,7 @@ async fn prompt_source_contract_mixed_history_is_omitted_from_a_personal_rejudge
 
 #[tokio::test]
 async fn prompt_source_contract_only_a_verified_singleton_task_supplies_personal_history() {
-    for legacy in [false, true] {
+    for missing in [None, Some("todo_source"), Some("todo_sources")] {
         let h = harness().await;
         let snap = snapshot(vec![], vec![], vec![todo("Confirm release")]);
         h.rank_all("u1", &snap).await;
@@ -5992,15 +5994,15 @@ async fn prompt_source_contract_only_a_verified_singleton_task_supplies_personal
         let db = h.db().dashboard();
         let mut rows = db.judgements(DEFAULT_TENANT, "u1", &[key]).await.unwrap();
         rows[0].prompt_version -= 1;
-        if legacy {
-            rows[0].body.as_object_mut().unwrap().remove("todo_source");
+        if let Some(field) = missing {
+            rows[0].body.as_object_mut().unwrap().remove(field);
         }
         db.save_judgements(DEFAULT_TENANT, "u1", &rows)
             .await
             .unwrap();
         let refresh = h.rank_mode("u1", &snap, RankMode::ScanWithRejudge).await;
         let (job, input) = h.claim_input("u1").await;
-        assert_eq!(input.items[0].previous.is_some(), !legacy);
+        assert_eq!(input.items[0].previous.is_some(), missing.is_none());
         h.complete(&job, succeeded(neutral(&input))).await;
         h.ranked("u1", refresh).await;
     }

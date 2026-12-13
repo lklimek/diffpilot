@@ -53,12 +53,8 @@ const LOCAL_DATE: &str = "%Y-%m-%d";
 const JUDGEMENTS_SQL: &str = "SELECT * FROM dashboard_judgements
     WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3))
       AND (json_type(body, '$.todo_sources')='array'
-           OR (json_type(body, '$.todo_sources') IS NULL
-               AND NOT EXISTS (SELECT 1 FROM dashboard_private_pr_denials d
-               WHERE d.tenant_id=?1 AND d.user_id=?2
-                 AND (d.item_key='memcan:opt-out' OR d.item_key GLOB 'memcan:project:*'))
-               AND COALESCE((SELECT include_todos FROM dashboard_settings WHERE tenant_id=?1 AND user_id=?2), 1))
-           OR (item_key GLOB '*~pr~*' AND json_type(body,'$.pull_identity')='object'))
+           OR (json_type(body, '$.todo_sources') IS NULL AND item_key GLOB '*~pr~*'
+               AND json_type(body,'$.pull_identity')='object'))
       AND NOT EXISTS (
         SELECT 1 FROM json_each(body, '$.todo_sources') task
         WHERE NOT EXISTS (SELECT 1 FROM dashboard_settings s
@@ -4238,7 +4234,7 @@ mod tests {
             input_fingerprint: fingerprint.to_owned(),
             input_version: 1,
             prompt_version: 1,
-            body: json!({ "id": number, "why": "Blocks the release." }),
+            body: json!({ "id": number, "why": "Blocks the release.", "todo_sources": [] }),
             refresh_id: None,
             job_id: Some(JobId::new_random()),
             model: "gpt-6.1-sol".to_owned(),

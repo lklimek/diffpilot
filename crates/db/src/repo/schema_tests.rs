@@ -2880,35 +2880,74 @@ async fn upgraded_task_judgements_keep_only_proven_batch_sources_after_project_r
         .await
         .unwrap();
     migrate(&pool, migration_count_through(50)).await.unwrap();
-    sqlx::query(
-        "UPDATE dashboard_settings SET include_todos=1, repositories='[]',
-                 memcan_extra_projects='[\"kept\",\"removed\"]' WHERE user_id='u1'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    // One answer's source scan predates the last settings edit, before project denials existed.
+    let mut settings = DashboardSettings {
+        memcan_extra_projects: vec!["kept".into(), "removed".into(), "retired".into()],
+        ..Default::default()
+    };
+    let read_at = "2026-11-21T00:00:00Z";
+    let failed_at = "2026-11-24T00:00:00Z";
     let before_edit = contracts::ids::RefreshId::new_random().to_string();
     let after_edit = contracts::ids::RefreshId::new_random().to_string();
-    for (id, started) in [
-        (&before_edit, "2026-11-21T00:00:00Z"),
-        (&after_edit, "2026-11-24T00:00:00Z"),
+    let tasks = [(1, "kept"), (6, "retired")].map(|(id, project)| {
+        let id = uuid::Uuid::from_u128(id);
+        serde_json::json!({
+            "facts": {"id": id, "title": project, "status": "pending", "priority": null, "changed_at": read_at},
+            "project": project, "description": null, "owner": null, "blocked_by": 0, "change_key": "old"
+        })
+    });
+    for (id, started, updated, status) in [
+        (&before_edit, read_at, "2026-11-20T00:00:00Z", "read"),
+        (
+            &after_edit,
+            failed_at,
+            "2026-11-23T00:00:00Z",
+            "not_refreshed",
+        ),
     ] {
+        if id == &after_edit {
+            settings.memcan_extra_projects.pop();
+        }
+        sqlx::query(
+            "UPDATE dashboard_settings SET include_todos=1, repositories='[]',
+                    memcan_extra_projects=?, updated_at=? WHERE user_id='u1'",
+        )
+        .bind(serde_json::to_string(&settings.memcan_extra_projects).unwrap())
+        .bind(updated)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // v1.9 kept every task and its last successful read time during a MemCan outage.
+        let snapshot = serde_json::json!({
+            "version": 1, "own_login": "u1", "settings": settings, "scanned_at": started,
+            "todos": tasks, "todos_state": {"status": status, "read_at": read_at,
+                "failed_at": (status == "not_refreshed").then_some(failed_at)},
+            "pull_requests": [], "issues": [], "history": [], "notes": [], "unreachable": [],
+            "checked": {"pr": 0, "issue": 0, "todo": 2}
+        });
         sqlx::query("INSERT INTO dashboard_refreshes(id,tenant_id,user_id,trigger,state,started_at,snapshot,ranking_state)
-            VALUES(?,'default','u1','manual','finished',?,'{}','finished')").bind(id).bind(started)
-            .execute(&pool).await.unwrap();
+            VALUES(?,'default','u1','manual','finished',?,?,'finished')").bind(id).bind(started)
+            .bind(snapshot.to_string()).execute(&pool).await.unwrap();
     }
-    let keys: Vec<_> = (1..=5)
-        .map(|id| ItemKey::parse(&format!("memcan~{}", uuid::Uuid::from_u128(id))).unwrap())
-        .collect();
+    let todo = |id| ItemKey::parse(&format!("memcan~{}", uuid::Uuid::from_u128(id))).unwrap();
+    let keys = [
+        todo(1),
+        ItemKey::parse("acme~repo~issue~2").unwrap(),
+        todo(3),
+        todo(4),
+        todo(5),
+    ];
     let jobs: Vec<_> = (0..5)
         .map(|_| contracts::ids::JobId::new_random())
         .collect();
     for (idx, (key, job)) in keys.iter().zip(&jobs).enumerate() {
         sqlx::query("INSERT INTO dashboard_judgements(tenant_id,user_id,item_key,input_fingerprint,
             input_version,prompt_version,body,job_id,refresh_id,model,judged_at,last_seen_at)
-            VALUES('default','u1',?,'old',2,4,'{}',?,?,'fixture','2026-11-25T00:00:00Z','2026-11-25T00:00:00Z')")
+            VALUES('default','u1',?,'old',2,4,?,?,?,'fixture','2026-11-25T00:00:00Z','2026-11-25T00:00:00Z')")
             .bind(key.as_str())
+            .bind(serde_json::json!({
+                "parts": [], "eligibility": null, "also_keys": [], "alarm": null,
+                "why": if idx == 0 { "Related to the retired task" } else { "Fixture" }, "next": ""
+            }).to_string())
             .bind(job.to_string())
             .bind(if idx == 4 { &before_edit } else { &after_edit })
             .execute(&pool).await.unwrap();
@@ -2916,7 +2955,7 @@ async fn upgraded_task_judgements_keep_only_proven_batch_sources_after_project_r
     migrate(&pool, migration_count_through(55)).await.unwrap();
     for (idx, project) in [(1, None), (2, Some("kept")), (3, Some("removed"))] {
         let sources: Vec<_> = project.into_iter().map(|project| serde_json::json!({
-            "id": uuid::Uuid::from_u128(1), "project": project, "change_key": "old", "generation": 0
+            "id": uuid::Uuid::from_u128((idx + 1) as u128), "project": project, "change_key": "old", "generation": 0
         })).collect();
         sqlx::query("INSERT INTO dashboard_sends(tenant_id,user_id,refresh_id,attempt,items,job_id,sent_at,source_proof)
             VALUES('default','u1','r1',0,1,?,'2026-11-23T00:00:00Z',?)")
@@ -2927,10 +2966,6 @@ async fn upgraded_task_judgements_keep_only_proven_batch_sources_after_project_r
     let db = Db::open(&path).await.unwrap();
     let dashboard = db.dashboard();
     let now: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
-    let mut settings = DashboardSettings {
-        memcan_extra_projects: vec!["kept".into(), "removed".into()],
-        ..Default::default()
-    };
     let before_removal: Vec<_> = dashboard
         .judgements("default", "u1", &keys)
         .await
@@ -2938,7 +2973,7 @@ async fn upgraded_task_judgements_keep_only_proven_batch_sources_after_project_r
         .into_iter()
         .map(|j| j.item_key)
         .collect();
-    assert_eq!(before_removal, keys[..4]);
+    assert_eq!(before_removal, keys[1..4]);
     assert!(dashboard.prune_sends(now).await.unwrap() >= 3);
     settings.memcan_extra_projects.pop();
     dashboard
@@ -2954,7 +2989,7 @@ async fn upgraded_task_judgements_keep_only_proven_batch_sources_after_project_r
         .collect();
     assert_eq!(kept, keys[1..3]);
     let unknown: bool = sqlx::query_scalar(
-        "SELECT json_type(body,'$.todo_sources') IS NULL FROM dashboard_judgements WHERE item_key=?",
+        "SELECT json_type(body,'$.todo_sources') = 'null' FROM dashboard_judgements WHERE item_key=?",
     ).bind(keys[0].as_str()).fetch_one(&db.pool).await.unwrap();
     assert!(unknown);
 }
