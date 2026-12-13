@@ -422,6 +422,8 @@ fn conditional(work: &Work, item: Node<'_>, s: &str, origin: Option<usize>) -> G
                 | "trait_item"
                 | "type_item"
                 | "use_declaration"
+                | "const_item"
+                | "static_item"
                 | "struct_item"
                 | "enum_item"
                 | "union_item" => attached(work, n, s, false),
