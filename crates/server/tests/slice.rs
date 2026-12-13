@@ -884,6 +884,21 @@ impl Harness {
         build(&repo)
     }
 
+    fn rust_repo(
+        &self,
+        name: &str,
+        build: impl FnOnce(&Path) -> (String, String),
+    ) -> (String, String) {
+        self.remote_repo(name, |repo| {
+            std::fs::write(
+                repo.join("Cargo.toml"),
+                "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'",
+            )
+            .expect("fixture manifest");
+            build(repo)
+        })
+    }
+
     /// Creates pull request `number` of a new remote `acme/<name>` and analyses it through the API; returns the
     /// analysis once its pipeline has ended (prepared, with the merge base stored).
     async fn analyse_repo(
@@ -2293,7 +2308,7 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
 #[tokio::test]
 async fn symbol_route_uses_the_qualified_impl_owner_across_files_at_each_revision() {
     let h = harness().await;
-    let (base, head) = h.remote_repo("owners", |repo| {
+    let (base, head) = h.rust_repo("owners", |repo| {
         std::fs::create_dir(repo.join("src")).unwrap();
         let root = r#"mod user; pub struct Wallet; mod other {pub struct Wallet;}
 impl other::Wallet { /// Unrelated.
@@ -2359,7 +2374,7 @@ fn call(){pick();}"#;
 #[tokio::test]
 async fn symbol_route_distinguishes_dot_and_associated_calls_on_generic_receivers() {
     let h = harness().await;
-    let (base, head) = h.remote_repo("receivers", |repo| {
+    let (base, head) = h.rust_repo("receivers", |repo| {
         std::fs::create_dir(repo.join("src")).unwrap();
         let root = "mod user; pub struct Wallet<T>(T);";
         let user = r#"use crate::Wallet;
@@ -2411,7 +2426,7 @@ fn run(w: &Wallet<u8>) {
 #[tokio::test]
 async fn symbol_route_withholds_unproven_dot_targets_on_both_revisions() {
     let h = harness().await;
-    let (base, head) = h.remote_repo("adjustments", |repo| {
+    let (base, head) = h.rust_repo("adjustments", |repo| {
         std::fs::create_dir(repo.join("src")).unwrap();
         let source = r#"struct Wallet;
 struct Token;
@@ -2460,6 +2475,450 @@ fn configured(w: Wallet) {
                 .map(|d| d["label"].as_str().unwrap())
                 .collect();
             assert_eq!(candidates, labels, "{found}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_method_privacy_and_raw_shadows_on_pinned_revisions() {
+    let h = harness().await;
+    let (base, head) = h.rust_repo("method-privacy", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let caller = r#"mod wallet;
+trait Open {fn open(self);}
+impl Open for wallet::Wallet {fn open(self) {}}
+fn check(w:wallet::Wallet) {w.open();}
+struct Envelope;
+impl Envelope {fn r#open(self) {}}
+fn shadow(w:wallet::Wallet) {let r#w:Envelope = Envelope; w.open();}"#;
+        let wallet = "pub struct Wallet;
+impl Wallet {fn open(self) {}}";
+        let base = commit(
+            repo,
+            &[("src/lib.rs", caller), ("src/wallet.rs", wallet)],
+            "private method",
+        );
+        let head = commit(
+            repo,
+            &[
+                ("src/lib.rs", &caller.replace("fn check", "fn watch")),
+                (
+                    "src/wallet.rs",
+                    &wallet.replace("{fn open", "{pub(crate) fn open"),
+                ),
+            ],
+            "make method crate-visible",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("method-privacy", &base, &head).await;
+    for (side, commit, method_path, method_precise) in [
+        ("base", base, "src/lib.rs", false),
+        ("head", head, "src/wallet.rs", true),
+    ] {
+        for (line, column, expected_path, expected_line, expected_label, precise) in [
+            (
+                4,
+                30,
+                method_path,
+                if method_precise { 2 } else { 3 },
+                if method_precise {
+                    "wallet::Wallet::open"
+                } else {
+                    "<wallet::Wallet as Open>::open"
+                },
+                method_precise,
+            ),
+            (7, 60, "src/lib.rs", 6, "Envelope::r#open", true),
+        ] {
+            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={line}&column={column}")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            assert_eq!(found["precise"], precise, "{found}");
+            let candidates = found["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 1, "{found}");
+            assert_eq!(candidates[0]["label"], expected_label);
+            assert_eq!(candidates[0]["path"], expected_path);
+            assert_eq!(candidates[0]["line"], expected_line);
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_nfc_bindings_and_detects_a_statement_macro_at_the_pinned_revision() {
+    let source = "struct Wallet; struct Envelope;
+impl Wallet {fn open(self){}}
+impl Envelope {fn r#open(self){}}
+macro_rules! bind { ($name:ident) => {let $name:Envelope=Envelope;}; }
+fn lexical(café:Wallet) {let r#cafe\u{301}:Envelope=Envelope; café.open();}
+fn expanded(café:Wallet) {
+    #[cfg(any())] bind!(cafe\u{301});
+    café.open();
+}";
+    let h = harness().await;
+    let (base, head) = h.rust_repo("macro-shadow", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let base = commit(repo, &[("src/lib.rs", source)], "unexpanded shadow");
+        let head = commit(
+            repo,
+            &[(
+                "src/lib.rs",
+                &source.replace("#[cfg(any())]", "#[cfg(all())]"),
+            )],
+            "enable statement macro",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("macro-shadow", &base, &head).await;
+    for (side, commit) in [("base", base), ("head", head)] {
+        for (row, precise, labels) in [
+            (5, true, vec!["Envelope::r#open"]),
+            if side == "base" {
+                (8, true, vec!["Wallet::open"])
+            } else {
+                (8, false, vec!["Wallet::open", "Envelope::r#open"])
+            },
+        ] {
+            let column = source.lines().nth(row - 1).unwrap().rfind("open").unwrap();
+            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            assert_eq!(found["precise"], precise, "{found}");
+            let candidates: Vec<_> = found["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["label"].as_str().unwrap())
+                .collect();
+            assert_eq!(candidates, labels, "{found}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_block_wide_value_scope_at_the_pinned_revision() {
+    let source = "#[derive(Clone, Copy)] struct A; struct B;
+impl A {fn check(self) {}}
+impl B {fn check(self) {}}
+fn make(x:u8)->u8 {x+1}
+fn run(client:A) {
+  { r#client.check(); #[cfg(any())] use crate::B as client; }
+  { make(4); #[cfg(any())] struct r#make(u8); }
+  { client.check(); #[cfg(any())] const r#client:B=B; }
+}";
+    let h = harness().await;
+    let (base, head) = h.rust_repo("block-items", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let base = commit(repo, &[("src/lib.rs", source)], "disable local items");
+        let head = commit(
+            repo,
+            &[("src/lib.rs", &source.replace("cfg(any())", "cfg(all())"))],
+            "enable local items",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("block-items", &base, &head).await;
+    for (side, commit) in [("base", base), ("head", head)] {
+        for (row, name, outer) in [
+            (6, "check", "A::check"),
+            (7, "make", "make"),
+            (8, "check", "A::check"),
+        ] {
+            let column = source.lines().nth(row - 1).unwrap().find(name).unwrap();
+            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            let expected = if side == "base" {
+                Some(outer)
+            } else if row == 8 {
+                Some("B::check")
+            } else {
+                None
+            };
+            assert_eq!(found["precise"], expected.is_some(), "{found}");
+            if let Some(label) = expected {
+                assert_eq!(found["candidates"][0]["label"], label, "{found}");
+                assert_eq!(found["candidates"][0]["path"], "src/lib.rs");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_checks_nested_items_and_following_macros_at_the_pinned_revision() {
+    let source = "struct A; struct B;
+impl A {fn inspect(self){}}
+impl B {fn inspect(self){}}
+fn target(){}
+macro_rules! provide {($n:ident)=>{use crate::B as $n;};}
+fn outer(reader:A) {
+    fn inner(){ target(); }
+    #[cfg(any())] const target:fn()=||{};
+    { r#reader.inspect(); #[cfg(any())] provide!(reader); }
+}";
+    let h = harness().await;
+    let (base, head) = h.rust_repo("nested-items", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let base = commit(repo, &[("src/lib.rs", source)], "disable block items");
+        let head = commit(
+            repo,
+            &[("src/lib.rs", &source.replace("cfg(any())", "cfg(all())"))],
+            "enable block items",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("nested-items", &base, &head).await;
+    for (side, commit) in [("base", base), ("head", head)] {
+        for (row, token, label) in [(7, "target", "target"), (9, "inspect", "A::inspect")] {
+            let column = source.lines().nth(row - 1).unwrap().find(token).unwrap();
+            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            assert_eq!(found["precise"], side == "base", "{found}");
+            if side == "base" {
+                assert_eq!(found["candidates"][0]["label"], label);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_the_pinned_type_and_module_bindings() {
+    let base_source = "#[derive(Default)] struct A; #[derive(Default)] struct B;
+impl A{fn check(self){}}
+impl B{fn check(self){}}
+macro_rules! provide {($n:ident)=>{type $n=crate::B;};}
+mod inner {pub fn go(){}}
+mod outer {pub mod inner {pub fn go(){}}}
+fn caller(){
+    {let value:A=Default::default(); value.check(); #[cfg(any())] provide!(A);}
+    {#[cfg(any())] use crate::outer::inner::{self}; inner::go();}
+    {mod inner {pub fn go(){} pub fn run(){crate::inner::go();}}}
+}";
+    let head_source = base_source
+        .replace("cfg(any())", "cfg(all())")
+        .replace("run(){crate::inner::go();}", "run(){go();}");
+    let h = harness().await;
+    let (base, head) = h.rust_repo("type-bindings", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let base = commit(
+            repo,
+            &[("src/lib.rs", base_source)],
+            "inspect rooted bindings",
+        );
+        let head = commit(
+            repo,
+            &[("src/lib.rs", &head_source)],
+            "inspect local bindings",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("type-bindings", &base, &head).await;
+    for (side, commit, source) in [
+        ("base", base, base_source),
+        ("head", head, head_source.as_str()),
+    ] {
+        for (row, token, base_target, head_target) in [
+            (8, "check();", Some("A::check"), None),
+            (9, "go();", Some("inner::go"), Some("outer::inner::go")),
+            (10, "go();", Some("inner::go"), None),
+        ] {
+            let column = source.lines().nth(row - 1).unwrap().rfind(token).unwrap();
+            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            let target = if side == "base" {
+                base_target
+            } else {
+                head_target
+            };
+            assert_eq!(found["precise"], target.is_some(), "{found}");
+            if let Some(label) = target {
+                assert_eq!(found["candidates"][0]["label"], label, "{found}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_checks_extern_alias_and_generic_prefix_on_each_side() {
+    let base_source = "#[derive(Default)] pub struct Actual;
+impl Actual {pub fn inspect(self){}}
+mod local{#[derive(Default)] pub struct Actual; impl Actual{pub fn inspect(self){}}}
+trait Provider{type Item;}
+mod ProviderType{pub struct Item; impl Item{pub fn inspect(self){}}}
+fn imported(){let v:local::Actual=Default::default(); v.inspect(); #[cfg(any())] extern crate self as local;}
+fn projected<ProviderType:Provider<Item=Actual>>(v:crate::ProviderType::Item){v.inspect();}";
+    let head_source = base_source
+        .replace("cfg(any())", "cfg(all())")
+        .replace("v:crate::ProviderType", "v:ProviderType");
+    let h = harness().await;
+    let (base, head) = h.rust_repo("crate-identity", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let base = commit(
+            repo,
+            &[("src/lib.rs", base_source)],
+            "inspect conventional module types",
+        );
+        let head = commit(
+            repo,
+            &[("src/lib.rs", &head_source)],
+            "inspect aliased and projected types",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("crate-identity", &base, &head).await;
+    for (side, commit, source, targets) in [
+        (
+            "base",
+            base,
+            base_source,
+            [
+                Some("local::Actual::inspect"),
+                Some("ProviderType::Item::inspect"),
+            ],
+        ),
+        (
+            "head",
+            head,
+            head_source.as_str(),
+            [Some("Actual::inspect"), None],
+        ),
+    ] {
+        for (row, target) in [6, 7].into_iter().zip(targets) {
+            let column = source
+                .lines()
+                .nth(row - 1)
+                .unwrap()
+                .rfind("inspect();")
+                .unwrap();
+            let url = format!(
+                "/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}"
+            );
+            let (status, result) = h.get(&url).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["commit"], commit);
+            assert_eq!(result["precise"], target.is_some(), "{result}");
+            if let Some(label) = target {
+                assert_eq!(result["candidates"][0]["label"], label);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_pinned_enum_and_module_declarations() {
+    let binary =
+        "fn run(){}\nmod bin{pub mod cli{pub fn run(){}}}\nfn main(){crate::bin::cli::run();}";
+    let module = "pub fn visit(){}\npub fn entry(){crate::conventional::visit();}";
+    let base_root = "mod conventional;\nenum Task{#[cfg(any())] New(u8), Other}\nimpl Task{fn New(_:u8){}}\nfn caller(){Task::New(7);}";
+    let head_root = base_root
+        .replace(
+            "mod conventional;",
+            "#[path=\"conventional.rs\"] mod actual; mod conventional{pub fn visit(){}}",
+        )
+        .replace("cfg(any())", "cfg(all())");
+    let h = harness().await;
+    let (base, head) = h.rust_repo("module-proofs", |repo| {
+        std::fs::create_dir_all(repo.join("src/bin")).unwrap();
+        let base = commit(
+            repo,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'",
+                ),
+                ("src/bin/cli.rs", binary),
+                ("src/conventional.rs", module),
+                ("src/lib.rs", base_root),
+            ],
+            "declare conventional targets",
+        );
+        let head = commit(
+            repo,
+            &[
+                ("src/lib.rs", &head_root),
+                ("src/bin/cli.rs", &format!("{binary}\n")),
+                ("src/conventional.rs", &format!("{module}\n")),
+            ],
+            "activate variant and relocate module",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("module-proofs", &base, &head).await;
+    for (side, sha, root, active) in [
+        ("base", base, base_root, false),
+        ("head", head, head_root.as_str(), true),
+    ] {
+        for (path, source, marker, expected_line) in [
+            ("src/bin/cli.rs", binary, "run();}", Some(2)),
+            ("src/lib.rs", root, "New(7)", (!active).then_some(3)),
+            ("src/conventional.rs", module, "visit();}", Some(1)),
+        ] {
+            let at = source.rfind(marker).unwrap();
+            let prefix = &source[..at];
+            let line = prefix.lines().count();
+            let column = prefix.rsplit('\n').next().unwrap().len();
+            let url = format!(
+                "/api/v1/analyses/{id}/symbol?path={path}&side={side}&line={line}&column={column}"
+            );
+            let (status, result) = h.get(&url).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["commit"], sha);
+            assert_eq!(result["precise"], expected_line.is_some(), "{result}");
+            if let Some(line) = expected_line {
+                assert_eq!(result["candidates"][0]["line"], line);
+                assert_eq!(
+                    result["candidates"][0]["path"],
+                    if active && path == "src/conventional.rs" {
+                        "src/lib.rs"
+                    } else {
+                        path
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_each_revisions_cargo_target_membership() {
+    let h = harness().await;
+    let manifest = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\nautotests=false\n[[test]]\nname='suite'\npath='tests/integration.rs'";
+    let helper = "pub fn target()->u32{1} pub fn observed()->u32{crate::target()}";
+    let (base, head) = h.rust_repo("cargo-targets", |repo| {
+        std::fs::create_dir(repo.join("tests")).unwrap();
+        let base = commit(
+            repo,
+            &[
+                ("Cargo.toml", manifest),
+                ("tests/common.rs", helper),
+                ("tests/integration.rs", "mod common; fn target()->u32{2}"),
+            ],
+            "declare one integration target",
+        );
+        let head = commit(
+            repo,
+            &[
+                (
+                    "Cargo.toml",
+                    &manifest.replace("autotests=false", "autotests=true"),
+                ),
+                ("tests/common.rs", &format!("{helper}\n")),
+            ],
+            "also compile the helper as a target",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("cargo-targets", &base, &head).await;
+    for (side, sha) in [("base", base), ("head", head)] {
+        let column = helper.rfind("target()").unwrap();
+        let (status,result)=h.get(&format!("/api/v1/analyses/{id}/symbol?path=tests/common.rs&side={side}&line=1&column={column}")).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["commit"], sha);
+        assert_eq!(result["precise"], side == "base", "{result}");
+        if side == "base" {
+            assert_eq!(result["candidates"][0]["path"], "tests/integration.rs");
         }
     }
 }
@@ -5441,5 +5900,252 @@ async fn nonrepairable_schema_and_relink_failures_stop_the_flow() {
             1,
             "no automatic retry"
         );
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_the_pinned_inline_directory_and_conditional_path() {
+    let h = harness().await;
+    let root = r#"#[path="alt"] mod routed { pub mod child; }
+fn inspect(){crate::routed::child::run();}"#;
+    let head_root = root.replace("#[path=\"alt\"]", "#[cfg_attr(all(),path=\"next\")]");
+    let (base, head) = h.rust_repo("module-directory", |repo| {
+        for dir in ["src/routed", "src/alt", "src/next"] {
+            std::fs::create_dir_all(repo.join(dir)).expect("fixture module directory");
+        }
+        let base = commit(
+            repo,
+            &[
+                ("src/lib.rs", root),
+                ("src/routed/child.rs", "pub fn run(){}"),
+                ("src/alt/child.rs", "\npub fn run(){}"),
+            ],
+            "use a physical module directory",
+        );
+        let head = commit(
+            repo,
+            &[
+                ("src/lib.rs", &head_root),
+                ("src/next/child.rs", "\n\npub fn run(){}"),
+            ],
+            "use a statically enabled module directory",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("module-directory", &base, &head).await;
+    for (side, sha, path, line) in [
+        ("base", base, "src/alt/child.rs", 2),
+        ("head", head, "src/next/child.rs", 3),
+    ] {
+        let column = root
+            .lines()
+            .nth(1)
+            .expect("reference line")
+            .find("run()")
+            .expect("callee");
+        let url = format!(
+            "/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line=2&column={column}"
+        );
+        let (status, result) = h.get(&url).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["commit"], sha);
+        assert_eq!(result["precise"], true, "{result}");
+        assert_eq!(result["candidates"][0]["path"], path);
+        assert_eq!(result["candidates"][0]["line"], line);
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_checks_pinned_siblings_for_a_second_module_attachment() {
+    let h = harness().await;
+    let helper = "pub fn inspect()->u8{super::run()}";
+    let (base, head) = h.rust_repo("module-sibling", |repo| {
+        std::fs::create_dir(repo.join("src")).expect("fixture source directory");
+        let base = commit(
+            repo,
+            &[
+                ("src/lib.rs", "mod common; mod nested; pub fn run()->u8{1}"),
+                ("src/common.rs", helper),
+                ("src/nested.rs", "pub fn unrelated(){}"),
+            ],
+            "use one parent",
+        );
+        let head = commit(
+            repo,
+            &[
+                ("src/common.rs", &format!("{helper}\n")),
+                (
+                    "src/nested.rs",
+                    r#"#[path="common.rs"] mod second; pub fn run()->u8{2}"#,
+                ),
+            ],
+            "also include the helper under another parent",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("module-sibling", &base, &head).await;
+    for (side, sha) in [("base", base), ("head", head)] {
+        let column = helper.find("run()").expect("callee");
+        let url = format!(
+            "/api/v1/analyses/{id}/symbol?path=src/common.rs&side={side}&line=1&column={column}"
+        );
+        let (status, result) = h.get(&url).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["commit"], sha);
+        assert_eq!(result["precise"], side == "base", "{result}");
+        if side == "base" {
+            assert_eq!(result["candidates"][0]["path"], "src/lib.rs");
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_reads_the_workspace_edition_at_each_revision() {
+    let h = harness().await;
+    let origin = "crates/app/src/bin/extra.rs";
+    let src = "fn run(){} fn main(){crate::run();}";
+    let root = "[workspace]\nmembers=['crates/*']\n[workspace.package]\nedition='2015'";
+    let member = "[package]\nname='app'\nversion='1.0.0'\nedition.workspace=true\n[[bin]]\nname='declared'\npath='entry.rs'";
+    let (base, head) = h.rust_repo("inherited-edition", |repo| {
+        std::fs::create_dir_all(repo.join("crates/app/src/bin")).expect("fixture member");
+        let base = commit(
+            repo,
+            &[
+                ("Cargo.toml", root),
+                ("crates/app/Cargo.toml", member),
+                ("crates/app/entry.rs", "fn main(){}"),
+                (origin, src),
+            ],
+            "use explicit binary discovery",
+        );
+        let head = commit(
+            repo,
+            &[
+                ("Cargo.toml", &root.replace("2015", "2024")),
+                (origin, &format!("{src}\n")),
+            ],
+            "also discover conventional binaries",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("inherited-edition", &base, &head).await;
+    for (side, sha) in [("base", base), ("head", head)] {
+        let column = src.rfind("run();").expect("callee");
+        let url = format!(
+            "/api/v1/analyses/{id}/symbol?path={origin}&side={side}&line=1&column={column}"
+        );
+        let (status, result) = h.get(&url).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["commit"], sha);
+        assert_eq!(result["precise"], side == "head", "{result}");
+        if side == "head" {
+            assert_eq!(result["candidates"][0]["path"], origin);
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_uses_pinned_parent_package_and_block_local_attachments() {
+    let h = harness().await;
+    let helper = "pub fn check()->u8{crate::pick()}";
+    for (name, target) in [
+        ("ancestor-owner", "src/bin/host.rs"),
+        ("sibling-owner", "sibling/src/main.rs"),
+        ("implicit-owner", "sibling/src/main.rs"),
+    ] {
+        let (base, head) = h.rust_repo(name, |repo| {
+        for dir in ["src/bin", "child/src", "sibling/src"] {
+            std::fs::create_dir_all(repo.join(dir)).expect("fixture packages");
+        }
+        let member = "[package]\nname='child'\nversion='1.0.0'\nedition='2024'\n[lib]\npath='./src/lib.rs'";
+        let members = if name == "implicit-owner" { "'child'" } else { "'child','sibling'" };
+        let root = format!("[package]\nname='parent'\nversion='1.0.0'\nedition='2024'\n[workspace]\nmembers=[{members}]");
+        let base = commit(
+            repo,
+            &[
+                ("Cargo.toml", &root),
+                ("child/Cargo.toml", &format!("{member}\n[dependencies]\nsibling={{path='../sibling'}}")),
+                ("sibling/Cargo.toml", &member.replace("child", "sibling")),
+                ("sibling/src/lib.rs", ""), ("src/lib.rs", ""),
+                ("child/src/lib.rs", "pub mod shared; pub fn pick()->u8{1}"),
+                ("child/src/shared.rs", helper),
+                (target, "fn main(){}"),
+            ],
+            "attach only from the member",
+        );
+        let main = r#"fn pick()->u8{2} fn main(){#[path="../../child/src/shared.rs"] mod local; assert_eq!(local::check(),2);}"#;
+        #[cfg(unix)]
+        let main = if name=="sibling-owner" {
+            std::os::unix::fs::symlink(".",repo.join("child/src/alias")).expect("tracked relative link");
+            main.replace("child/src/shared","child/src/alias/shared")
+        } else {main.to_owned()};
+        let head = commit(
+            repo,
+            &[("child/src/shared.rs", &format!("{helper}\n")), (target, main.as_ref())],
+            "attach the same source inside the parent target",
+        );
+        (base, head)
+    });
+        let id = h.seed_unprepared(name, &base, &head).await;
+        for (side, sha) in [("base", base), ("head", head)] {
+            let col = helper.find("pick()").expect("callee");
+            let url = format!(
+                "/api/v1/analyses/{id}/symbol?path=child/src/shared.rs&side={side}&line=1&column={col}"
+            );
+            let (status, result) = h.get(&url).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["commit"], sha);
+            assert_eq!(result["precise"], side == "base", "{result}");
+            if side == "base" {
+                assert_eq!(result["candidates"][0]["path"], "child/src/lib.rs");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symbol_route_does_not_cancel_an_unverified_module_path_component() {
+    let h = harness().await;
+    let base_src = "#[path=\"inner/shared.rs\"] mod picked;\nfn inspect(){crate::picked::choice /* call */ ();}";
+    let head_src = base_src.replace("inner/shared.rs", "link/../shared.rs");
+    let (base, head) = h.rust_repo("module-symlink", |repo| {
+        std::fs::create_dir_all(repo.join("src/inner/nested")).expect("module directory");
+        std::os::unix::fs::symlink("inner/nested", repo.join("src/link"))
+            .expect("tracked relative symlink");
+        let base = commit(
+            repo,
+            &[
+                ("src/inner/nested/marker", ""),
+                ("src/lib.rs", base_src),
+                ("src/shared.rs", "pub fn choice(){}"),
+                ("src/inner/shared.rs", "pub fn choice(){}"),
+            ],
+            "use an ordinary directory",
+        );
+        let head = commit(
+            repo,
+            &[("src/lib.rs", &head_src)],
+            "use a symlink before the parent component",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("module-symlink", &base, &head).await;
+    let col = base_src.lines().nth(1).unwrap().find("choice").unwrap();
+    for (side, sha) in [("base", base), ("head", head)] {
+        let (status, result) = h
+            .get(&format!(
+                "/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line=2&column={col}"
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["commit"], sha);
+        if side == "base" || result["precise"] == true {
+            assert_eq!(result["precise"], true, "{result}");
+            assert_eq!(
+                result["candidates"][0]["path"], "src/inner/shared.rs",
+                "{result}"
+            );
+        }
     }
 }

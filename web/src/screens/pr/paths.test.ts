@@ -13,6 +13,11 @@ it.each([
   "https://github.com:8443/acme/repo/pull/42",
   "https://github.com/acme/repo/pull/4294967296",
   "acme/..#42",
+  "https://github.com/mona%2Fcat_octo/repo/pull/7",
+  "https://github.com/acme/../mona-cat_octo/repo/pull/7",
+  "https://github.com/mona-cat_octo%5Crepo/other/pull/7",
+  "https://github.com/mona-cat_octo\\repo/pull/7",
+  "mona-cat_octo//repo#7",
 ])("rejects %s as a PR destination", (input) => {
   expect(parsePrRef(input)).toBeNull();
 });
@@ -29,3 +34,10 @@ it.each([
   expect(pr).toEqual({ repo: { owner: "acme", name: "repo" }, number: 42 });
   expect(prPath(pr!)).toBe("/pr/acme/repo/42");
 });
+
+it.each(["https://github.com/mona-cat_octo/private-fork/pull/7", "mona-cat_octo/private-fork#7"])(
+  "opens managed-user pull request %s",
+  (input) => {
+    expect(parsePrRef(input)).toEqual({ repo: { owner: "mona-cat_octo", name: "private-fork" }, number: 7 });
+  },
+);

@@ -383,27 +383,9 @@ fn commit_sha(sha: String) -> Result<CommitSha, GithubError> {
     }
 }
 
-/// GitHub owner (user or organisation) name: 1–39 letters, digits or hyphens.
-fn is_valid_owner(owner: &str) -> bool {
-    (1..=39).contains(&owner.len())
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// GitHub repository name: 1–100 letters, digits, `.`, `_` or `-`; never `.` or `..`.
-fn is_valid_name(name: &str) -> bool {
-    (1..=100).contains(&name.len())
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 /// Owner and name are safe to use in API paths and mirror directories.
 pub fn is_valid_repo(repo: &RepoRef) -> bool {
-    is_valid_owner(&repo.owner) && is_valid_name(&repo.name)
+    repo.has_valid_names()
 }
 
 /// Parses `https://github.com/<owner>/<name>/pull/<number>[/…][?…][#…]` (scheme optional); `None` for
@@ -470,6 +452,10 @@ mod tests {
             (
                 " github.com/dashpay/dash-evo-tool/pull/1040/files?w=1#diff ",
                 pr("dashpay", "dash-evo-tool", 1040),
+            ),
+            (
+                "https://github.com/mona-cat_octo/private-fork/pull/7",
+                pr("mona-cat_octo", "private-fork", 7),
             ),
             (
                 "http://www.github.com/a-b/c.d_e/pull/7/",

@@ -270,6 +270,16 @@ it("lists chart repositories once per owner and name, ignoring review-only repos
   ).toEqual(["acme/a", "other/a"]);
 });
 
+it("keeps the managed-user repository and both chart destinations", () => {
+  const events = [ev("pr_opened", 11, 18, "mona-cat_octo/private-fork#7")];
+  expect(chartProjects(events)).toEqual(["mona-cat_octo/private-fork"]);
+  const { opened } = barPullRequests(events, "2026-11-18", "day", new Map());
+  expect(opened[0]).toMatchObject({
+    href: "/pr/mona-cat_octo/private-fork/7",
+    url: "https://github.com/mona-cat_octo/private-fork/pull/7",
+  });
+});
+
 describe("pullRequestUrl", () => {
   it("builds the GitHub link of `owner/name#number`, and nothing from anything else", () => {
     expect(pullRequestUrl("dashpay/rust-dashcore#1234")).toBe(

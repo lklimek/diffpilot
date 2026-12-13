@@ -2,9 +2,9 @@ import { useAnchoredPanel } from "../popover/useAnchoredPanel";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LineSide, SymbolCandidate } from "../../api/generated/types";
-import { rustSymbolCode } from "./rustSymbolCode";
+import { rustSymbolRows } from "./rustSymbolCode";
 import { CodeText } from "./tokens";
-import type { Token } from "./highlight";
+import { MAX_HIGHLIGHT_CHARS, type Token } from "./highlight";
 
 export type SymbolResult = {
   precise: boolean;
@@ -89,6 +89,22 @@ function colored(text: string, tokens: Token[] | undefined, from: number, to: nu
   return <CodeText text={piece} tokens={clipped} />;
 }
 
+export function symbolMasks(
+  lookup: SymbolLookup | undefined,
+  visit: (add: (side: LineSide, line: number, text: string) => void) => void,
+) {
+  const ranges: { side: LineSide; from: number; lines: string[] }[] = [];
+  if (lookup) {
+    let remaining = MAX_HIGHLIGHT_CHARS;
+    visit((side, line, text) => {
+      if (remaining <= 0 || lookup.supports?.(side) === false) return;
+      remaining -= text.length + 1;
+      if (remaining >= 0) ranges.push({ side, from: line, lines: [text] });
+    });
+  }
+  return rustSymbolRows(ranges);
+}
+
 function* callableWords(code: string) {
   const suffix = /\s*(?:\(|::<|<|$)/y;
   for (const word of code.matchAll(/(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*/gu)) {
@@ -99,14 +115,14 @@ function* callableWords(code: string) {
 
 export function SymbolText({
   text,
-  code,
+  lexical,
   tokens,
   side,
   line,
   lookup,
 }: {
   text: string;
-  code?: string;
+  lexical: string | undefined;
   tokens: Token[] | undefined;
   side: LineSide;
   line: number;
@@ -128,7 +144,8 @@ export function SymbolText({
     },
     [lookup, side, line, text],
   );
-  if (lookup.supports && !lookup.supports(side)) return <CodeText text={text} tokens={tokens} />;
+  // A missing mask means the side is unsupported or the shared scan budget was exhausted.
+  if (lexical === undefined) return <CodeText text={text} tokens={tokens} />;
   const close = () => {
     clear();
     seq.current++;
@@ -155,7 +172,7 @@ export function SymbolText({
   const rendered: ReactNode[] = [];
   let from = 0;
   const exact = tokens?.map((t) => t.content).join("") === text ? tokens : undefined;
-  for (const word of callableWords(code ?? rustSymbolCode(text, line))) {
+  for (const word of callableWords(lexical)) {
     if (rendered.length >= 96) break;
     const at = word.index!;
     const name = word[0];

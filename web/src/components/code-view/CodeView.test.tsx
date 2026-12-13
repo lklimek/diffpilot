@@ -14,7 +14,14 @@ import { expectTrustWording, toursByState } from "../../__tests__/wording";
 import { FIXTURE_STATES, linesFor, seedFor, type FixtureState } from "../../mocks/fixtures";
 import { findStep } from "../../screens/tour/sequence";
 import { CodeView, type CodeViewProps } from "./CodeView";
-import { createShikiHighlight, MAX_TOKENS, type Highlight, type ShikiModules, type Token } from "./highlight";
+import {
+  createShikiHighlight,
+  MAX_HIGHLIGHT_CHARS,
+  MAX_TOKENS,
+  type Highlight,
+  type ShikiModules,
+  type Token,
+} from "./highlight";
 
 // Longest stretch without an event-loop turn while `work` runs: a 0 ms timer that re-arms itself.
 async function longestSlice(work: () => Promise<unknown>): Promise<number> {
@@ -1206,4 +1213,17 @@ it("keeps a standalone opening quote after an assignment in the same range", () 
   );
   expect(screen.queryByRole("button", { name: "Inspect hidden" })).toBeNull();
   expect(screen.getByRole("button", { name: "Inspect run" })).toBeVisible();
+});
+
+it.each(["/*", 'r##"'])("keeps the rest of %s as plain text after the symbol scan budget", (open) => {
+  // Each padded line uses 4,000 units of the shared budget, including its newline.
+  const pad = (text: string) => text.padEnd(3999);
+  const call = "ignored();";
+  const filler = Array<string>(Math.floor(MAX_HIGHLIGHT_CHARS / 4000) - 2).fill(pad(""));
+  const rows = [pad(`visible(); ${open}`), ...filler, pad(call), call];
+  const lookup = vi.fn(async () => ({ precise: false, candidates: [] }));
+  render(<CodeView lines={plain(1, rows)} symbolLookup={lookup} />);
+  expect(screen.getByRole("button", { name: "Inspect visible" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Inspect ignored" })).toBeNull();
+  expect(screen.getAllByText(call)).toHaveLength(2);
 });

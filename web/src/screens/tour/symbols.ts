@@ -1,15 +1,11 @@
 import type { CodeRevision } from "../../api/queries";
-import type { LineSide, RepoRef, SymbolResponse } from "../../api/generated/types";
+import type { LineSide, SymbolResponse } from "../../api/generated/types";
 import { filesHash } from "../../components/files/model";
 import { githubBlobUrl, type PrLinkBase } from "../../components/github/links";
 import type { SymbolResult } from "../../components/code-view/Symbols";
+import { validRepo } from "../../lib/githubRepo";
 import { analysisPath, prFilesPath } from "../pr/paths";
 
-const validRepo = (r: RepoRef) =>
-  /^[A-Za-z0-9-]{1,39}$/.test(r.owner) &&
-  /^[A-Za-z0-9_.-]{1,100}$/.test(r.name) &&
-  r.name !== "." &&
-  r.name !== "..";
 const validPath = (path: string) =>
   path.length > 0 &&
   path.length <= 3900 &&

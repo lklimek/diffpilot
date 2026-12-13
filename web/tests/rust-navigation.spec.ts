@@ -10,7 +10,7 @@ for (const view of ["Files", "Flows"] as const) {
         const base = side === "base";
         const line = base ? 54 : 95;
         // Annotate the synthetic line in both public read responses without changing its byte column.
-        await page.addInitScript((withComment) => {
+        await page.addInitScript((raw) => {
           const fetch = window.fetch.bind(window);
           window.fetch = async (...args) => {
             const response = await fetch(...args);
@@ -21,12 +21,22 @@ for (const view of ["Files", "Flows"] as const) {
               return Response.json(data);
             }
             if (!/\/(?:lines|diff)$/.test(path)) return response;
-            const source = (await response.text())
-              .replaceAll("self.build_request(&req)", "self.build_request /* call */ (&req)")
-              .replaceAll(/(?: {8}| {12})let http = self\.build_request/g, (prefix) =>
-                withComment ? "/*note // */".padEnd(prefix.indexOf("self")) + "self.build_request" : prefix,
-              );
-            return new Response(source, { headers: response.headers, status: response.status });
+            const source = JSON.parse(await response.text(), (_, text: unknown) =>
+              typeof text !== "string"
+                ? text
+                : text
+                    .replace(
+                      /attempt \+= 1;|pub async fn send_once.*?\{/,
+                      (s) => s + (raw ? ' let _ = r#"prefix' : " /* note"),
+                    )
+                    .replace(
+                      /^(\s*let http = )self\.build_request\(&req\)/,
+                      (_, prefix: string) =>
+                        (raw ? 'tail"#;' : " // */").padEnd(prefix.length) +
+                        "self.build_request /* call */ (&req)",
+                    ),
+            );
+            return Response.json(source);
           };
         }, !classic);
         await page.goto(

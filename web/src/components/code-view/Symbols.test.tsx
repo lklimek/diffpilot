@@ -1,6 +1,12 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import type { ComponentProps } from "react";
+import { rustSymbolCode, rustSymbolRows } from "./rustSymbolCode";
 import { SymbolText } from "./Symbols";
+
+function SingleLine(props: Omit<ComponentProps<typeof SymbolText>, "lexical">) {
+  return <SymbolText {...props} lexical={rustSymbolCode(props.text, props.line)} />;
+}
 
 const target = {
   path: "src/lib.rs",
@@ -15,7 +21,7 @@ const target = {
 
 it("looks up the exact UTF-8 column on explicit activation, preserves text and renders safe source docs", async () => {
   const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));
-  render(<SymbolText text="/* Ł */ run();" tokens={undefined} side="base" line={21} lookup={lookup} />);
+  render(<SingleLine text="/* Ł */ run();" tokens={undefined} side="base" line={21} lookup={lookup} />);
   expect(lookup).not.toHaveBeenCalled();
   const word = screen.getByRole("button", { name: "Inspect run" });
   expect(word.tabIndex).toBe(-1);
@@ -33,7 +39,7 @@ it("looks up the exact UTF-8 column on explicit activation, preserves text and r
 
 it("requests direct navigation during the modified click", () => {
   const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));
-  render(<SymbolText text="run()" tokens={undefined} side="head" line={8} lookup={lookup} />);
+  render(<SingleLine text="run()" tokens={undefined} side="head" line={8} lookup={lookup} />);
   fireEvent.click(screen.getByRole("button", { name: "Inspect run" }), { metaKey: true });
   expect(lookup).toHaveBeenCalledWith("head", 8, 0, true);
 });
@@ -49,7 +55,7 @@ it("shows individual ambiguous candidates and explains an unavailable lookup", a
       ],
     })
     .mockRejectedValueOnce(new Error("offline"));
-  render(<SymbolText text="run(); next()" tokens={undefined} side="head" line={1} lookup={lookup} />);
+  render(<SingleLine text="run(); next()" tokens={undefined} side="head" line={1} lookup={lookup} />);
   fireEvent.keyDown(screen.getByRole("button", { name: "Inspect run" }), { key: "Enter" });
   expect(await screen.findByRole("link", { name: /Open other::run/ })).toBeVisible();
   fireEvent.keyDown(screen.getByRole("button", { name: "Inspect next" }), { key: "Enter" });
@@ -58,7 +64,7 @@ it("shows individual ambiguous candidates and explains an unavailable lookup", a
 
 it("accepts assistive activation without requiring pointer hover", async () => {
   const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));
-  render(<SymbolText text="run()" tokens={undefined} side="head" line={8} lookup={lookup} />);
+  render(<SingleLine text="run()" tokens={undefined} side="head" line={8} lookup={lookup} />);
   fireEvent.click(screen.getByRole("button", { name: "Inspect run" }), { detail: 0 });
   expect(await screen.findByText("fn run()")).toBeVisible();
   expect(lookup).toHaveBeenCalledWith("head", 8, 0, false);
@@ -67,19 +73,19 @@ it("accepts assistive activation without requiring pointer hover", async () => {
 it("skips nested Rust comments between a callable and its arguments", () => {
   const lookup = vi.fn();
   const text = "plain /* field */ + pick /* nested /* note */ */ (); next // more";
-  render(<SymbolText text={text} tokens={undefined} side="head" line={1} lookup={lookup} />);
+  render(<SingleLine text={text} tokens={undefined} side="head" line={1} lookup={lookup} />);
   expect(screen.queryByRole("button", { name: "Inspect plain" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Inspect pick" }), { ctrlKey: true });
   expect(lookup).toHaveBeenCalledWith("head", 1, text.indexOf("pick"), true);
   expect(screen.getByRole("button", { name: "Inspect next" })).toBeVisible();
 });
 
-it.each(['"note //"', 'r##"note /*"##', "/* nested /* note // */ ok */"])(
+it.each(['end"#', " // */", '"note //"', 'r##"note /*"##', "/* nested /* note // */ ok */"])(
   "retains the UTF-8 call position after %s",
   (prefix) => {
     const lookup = vi.fn();
     const text = `/* Ł */ ${prefix}; pick /* doc */ ();`;
-    render(<SymbolText text={text} tokens={undefined} side="head" line={2} lookup={lookup} />);
+    render(<SingleLine text={text} tokens={undefined} side="head" line={2} lookup={lookup} />);
     expect(screen.queryByRole("button", { name: "Inspect note" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Inspect pick" }), { ctrlKey: true });
     expect(lookup).toHaveBeenCalledWith(
@@ -91,10 +97,44 @@ it.each(['"note //"', 'r##"note /*"##', "/* nested /* note // */ ok */"])(
   },
 );
 
+it.each([
+  ['r##"', '"##'],
+  ['"', '"'],
+  ["/* outer /* nested", "*/ // */"],
+])("resumes code after %s across a contiguous revision", (open, close) => {
+  const text = `ignored() ${close}; pick();`;
+  render(
+    <SymbolText
+      text={text}
+      lexical={rustSymbolRows([{ side: "base", from: 1, lines: [open, text] }]).get("base:2")}
+      tokens={undefined}
+      side="base"
+      line={2}
+      lookup={vi.fn(async () => ({ precise: false, candidates: [] }))}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Inspect ignored" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Inspect pick" })).toBeVisible();
+});
+
+it("keeps a possible call whose arguments begin on the next line of a partial hunk", () => {
+  const lookup = vi.fn(async () => ({ precise: false, candidates: [] }));
+  render(
+    <SingleLine
+      text={'tail"#; split /* next line */'}
+      tokens={undefined}
+      side="head"
+      line={42}
+      lookup={lookup}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Inspect split" })).toBeVisible();
+});
+
 it.each(['world"', 'world"#'])("keeps the call after a multiline string ending in %s", (end) => {
   const text = `${end}; run("arg");`;
   const lookup = vi.fn();
-  render(<SymbolText text={text} tokens={undefined} side="head" line={2} lookup={lookup} />);
+  render(<SingleLine text={text} tokens={undefined} side="head" line={2} lookup={lookup} />);
   fireEvent.click(screen.getByRole("button", { name: "Inspect run" }), { ctrlKey: true });
   expect(lookup).toHaveBeenCalledWith("head", 2, text.indexOf("run"), true);
 });
@@ -102,6 +142,6 @@ it.each(['world"', 'world"#'])("keeps the call after a multiline string ending i
 it("skips a whole non-call identifier before punctuation", () => {
   const text = `${"x".repeat(4000)} += r#run::<T>();`;
   const lookup = vi.fn();
-  render(<SymbolText text={text} tokens={undefined} side="head" line={1} lookup={lookup} />);
+  render(<SingleLine text={text} tokens={undefined} side="head" line={1} lookup={lookup} />);
   expect(screen.getAllByRole("button").map((el) => el.textContent)).toEqual(["r#run"]);
 });

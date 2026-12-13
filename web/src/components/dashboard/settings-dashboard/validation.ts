@@ -1,5 +1,6 @@
 // Client mirror of the dashboard settings rules of plan §F.6; the server stays authoritative (422 names the field).
 import type { DashboardSettings, DashboardSettingsSection, RepoRef } from "../../../api/generated/types";
+import { GITHUB_LOGIN, validRepo } from "../../../lib/githubRepo";
 
 /** Compose a section's draft with the latest known values of other sections. */
 export function settingsForSection(
@@ -46,8 +47,6 @@ export type FieldErrors = Record<string, string>;
 export type ListField =
   "linked_logins" | "enumerate_owners" | "skip_authors" | "known_bots" | "memcan_extra_projects";
 
-const LOGIN = /^[A-Za-z0-9_-]{1,39}$/;
-const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 const ALIAS = /^[A-Z0-9][A-Z0-9-]{0,11}$/;
 const BRANCH = /^[A-Za-z0-9._/*-]+$/;
 const TIME = /^([01][0-9]|2[0-3]):(00|15|30|45)$/;
@@ -56,13 +55,13 @@ const LISTS: Record<ListField, { label: string; max: number; valid: RegExp; rule
   linked_logins: {
     label: "Linked logins",
     max: 5,
-    valid: LOGIN,
+    valid: GITHUB_LOGIN,
     rule: "is not a GitHub login (letters, digits, - or _, up to 39)",
   },
   enumerate_owners: {
     label: "Owners to list",
     max: 5,
-    valid: LOGIN,
+    valid: GITHUB_LOGIN,
     rule: "is not a GitHub login (letters, digits, - or _, up to 39)",
   },
   skip_authors: {
@@ -112,9 +111,6 @@ function checkList(field: ListField, list: string[], ownLogin: string): string |
   }
   return null;
 }
-
-const validRepo = (repo: RepoRef) =>
-  LOGIN.test(repo.owner) && REPO_NAME.test(repo.name) && repo.name !== "." && repo.name !== "..";
 
 const repoText = (repo: RepoRef) => `${repo.owner}/${repo.name}`;
 
@@ -225,7 +221,7 @@ export function validateSettings(settings: DashboardSettings, ownLogin: string):
   const named = settings.slack_names;
   if (named.length > MAX_SLACK_NAMES) put("slack_names", `Slack names: at most ${MAX_SLACK_NAMES}.`);
   named.forEach(({ login, slack }, i) => {
-    if (!LOGIN.test(login)) {
+    if (!GITHUB_LOGIN.test(login)) {
       put(
         `slack_names.${i}.login`,
         `Slack names: "${login}" is not a GitHub login (letters, digits, - or _, up to 39).`,

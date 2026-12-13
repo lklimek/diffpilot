@@ -3,7 +3,7 @@
 // unmerged, opened = opened; reviews given are counted apart and never enter the net.
 import type { HistoryEvent, HistoryKind, PrRef } from "../../api/generated/types";
 import type { BarPullRequest } from "../../components/dashboard/bar-pull-requests/BarPullRequests";
-import { parsePrRef, prPath } from "../pr/paths";
+import { parsePrId, parsePrRef, prPath } from "../pr/paths";
 
 /** One bucket of the net chart; `day` is its first local date (`YYYY-MM-DD`; Monday for weeks). */
 export interface NetBucket {
@@ -283,14 +283,10 @@ export function throughputWeeks(
   }));
 }
 
-// GitHub logins: letters, digits and hyphens; repository names add `_` and `.` (but are never `.` or `..`).
-const PR_ID = /^([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
-
 /** GitHub link of a pull request `owner/name#number`; null for anything else. */
 export function pullRequestUrl(id: string): string | null {
-  const match = PR_ID.exec(id);
-  if (!match || match[2] === "." || match[2] === "..") return null;
-  return `https://github.com/${match[1]}/${match[2]}/pull/${match[3]}`;
+  const pr = parsePrId(id);
+  return pr ? `https://github.com/${pr.repo.owner}/${pr.repo.name}/pull/${pr.number}` : null;
 }
 
 /** The repositories represented in the chart, displayed with their GitHub owner. */

@@ -79,3 +79,15 @@ test("opening a PR becomes a history entry with C17", async ({ page }) => {
   await expect(row).toContainText("opened");
   await expect(row.getByRole("link", { name: "Review acme/node-client #482", exact: true })).toHaveCount(0);
 });
+
+test("opens a managed-user pull request from its GitHub URL and shorthand", async ({ page }) => {
+  for (const input of [
+    "https://github.com/mona-cat_octo/private-fork/pull/7",
+    "mona-cat_octo/private-fork#7",
+  ]) {
+    await page.goto("/prs");
+    await page.getByLabel("GitHub pull request URL").fill(input);
+    await page.getByRole("button", { name: "Open", exact: true }).click();
+    await expect(page).toHaveURL("/pr/mona-cat_octo/private-fork/7");
+  }
+});

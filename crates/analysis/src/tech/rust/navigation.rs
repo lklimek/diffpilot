@@ -1,9 +1,14 @@
 //! Source-only navigation in a bounded Rust syntax tree. Only syntax proven by a definition or call is queried.
 mod generics;
+mod layout;
 mod receiver;
+mod targets;
+mod visibility;
 use generics::{Nominal, blanket_arity};
+use layout::Layout;
 use receiver::{Receiver, method_receiver};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser, Point, Tree};
@@ -14,7 +19,9 @@ use unicode_normalization::UnicodeNormalization;
 pub struct SymbolDefinition {
     unproven: bool,
     trait_method: bool,
+    associated: bool,
     blanket_arity: Option<usize>,
+    needs_attachment: bool,
     /// File on the requested revision.
     pub path: String,
     /// One-based line of the identifier.
@@ -33,6 +40,7 @@ pub struct SymbolDefinition {
 enum CallKind {
     #[default]
     Free,
+    Qualified,
     Associated,
     Method,
 }
@@ -48,15 +56,18 @@ pub struct SymbolLookup {
     pub uncertain: bool,
     name: String,
     module: Vec<String>,
+    caller_module: Vec<String>,
     owner: Option<String>,
     kind: CallKind,
     generic_receiver: bool,
+    needs_attachment: bool,
+    members: Option<Vec<String>>,
     receiver: Option<Receiver>,
     nominal: Nominal,
     origin: String,
-    children: Vec<String>,
     work: Work,
     remaining_time: Duration,
+    position: Option<(u32, u32, std::sync::Arc<str>)>,
 }
 
 /// The largest Rust source parsed for a hover. Includes the 656 KB Platform persistence module.
@@ -68,12 +79,16 @@ const MAX_HITS: usize = 12;
 
 #[derive(Clone, Debug)]
 struct Work {
+    layout: Layout,
+    rooted: std::cell::Cell<bool>,
     remaining: std::cell::Cell<usize>,
     deadline: Instant,
 }
 impl Default for Work {
     fn default() -> Self {
         Self {
+            layout: Layout::default(),
+            rooted: std::cell::Cell::new(false),
             remaining: std::cell::Cell::new(240_000),
             deadline: Instant::now() + Duration::from_secs(2),
         }
@@ -92,6 +107,19 @@ impl Work {
             self.remaining.set(left - 1);
             true
         }
+    }
+    // Keep source text for coordinates and labels. Charge non-ASCII normalization by input
+    // length so adversarial combining sequences cannot bypass the shared semantic budget.
+    fn identifier_name<'s>(&self, spelling: &'s str) -> Cow<'s, str> {
+        let name = spelling.strip_prefix("r#").unwrap_or(spelling);
+        if name.len() > 200 || !name.is_ascii() {
+            let left = self.remaining.get().saturating_sub(name.len());
+            self.remaining.set(left);
+            if left > 0 && !name.is_ascii() {
+                return Cow::Owned(name.nfc().collect());
+            }
+        }
+        Cow::Borrowed(name)
     }
     fn complete(&self) -> bool {
         self.remaining.get() > 0 && Instant::now() < self.deadline
@@ -148,65 +176,68 @@ fn block_value_item(node: Node<'_>) -> bool {
                 .child_by_field_name("body")
                 .is_none_or(|body| body.kind() == "ordered_field_declaration_list"))
 }
-fn bare(s: &str) -> &str {
-    s.strip_prefix("r#").unwrap_or(s)
-}
-fn ident(s: &str) -> bool {
-    let s = bare(s);
-    s.len() <= 200 && ra_ap_rustc_lexer::is_ident(s)
-}
-fn same_ident(a: &str, b: &str) -> bool {
-    let (a, b) = (bare(a), bare(b));
-    a == b || ((!a.is_ascii() || !b.is_ascii()) && a.nfc().eq(b.nfc()))
-}
-fn named(node: Node<'_>, s: &str, name: &str) -> bool {
-    field(node, "name", s).is_some_and(|n| same_ident(n, name))
-}
-fn same_module(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_ident(a, b))
-}
-fn module_dir(module: &[impl AsRef<str>]) -> String {
-    module
-        .iter()
-        .map(|p| bare(p.as_ref()))
-        .collect::<Vec<_>>()
-        .join("/")
-}
 fn prefix_bytes(parts: &[impl AsRef<str>]) -> usize {
     parts.iter().map(|p| p.as_ref().len() + 2).sum()
 }
-
-fn module_path(path: &str) -> (String, Vec<&str>) {
-    let (root, relative) = if let Some((root, p)) = path.rsplit_once("/src/") {
-        (format!("{root}/src/"), p)
-    } else if let Some(p) = path.strip_prefix("src/") {
-        ("src/".into(), p)
-    } else {
-        (String::new(), path)
-    };
-    let mut module: Vec<_> = relative.trim_end_matches(".rs").split('/').collect();
-    if module
-        .last()
-        .is_some_and(|s| matches!(*s, "lib" | "main" | "mod"))
-    {
-        module.pop();
-    }
-    (root, module)
+fn named(work: &Work, node: Node<'_>, key: &str, s: &str, name: &str) -> bool {
+    field(node, key, s).is_some_and(|v| work.identifier_name(v) == work.identifier_name(name))
 }
 
-fn node_module(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option<Vec<String>> {
-    let mut module = module_path(path).1;
-    let nested = ancestors(work, node)
+fn same_path(work: &Work, left: &[String], right: &[String]) -> bool {
+    left.iter()
+        .map(|p| work.identifier_name(p))
+        .eq(right.iter().map(|p| work.identifier_name(p)))
+}
+
+fn module_directory(work: &Work, parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|p| work.identifier_name(p))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn ident(work: &Work, s: &str) -> bool {
+    let s = work.identifier_name(s);
+    s.len() <= 200 && ra_ap_rustc_lexer::is_ident(&s)
+}
+
+struct ModuleScope {
+    file_depth: usize,
+    segments: Vec<String>,
+    block_local_at: Option<usize>,
+}
+
+fn node_module(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option<ModuleScope> {
+    let mut segments = work.layout.segments(path);
+    let file_depth = segments.len();
+    let mut block_local_at = None;
+    let nested: Vec<_> = ancestors(work, node)
         .filter(|n| n.kind() == "mod_item")
-        .filter_map(|n| field(n, "name", s))
-        .take(MAX_DEPTH)
-        .collect::<Vec<_>>();
-    module.extend(nested.into_iter().rev());
-    (prefix_bytes(&module) <= MAX_LABEL).then(|| module.into_iter().map(str::to_owned).collect())
+        .collect();
+    let mut bytes = prefix_bytes(&segments);
+    for item in nested.into_iter().rev() {
+        if item.parent().is_some_and(|parent| parent.kind() == "block") {
+            block_local_at.get_or_insert(segments.len());
+        }
+        if let Some(name) = field(item, "name", s) {
+            bytes += name.len() + 2;
+            if bytes > MAX_LABEL {
+                return None;
+            }
+            segments.push(name.to_owned());
+        }
+    }
+    (bytes <= MAX_LABEL).then_some(ModuleScope {
+        file_depth,
+        segments,
+        block_local_at,
+    })
 }
 
 #[derive(Default)]
 struct Imports {
+    namespace: Namespace,
     explicit: Vec<String>,
     wildcard: bool,
 }
@@ -252,18 +283,36 @@ fn imports(
             }
         }
         "use_as_clause" => {
-            if field(node, "alias", s).is_some_and(|alias| same_ident(alias, name))
+            if named(work, node, "alias", s, name)
                 && let Some(p) = field(node, "path", s)
             {
-                out.explicit.push(join(p))
+                if p != "self" {
+                    out.explicit.push(join(p));
+                } else if out.namespace == Namespace::Type {
+                    out.explicit.push(if prefix.is_empty() {
+                        p.to_owned()
+                    } else {
+                        prefix.to_owned()
+                    });
+                }
+            }
+        }
+        "self" if out.namespace == Namespace::Type => {
+            // The grouped self leaf imports the prefix in the type namespace only.
+            let prefix_node = ancestors(work, node)
+                .take_while(|n| n.kind() != "use_declaration")
+                .find_map(|n| n.child_by_field_name("path"));
+            if prefix_node.is_some_and(|p| {
+                let leaf = p.child_by_field_name("name").unwrap_or(p);
+                work.identifier_name(text(leaf, s)) == work.identifier_name(name)
+            }) {
+                out.explicit.push(prefix.to_owned());
             }
         }
         "identifier" | "scoped_identifier" => {
             let raw = text(node, s);
-            if raw
-                .rsplit("::")
-                .next()
-                .is_some_and(|part| same_ident(part, name))
+            if raw.rsplit("::").next().map(|n| work.identifier_name(n))
+                == Some(work.identifier_name(name))
             {
                 out.explicit.push(join(raw));
             }
@@ -298,40 +347,11 @@ fn attribute_gate(
             Gate::Active
         };
     }
-    let Some(tree) = args.filter(|n| n.kind() == "token_tree") else {
+    let Some(tokens) = attribute_tokens(work, args, depth) else {
         return Gate::Possible;
     };
-    if !work.visit_depth(depth) || tree.child_count() > 128 {
-        return Gate::Possible;
-    }
-    let mut cursor = tree.walk();
-    let tokens: Vec<_> = tree
-        .children(&mut cursor)
-        .skip(1)
-        .take(tree.child_count().saturating_sub(2) as usize)
-        .take_while(|_| work.visit())
-        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
-        .collect();
     let mut groups = tokens.split(|n| text(*n, s) == ",");
-    let condition = match groups.next().unwrap_or_default() {
-        [v] => match text(*v, s) {
-            "true" => Gate::Active,
-            "false" => Gate::Inactive,
-            _ => Gate::Possible,
-        },
-        [op, empty]
-            if empty.kind() == "token_tree"
-                && empty.child_count() == 2
-                && empty.child(0).is_some_and(|n| n.kind() == "(") =>
-        {
-            match text(*op, s) {
-                "all" => Gate::Active,
-                "any" => Gate::Inactive,
-                _ => Gate::Possible,
-            }
-        }
-        _ => Gate::Possible,
-    };
+    let condition = config_condition(work, groups.next().unwrap_or_default(), s, depth + 1);
     if name == "cfg" {
         return condition;
     }
@@ -359,6 +379,56 @@ fn attribute_gate(
     }
 }
 
+fn attribute_tokens<'tree>(
+    work: &Work,
+    args: Option<Node<'tree>>,
+    depth: usize,
+) -> Option<Vec<Node<'tree>>> {
+    let tree = args.filter(|n| n.kind() == "token_tree")?;
+    if !work.visit_depth(depth) || tree.child_count() > 128 {
+        return None;
+    }
+    let mut cursor = tree.walk();
+    Some(
+        tree.children(&mut cursor)
+            .skip(1)
+            .take(tree.child_count().saturating_sub(2) as usize)
+            .take_while(|_| work.visit())
+            .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+            .collect(),
+    )
+}
+fn config_condition(work: &Work, nodes: &[Node<'_>], s: &str, depth: usize) -> Gate {
+    match nodes {
+        [value] => match text(*value, s) {
+            "true" => Gate::Active,
+            "false" => Gate::Inactive,
+            _ => Gate::Possible,
+        },
+        [op, args]
+            if args.kind() == "token_tree" && args.child(0).is_some_and(|n| n.kind() == "(") =>
+        {
+            let Some(tokens) = attribute_tokens(work, Some(*args), depth) else {
+                return Gate::Possible;
+            };
+            let mut predicates = tokens
+                .split(|n| text(*n, s) == ",")
+                .filter(|p| !p.is_empty())
+                .map(|p| config_condition(work, p, s, depth + 1));
+            match text(*op, s) {
+                "all" => predicates.max().unwrap_or(Gate::Active),
+                "any" => predicates.min().unwrap_or(Gate::Inactive),
+                "not" => match (predicates.next(), predicates.next()) {
+                    (Some(Gate::Active), None) => Gate::Inactive,
+                    (Some(Gate::Inactive), None) => Gate::Active,
+                    _ => Gate::Possible,
+                },
+                _ => Gate::Possible,
+            }
+        }
+        _ => Gate::Possible,
+    }
+}
 fn gate(work: &Work, node: Node<'_>, s: &str, module_path: bool) -> Gate {
     let Some(attr) = node.named_child(0) else {
         return Gate::Possible;
@@ -440,8 +510,9 @@ fn conditional(work: &Work, item: Node<'_>, s: &str, origin: Option<usize>) -> G
         .unwrap_or_default()
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Namespace {
+    #[default]
     Value,
     Type,
 }
@@ -457,12 +528,21 @@ fn binding(
     if !work.visit_depth(depth) {
         return Err(());
     }
-    for scope in ancestors(work, node).filter(|n| {
-        matches!(n.kind(), "block" | "source_file")
-            || (n.kind() == "declaration_list"
-                && n.parent().is_some_and(|p| p.kind() == "mod_item"))
-    }) {
-        let mut found = Imports::default();
+    for scope in ancestors(work, node) {
+        if namespace == Namespace::Type && generic_parameter(work, scope, s, name) {
+            // A projection through this parameter cannot be resolved as a concrete module.
+            return Err(());
+        }
+        let item_scope = matches!(scope.kind(), "block" | "source_file")
+            || (scope.kind() == "declaration_list"
+                && scope.parent().is_some_and(|p| p.kind() == "mod_item"));
+        if !item_scope {
+            continue;
+        }
+        let mut found = Imports {
+            namespace,
+            ..Default::default()
+        };
         let mut local = false;
         let mut alias = None;
         let mut cursor = scope.walk();
@@ -470,6 +550,26 @@ fn binding(
             .named_children(&mut cursor)
             .take_while(|_| work.visit())
         {
+            if namespace == Namespace::Type
+                && scope.kind() == "block"
+                && name != "Self"
+                && statement_macro(work, child, s).is_some()
+            {
+                return Err(());
+            }
+            if namespace == Namespace::Type && child.kind() == "extern_crate_declaration" {
+                let bound = field(child, "alias", s).or_else(|| field(child, "name", s));
+                if bound.is_some_and(|n| work.identifier_name(n) == work.identifier_name(name)) {
+                    match attached(work, child, s, false) {
+                        Gate::Inactive => {}
+                        Gate::Active if field(child, "name", s) == Some("self") => {
+                            found.explicit.push("crate".to_owned());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                continue;
+            }
             if child.kind() == "use_declaration" {
                 if let Some(arg) = child.child_by_field_name("argument") {
                     let gate = attached(work, child, s, false);
@@ -497,7 +597,7 @@ fn binding(
                         | "mod_item"
                 ),
             };
-            if !relevant || !named(child, s, name) {
+            if !relevant || !named(work, child, "name", s, name) {
                 continue;
             }
             let gate = conditional(work, child, s, Some(node.start_byte()));
@@ -565,71 +665,212 @@ fn pattern_mentions(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool
             break;
         }
         if matches!(n.kind(), "identifier" | "shorthand_field_identifier")
-            && same_ident(text(n, s), name)
+            && work.identifier_name(text(n, s)) == work.identifier_name(name)
         {
             return true;
         }
         if matches!(
             n.kind(),
-            "scoped_identifier" | "const_block" | "range_pattern" | "generic_pattern"
+            "scoped_identifier" | "generic_pattern" | "range_pattern" | "const_block"
         ) {
             continue;
         }
-        let ty = n.child_by_field_name("type");
+        let constructor = n.child_by_field_name("type");
         let guard = n.child_by_field_name("condition");
+        let macro_name = n.child_by_field_name("macro");
         let mut c = n.walk();
         stack.extend(
             n.named_children(&mut c)
                 .take_while(|_| work.visit())
-                .filter(|child| Some(*child) != ty && Some(*child) != guard)
+                .filter(|child| {
+                    Some(*child) != constructor
+                        && Some(*child) != macro_name
+                        && Some(*child) != guard
+                })
                 .map(|child| (child, depth + 1)),
         );
     }
     false
 }
 
+// A statement macro can emit a block-wide item, including one named only in its expansion.
+fn statement_macro<'tree>(work: &Work, statement: Node<'tree>, s: &str) -> Option<Node<'tree>> {
+    let invocation = match statement.kind() {
+        "macro_invocation" => statement,
+        "expression_statement" => statement
+            .named_child(0)
+            .filter(|n| n.kind() == "macro_invocation")?,
+        _ => return None,
+    };
+    (attached(work, statement, s, false) != Gate::Inactive).then_some(invocation)
+}
+
+fn macro_may_bind(work: &Work, statement: Node<'_>, s: &str, name: &str) -> bool {
+    let Some(invocation) = statement_macro(work, statement, s) else {
+        return false;
+    };
+    let mut cursor = invocation.walk();
+    invocation
+        .named_children(&mut cursor)
+        .take_while(|_| work.visit())
+        .any(|n| n.kind() == "token_tree" && macro_tokens_mention(work, n, s, name, 0))
+}
+
+fn macro_tokens_mention(work: &Work, tree: Node<'_>, s: &str, name: &str, depth: usize) -> bool {
+    if !work.visit_depth(depth) {
+        return true;
+    }
+    let mut cursor = tree.walk();
+    tree.children(&mut cursor)
+        .take_while(|_| work.visit())
+        .any(|token| {
+            if token.kind() == "token_tree" {
+                return macro_tokens_mention(work, token, s, name, depth + 1);
+            }
+            let spelling = text(token, s);
+            !token.is_extra()
+                && token.child_count() == 0
+                && ra_ap_rustc_lexer::is_ident(spelling.strip_prefix("r#").unwrap_or(spelling))
+                && work.identifier_name(spelling) == work.identifier_name(name)
+        })
+}
+
+// These items introduce names throughout their block. A braced struct only names a type.
+fn block_value_gate(work: &Work, item: Node<'_>, s: &str, name: &str) -> Gate {
+    let declares = match item.kind() {
+        "const_item" | "static_item" | "function_item" | "function_signature_item" => true,
+        "struct_item" => item
+            .child_by_field_name("body")
+            .is_none_or(|body| body.kind() == "ordered_field_declaration_list"),
+        "foreign_mod_item" => {
+            let Some(body) = item.child_by_field_name("body") else {
+                return Gate::Inactive;
+            };
+            let mut cursor = body.walk();
+            let matches = body
+                .named_children(&mut cursor)
+                .take_while(|_| work.visit())
+                .any(|child| {
+                    (function(child) || child.kind() == "static_item")
+                        && named(work, child, "name", s, name)
+                        && attached(work, child, s, false) != Gate::Inactive
+                });
+            return if matches {
+                attached(work, item, s, false)
+            } else {
+                Gate::Inactive
+            };
+        }
+        _ => false,
+    };
+    if declares && named(work, item, "name", s, name) {
+        attached(work, item, s, false)
+    } else {
+        Gate::Inactive
+    }
+}
+
+// Err means that this block can supply the value but cannot establish its type.
+fn block_receiver_item<'tree>(
+    work: &Work,
+    block: Node<'tree>,
+    s: &str,
+    name: &str,
+) -> Result<Option<Node<'tree>>, ()> {
+    let mut declaration = None;
+    let mut imported = Imports::default();
+    let mut cursor = block.walk();
+    for item in block
+        .named_children(&mut cursor)
+        .take_while(|_| work.visit())
+    {
+        // A macro can introduce a block-wide const, static or import with a fixed name.
+        if statement_macro(work, item, s).is_some() {
+            return Err(());
+        }
+        if item.kind() == "use_declaration" {
+            if let Some(arg) = item.child_by_field_name("argument")
+                && attached(work, item, s, false) != Gate::Inactive
+            {
+                imports(work, arg, s, "", name, &mut imported, 0);
+            }
+            continue;
+        }
+        match block_value_gate(work, item, s, name) {
+            Gate::Inactive => continue,
+            Gate::Active
+                if declaration.is_none() && matches!(item.kind(), "const_item" | "static_item") =>
+            {
+                declaration = Some(item);
+            }
+            _ => return Err(()),
+        }
+    }
+    // A named declaration has priority over a glob in the same scope.
+    if !imported.explicit.is_empty() || (imported.wildcard && declaration.is_none()) {
+        return Err(());
+    }
+    Ok(declaration)
+}
+
+// A function can refer to items in its enclosing blocks. Its parameters and local
+// variables are visible only until the next nested function. Modules start a fresh scope.
+fn value_scopes<'a, 'tree: 'a>(
+    work: &'a Work,
+    node: Node<'tree>,
+) -> impl Iterator<Item = (Node<'tree>, bool)> + 'a {
+    let mut locals_visible = true;
+    ancestors(work, node)
+        .take_while(|n| n.kind() != "mod_item")
+        .map(move |scope| {
+            let visible = locals_visible;
+            if function(scope) {
+                locals_visible = false;
+            }
+            (scope, visible)
+        })
+}
+
 // A local item or binding in the value namespace can shadow a module-level function.
 fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
-    for scope in ancestors(work, node) {
-        if scope_binds(work, scope, node.start_byte(), s, name) {
+    for (scope, locals_visible) in value_scopes(work, node) {
+        if locals_visible && pattern_in_scope(work, scope, node.start_byte(), s, name) {
             return true;
         }
         match scope.kind() {
             "block" => {
                 let mut c = scope.walk();
                 for child in scope.named_children(&mut c).take_while(|_| work.visit()) {
-                    let shadows = (block_value_item(child) && named(child, s, name))
-                        || (child.kind() == "let_declaration"
+                    let shadows = statement_macro(work, child, s).is_some()
+                        || block_value_gate(work, child, s, name) != Gate::Inactive
+                        || (locals_visible
+                            && child.kind() == "let_declaration"
                             && child.end_byte() <= node.start_byte()
                             && child
                                 .child_by_field_name("pattern")
-                                .is_some_and(|p| pattern_mentions(work, p, s, name)));
-                    if shadows && attached(work, child, s, false) != Gate::Inactive {
+                                .is_some_and(|p| pattern_mentions(work, p, s, name))
+                            && attached(work, child, s, false) != Gate::Inactive);
+                    if shadows {
                         return true;
                     }
                 }
             }
-            "match_arm" | "closure_expression" => {
-                let pattern = scope
-                    .child_by_field_name("pattern")
-                    .or_else(|| scope.child_by_field_name("parameters"));
-                if pattern.is_some_and(|p| pattern_mentions(work, p, s, name)) {
-                    return true;
-                }
-            }
-            _ if function(scope) => {
+            _ if locals_visible && function(scope) => {
                 let Some(params) = scope.child_by_field_name("parameters") else {
-                    return false;
+                    return true;
                 };
                 let mut c = params.walk();
-                return params
+                if params
                     .named_children(&mut c)
                     .take_while(|_| work.visit())
                     .any(|p| {
                         p.child_by_field_name("pattern")
                             .is_some_and(|n| pattern_mentions(work, n, s, name))
                             && attached(work, p, s, false) != Gate::Inactive
-                    });
+                    })
+                {
+                    return true;
+                }
             }
             _ => {}
         }
@@ -637,53 +878,101 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
     false
 }
 
-fn generic_parameter(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
-    ancestors(work, node)
-        .filter_map(|n| n.child_by_field_name("type_parameters"))
-        .any(|params| {
-            let mut c = params.walk();
+fn generic_parameter(work: &Work, scope: Node<'_>, s: &str, name: &str) -> bool {
+    scope
+        .child_by_field_name("type_parameters")
+        .is_some_and(|params| {
+            let mut cursor = params.walk();
             params
-                .named_children(&mut c)
+                .named_children(&mut cursor)
                 .take_while(|_| work.visit())
-                .any(|p| p.kind() == "type_parameter" && named(p, s, name))
+                .any(|p| {
+                    p.kind() == "type_parameter"
+                        && named(work, p, "name", s, name)
+                        && attached(work, p, s, false) != Gate::Inactive
+                })
         })
 }
 
-fn scope_binds(work: &Work, scope: Node<'_>, at: usize, s: &str, name: &str) -> bool {
+fn parameter_trivia(n: Node<'_>) -> bool {
+    matches!(
+        n.kind(),
+        "ERROR" | "attribute_item" | "line_comment" | "block_comment"
+    )
+}
+
+// The grammar recovers closure attributes as ERROR nodes. Reparse only the bounded prefix up to
+// this parameter, stopping at its comma; malformed and oversized attributes cannot disable a binding.
+fn disabled_parameter(work: &Work, param: Node<'_>, s: &str) -> Option<bool> {
+    let first = std::iter::successors(param.prev_sibling(), |n| n.prev_sibling())
+        .take_while(|n| work.visit() && parameter_trivia(*n))
+        .last()?;
+    let raw = &s[first.start_byte()..param.start_byte()];
+    if raw.len() > 1024 {
+        return None;
+    }
+    let wrapped = format!("{raw} fn param(){{}}");
+    let tree = parse(work, &wrapped)?;
+    let root = tree.root_node();
+    let item = root.named_descendant_for_byte_range(raw.len() + 1, wrapped.len())?;
+    Some(
+        !root.has_error()
+            && item.kind() == "function_item"
+            && attached(work, item, &wrapped, false) == Gate::Inactive,
+    )
+}
+
+fn pattern_in_scope(work: &Work, scope: Node<'_>, at: usize, s: &str, name: &str) -> bool {
+    let inside = |field| {
+        scope
+            .child_by_field_name(field)
+            .is_some_and(|n| n.byte_range().contains(&at))
+    };
     let binds = |n: Node<'_>| {
-        n.child_by_field_name("pattern")
-            .is_some_and(|p| pattern_mentions(work, p, s, name))
+        let pattern = n.child_by_field_name("pattern").unwrap_or(n);
+        attached(work, n, s, false) != Gate::Inactive && pattern_mentions(work, pattern, s, name)
     };
-    if scope.kind() == "for_expression" {
-        return scope
-            .child_by_field_name("body")
-            .is_some_and(|b| b.byte_range().contains(&at))
-            && binds(scope);
-    }
-    if scope
-        .child_by_field_name("alternative")
-        .is_some_and(|n| n.byte_range().contains(&at))
-    {
-        return false;
-    }
-    // A match guard is stored on the pattern, but its let bindings extend into the arm body.
-    let condition_owner = match scope.kind() {
-        "match_arm" => scope.child_by_field_name("pattern"),
-        "if_expression" | "while_expression" => Some(scope),
-        _ => None,
-    };
-    let Some(cond) = condition_owner.and_then(|owner| owner.child_by_field_name("condition"))
-    else {
-        return false;
-    };
-    let visible = |n: Node<'_>| n.kind() == "let_condition" && n.end_byte() <= at && binds(n);
-    if cond.kind() == "let_chain" {
-        let mut c = cond.walk();
-        cond.named_children(&mut c)
-            .take_while(|_| work.visit())
-            .any(visible)
-    } else {
+    let condition_binds = |owner: Node<'_>| {
+        let Some(cond) = owner.child_by_field_name("condition") else {
+            return false;
+        };
+        let visible = |n: Node<'_>| n.kind() == "let_condition" && n.end_byte() <= at && binds(n);
+        let mut cursor = cond.walk();
         visible(cond)
+            || (cond.kind() == "let_chain"
+                && cond
+                    .named_children(&mut cursor)
+                    .take_while(|_| work.visit())
+                    .any(visible))
+    };
+    match scope.kind() {
+        "for_expression" if inside("body") => {
+            scope.child_by_field_name("pattern").is_some_and(binds)
+        }
+        "match_arm" => scope.child_by_field_name("pattern").is_some_and(|p| {
+            let condition = p.child_by_field_name("condition");
+            let mut cursor = p.walk();
+            p.named_children(&mut cursor)
+                .take_while(|_| work.visit())
+                .find(|n| !n.is_extra() && Some(*n) != condition)
+                .is_some_and(binds)
+                || condition_binds(p)
+        }),
+        "closure_expression" if inside("body") => {
+            scope.child_by_field_name("parameters").is_some_and(|p| {
+                let mut cursor = p.walk();
+                p.named_children(&mut cursor)
+                    .take_while(|_| work.visit())
+                    .filter(|n| !parameter_trivia(*n))
+                    .any(|n| binds(n) && disabled_parameter(work, n, s) != Some(true))
+            })
+        }
+        "if_expression" | "while_expression"
+            if inside("condition") || inside("consequence") || inside("body") =>
+        {
+            condition_binds(scope)
+        }
+        _ => false,
     }
 }
 
@@ -701,36 +990,43 @@ fn receiver_type<'tree>(
         return (gate == Gate::Active)
             .then(|| (owner, form.filter(|_| owner.kind() != "reference_type")));
     }
-    if !ident(receiver) {
+    if !ident(work, receiver) {
         return None;
     }
     let mut candidate = None;
     let mut consider = |binding: Node<'tree>| -> Option<Gate> {
-        let pattern = binding.child_by_field_name("pattern")?;
-        if !pattern_mentions(work, pattern, s, receiver) {
-            return Some(Gate::Inactive);
+        let pattern = binding.child_by_field_name("pattern");
+        if let Some(pattern) = pattern {
+            if !pattern_mentions(work, pattern, s, receiver) {
+                return Some(Gate::Inactive);
+            }
+        } else if !matches!(binding.kind(), "const_item" | "static_item") {
+            return None;
         }
         let gate = attached(work, binding, s, false);
         if gate == Gate::Inactive {
             return Some(gate);
         }
         // The annotation belongs to the whole binding, never to a destructured field.
-        if !same_ident(text(pattern, s), receiver) {
+        if pattern.is_some_and(|p| {
+            p.kind() != "identifier"
+                || work.identifier_name(text(p, s)) != work.identifier_name(receiver)
+        }) {
             return None;
         }
         let ty = binding.child_by_field_name("type")?;
         let form = Receiver::from_type(work, ty);
         if let Some((other, other_form)) = candidate
             && (form != other_form
-                || type_path(work, path, ty, s)? != type_path(work, path, other, s)?)
+                || !type_path(work, path, ty, s)?.agrees(work, &type_path(work, path, other, s)?))
         {
             return None;
         }
         candidate = Some((ty, form));
         Some(gate)
     };
-    for scope in ancestors(work, node) {
-        if scope_binds(work, scope, node.start_byte(), s, receiver) {
+    for (scope, locals_visible) in value_scopes(work, node) {
+        if locals_visible && pattern_in_scope(work, scope, node.start_byte(), s, receiver) {
             return None;
         }
         if scope.kind() == "block" {
@@ -740,39 +1036,22 @@ fn receiver_type<'tree>(
             cursor.goto_first_child_for_byte(node.start_byte())?;
             while cursor.goto_previous_sibling() && work.visit() {
                 let binding = cursor.node();
-                if binding.kind() == "let_declaration" && consider(binding)? == Gate::Active {
+                if macro_may_bind(work, binding, s, receiver) {
+                    return None;
+                }
+                if locals_visible
+                    && binding.kind() == "let_declaration"
+                    && consider(binding)? == Gate::Active
+                {
                     return candidate;
                 }
             }
-            // Items and imports are visible throughout the block, including before their declaration.
-            for item in scope
-                .named_children(&mut cursor)
-                .take_while(|_| work.visit())
-            {
-                let shadows = if item.kind() == "use_declaration" {
-                    let mut found = Imports::default();
-                    imports(
-                        work,
-                        item.child_by_field_name("argument")?,
-                        s,
-                        "",
-                        receiver,
-                        &mut found,
-                        0,
-                    );
-                    found.wildcard || !found.explicit.is_empty()
-                } else {
-                    block_value_item(item) && named(item, s, receiver)
-                };
-                if shadows && attached(work, item, s, false) != Gate::Inactive {
-                    return None;
-                }
+            if let Some(item) = block_receiver_item(work, scope, s, receiver).ok()? {
+                consider(item)?;
+                return candidate;
             }
         }
-        if matches!(scope.kind(), "closure_expression" | "match_arm") {
-            return None;
-        }
-        if function(scope) {
+        if locals_visible && function(scope) {
             let params = scope.child_by_field_name("parameters")?;
             let mut cursor = params.walk();
             let mut active = false;
@@ -784,7 +1063,9 @@ fn receiver_type<'tree>(
                     active |= consider(param)? == Gate::Active;
                 }
             }
-            return if active { candidate } else { None };
+            if active {
+                return candidate;
+            }
         }
     }
     None
@@ -794,10 +1075,10 @@ fn destination(
     work: &Work,
     parts: &str,
     namespace: Namespace,
-    here: &[String],
+    here: &ModuleScope,
     node: Node<'_>,
     s: &str,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, bool)> {
     let mut split = parts.split("::");
     let first = split.next()?;
     let imported = match first {
@@ -810,10 +1091,11 @@ fn destination(
         .split("::")
         .chain(split)
         .peekable();
-    let mut base = here.to_vec();
+    let mut base = here.segments.clone();
     match all.peek().copied()? {
         "crate" => {
             all.next();
+            work.rooted.set(true);
             base.clear();
         }
         "self" => {
@@ -826,29 +1108,39 @@ fn destination(
             }
         }
         // Without an explicit local root, external crates and prelude symbols cannot be inferred.
-        name if imported.is_some() && !same_ident(name, first) => return None,
+        name if imported.is_some() && work.identifier_name(name) != work.identifier_name(first) => {
+            return None;
+        }
         _ => {}
+    }
+    // A block-local module can only reach the conventional tree through a rooted path.
+    if here.block_local_at.is_some_and(|first| base.len() > first) {
+        return None;
+    }
+    let needs_attachment = base.len() < here.file_depth;
+    if needs_attachment {
+        work.rooted.set(true);
     }
     let mut bytes = prefix_bytes(&base);
     for part in all {
         bytes += part.len() + 2;
-        if !ident(part) || base.len() >= MAX_DEPTH || bytes - 2 > MAX_LABEL {
+        if !ident(work, part) || base.len() >= MAX_DEPTH || bytes - 2 > MAX_LABEL {
             return None;
         }
         base.push(part.to_string());
     }
-    Some(base)
+    Some((base, needs_attachment))
 }
 
-fn module_files(path: &str, module: &[impl AsRef<str>]) -> Vec<String> {
-    let (root, _) = module_path(path);
+fn module_files(work: &Work, path: &str, module: &[String]) -> Vec<String> {
+    let root = &work.layout.directory;
     let mut files = Vec::new();
     // A module may be defined inline in one of its ancestor files.
     for depth in (1..=module.len()).rev().take(6) {
-        let dir = module_dir(&module[..depth]);
+        let dir = module_directory(work, &module[..depth]);
         files.extend([format!("{root}{dir}.rs"), format!("{root}{dir}/mod.rs")]);
     }
-    files.extend([format!("{root}lib.rs"), format!("{root}main.rs")]);
+    files.extend(work.layout.roots.iter().cloned());
     files.retain(|p| p != path && crate::blob::is_tree_path(p));
     files
 }
@@ -1000,7 +1292,9 @@ fn definition(
     Some(SymbolDefinition {
         unproven: false,
         trait_method: false,
+        associated: associated_container(node).is_some(),
         blanket_arity: None,
+        needs_attachment: false,
         path: path.to_string(),
         line: u32::try_from(name.start_position().row + 1).ok()?,
         column: u32::try_from(name.start_position().column).ok()?,
@@ -1015,10 +1309,18 @@ fn associated_container(node: Node<'_>) -> Option<Node<'_>> {
         .filter(|n| matches!(n.kind(), "impl_item" | "trait_item"))
 }
 
-#[derive(PartialEq, Eq)]
 struct DeclarationPath {
+    needs_attachment: bool,
     segments: Vec<String>,
     specialized: bool,
+}
+
+impl DeclarationPath {
+    fn agrees(&self, work: &Work, other: &Self) -> bool {
+        self.specialized == other.specialized
+            && self.needs_attachment == other.needs_attachment
+            && same_path(work, &self.segments, &other.segments)
+    }
 }
 
 // Resolve an impl's self type where the impl is written. Its lexical module can differ from
@@ -1038,12 +1340,12 @@ fn type_path(work: &Work, path: &str, ty: Node<'_>, s: &str) -> Option<Declarati
             }
             "type_identifier" | "scoped_type_identifier" => {
                 let name = text(nominal, s);
-                if generic_parameter(work, ty, s, name) {
-                    return None;
-                }
                 let here = node_module(work, path, ty, s)?;
+                let (segments, needs_attachment) =
+                    destination(work, name, Namespace::Type, &here, ty, s)?;
                 return Some(DeclarationPath {
-                    segments: destination(work, name, Namespace::Type, &here, ty, s)?,
+                    segments,
+                    needs_attachment,
                     specialized,
                 });
             }
@@ -1058,7 +1360,7 @@ fn declaration_scope(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option
     if let Some(item) = container.filter(|n| n.kind() == "impl_item") {
         return type_path(work, path, item.child_by_field_name("type")?, s);
     }
-    let mut segments = node_module(work, path, node, s)?;
+    let mut segments = node_module(work, path, node, s)?.segments;
     if let Some(item) = container {
         let name = field(item, "name", s)?;
         if prefix_bytes(&segments) + name.len() > MAX_LABEL {
@@ -1067,9 +1369,31 @@ fn declaration_scope(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option
         segments.push(name.to_owned());
     }
     Some(DeclarationPath {
+        needs_attachment: false,
         segments,
         specialized: false,
     })
+}
+
+// A unit or tuple variant occupies the value namespace ahead of an associated function.
+fn has_value_constructor(work: &Work, item: Node<'_>, s: &str, name: &str) -> bool {
+    if item.kind() != "enum_item" {
+        return false;
+    }
+    let Some(body) = item.child_by_field_name("body") else {
+        return false;
+    };
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor)
+        .take_while(|_| work.visit())
+        .any(|variant| {
+            variant.kind() == "enum_variant"
+                && named(work, variant, "name", s, name)
+                && variant
+                    .child_by_field_name("body")
+                    .is_none_or(|b| b.kind() == "ordered_field_declaration_list")
+                && attached(work, variant, s, false) != Gate::Inactive
+        })
 }
 
 fn matches_in(
@@ -1089,22 +1413,28 @@ fn matches_in(
             break;
         }
         if matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
-            && q.owner.as_deref().is_some_and(|o| named(n, s, o))
-            && node_module(work, path, n, s).is_some_and(|m| same_module(&m, &q.module))
+            && q.owner
+                .as_deref()
+                .is_some_and(|o| named(work, n, "name", s, o))
+            && node_module(work, path, n, s)
+                .is_some_and(|m| same_path(work, &m.segments, &q.module))
         {
-            nominal.include(Nominal::declaration(
-                work,
-                n,
-                s,
-                conditional(work, n, s, origin),
-            ));
+            let gate = conditional(work, n, s, origin);
+            if matches!(q.kind, CallKind::Qualified | CallKind::Associated)
+                && gate != Gate::Inactive
+                && has_value_constructor(work, n, s, &q.name)
+            {
+                nominal.include(Nominal::ValueConstructor);
+            } else {
+                nominal.include(Nominal::declaration(work, n, s, gate));
+            }
         }
         if function(n) {
-            if !named(n, s, &q.name) {
+            if !named(work, n, "name", s, &q.name) {
                 continue;
             }
             let container = associated_container(n);
-            if container.is_some() != (q.kind != CallKind::Free) {
+            if q.kind != CallKind::Qualified && container.is_some() != (q.kind != CallKind::Free) {
                 continue;
             }
             let receiver = if q.kind == CallKind::Method {
@@ -1128,14 +1458,13 @@ fn matches_in(
             if q.owner.is_some() && container.is_some_and(|i| i.kind() == "trait_item") {
                 continue;
             }
-            if q.owner.is_some() && trait_impl && q.kind != CallKind::Method {
-                continue;
-            }
             let Some(scope) = declaration_scope(work, path, n, s) else {
                 incomplete = true;
                 continue;
             };
-            let (module, own) = if q.kind != CallKind::Free {
+            // A qualified path can name a function in a module or an associated function.
+            // Both are compared to their source-declared scope.
+            let (module, own) = if q.owner.is_some() || container.is_some() {
                 let Some((owner, module)) = scope.segments.split_last() else {
                     continue;
                 };
@@ -1143,14 +1472,20 @@ fn matches_in(
             } else {
                 (scope.segments.as_slice(), None)
             };
-            if !same_module(module, &q.module)
-                || q.owner
-                    .as_ref()
-                    .is_some_and(|o| !own.is_some_and(|name| same_ident(name, o)))
+            if !same_path(work, module, &q.module)
+                || q.owner.as_ref().is_some_and(|o| {
+                    Some(work.identifier_name(o)) != own.map(|n| work.identifier_name(n))
+                })
             {
                 continue;
             }
-            let gate = conditional(work, n, s, origin);
+            let mut gate = conditional(work, n, s, origin);
+            if gate != Gate::Inactive
+                && container.is_some_and(|i| i.kind() == "impl_item")
+                && !trait_impl
+            {
+                gate = gate.max(visibility::inherent(work, path, n, s, &q.caller_module));
+            }
             if gate == Gate::Inactive {
                 continue;
             }
@@ -1158,6 +1493,7 @@ fn matches_in(
                 incomplete = true;
                 continue;
             };
+            d.needs_attachment = scope.needs_attachment;
             d.trait_method = trait_impl;
             d.unproven = trait_impl || gate == Gate::Possible || receiver == Gate::Possible;
             if scope.specialized || q.generic_receiver {
@@ -1184,132 +1520,67 @@ fn matches_in(
     (out, incomplete, nominal)
 }
 
-/// Conventional module relationships relevant to this lookup. Custom path attributes and macro expansion
-/// cannot prove a conventional destination.
-fn children(work: &Work, path: &str, s: &str, tree: &Tree, wanted: &[String]) -> Vec<String> {
-    let (root, _) = module_path(path);
-    let mut out = Vec::new();
-    let mut stack = vec![(tree.root_node(), 0)];
-    while let Some((node, depth)) = stack.pop() {
-        if !work.visit_depth(depth) {
-            break;
-        }
-        if node.kind() == "mod_item" {
-            if attached(work, node, s, true) != Gate::Active
-                || conditional(work, node, s, None) != Gate::Active
-            {
-                continue;
-            }
-            if node.child_by_field_name("body").is_none() {
-                let Some(parts) = node_module(work, path, node, s) else {
-                    continue;
-                };
-                let module = module_dir(&parts);
-                for file in [
-                    format!("{root}{module}.rs"),
-                    format!("{root}{module}/mod.rs"),
-                ] {
-                    if wanted.contains(&file) && !out.contains(&file) {
-                        out.push(file);
-                    }
-                }
-                continue;
-            }
-        }
-        if matches!(node.kind(), "source_file" | "mod_item" | "declaration_list") {
-            let mut cursor = node.walk();
-            stack.extend(
-                node.named_children(&mut cursor)
-                    .take_while(|_| work.visit())
-                    .filter(|n| matches!(n.kind(), "mod_item" | "declaration_list"))
-                    .map(|n| (n, depth + 1)),
-            );
-        }
-    }
-    out
-}
-
-fn reachable<'a>(root: &'a str, graph: &'a BTreeMap<String, Vec<String>>) -> BTreeSet<&'a str> {
-    let mut visited = BTreeSet::new();
-    let mut todo = vec![root];
-    while let Some(path) = todo.pop() {
-        if visited.insert(path)
-            && let Some(children) = graph.get(path)
-        {
-            todo.extend(children.iter().map(String::as_str));
-        }
-    }
-    visited
-}
-
 impl SymbolLookup {
     /// Finish the search in loaded module files. Source files are untrusted; only a chain of conventional
-    /// module declarations from a shared crate root (or the reviewed file) confirms a cross-file candidate.
+    /// module declarations from a shared crate root confirms a cross-file candidate.
     /// The boolean indicates completeness within the supported source proof.
     pub fn resolve<'a>(
         &self,
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> (Vec<SymbolDefinition>, bool) {
-        self.resolve_with_budget(files).unwrap_or_default()
+        self.clone().resolve_round(files).unwrap_or_default()
     }
 
-    /// Returns None when the CPU-phase deadline or work budget interrupts the search.
-    /// The caller can retry that position. Incomplete source evidence is a completed search.
-    pub fn resolve_with_budget<'a>(
-        &self,
+    /// Resolve loaded files and replace `paths` with bounded reads that can distinguish an
+    /// uninspected alternate target. Processing limits carry over into a subsequent round.
+    pub fn resolve_round<'a>(
+        &mut self,
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Option<(Vec<SymbolDefinition>, bool)> {
         let mut budget = self.work.clone();
         budget.deadline = Instant::now() + self.remaining_time;
-        let work = &budget;
-        let mut graph = BTreeMap::from([(self.origin.clone(), self.children.clone())]);
-        let mut candidates = Vec::new();
-        let mut incomplete_paths = Vec::new();
-        let mut remote_nominals = Vec::new();
+        let files: BTreeMap<_, _> = files.into_iter().take(97).collect();
+        let mut missing = std::collections::BTreeSet::new();
+        let result = if files.len() > 96 {
+            Some((Vec::new(), false))
+        } else if self.position.is_some() {
+            self.resolve_targets(&mut budget, &files, &mut missing)
+        } else {
+            self.resolve_in_files(&budget, files)
+        };
+        self.paths = missing.into_iter().take(12).collect();
+        self.work.remaining.set(budget.remaining.get());
+        self.remaining_time = budget.deadline.saturating_duration_since(Instant::now());
+        result
+    }
+
+    fn resolve_in_files<'a>(
+        &self,
+        budget: &Work,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<(Vec<SymbolDefinition>, bool)> {
+        let work = budget;
+        let mut found = self.local.clone();
+        let mut nominal = self.nominal;
         let mut complete = !self.uncertain;
-        let mut wanted = self.paths.clone();
-        wanted.push(self.origin.clone());
         for (path, source) in files {
-            if !self.paths.iter().any(|p| p == path) {
+            if path == self.origin || !work.layout.modules.contains_key(path) {
                 continue;
             }
-            if let Some(tree) = parse(work, source) {
-                graph.insert(
-                    path.to_owned(),
-                    children(work, path, source, &tree, &wanted),
-                );
-                let (hits, incomplete, nominal) = matches_in(work, path, source, &tree, self, None);
-                remote_nominals.push((path, nominal));
-                candidates.extend(hits);
-                if incomplete {
-                    incomplete_paths.push(path);
-                }
-            } else {
+            let tree = parse(work, source)?;
+            let (mut hits, incomplete, other) = matches_in(work, path, source, &tree, self, None);
+            found.append(&mut hits);
+            complete &= !incomplete;
+            nominal.include(other);
+        }
+        // An opaque type declaration cannot exclude a same-named enum constructor.
+        if matches!(self.kind, CallKind::Associated | CallKind::Qualified) {
+            if found.iter().any(|d| !d.associated) && nominal != Nominal::Missing {
                 complete = false;
             }
-        }
-        let mut allowed = reachable(&self.origin, &graph);
-        let (root, _) = module_path(&self.origin);
-        for basename in ["lib.rs", "main.rs"] {
-            let filename = format!("{root}{basename}");
-            if let Some((path, _)) = graph.get_key_value(&filename) {
-                let reached = reachable(path, &graph);
-                if reached.contains(self.origin.as_str()) {
-                    allowed.extend(reached);
-                }
-            }
-        }
-        let mut found = self.local.clone();
-        found.extend(
-            candidates
-                .into_iter()
-                .filter(|d| allowed.contains(d.path.as_str())),
-        );
-        complete &= !incomplete_paths.iter().any(|path| allowed.contains(path));
-        let mut nominal = self.nominal;
-        for (path, other) in remote_nominals {
-            if allowed.contains(path) {
-                nominal.include(other);
+            if matches!(nominal, Nominal::ValueConstructor | Nominal::Missing) {
+                found.retain(|d| !d.associated);
+                complete &= !found.is_empty();
             }
         }
         let proven = |d: &SymbolDefinition| {
@@ -1317,8 +1588,8 @@ impl SymbolLookup {
                 && d.blanket_arity
                     .is_none_or(|arity| nominal == Nominal::Plain(arity))
         };
-        // At the first receiver type, an applicable inherent method precedes traits.
-        if complete && self.kind == CallKind::Method && found.iter().any(proven) {
+        // An accessible, proven inherent method precedes traits for this receiver or type.
+        if complete && self.kind != CallKind::Free && found.iter().any(proven) {
             found.retain(|d| !d.trait_method);
         }
         complete &= found.iter().all(proven);
@@ -1336,9 +1607,24 @@ fn lookup_with_work(
     s: &str,
     line: u32,
     column: u32,
-    budget: Work,
+    mut budget: Work,
 ) -> Option<SymbolLookup> {
-    let work = &budget;
+    let contextual = !budget.layout.roots.is_empty();
+    if !contextual {
+        budget.layout = Layout::for_origin(path);
+    }
+    lookup_in(path, s, line, column, &budget, contextual)
+}
+
+fn lookup_in(
+    path: &str,
+    s: &str,
+    line: u32,
+    column: u32,
+    budget: &Work,
+    contextual: bool,
+) -> Option<SymbolLookup> {
+    let work = budget;
     let row = usize::try_from(line.checked_sub(1)?).ok()?;
     let col = usize::try_from(column).ok()?;
     let tree = parse(work, s)?;
@@ -1366,14 +1652,15 @@ fn lookup_with_work(
         return None;
     }
     let name = text(n, s);
-    if !ident(name) {
+    if !ident(work, name) {
         return None;
     }
     let parent = n.parent()?;
+    let caller = node_module(work, path, n, s)?;
     let mut q = SymbolLookup {
         origin: path.to_owned(),
         name: name.to_owned(),
-        module: node_module(work, path, n, s)?,
+        module: caller.segments.clone(),
         ..Default::default()
     };
     if function(parent) && parent.child_by_field_name("name") == Some(n) {
@@ -1386,7 +1673,7 @@ fn lookup_with_work(
             return None;
         }
         q.remaining_time = budget.deadline.saturating_duration_since(Instant::now());
-        q.work = budget;
+        q.work = budget.clone();
         return Some(q);
     }
     let callee = if matches!(parent.kind(), "field_expression" | "scoped_identifier")
@@ -1411,7 +1698,9 @@ fn lookup_with_work(
     if callee == n && local_binding(work, n, s, &q.name) {
         return None;
     }
-    let here = q.module.clone();
+    // Only the conventional ancestors prove visibility of declarations in indexed modules.
+    let conventional = caller.block_local_at.unwrap_or(caller.segments.len());
+    q.caller_module = caller.segments[..conventional].to_vec();
     if callee.kind() == "field_expression" {
         q.kind = CallKind::Method;
         if let Some((declaration, form)) =
@@ -1420,13 +1709,16 @@ fn lookup_with_work(
             q.receiver = form;
             let mut ty = type_path(work, path, declaration, s)?;
             q.generic_receiver = ty.specialized;
+            q.needs_attachment = ty.needs_attachment;
             q.owner = ty.segments.pop();
             q.module = ty.segments;
+        } else if caller.block_local_at.is_some() {
+            return None;
         } else {
             q.uncertain = true;
         }
     } else {
-        let mut qualified = destination(
+        let (mut qualified, needs_attachment) = destination(
             work,
             text(callee, s),
             if callee == n {
@@ -1434,29 +1726,23 @@ fn lookup_with_work(
             } else {
                 Namespace::Type
             },
-            &here,
+            &caller,
             n,
             s,
         )?;
+        q.needs_attachment = needs_attachment;
         q.name = qualified.pop()?;
-        if qualified
-            .last()
-            .is_some_and(|last| bare(last).starts_with(char::is_uppercase))
-        {
-            q.kind = CallKind::Associated;
+        if callee != n && !qualified.is_empty() {
+            q.kind = CallKind::Qualified;
             q.owner = qualified.pop();
-            if q.owner
-                .as_deref()
-                .is_some_and(|o| generic_parameter(work, n, s, o))
-            {
-                return None;
-            }
             if q.owner.as_deref() == Some("Self") {
+                q.kind = CallKind::Associated;
                 let ty = ancestors(work, n)
                     .find(|p| p.kind() == "impl_item")?
                     .child_by_field_name("type")?;
                 let owner = type_path(work, path, ty, s)?;
                 q.generic_receiver = owner.specialized;
+                q.needs_attachment |= owner.needs_attachment;
                 qualified = owner.segments;
                 q.owner = qualified.pop();
             }
@@ -1467,26 +1753,51 @@ fn lookup_with_work(
     q.nominal = nominal;
     q.local = hits;
     q.uncertain |= incomplete;
-    if !same_module(&q.module, &here) {
-        q.paths = module_files(path, &q.module);
-        q.paths.extend(module_files(path, &module_path(path).1));
+    if q.needs_attachment
+        || q.local.iter().any(|d| d.needs_attachment)
+        || (q.kind == CallKind::Qualified && q.local.is_empty())
+        || !same_path(work, &q.module, &q.caller_module)
+    {
+        let mut scope = q.module.clone();
+        if q.kind == CallKind::Qualified {
+            scope.extend(q.owner.iter().cloned());
+        }
+        q.paths = module_files(work, path, &scope);
+        q.paths
+            .extend(module_files(work, path, &work.layout.segments(path)));
         q.paths.sort();
         q.paths.dedup();
-        let mut wanted = q.paths.clone();
-        wanted.push(path.to_owned());
-        q.children = children(work, path, s, &tree, &wanted);
     }
     if !work.complete() {
         return None;
     }
+    if !contextual && (work.rooted.get() || !q.paths.is_empty()) {
+        q.position = Some((line, column, s.into()));
+    }
     q.remaining_time = budget.deadline.saturating_duration_since(Instant::now());
-    q.work = budget;
+    q.work = budget.clone();
     Some(q)
 }
 
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    #[test]
+    fn unicode_comparison_uses_the_shared_work_budget() {
+        let work = Work::default();
+        work.remaining.set(100);
+        assert!(matches!(
+            work.identifier_name("r#ascii"),
+            Cow::Borrowed("ascii")
+        ));
+        assert_eq!(work.remaining.get(), 100);
+        assert_eq!(work.identifier_name("e\u{301}"), "é");
+        assert_eq!(work.remaining.get(), 97);
+        let long = "e\u{301}".repeat(64);
+        assert!(matches!(work.identifier_name(&long), Cow::Borrowed(_)));
+        assert!(!work.complete());
+    }
+
     #[test]
     fn ordinary_nested_call_respects_the_shared_work_counter() {
         let src = "fn run(){} fn outer(){ if true { run(); } }";
@@ -1498,7 +1809,7 @@ mod budget_tests {
         assert!(lookup_with_work("src/lib.rs", src, 1, col, work).is_none());
         let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default()).unwrap();
         q.work.remaining.set(0);
-        assert!(q.resolve_with_budget([]).is_none());
+        assert!(q.clone().resolve_round([]).is_none());
         assert_eq!(q.resolve([]).0.len(), 0);
         assert!(!q.resolve([]).1);
     }
