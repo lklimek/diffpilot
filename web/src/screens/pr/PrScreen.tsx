@@ -23,10 +23,15 @@ import { PrAnalysisTable } from "./PrAnalysisTable";
 
 /** V0 PR page (plan §3.1): header, "Review the code" and "Process PR comments". */
 export function PrScreen() {
+  const session = useReviewSession();
+  return <ReaderPrScreen key={session.reader?.sessionScope} session={session} />;
+}
+
+function ReaderPrScreen({ session }: { session: ReturnType<typeof useReviewSession> }) {
   const params = useParams();
   const admittedPr = useOutletContext<PrRef | null>();
   const pr = admittedPr ?? prOfParams(params);
-  const { reader, me } = useReviewSession();
+  const { reader, me } = session;
   const scope = reader?.sessionScope;
   const page = usePrPage(pr, scope);
   const { progressId: legacyProgressId } = (useLocation().state ?? {}) as { progressId?: AnalysisId };
@@ -130,7 +135,7 @@ export function PrScreen() {
                   className="rounded-lg border border-border bg-surface px-4 pb-3.5"
                 >
                   <PrReviewPanel
-                    key={`${display}:${scope}`}
+                    key={display}
                     scope={scope}
                     check={check}
                     pr={pr}
@@ -153,7 +158,7 @@ export function PrScreen() {
                   storageKey={key("comments")}
                 />
               </div>
-              {login && !page.isError && <PrWork key={display} pr={data.pr} now={now} />}
+              {login && !page.isError && <PrWork key={display} scope={scope} pr={data.pr} now={now} />}
             </>
           )}
         </main>

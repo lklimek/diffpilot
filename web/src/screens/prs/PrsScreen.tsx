@@ -97,7 +97,13 @@ export function PrsScreen() {
               return true;
             }}
           />
-          <History scope={reader.sessionScope} params={params} setParams={setParams} go={go} />
+          <History
+            key={reader.sessionScope}
+            scope={reader.sessionScope}
+            params={params}
+            setParams={setParams}
+            go={go}
+          />
         </>
       )}
     </div>
