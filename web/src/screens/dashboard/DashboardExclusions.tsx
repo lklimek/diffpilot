@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { errorText } from "../../api/client";
+import { Tooltip } from "../../components/tooltip/Tooltip";
 import { buttonClass } from "../../components/button/button";
 import {
   ExcludedItems,
@@ -25,23 +26,41 @@ function PagedExclusions({ exclusions, ...options }: ExcludedItemsProps) {
       {cursor && page.isPending && <p role="status">Loading exclusions…</p>}
       {page.isError && <p role="alert">{errorText(page.error)}</p>}
       <nav aria-label="Excluded pages" className="mt-2 flex items-center gap-2 text-xs">
-        <button
-          type="button"
-          className={buttonClass("plain", true)}
-          disabled={!cursor}
-          onClick={() => setCursors(cursors.slice(0, -1))}
+        <Tooltip
+          tip={
+            cursor
+              ? "Show the previous page of excluded and snoozed items."
+              : "You are on the first page of exclusions."
+          }
         >
-          Previous exclusions
-        </button>
+          <button
+            type="button"
+            className={buttonClass("plain", true)}
+            aria-disabled={!cursor || undefined}
+            onClick={() => cursor && setCursors(cursors.slice(0, -1))}
+          >
+            Previous exclusions
+          </button>
+        </Tooltip>
         <span>Page {cursors.length + 1}</span>
-        <button
-          type="button"
-          className={buttonClass("plain", true)}
-          disabled={!next}
-          onClick={() => next && setCursors([...cursors, next])}
+        <Tooltip
+          tip={
+            next
+              ? "Show more excluded and snoozed items."
+              : current
+                ? "You are on the last page of exclusions."
+                : "The next page is unavailable until this page loads."
+          }
         >
-          Next exclusions
-        </button>
+          <button
+            type="button"
+            className={buttonClass("plain", true)}
+            aria-disabled={!next || undefined}
+            onClick={() => next && setCursors([...cursors, next])}
+          >
+            Next exclusions
+          </button>
+        </Tooltip>
       </nav>
     </>
   );
