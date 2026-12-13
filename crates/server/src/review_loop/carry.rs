@@ -5,7 +5,7 @@
 
 use analysis::diff::{FileDiff, FileStatus};
 use contracts::api::review_loop::{
-    AuthorKind, BotThreadStatus, CarryEvidence, CommentItemKind, ReaskReason,
+    AuthorKind, BotThreadStatus, CarryEvidence, CommentItemKind, ItemState, ReaskReason,
 };
 use contracts::common::LineRange;
 use contracts::ids::CommitSha;
@@ -27,6 +27,9 @@ pub fn raised(previous: &ItemRecord, observed: &ObservedItem) -> Option<Raised> 
         return None;
     }
     let new_thread = previous.url.is_some() && previous.url != observed.url;
+    if previous.state == ItemState::Done && !new_thread && observed.github.resolved == Some(true) {
+        return None;
+    }
     let status_removed = previous.github.bot_status.is_some_and(|status| {
         status != BotThreadStatus::Disputed && observed.github.bot_status.is_none()
     });
@@ -158,7 +161,7 @@ pub fn verdict(
 #[cfg(test)]
 mod tests {
     use analysis::diff::{Hunk, LineSpan};
-    use contracts::api::review_loop::{ItemGithubFacts, ItemLocation, ItemState};
+    use contracts::api::review_loop::{ItemGithubFacts, ItemLocation};
     use contracts::ids::{CommentItemId, HunkId};
     use contracts::time::Timestamp;
 
