@@ -343,9 +343,15 @@ impl<'a> Ranking<'a> {
             let rows = dashboard.judgements(tenant, user, &keys).await?;
             let scan = matches!(self.run.mode, RankMode::Scan | RankMode::ScanWithRejudge)
                 .then_some(&self.private_access);
-            let invalid =
-                shared::invalid_imports(self.state, &self.run.scope, &candidates, &rows, scan)
-                    .await?;
+            let invalid = shared::invalid_imports(
+                self.state,
+                &self.run.scope,
+                &candidates,
+                &rows,
+                &self.private_access.public,
+                scan,
+            )
+            .await?;
             self.reader_only.extend(rows.iter().filter_map(|r| {
                 self.private_access
                     .request_proof(r)
@@ -642,19 +648,28 @@ impl<'a> Ranking<'a> {
             .reader_only
             .values()
             .flatten()
-            .fold(generation, |floor, p| floor.min(p.generation));
+            .map(|p| p.generation)
+            .chain(
+                snapshot
+                    .issues
+                    .iter()
+                    .filter_map(|i| Some(i.access?.generation)),
+            )
+            .fold(generation, i64::min);
         let denied = self
             .state
             .db
             .dashboard()
             .denial_versions(tenant, user, floor)
             .await?;
-        Ok(shared::PrivateAccess::from_scan(
+        let mut access = shared::PrivateAccess::from_scan(
             candidates,
             fresh.then_some((holder.started_at, snapshot.scanned_at)),
             generation,
             denied,
-        ))
+        );
+        access.public = shared::public_observations(snapshot);
+        Ok(access)
     }
 
     /// Rebuild private source evidence from the snapshot protected by the caller's reader writer.
@@ -720,10 +735,16 @@ impl<'a> Ranking<'a> {
                 q.neutral
                     .as_ref()
                     .filter(|n| self.private_access.can_lookup(n, now))
-                    .map(|n| n.lookup_key(q.source.0))
+                    .map(|n| n.lookup_key())
             })
             .collect();
-        let mut hits = shared::lookup(&self.state.db, &self.run.scope, &keys).await?;
+        let mut hits = shared::lookup(
+            &self.state.db,
+            &self.run.scope,
+            &keys,
+            &self.private_access.public,
+        )
+        .await?;
         // Events and plug-in rereads can replace the snapshot while a ranking waits. Re-prove every
         // source against the current document and serialize the reader's import with those writes.
         let unknown: HashSet<_> = queue
@@ -735,9 +756,14 @@ impl<'a> Ranking<'a> {
             })
             .map(|q| q.item.key.clone())
             .collect();
-        let _writer = if !unknown.is_empty() || hits.values().flatten().any(shared::is_private) {
+        let _writer = if !unknown.is_empty() || !hits.is_empty() {
             let writer = self.state.dashboard.readers().writer(&self.run.scope).await;
             let snapshot = self.reload_private_access().await?;
+            hits.values_mut().for_each(|rows| {
+                rows.retain(|r| {
+                    shared::matches_public_sources(&self.private_access.public, &r.version.public)
+                })
+            });
             queue.retain(|q| self.private_access.matches(q));
             let requested = queue
                 .iter()
@@ -1680,7 +1706,9 @@ async fn judgements(
         .dashboard()
         .judgements(&scope.tenant_id, &scope.user_id, &keys)
         .await?;
-    let invalid = shared::invalid_imports(state, scope, &candidates, &stored, None).await?;
+    let observed = shared::public_observations(snapshot);
+    let invalid =
+        shared::invalid_imports(state, scope, &candidates, &stored, &observed, None).await?;
     let mut applying = HashMap::new();
     let family_keys: Vec<_> = asked
         .values()
@@ -1688,14 +1716,18 @@ async fn judgements(
             c.neutral
                 .as_ref()
                 .filter(|n| n.confirmed_public)
-                .map(|n| n.lookup_key(snapshot.private_generation.unwrap_or(0)))
+                .map(|n| n.lookup_key())
         })
         .collect();
-    let hits = shared::lookup(&state.db, scope, &family_keys).await?;
+    let hits = shared::lookup(&state.db, scope, &family_keys, &observed).await?;
     let mut stored: HashMap<_, _> = stored
         .into_iter()
         .filter(|r| {
             !invalid.affected.contains(&r.item_key)
+                && invalid
+                    .import_deadlines
+                    .get(&r.item_key)
+                    .is_none_or(|at| *at > state.dashboard.now())
                 && asked
                     .get(&r.item_key)
                     .is_some_and(|c| shared::usable_record(c, r))
@@ -1783,6 +1815,8 @@ async fn judgements(
 pub(crate) enum RejudgeError {
     #[error("the item's judgement is not outdated")]
     NotOutdated,
+    #[error("refresh the dashboard to confirm access to this issue")]
+    RefreshIssue,
     #[error("today's ranking limit has been reached")]
     DailyCap,
     #[error(transparent)]
@@ -1831,10 +1865,18 @@ pub(super) async fn request_rejudge(
         .into_iter()
         .next()
         .filter(|r| shared::usable_record(candidate, r));
-    let invalid = shared::invalid_imports(state, scope, &candidates, record.as_slice(), None)
-        .await?
-        .affected
-        .contains(key);
+    let observed = shared::public_observations(&snapshot);
+    let invalid = shared::invalid_imports(
+        state,
+        scope,
+        &candidates,
+        record.as_slice(),
+        &observed,
+        None,
+    )
+    .await?
+    .affected
+    .contains(key);
     if localize
         && invalid
         && candidate
@@ -1866,12 +1908,7 @@ pub(super) async fn request_rejudge(
         let lookup =
             compatible && (n.confirmed_public || (localize && record.is_some() && n.is_private()));
         let mut hits = if lookup {
-            shared::lookup(
-                &state.db,
-                scope,
-                &[n.lookup_key(snapshot.private_generation.unwrap_or(0))],
-            )
-            .await?
+            shared::lookup(&state.db, scope, &[n.lookup_key()], &observed).await?
         } else {
             HashMap::new()
         };
@@ -1933,6 +1970,24 @@ pub(super) async fn request_rejudge(
     let record = record
         .filter(|r| (invalid || !candidate_fresh(r, candidate)) && body_of(r).is_some())
         .ok_or(RejudgeError::NotOutdated)?;
+    if let input::Source::Issue(issue) = candidate.source {
+        let proof = issue
+            .access
+            .filter(|p| {
+                p.repository_id > 0 && shared::expires_at(p.observed_at) > state.dashboard.now()
+            })
+            .ok_or(RejudgeError::RefreshIssue)?;
+        let denied = dashboard
+            .denied_since(tenant, user, proof.generation)
+            .await?;
+        use db::repo::dashboard::PrivateSource;
+        if denied.contains(key.as_str())
+            || denied.contains(&PrivateSource::SignIn.marker())
+            || denied.contains(&PrivateSource::Repository(proof.repository_id).marker())
+        {
+            return Err(RejudgeError::RefreshIssue);
+        }
+    }
     if holder.state == RefreshState::Ranking {
         let targets =
             state
@@ -2040,6 +2095,7 @@ pub(crate) async fn capped_count(
         },
         &candidates,
         &judged,
+        &shared::public_observations(&snapshot),
         None,
     )
     .await?;

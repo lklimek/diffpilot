@@ -59,9 +59,9 @@ impl QueryData {
     }
 
     /// Only a returned null repository or PR can prove absence. A child error may bubble up to either.
-    pub(super) fn take_lookup(&mut self, alias: &str, scoped: bool) -> Lookup {
+    pub(super) fn take_lookup(&mut self, alias: &str, scoped: bool, field: &str) -> Lookup {
         let value = self.fields.remove(alias);
-        let evidence = self.evidence(alias, value.as_ref(), true, scoped);
+        let evidence = self.item_evidence(alias, value.as_ref(), Some(field), scoped);
         let value = value.unwrap_or(Value::Null);
         match evidence {
             Evidence::Denied(_) => Lookup::Absent(value),
@@ -187,7 +187,10 @@ impl<T: TokenSource> WorkClient<T> {
             let resolved = chunk
                 .iter()
                 .zip(aliases)
-                .map(|(key, alias)| observe(key, data.take_lookup(&alias, scoped)))
+                .zip(&lookups)
+                .map(|((key, alias), field)| {
+                    observe(key, data.take_lookup(&alias, scoped, field.item_field()))
+                })
                 .collect();
             Answers {
                 resolved,

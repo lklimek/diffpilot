@@ -18,7 +18,8 @@ use contracts::{
 use db::{
     error::DbError,
     repo::dashboard::{
-        PrivateProof, PublicProof, Publication, SharedPrAssessment, StoredJudgement, TargetProof,
+        PrivateProof, PublicObservations, PublicProof, Publication, SharedPrAssessment,
+        StoredJudgement, TargetProof,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -79,17 +80,8 @@ impl Neutral {
             .is_some_and(|((_, old), (_, current))| old != current)
     }
 
-    pub fn lookup_key(&self, generation: i64) -> (&ItemKey, &str, Option<PublicProof>) {
-        (
-            &self.item.key,
-            &self.family,
-            self.public_repository
-                .filter(|_| self.confirmed_public)
-                .map(|repository| PublicProof {
-                    generation,
-                    repository,
-                }),
-        )
+    pub fn lookup_key(&self) -> (&ItemKey, &str) {
+        (&self.item.key, &self.family)
     }
 
     pub fn is_private(&self) -> bool {
@@ -181,8 +173,40 @@ pub(super) fn usable_record(candidate: &Candidate<'_>, record: &StoredJudgement)
 #[derive(Default)]
 pub(super) struct InvalidImports {
     pub affected: HashSet<ItemKey>,
+    pub import_deadlines: HashMap<ItemKey, Timestamp>,
     pub denied_targets: HashSet<ItemKey>,
     pub grants: HashMap<ItemKey, TargetProof>,
+}
+
+pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
+    snapshot
+        .pull_requests
+        .iter()
+        .filter_map(|pr| {
+            let key = pr.item_ref().pr_key()?;
+            let proof = pr
+                .repository_id
+                .filter(|id| {
+                    *id > 0 && pr.confirmed_public && !pr.private && !pr.auto_judge_blocked
+                })
+                .map(|repository| PublicProof {
+                    repository,
+                    generation: snapshot.private_generation.unwrap_or(0),
+                });
+            Some((key, proof))
+        })
+        .collect()
+}
+
+pub(super) fn matches_public_sources(
+    observed: &PublicObservations,
+    sources: &BTreeMap<ItemKey, PublicProof>,
+) -> bool {
+    sources.iter().all(|(key, proof)| {
+        observed
+            .get(key)
+            .is_none_or(|p| p.is_some_and(|p| p.repository == proof.repository))
+    })
 }
 
 /// Recheck the sources from the original assessment before using a stored reader copy.
@@ -191,6 +215,7 @@ pub(super) async fn invalid_imports(
     scope: &Scope,
     candidates: &[Candidate<'_>],
     rows: &[StoredJudgement],
+    observed: &PublicObservations,
     scan: Option<&PrivateAccess>,
 ) -> Result<InvalidImports, DbError> {
     let mut invalid = InvalidImports::default();
@@ -204,11 +229,15 @@ pub(super) async fn invalid_imports(
             .get("private_import")
             .and_then(|v| db::repo::dashboard::PrivateImport::deserialize(v).ok());
         if let Some(admission) = admission.filter(|a| {
-            a.publication > 0
+            a.expires_at > state.dashboard.now()
+                && a.publication > 0
                 && a.generation >= 0
                 && a.sources.len() <= super::MAX_ITEMS
                 && a.sources.contains_key(&row.item_key)
         }) {
+            invalid
+                .import_deadlines
+                .insert(row.item_key.clone(), admission.expires_at);
             admissions.push((&row.item_key, admission));
         } else {
             // An older private copy without its original siblings must be admitted again.
@@ -216,16 +245,6 @@ pub(super) async fn invalid_imports(
         }
     }
     let mut public = Vec::new();
-    let public_bindings: HashMap<_, _> = candidates
-        .iter()
-        .filter_map(|c| {
-            let n = c.neutral.as_ref()?;
-            Some((
-                &c.item.key,
-                n.public_repository.filter(|_| n.confirmed_public),
-            ))
-        })
-        .collect();
     for row in rows
         .iter()
         .filter(|r| r.job_id.is_none() && r.input_fingerprint.starts_with("public-v4-"))
@@ -238,11 +257,7 @@ pub(super) async fn invalid_imports(
             sources.len() <= super::MAX_ITEMS
                 && sources.values().all(|proof| proof.generation >= 0)
                 && sources.contains_key(&row.item_key)
-                && sources.iter().all(|(k, proof)| {
-                    public_bindings
-                        .get(k)
-                        .is_none_or(|id| *id == Some(proof.repository))
-                })
+                && matches_public_sources(observed, sources)
         }) {
             public.push((&row.item_key, proof));
         } else {
@@ -305,10 +320,7 @@ pub(super) async fn invalid_imports(
             if denied && key == target {
                 invalid.denied_targets.insert(target.clone());
             }
-            let Some((current_id, actual)) = current
-                .get(key)
-                .and_then(|n| Some((n.private_repository?, n.family.as_str())))
-            else {
+            let Some(&(current_id, actual)) = current.get(key) else {
                 invalid.affected.insert(target.clone());
                 continue;
             };
@@ -334,6 +346,7 @@ const PRIVATE_ACCESS_SECS: i64 = 10 * 60;
 
 #[derive(Default)]
 pub(super) struct PrivateAccess {
+    pub public: PublicObservations,
     pub generation: i64,
     pub denied_targets: HashSet<ItemKey>,
     targets: HashMap<ItemKey, PaidTarget>,
@@ -376,7 +389,7 @@ fn source_markers(key: &ItemKey, id: i64, number: u32) -> [String; 3] {
     ]
 }
 
-fn expires_at(at: Timestamp) -> Timestamp {
+pub(super) fn expires_at(at: Timestamp) -> Timestamp {
     Timestamp::from_second(at.as_second() + PRIVATE_ACCESS_SECS).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
@@ -896,12 +909,13 @@ pub(super) type Answers = HashMap<ItemKey, Vec<SharedPrAssessment>>;
 pub(super) async fn lookup(
     db: &db::repo::Db,
     scope: &Scope,
-    keys: &[(&ItemKey, &str, Option<PublicProof>)],
+    keys: &[(&ItemKey, &str)],
+    observed: &PublicObservations,
 ) -> Result<Answers, DbError> {
     let mut result = Answers::new();
     for answer in db
         .dashboard()
-        .shared_pr_assessments(&scope.tenant_id, &scope.user_id, keys)
+        .shared_pr_assessments(&scope.tenant_id, &scope.user_id, keys, observed)
         .await?
     {
         result

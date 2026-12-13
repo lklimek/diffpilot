@@ -788,7 +788,7 @@ impl<T: TokenSource> WorkClient<T> {
                 }
             };
             let scoped = data.scoped_to(&["a0"]);
-            let value = match data.take_lookup("a0", scoped) {
+            let value = match data.take_lookup("a0", scoped, "pullRequest") {
                 Lookup::Absent(_) => return Ok(true),
                 Lookup::Value { value, .. } => value,
             };
@@ -825,10 +825,11 @@ impl<T: TokenSource> WorkClient<T> {
     }
 
     /// Issue facts, with a null issue in a visible repository treated as absent.
-    pub(crate) async fn issues(
+    pub(crate) async fn issues<V>(
         &self,
         issues: &[ItemRef],
-    ) -> Result<Fetched<Option<IssueDetail>>, WorkError> {
+        observe: impl Fn(&ItemRef, Option<IssueDetail>) -> V,
+    ) -> Result<Fetched<V>, WorkError> {
         let answers = self
             .batched_observing(issues, PR_BATCH, "", |issue| {
                 Field::repository(
@@ -840,31 +841,29 @@ impl<T: TokenSource> WorkClient<T> {
                  milestone {{ title number state }} createdAt updatedAt }} nameWithOwner fullDatabaseId visibility",
                         issue.number
                     ),
-                )
-            }, |issue, result| {
-                let (value, complete) = result.value_and_completeness();
-                (issue.clone(), value, complete)
-            })
-            .await?;
+                ).numbered_issue()
+            }, |item, result| {
+                let detail = match result {
+                    Lookup::Absent(_) => Some(None),
+                    Lookup::Value { value, complete: true } => value.get("issue")
+                        .filter(|v| ["author", "milestone"].iter().all(|field| v.get(field).is_some()))
+                        .and_then(|v| IssueDetail::deserialize(v).ok())
+                        .filter(|d| matches!(d.state.as_str(), "OPEN" | "CLOSED"))
+                        .map(|mut detail| {
+                            detail.private = value["isPrivate"].as_bool().map(|p| p || value["visibility"] == "INTERNAL");
+                            detail.repository_id = verified_repository_id(&value, &item.repo);
+                            Some(detail)
+                        }),
+                    Lookup::Value { .. } => None,
+                };
+                (item.clone(), detail.map(|d| observe(item, d)))
+            }).await?;
         let mut fetched = Fetched::default();
-        for (issue, value, complete) in answers.resolved {
-            match value
-                .get("issue")
-                .cloned()
-                .map(serde_json::from_value::<Option<IssueDetail>>)
-            {
-                Some(Ok(mut detail)) => {
-                    if let Some(detail) = &mut detail {
-                        detail.private = value["isPrivate"]
-                            .as_bool()
-                            .map(|private| private || value["visibility"] == "INTERNAL");
-                        if complete {
-                            detail.repository_id = verified_repository_id(&value, &issue.repo);
-                        }
-                    }
-                    fetched.found.insert(issue, detail);
-                }
-                _ => fetched.notes.push(left_out(&issue, "Details", true)),
+        for (item, result) in answers.resolved {
+            if let Some(result) = result {
+                fetched.found.insert(item, result);
+            } else {
+                fetched.notes.push(left_out(&item, "Details", true));
             }
         }
         for issue in answers.failed {

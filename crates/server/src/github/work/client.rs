@@ -283,11 +283,11 @@ impl ErrorEntry {
             .unwrap_or_default()
     }
 
-    pub(super) fn denies_pull(&self) -> bool {
+    pub(super) fn denies_item(&self, name: Option<&str>) -> bool {
         matches!(self.kind.as_deref(), Some("NOT_FOUND" | "FORBIDDEN"))
             && match self.path() {
                 [_] => true,
-                [_, field] => field == "pullRequest",
+                [_, field] => field.as_str().is_some_and(|f| Some(f) == name),
                 _ => false,
             }
     }

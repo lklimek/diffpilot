@@ -80,6 +80,9 @@ pub enum DashboardError {
     /// The item cannot be re-judged in its current state.
     #[error("the item's judgement is not outdated")]
     NotOutdated,
+    /// An issue needs a fresh authenticated observation before it can be rejudged.
+    #[error("refresh the dashboard to confirm access to this issue")]
+    RefreshIssue,
     /// Only a currently ranked P0 alarm can be removed.
     #[error("the item has no active P0 alarm")]
     NoAlarm,
@@ -121,9 +124,11 @@ impl ApiErrorSource for DashboardError {
             Self::Db(error) => error.code(),
             Self::Running => ApiErrorCode::RefreshRunning,
             Self::RateLimited { .. } => ApiErrorCode::GithubRateLimited,
-            Self::NotAllowed | Self::NotOutdated | Self::NoAlarm | Self::RankingCap => {
-                ApiErrorCode::Conflict
-            }
+            Self::NotAllowed
+            | Self::NotOutdated
+            | Self::RefreshIssue
+            | Self::NoAlarm
+            | Self::RankingCap => ApiErrorCode::Conflict,
             Self::Cursor(CursorError::Expired) => ApiErrorCode::CursorExpired,
         }
     }
@@ -144,6 +149,9 @@ impl ApiErrorSource for DashboardError {
                 "The refresh does not allow this in its current state. Reload and try again.",
             ),
             Self::NotOutdated => Cow::Borrowed("The item's judgement is not outdated."),
+            Self::RefreshIssue => Cow::Borrowed(
+                "Refresh the dashboard to confirm access to this issue, then try again.",
+            ),
             Self::NoAlarm => Cow::Borrowed("This item no longer has a P0 alarm."),
             Self::RankingCap => Cow::Borrowed("Today's ranking limit has been reached."),
             Self::Cursor(CursorError::Expired) => Cow::Borrowed(
@@ -633,6 +641,7 @@ async fn rejudge(
     .await
     .map_err(|error| match error {
         judge::RejudgeError::NotOutdated => DashboardError::NotOutdated,
+        judge::RejudgeError::RefreshIssue => DashboardError::RefreshIssue,
         judge::RejudgeError::DailyCap => DashboardError::RankingCap,
         judge::RejudgeError::Db(error) => DashboardError::Db(error),
     })?;

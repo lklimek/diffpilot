@@ -67,6 +67,27 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
     github.queries.lock().unwrap().push(document.to_owned());
     let mut headers = HeaderMap::new();
     let scenario = *github.private_mode.lock().unwrap();
+    if document.contains("isPrivate issue(number:") && scenario == Some("issue_closed") {
+        return graphql(
+            json!({"data":{"a0":{"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,
+            "isPrivate":true,"visibility":"PRIVATE","issue":{"state":"CLOSED","author":null}}},
+            "errors":[{"type":"INTERNAL","path":["a0","issue","author"]}]}),
+        );
+    }
+    if document.contains("isPrivate issue(number:")
+        && matches!(scenario, Some("issue_absent" | "issue_partial"))
+    {
+        let kind = if scenario == Some("issue_absent") {
+            "NOT_FOUND"
+        } else {
+            "INTERNAL"
+        };
+        return graphql(
+            json!({"data":{"a0":{"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,
+            "isPrivate":true,"visibility":"PRIVATE","issue":null}},
+            "errors":[{"type":kind,"path":["a0","issue"]}]}),
+        );
+    }
     let scenario = if let Some(mode) = scenario.and_then(|m| m.strip_prefix("late_observer_")) {
         github.overlap.click_read.notify_one();
         github.overlap.return_click.notified().await;
@@ -475,7 +496,8 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             }
             json!({"pullRequest": pr})
         } else {
-            json!({"issue": {"state": "OPEN", "title": "Changed issue", "body": "new body",
+            json!({"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,"isPrivate":true,"visibility":"PRIVATE",
+                "issue": {"state": "OPEN", "title": "Changed issue", "body": "new body",
                 "author": {"login":"bob"}, "createdAt": "2026-11-01T00:00:00Z",
                 "updatedAt": "2026-11-18T08:55:00Z", "labels": {"nodes": [{"name":"bug"}]},
                 "assignees": {"nodes": []}, "comments": {"totalCount": 7},
@@ -803,6 +825,77 @@ async fn issue_event_rereads_issue() {
     assert_eq!(stored.issues[0].comments, 7);
     assert_eq!(stored.issues[0].facts.relations, [Relation::Assigned]);
     assert_eq!(stored.issues[1].facts.title, "Unchanged");
+    let fenced = denials(h.db(), "u1").await;
+    assert!(fenced.contains("acme~wallet-ui~issue~1"));
+    assert!(!fenced.contains("acme~wallet-ui~issue~2"));
+}
+
+#[tokio::test]
+async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
+    for mode in [
+        None,
+        Some("issue_absent"),
+        Some("issue_closed"),
+        Some("issue_partial"),
+    ] {
+        let (mut h, github) = setup("alice", 1, 4000).await;
+        let at = Timestamp::now();
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(at),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        let mut item = issue(1, "Original");
+        item.access.as_mut().unwrap().observed_at = at;
+        let mut snap = snapshot(vec![], vec![item], vec![]);
+        snap.scanned_at = at;
+        let id = h.rank("u1", &snap).await;
+        let job = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(job) = h.jobs(id).await.pop() {
+                    break job;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        *github.private_mode.lock().unwrap() = mode;
+        let mut dispatcher = Dispatcher::default();
+        let start = Instant::now();
+        enqueue(
+            &h,
+            &mut dispatcher,
+            start,
+            signal(ChangeKind::Issue, repo("wallet-ui"), Some(1)),
+        )
+        .await;
+        flush(&h, &mut dispatcher, start + WINDOW).await;
+        let claimed = h
+            .db()
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u1".to_string()],
+                job_token_hash: b"hash",
+                lease_until: at + SignedDuration::from_hours(1),
+                now: at,
+            })
+            .await
+            .unwrap();
+        if mode == Some("issue_partial") {
+            assert_eq!(claimed.unwrap().id, job.id);
+            assert_eq!(read(&h, "u1").await.issues[0].facts.title, "Original");
+        } else {
+            assert!(claimed.is_none());
+            assert_eq!(
+                h.db().jobs().get(job.id).await.unwrap().state,
+                JobState::Cancelled
+            );
+            assert_eq!(h.sent_since(at).await, 0);
+            assert_eq!(read(&h, "u1").await.issues.is_empty(), mode.is_some());
+        }
+    }
 }
 
 #[tokio::test]

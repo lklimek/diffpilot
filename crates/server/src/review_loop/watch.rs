@@ -465,14 +465,8 @@ async fn refresh_lifecycle(
             .unwrap_or_default()
             .max(budget.blocked_for(instant, now).await);
         if wait.is_zero() {
-            let client = WorkClient::new(
-                state.config.github.api_url.clone(),
-                UserTokens {
-                    state: state.clone(),
-                    user_id: target.user_id.clone(),
-                },
-            )?
-            .with_event_budget(budget.clone(), instant);
+            let client = watch_client(state, &target.tenant_id, &target.user_id)?
+                .with_event_budget(budget.clone(), instant);
             let read_at = Timestamp::now();
             match client.batched(&[target.pr], 1, "", lookup).await {
                 Ok(result) => {
@@ -615,6 +609,28 @@ enum ProbeOutcome {
     Deferred(Duration),
 }
 
+fn watch_client(
+    state: &AppState,
+    tenant: &str,
+    user: &str,
+) -> Result<WorkClient<UserTokens>, WorkError> {
+    let access = crate::github::work::ReaderAccess::new(
+        state.db.clone(),
+        tenant,
+        user,
+        std::iter::empty(),
+        std::iter::empty(),
+    );
+    Ok(WorkClient::new(
+        state.config.github.api_url.clone(),
+        UserTokens {
+            state: state.clone(),
+            user_id: user.into(),
+        },
+    )?
+    .with_access(access))
+}
+
 /// Probes `watches` of `user` and handles each answer; a user without a usable token pair is paused.
 async fn probe(
     state: &AppState,
@@ -623,13 +639,10 @@ async fn probe(
     now: Timestamp,
     trigger: ProbeTrigger<'_>,
 ) -> ProbeOutcome {
-    let client = match WorkClient::new(
-        state.config.github.api_url.clone(),
-        UserTokens {
-            state: state.clone(),
-            user_id: user.to_owned(),
-        },
-    ) {
+    let Some(first) = watches.first() else {
+        return ProbeOutcome::Complete;
+    };
+    let client = match watch_client(state, &first.tenant_id, user) {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(%error, "the GitHub client for the watch probe could not be created");

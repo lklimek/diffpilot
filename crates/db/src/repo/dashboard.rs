@@ -25,7 +25,8 @@ use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transactio
 mod shared;
 pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 pub use shared::{
-    PrivateImport, PrivateProof, PrivateSource, PublicProof, Publication, SharedPrAssessment,
+    PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof, Publication,
+    SharedPrAssessment,
 };
 
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
@@ -4131,8 +4132,12 @@ mod tests {
             generation: 0,
             repository: 42,
         };
-        let keys = [(&source.item_key, source.family.as_str(), Some(proof))];
-        let version = dash.shared_pr_assessments(T, "u2", &keys).await.unwrap()[0]
+        let keys = [(&source.item_key, source.family.as_str())];
+        let observed = [(source.item_key.clone(), Some(proof))].into();
+        let version = dash
+            .shared_pr_assessments(T, "u2", &keys, &observed)
+            .await
+            .unwrap()[0]
             .version
             .clone();
         let held = write_tx(&db.pool).await.unwrap();
@@ -4141,7 +4146,7 @@ mod tests {
         assert!(writer.await.unwrap_err().is_cancelled());
         held.commit().await.unwrap();
         assert!(
-            dash.shared_pr_assessments(T, "u2", &keys)
+            dash.shared_pr_assessments(T, "u2", &keys, &observed)
                 .await
                 .unwrap()
                 .is_empty()

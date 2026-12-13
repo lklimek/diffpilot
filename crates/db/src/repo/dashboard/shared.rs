@@ -150,6 +150,9 @@ impl PublicProof {
     }
 }
 
+/// Every known PR has an entry, including PRs without verified public identity.
+pub type PublicObservations = BTreeMap<ItemKey, Option<PublicProof>>;
+
 type SourceGroups = BTreeMap<i64, Vec<String>>;
 
 #[derive(Deserialize)]
@@ -163,11 +166,12 @@ impl PublicAnswer {
     fn admission(
         &self,
         target: &ItemKey,
-        observed: &BTreeMap<ItemKey, PublicProof>,
+        observed: impl Fn(&ItemKey) -> Option<Option<PublicProof>>,
     ) -> Option<(BTreeMap<ItemKey, PublicProof>, SourceGroups)> {
+        let target_proof = observed(target).flatten()?;
         if self.public_sources.is_empty()
             || self.public_sources.len() > contracts::agent::judge_work::MAX_ITEMS
-            || self.public_sources.get(target) != Some(&observed.get(target)?.repository)
+            || self.public_sources.get(target) != Some(&target_proof.repository)
         {
             return None;
         }
@@ -182,8 +186,8 @@ impl PublicAnswer {
             {
                 return None;
             }
-            let generation = match observed.get(key) {
-                Some(p) if p.repository == repository => p.generation,
+            let generation = match observed(key) {
+                Some(Some(p)) if p.repository == repository => p.generation,
                 Some(_) => return None,
                 None => 0,
             };
@@ -210,6 +214,8 @@ pub struct PrivateImport {
     pub publication: i64,
     /// This reader's denial generation at proof time.
     pub generation: i64,
+    /// Earliest expiry across the reader's authenticated source observations.
+    pub expires_at: Timestamp,
     /// Original private batch and neutral family of each source.
     pub sources: PrivateSources,
 }
@@ -354,9 +360,12 @@ impl Dashboard<'_> {
             };
 
             if family.starts_with("public-") {
-                let Some((_, groups)) = serde_json::from_str::<PublicAnswer>(&body)
-                    .ok()
-                    .and_then(|a| a.admission(&row.item_key, &version.public))
+                let Some((_, groups)) =
+                    serde_json::from_str::<PublicAnswer>(&body)
+                        .ok()
+                        .and_then(|a| {
+                            a.admission(&row.item_key, |k| version.public.get(k).copied().map(Some))
+                        })
                 else {
                     continue;
                 };
@@ -391,6 +400,7 @@ impl Dashboard<'_> {
                         serde_json::to_value(PrivateImport {
                             publication: version.id,
                             generation: proof.generation,
+                            expires_at: proof.expires_at,
                             sources,
                         })?,
                     );
@@ -415,15 +425,12 @@ impl Dashboard<'_> {
         &self,
         tenant: &str,
         user: &str,
-        keys: &[(&ItemKey, &str, Option<PublicProof>)],
+        keys: &[(&ItemKey, &str)],
+        observed: &PublicObservations,
     ) -> Result<Vec<SharedPrAssessment>, DbError> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let observed: BTreeMap<_, _> = keys
-            .iter()
-            .filter_map(|(key, _, p)| Some(((*key).clone(), (*p)?)))
-            .collect();
         let mut waiting = self.pending.current(tenant, user);
         let mut tx = crate::repo::read_tx(self.pool).await?;
         let rows = sqlx::query("SELECT a.* FROM json_each(?1) k JOIN dashboard_shared_pr_assessments a
@@ -443,7 +450,8 @@ impl Dashboard<'_> {
                 let Ok(answer) = PublicAnswer::deserialize(&body) else {
                     continue;
                 };
-                let Some(admission) = answer.admission(&item_key, &observed) else {
+                let Some(admission) = answer.admission(&item_key, |k| observed.get(k).copied())
+                else {
                     continue;
                 };
                 (public, groups) = admission;

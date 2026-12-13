@@ -86,6 +86,7 @@ async fn world_with(adjust: impl FnOnce(&mut AppState)) -> World {
     let server = MockServer::start().await;
     serve(&server, &[]).await;
     let mut config = crate::config::tests::test_config();
+    config.github.oauth_url = Url::parse(&server.uri()).expect("oauth URL");
     config.github.api_url = Url::parse(&format!("{}/api", server.uri())).expect("url");
     let dir = std::env::temp_dir().join(format!("diffpilot-review-loop-{}", uuid::Uuid::new_v4()));
     config.github.clone_url = Url::from_directory_path(&dir).expect("fixture URL");

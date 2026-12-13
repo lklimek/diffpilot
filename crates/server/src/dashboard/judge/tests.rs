@@ -4372,8 +4372,7 @@ fn shared_hash_covers_model_effort_language_and_pr_data() {
     };
     let mut unbound = snap.clone();
     unbound.pull_requests[0].repository_id = None;
-    let unbound = hash("model-a", ReasoningEffort::Low, LlmLanguage::En, &unbound);
-    assert!(unbound.lookup_key(0).2.is_none());
+    assert!(shared::public_observations(&unbound)[&key(1)].is_none());
     let original = hash("model-a", ReasoningEffort::Low, LlmLanguage::En, &snap);
     let translated = hash("model-a", ReasoningEffort::Low, LlmLanguage::Pl, &snap);
     assert_eq!(original.item, translated.item);
@@ -4684,6 +4683,105 @@ async fn fresh_private_scan_reuses_validated_batch_for_both_supported_language_p
             assert!(row.judgement.parts.iter().all(|p| p.basis.is_empty()));
             assert!(row.judgement.eligibility.is_none() && row.judgement.also.is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn passive_reader_copy_expires_while_own_judgement_remains() {
+    let mut h = harness().await;
+    produce_private_batch(&h).await;
+    let pair = private_pair(h.state.dashboard.now());
+    let run = h.rank_private("u2", &pair).await;
+    assert_eq!(h.ranked("u2", run).await.reused, 2);
+    assert!(h.judgements("u2", &pair).await.contains_key(&key(201)));
+    let mut legacy = h
+        .db()
+        .dashboard()
+        .judgements(DEFAULT_TENANT, "u2", &[key(202)])
+        .await
+        .unwrap();
+    legacy[0].body["private_import"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expires_at");
+    h.db()
+        .dashboard()
+        .save_judgements(DEFAULT_TENANT, "u2", &legacy)
+        .await
+        .unwrap();
+    assert!(!h.judgements("u2", &pair).await.contains_key(&key(202)));
+    h.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(pair.scanned_at + SignedDuration::from_secs(600)),
+        SCAN_LIMIT,
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    assert!(!h.judgements("u2", &pair).await.contains_key(&key(201)));
+    assert!(h.judgements("u1", &pair).await.contains_key(&key(201)));
+}
+
+#[tokio::test]
+async fn public_projection_respects_current_sibling_visibility_and_identity() {
+    let h = harness().await;
+    h.link_payer("u2").await;
+    let mut snap = snapshot(prs(2), vec![], vec![]);
+    snap.pull_requests[1].facts.repo = repo("sibling");
+    snap.pull_requests[1].repository_id = Some(43);
+    h.rank_all("u1", &snap).await;
+    assert!(h.judgements("u2", &snap).await.contains_key(&key(1)));
+    for private in [true, false] {
+        let mut current = snap.clone();
+        let sibling = &mut current.pull_requests[1];
+        sibling.facts.review_requested_from_others = vec!["mira".into()];
+        sibling.confirmed_public = !private;
+        sibling.private = private;
+        sibling.repository_id = Some(if private { 43 } else { 44 });
+        assert!(!h.judgements("u2", &current).await.contains_key(&key(1)));
+        if !private {
+            let id = h.stored("u2", &current).await;
+            assert_eq!(
+                h.localize("u2", key(1)).await,
+                axum::http::StatusCode::CONFLICT
+            );
+            h.rank_stored("u2", id, RankMode::Scan);
+            let (job, input) = h.claim_input("u2").await;
+            assert_eq!(input.items.len(), 1);
+            assert_eq!(input.items[0].key, key(1));
+            h.complete(&job, succeeded(neutral(&input))).await;
+            assert_eq!(h.ranked("u2", id).await.reused, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_issue_rejudge_requests_a_dashboard_refresh() {
+    use axum::http::StatusCode;
+    for private in [true, false] {
+        let mut h = harness().await;
+        let mut issue = issue(7, "Assigned issue");
+        issue.private = private;
+        let snap = snapshot(vec![], vec![issue], vec![]);
+        let (id, _) = h.rank_all("u1", &snap).await;
+        let key = ItemKey::parse("acme~wallet-ui~issue~7").unwrap();
+        let dash = h.db().dashboard();
+        let mut rows = dash
+            .judgements(DEFAULT_TENANT, "u1", std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        rows[0].prompt_version -= 1;
+        dash.save_judgements(DEFAULT_TENANT, "u1", &rows)
+            .await
+            .unwrap();
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(snap.scanned_at + SignedDuration::from_secs(660)),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        let (status, body) = h.click("u1", key).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.to_string().to_lowercase().contains("refresh"));
+        assert_eq!(h.jobs(id).await.len(), 1);
     }
 }
 

@@ -184,7 +184,7 @@ impl PullRequests<'_> {
                  UNION ALL SELECT created_by, created_at FROM analyses WHERE pull_request_id = ?1
                  UNION ALL SELECT user_id, since FROM pr_watches WHERE pull_request_id = ?1
              )
-             SELECT readers.user_id, r.github_id, r.owner, r.name, p.number
+             SELECT p.tenant_id, readers.user_id, r.github_id, r.owner, r.name, p.number
              FROM pull_request_lifecycle l JOIN pull_requests p ON p.id = l.id
              JOIN repos r ON r.id = p.repo_id
              JOIN readers JOIN memberships m ON m.tenant_id = p.tenant_id AND m.user_id = readers.user_id
@@ -199,6 +199,7 @@ impl PullRequests<'_> {
         rows.into_iter()
             .map(|row| {
                 Ok(LifecycleProbe {
+                    tenant_id: row.try_get("tenant_id")?,
                     user_id: row.try_get("user_id")?,
                     repository_id: row.try_get("github_id")?,
                     pr: PrRef {
@@ -473,6 +474,8 @@ pub struct PullRequestRecord {
 
 /// A targeted lifecycle read for an existing public GitHub pull request.
 pub struct LifecycleProbe {
+    /// Tenant owning the pull request.
+    pub tenant_id: String,
     /// Current tenant member whose GitHub token can read the PR.
     pub user_id: String,
     /// GitHub repository identity to verify before recording the response.

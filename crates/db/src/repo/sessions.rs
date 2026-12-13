@@ -290,14 +290,17 @@ impl Sessions<'_> {
             .bind(timestamp(live.seen_after))
             .execute(&mut *tx)
             .await?;
-        sqlx::query(concat!(
+        let removed: Vec<String> = sqlx::query_scalar(concat!(
             "DELETE FROM user_tokens
              WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.user_id = user_tokens.user_id) AND NOT ",
-            pair_kept_without_session!("?1")
+            pair_kept_without_session!("?1"), " RETURNING user_id"
         ))
         .bind(schedule_keep_bound(live.now))
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        for user in removed {
+            super::dashboard::record_sign_in_denial(&mut tx, &user).await?;
+        }
         sqlx::query("DELETE FROM oauth_logins WHERE expires_at <= ?")
             .bind(&now)
             .execute(&mut *tx)
@@ -698,6 +701,14 @@ mod tests {
         assert!(
             !pair_after_sweep(&db, now).await,
             "schedule switched off: deleted at the next sweep"
+        );
+
+        assert!(
+            db.dashboard()
+                .denied_since(DEFAULT_TENANT, "u-1", 0)
+                .await
+                .unwrap()
+                .contains(&crate::repo::dashboard::PrivateSource::SignIn.marker())
         );
 
         let db = db_with_user().await;

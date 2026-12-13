@@ -1151,7 +1151,7 @@ Cards show only the frozen primary; secondary results are comparison-only.
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
 | POST | `/webhooks/github` | github_signature | GitHub delivery | 202 when accepted, including deliveries dropped for untracked repositories, and 200 for ping or a duplicate |
-| POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | `RejudgeQuery` | 202 for an accepted click, an exact language hit or an item already judging, 404 outside the current snapshot, 409 `conflict` for a current item or an exhausted daily allowance |
+| POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | `RejudgeQuery` | 202 for an accepted click, an exact language hit or an item already judging, 404 outside the current snapshot, 409 `conflict` for a current item, an exhausted daily allowance or an issue requiring a fresh access check |
 | PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204 when suppressed, 404 outside the reader's snapshot, 409 if the current item has no active alarm |
 | DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204, including an already restored item, 404 outside the reader's snapshot |
 | GET | `/api/v1/settings/repository-installations` | read | – | `RepositoryInstallations` |
@@ -1168,10 +1168,11 @@ Cards show only the frozen primary; secondary results are comparison-only.
   `rejudge_outdated` to false. With it enabled, the scan reserves room for pending single-item requests and
   never-judged items under both caps, then requests replacements for outdated items in the remaining room.
   C2 requests one item. When idle it restarts ranking on the current snapshot for that request under the daily
-  cap. An active scan can take the request within both scan ranking caps.
+  cap. An active scan can take the request within both scan ranking caps. When issue access is missing,
+  denied or expired, refresh the dashboard before requesting another judgement.
 - A validated public PR assessment can be reused within its tenant when the reader's scan recorded public
   visibility and an immutable repository ID. The server checks every public PR in the original prompt against
-  the reader's repository and PR denials, including when a different PR supplied the displayed answer.
+  the reader's current source identities, visibility and denials, including when a different PR supplied the displayed answer.
   A private assessment also records the
   immutable repository identity and input fingerprint of every PR in its batch. A fresh full scan must see
   all those sources unchanged. The scan records the last committed assessment before it reads GitHub PRs.
@@ -1189,8 +1190,9 @@ Cards show only the frozen primary; secondary results are comparison-only.
   to earlier details by name alone stays scoped to that scan. A complete repository identity still
   establishes a repository transition when an independent PR field fails or its numbered PR is absent.
   An imported private judgement retains its original batch. Subsequent ranking and
-  localization check its siblings, including denials received after import. A copy with unknown provenance
-  needs fresh admission. The payer keeps its own judgement.
+  localization check its siblings, including denials received after import. Passive reads also enforce the
+  earliest source proof expiry. A copy with unknown provenance or expiry needs fresh admission. The payer
+  keeps its own judgement.
   A signed lifecycle event identifies a renamed private source by repository ID and PR number. Complete
   source observations are registered as each GitHub response arrives, including when a sibling lookup fails or is cancelled.
   A missing selected assessment field prevents private reuse for that lookup. Explicit empty descriptions and nullable
