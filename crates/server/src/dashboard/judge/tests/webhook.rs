@@ -2260,6 +2260,168 @@ async fn private_localization_click_imports_a_new_exact_answer_only_with_current
 }
 
 #[tokio::test]
+async fn localization_queued_before_publication_requires_its_own_live_proof() {
+    for mode in ["granted", "omitted", "expired"] {
+        let (h, github, mut snap) = private_read_world().await;
+        publish_private(&h, &snap).await;
+        h.language("u2", LlmLanguage::Pl).await;
+        rank_reader(&h, &snap).await;
+        let run = h.scanning("u2", snap.scanned_at).await;
+        h.localize("u2", key(201)).await;
+        polish_single(&h, &snap, 201).await;
+        let watermark = publication(&h).await;
+        set_watermark(&mut snap, watermark);
+        h.db()
+            .dashboard()
+            .store_snapshot(DEFAULT_TENANT, "u2", run, &snap, now())
+            .await
+            .unwrap();
+        if mode == "expired" {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(601)).await;
+            tokio::time::resume();
+        }
+        *github.private_mode.lock().unwrap() = Some(mode);
+        let before = github.queries.lock().unwrap().len();
+        h.rank_stored("u2", run, RankMode::Scan);
+        if mode == "omitted" {
+            let (job, input) = h.claim_input("u2").await;
+            assert_eq!(input.items[0].key, key(201));
+            h.complete(&job, succeeded(neutral(&input))).await;
+        }
+        let status = h.ranked("u2", run).await;
+        assert_eq!(status.judged, u32::from(mode == "omitted"));
+        assert_eq!(
+            github.queries.lock().unwrap().len() - before,
+            usize::from(mode != "expired")
+        );
+        assert!(
+            reader_judgement(h.db(), 201).await[0]
+                .rejudge_requested_at
+                .is_none()
+        );
+        assert!(denials(h.db(), "u2").await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn incomplete_localization_preserves_an_overlapping_paid_private_publication_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("access.sqlite");
+    let (h, github, mut snap) = private_world_in(Db::open(&path).await.unwrap()).await;
+    provisional_reader(&h, &snap).await;
+    let dash = h.db().dashboard();
+    let committed = dash.assessment_watermark().await.unwrap();
+    set_watermark(&mut snap, committed);
+    let mut sibling = dash
+        .judgements(DEFAULT_TENANT, "u1", &[key(202)])
+        .await
+        .unwrap();
+    sibling[0].job_id = None;
+    // Keep the verified import for this synthetic outdated English assessment.
+    let previous = reader_judgement(h.db(), 202).await;
+    sibling[0].body["private_import"] = previous[0].body["private_import"].clone();
+    sibling[0].prompt_version -= 1;
+    dash.save_judgements(DEFAULT_TENANT, "u2", &sibling)
+        .await
+        .unwrap();
+    let run = h.stored_at("u2", &snap, snap.scanned_at).await;
+    h.rank_stored("u2", run, RankMode::ScanWithRejudge);
+    let (paid, input) = h.claim_input("u2").await;
+    assert_eq!(input.items.len(), 1);
+    assert_eq!(input.items[0].key, key(202));
+    *github.private_mode.lock().unwrap() = Some("hold");
+    let before = github.queries.lock().unwrap().len();
+    {
+        let click = h.localize("u2", key(201));
+        let entered = async {
+            while github.queries.lock().unwrap().len() == before {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! { _=click=>panic!("held recheck finished"), ready=tokio::time::timeout(Duration::from_secs(3),entered)=>ready.unwrap() }
+    }
+    assert!(
+        dash.denied_since(DEFAULT_TENANT, "u2", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    *github.private_mode.lock().unwrap() = Some("partial_field");
+    h.localize("u2", key(201)).await;
+    let saved = Db::open(&path).await.unwrap();
+    let pending = reader_judgement(&saved, 201).await;
+    assert!(pending[0].private_request().is_some_and(|p| p.local));
+    drop(saved);
+    h.complete(&paid, succeeded(neutral(&input))).await;
+    let (local, input) = h.claim_input("u2").await;
+    assert_eq!(input.items[0].key, key(201));
+    h.complete(&local, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u2", run).await.judged, 2);
+    drop(h);
+    let reopened = Db::open(&path).await.unwrap();
+    assert!(denials(&reopened, "u2").await.is_empty());
+    assert_eq!(
+        reopened.dashboard().assessment_watermark().await.unwrap(),
+        committed + 1,
+        "the already-paid sibling publishes; the unverified localization stays personal"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_members_cannot_prove_or_deny_private_source_facts() {
+    let (h, github, original) = private_read_world().await;
+    for (mode, empty, verify) in [
+        ("missing_body", false, false),
+        ("missing_body", true, false),
+        ("empty_body", true, true),
+        ("missing_decision", true, false),
+        ("missing_decision", false, false),
+        ("missing_rollup", false, false),
+        ("missing_conclusion", false, false),
+        ("missing_labels", false, false),
+        ("missing_branch", false, false),
+        ("null_decision", true, true),
+    ] {
+        let mut snap = original.clone();
+        let pr = &mut snap.pull_requests[0];
+        if mode.contains("body") && empty {
+            pr.facts.body.clear();
+        }
+        if mode.contains("decision") && empty {
+            pr.facts.review_decision = None;
+        }
+        *github.private_mode.lock().unwrap() = Some(mode);
+        if mode == "missing_body" && !empty {
+            use crate::github::work::ItemRef;
+            let client = reader_client(&h);
+            let item = ItemRef::new("acme", "wallet-ui", 201).unwrap();
+            let display = client
+                .pull_requests(std::slice::from_ref(&item))
+                .await
+                .unwrap();
+            assert!(display.found[&item].body.is_empty());
+            assert!(display.found[&item].incomplete);
+        }
+        let fresh = refresh::reread::assessment_sources(
+            &h.state,
+            &scope("u2"),
+            &snap,
+            &[key(201), key(202)].into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh.pull_requests.iter().any(|p| p.facts.number == 201),
+            verify,
+            "{mode} {empty}"
+        );
+        assert!(fresh.pull_requests.iter().any(|p| p.facts.number == 202));
+        assert!(denials(h.db(), "u2").await.is_empty(), "{mode}");
+    }
+}
+
+#[tokio::test]
 async fn authenticated_terminal_history_fences_a_localization_before_snapshot_storage() {
     for q in ["Q2", "Q13", "Q16"] {
         for mode in ["history_child", "history_partial", "history_identity"] {
@@ -2423,6 +2585,139 @@ async fn cancelling_split_q2_after_material_observation_fences_paid_publication(
         assert!(denied.contains("github:42#201"));
         assert!(!denied.contains("github:42#202"));
     }
+}
+
+#[tokio::test]
+async fn authenticated_q16_rename_fences_old_private_repository_before_ranking() {
+    verify_history_rename(RenameRead::NamedHistory).await;
+}
+
+#[tokio::test]
+async fn owner_enumeration_fences_old_private_repository_before_ranking() {
+    for read in [RenameRead::OwnerOpen, RenameRead::OwnerHistory] {
+        verify_history_rename(read).await;
+    }
+}
+
+enum RenameRead {
+    NamedHistory,
+    OwnerHistory,
+    OwnerOpen,
+}
+
+async fn verify_history_rename(read: RenameRead) {
+    use crate::github::work::{ItemRef, ReaderAccess};
+    let (h, github, mut snap) = private_read_world().await;
+    let mut single = snap.clone();
+    single.pull_requests.retain(|p| p.facts.number == 201);
+    publish_private(&h, &single).await;
+    let dash = h.db().dashboard();
+    let watermark = dash.assessment_watermark().await.unwrap();
+    set_watermark(&mut snap, watermark);
+    let run = h.stored_at("u2", &snap, snap.scanned_at).await;
+    let old = ItemRef::new("acme", "wallet-ui", 202).unwrap();
+    let unrelated = ItemRef::new("acme", "other", 201).unwrap();
+    let class = (!matches!(read, RenameRead::OwnerOpen)).then_some("PRIVATE");
+    let client = reader_client(&h).with_access(ReaderAccess::new(
+        h.db().clone(),
+        DEFAULT_TENANT,
+        "u2",
+        [
+            (old, Some(42), class),
+            (unrelated, Some(77), Some("PRIVATE")),
+            (
+                ItemRef::new("acme", "inactive", 1).unwrap(),
+                Some(83),
+                Some("PRIVATE"),
+            ),
+        ]
+        .into_iter(),
+        std::iter::empty(),
+    ));
+    let owners = ["acme".to_owned()];
+    let authors = ["alice".to_owned()];
+    *github.private_mode.lock().unwrap() = Some(match read {
+        RenameRead::NamedHistory => "q16_rename",
+        _ => "owner_rename",
+    });
+    match read {
+        RenameRead::OwnerOpen => {
+            let open = client.enumerate_owners(&owners, &authors).await.unwrap();
+            assert!(!open.notes.is_empty());
+        }
+        RenameRead::OwnerHistory => {
+            let history = client
+                .authored_pull_requests(&[], &owners, &authors, now())
+                .await
+                .unwrap();
+            assert!(history.repositories.is_empty());
+        }
+        RenameRead::NamedHistory => {
+            client
+                .authored_pull_requests(&[repo("wallet-ui")], &[], &authors, now())
+                .await
+                .unwrap();
+        }
+    }
+    let denied = dash.denied_since(DEFAULT_TENANT, "u2", 0).await.unwrap();
+    let mut expected = HashSet::from(["github:42".to_owned()]);
+    if !matches!(read, RenameRead::NamedHistory) {
+        expected.insert("github:83".to_owned());
+    }
+    assert_eq!(denied, expected);
+    h.rank_stored("u2", run, RankMode::Scan);
+    let (old, keys) = paid_ranking(&h, run).await;
+    assert!(keys.is_empty() && old.reused == 0);
+    assert_eq!(dash.assessment_watermark().await.unwrap(), watermark);
+    let floor = dash.reader_generation(DEFAULT_TENANT, "u2").await.unwrap();
+    for p in &mut snap.pull_requests {
+        p.facts.repo = repo("renamed-wallet");
+    }
+    let renamed = snap
+        .pull_requests
+        .iter()
+        .map(|p| {
+            ItemRef {
+                repo: p.facts.repo.clone(),
+                number: p.facts.number,
+            }
+            .pr_key()
+            .unwrap()
+        })
+        .collect();
+    *github.private_mode.lock().unwrap() = Some("renamed_grant");
+    let item = ItemRef::new("acme", "renamed-wallet", 202).unwrap();
+    client
+        .pull_requests(std::slice::from_ref(&item))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .scan_evidence(&item, &item.pr_key().unwrap())
+            .0
+            .unwrap()
+            .q2_generation,
+        Some(floor)
+    );
+    assert_eq!(
+        dash.reader_generation(DEFAULT_TENANT, "u2").await.unwrap(),
+        floor
+    );
+    let mut fresh = refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &renamed)
+        .await
+        .unwrap();
+    assert_eq!(fresh.pull_requests.len(), 2);
+    fresh.private_generation = Some(floor);
+    fresh.scanned_at = h.state.dashboard.now();
+    for p in &mut fresh.pull_requests {
+        p.private_observed_at = Some(fresh.scanned_at);
+        p.private_watermark = Some(watermark);
+    }
+    let run = h.rank_private("u2", &fresh).await;
+    let (paid, input) = h.claim_input("u2").await;
+    h.complete(&paid, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u2", run).await.judged, 2);
+    assert_eq!(dash.assessment_watermark().await.unwrap(), watermark + 2);
 }
 
 #[tokio::test]
