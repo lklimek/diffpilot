@@ -28,27 +28,36 @@ impl Db {
 }
 
 impl PullRequests<'_> {
-    /// Record the verified source repository for this exact PR head.
+    /// Record source availability for this exact PR head, ordered by when the GitHub read started.
     pub async fn record_head_source(
         &self,
         tenant: &str,
         id: i64,
         sha: &CommitSha,
         repo: Option<&RepoRef>,
+        read_at: Timestamp,
     ) -> Result<(), DbError> {
-        let Some(repo) = repo else {
-            // Keep the historical identity, but route links through the base when GitHub reports a deleted fork.
-            sqlx::query("UPDATE pr_head_sources SET available=0 WHERE tenant_id=? AND pull_request_id=? AND head_sha=?")
-                .bind(tenant).bind(id).bind(&sha.0).execute(self.pool).await?;
-            return Ok(());
-        };
-        sqlx::query("INSERT INTO pr_head_sources(tenant_id, pull_request_id, head_sha, owner, name) VALUES(?, ?, ?, ?, ?)
-            ON CONFLICT(tenant_id, pull_request_id, head_sha) DO UPDATE SET owner=excluded.owner, name=excluded.name, available=1")
-            .bind(tenant).bind(id).bind(&sha.0).bind(&repo.owner).bind(&repo.name).execute(self.pool).await?;
+        sqlx::query(
+            "INSERT INTO pr_head_sources (tenant_id, pull_request_id, head_sha, owner, name, available, read_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (tenant_id, pull_request_id, head_sha) DO UPDATE SET
+                 owner = COALESCE(excluded.owner, owner), name = COALESCE(excluded.name, name),
+                 available = excluded.available, read_at = excluded.read_at
+             WHERE excluded.read_at > read_at OR (excluded.read_at = read_at AND excluded.available < available)",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(&sha.0)
+        .bind(repo.map(|r| &r.owner))
+        .bind(repo.map(|r| &r.name))
+        .bind(repo.is_some())
+        .bind(format!("{:.9}", read_at.get()))
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
 
-    /// The source repository if it was available at the last observation of this head.
+    /// Use historical provenance only while the latest PR observation confirms the same available repository.
     pub async fn head_source(
         &self,
         tenant: &str,
@@ -56,7 +65,11 @@ impl PullRequests<'_> {
         sha: &CommitSha,
     ) -> Result<Option<RepoRef>, DbError> {
         let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT owner, name FROM pr_head_sources WHERE tenant_id=? AND pull_request_id=? AND head_sha=? AND available=1",
+            "SELECT h.owner, h.name FROM pr_head_sources h JOIN (
+                 SELECT owner, name, available FROM pr_head_sources WHERE tenant_id=?1 AND pull_request_id=?2
+                 ORDER BY read_at DESC, available LIMIT 1
+             ) latest ON latest.available=1 AND latest.owner=h.owner COLLATE NOCASE AND latest.name=h.name COLLATE NOCASE
+             WHERE h.tenant_id=?1 AND h.pull_request_id=?2 AND h.head_sha=?3 AND h.available=1",
         )
         .bind(tenant).bind(id)
         .bind(&sha.0)
@@ -538,7 +551,7 @@ mod tests {
         };
         let requests = db.pull_requests();
         requests
-            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, Some(&fork))
+            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, Some(&fork), now)
             .await
             .unwrap();
         assert_eq!(
@@ -550,14 +563,16 @@ mod tests {
         );
         assert!(
             requests
-                .record_head_source("other", first, &pr("a").head_sha, Some(&fork))
+                .record_head_source("other", first, &pr("a").head_sha, Some(&fork), now)
                 .await
                 .is_err()
         );
-        requests
-            .record_head_source("other", first, &pr("a").head_sha, None)
-            .await
-            .unwrap();
+        assert!(
+            requests
+                .record_head_source("other", first, &pr("a").head_sha, None, now)
+                .await
+                .is_err()
+        );
         assert_eq!(
             requests
                 .head_source(DEFAULT_TENANT, second, &pr("b").head_sha)
@@ -570,10 +585,10 @@ mod tests {
                 .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
                 .await
                 .unwrap(),
-            Some(fork.clone())
+            Some(fork)
         );
         requests
-            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, None)
+            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, None, now)
             .await
             .unwrap();
         assert_eq!(
@@ -581,7 +596,7 @@ mod tests {
                 .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
                 .await
                 .unwrap(),
-            Some(fork)
+            None
         );
     }
 

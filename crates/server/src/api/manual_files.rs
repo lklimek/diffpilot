@@ -574,10 +574,10 @@ async fn symbol(
     if admitted.pr.head_sha != query.head_sha {
         return Err(failure(ManualError::RevisionChanged));
     }
-    let turn = admitted.symbol_turn().await;
-    let permit = crate::pipeline::navigation::reserve()
-        .await
-        .map_err(|e| failure(AnalysisApiError::from(e)))?;
+    let (turn, permit) =
+        crate::pipeline::navigation::reserve_after(admitted.symbol_turn(&state.navigation_views))
+            .await
+            .map_err(|e| failure(AnalysisApiError::from(e)))?;
     crate::pipeline::navigation::finish(permit.clone(), async move {
         let view = state
             .manual_reviews

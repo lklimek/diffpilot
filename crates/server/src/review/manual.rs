@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::pipeline::navigation::{Prepared, Revision, Visibility};
+use crate::pipeline::navigation::{Prepared, Revision, Views, Visibility};
 use analysis::diff::FileDiff;
 use analysis::prepass::Prepass;
 use contracts::api::files::ReviewRevision;
@@ -168,10 +168,27 @@ pub(crate) struct Admitted {
     code: Arc<Entry<Code>>,
 }
 
+/// A ready view or the single elected preparer of a cold manual revision.
+pub(crate) enum SymbolTurn {
+    Ready(Arc<Prepared>),
+    Prepare(OwnedMutexGuard<()>),
+}
+
 impl Admitted {
     /// Wait for this revision's elected preparation before reserving shared symbol capacity.
-    pub(crate) async fn symbol_turn(&self) -> OwnedMutexGuard<()> {
-        self.code.gate.clone().lock_owned().await
+    pub(crate) async fn symbol_turn(&self, views: &Views) -> SymbolTurn {
+        let ready = || {
+            views.ready(&self.revision).or_else(|| {
+                let view = self.code.value.get()?.view.clone();
+                views.publish(self.revision.clone(), view.clone());
+                Some(view)
+            })
+        };
+        if let Some(view) = ready() {
+            return SymbolTurn::Ready(view);
+        }
+        let turn = self.code.gate.clone().lock_owned().await;
+        ready().map_or_else(|| SymbolTurn::Prepare(turn), SymbolTurn::Ready)
     }
 }
 
@@ -326,11 +343,12 @@ impl Cache {
         &self,
         state: &AppState,
         admitted: &Arc<Admitted>,
-        turn: OwnedMutexGuard<()>,
+        turn: SymbolTurn,
     ) -> Result<Arc<Prepared>, LoadError> {
-        if let Some(view) = state.navigation_views.ready(&admitted.revision) {
-            return Ok(view);
-        }
+        let turn = match turn {
+            SymbolTurn::Ready(view) => return Ok(view),
+            SymbolTurn::Prepare(turn) => turn,
+        };
         let view = self.code(state, admitted, Some(turn)).await?.view.clone();
         state
             .navigation_views

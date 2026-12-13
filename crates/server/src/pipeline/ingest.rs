@@ -89,6 +89,7 @@ pub(crate) async fn fetch_pull(
             pr_id,
             &pull.summary.head_sha,
             pull.head_source.as_ref(),
+            read_at,
         )
         .await?;
     let repo_id = Some(pull.repo_github_id);

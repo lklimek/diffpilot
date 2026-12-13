@@ -50,15 +50,37 @@ pub(crate) type LookupPermit = Arc<tokio::sync::OwnedSemaphorePermit>;
 
 /// Bound preparation as well as immutable reads. The blocking parser retains a permit on cancellation.
 pub(crate) async fn reserve() -> Result<LookupPermit, MirrorError> {
-    Ok(Arc::new(
-        tokio::time::timeout(WAIT, SLOTS.clone().acquire_owned())
+    reserve_after(std::future::ready(()))
+        .await
+        .map(|(_, permit)| permit)
+}
+
+/// Bound the combined wait for a revision election and a lookup slot.
+pub(crate) async fn reserve_after<T>(
+    turn: impl Future<Output = T>,
+) -> Result<(T, LookupPermit), MirrorError> {
+    reserve_on(&SLOTS, turn).await
+}
+
+/// Share a single deadline for the supplied election and semaphore.
+pub(crate) async fn reserve_on<T>(
+    slots: &Arc<Semaphore>,
+    turn: impl Future<Output = T>,
+) -> Result<(T, LookupPermit), MirrorError> {
+    tokio::time::timeout(WAIT, async {
+        let turn = turn.await;
+        let permit = slots
+            .clone()
+            .acquire_owned()
             .await
-            .map_err(|_| MirrorError::Timeout {
-                operation: "symbol lookup",
-                timeout: WAIT,
-            })?
-            .map_err(|_| MirrorError::ReadSlotsClosed)?,
-    ))
+            .map_err(|_| MirrorError::ReadSlotsClosed)?;
+        Ok((turn, Arc::new(permit)))
+    })
+    .await
+    .map_err(|_| MirrorError::Timeout {
+        operation: "symbol lookup",
+        timeout: WAIT,
+    })?
 }
 
 async fn parse_in_slot<T: Send + 'static>(
