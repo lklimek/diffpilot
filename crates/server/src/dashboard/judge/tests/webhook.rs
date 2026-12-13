@@ -3473,6 +3473,7 @@ async fn changed_public_catalogue_target_revokes_pending_paid_request() {
     pr.private_observed_at = None;
     pr.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
     pr.facts.milestone_context.release_tags = Some(vec!["v1.2.3".into()]);
+    pr.facts.milestone_context.reader_access = Some(catalogue_observed(snap.scanned_at));
     *github.private_mode.lock().unwrap() = Some("public_catalogue");
     paid_ranking(&h, h.rank_private("u2", &snap).await).await;
     let dash = h.db().dashboard();
@@ -3694,6 +3695,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
     for (mode, expected) in [
         ("catalogue", StatusCode::ACCEPTED),
         ("public_catalogue", StatusCode::ACCEPTED),
+        ("expired_public_catalogue", StatusCode::ACCEPTED),
         ("regrant", StatusCode::ACCEPTED),
         ("no_regrant", StatusCode::NOT_FOUND),
         ("stale_observer_repo_denied", StatusCode::ACCEPTED),
@@ -3716,13 +3718,20 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         let db_path = directory.path().join("access.sqlite");
         let (mut h, github, mut snap) = private_world_in(Db::open(&db_path).await.unwrap()).await;
         snap.pull_requests.retain(|p| p.facts.number == 201);
-        if matches!(mode, "catalogue" | "public_catalogue") {
-            if mode == "public_catalogue" {
+        if matches!(
+            mode,
+            "catalogue" | "public_catalogue" | "expired_public_catalogue"
+        ) {
+            if mode.ends_with("public_catalogue") {
                 snap.pull_requests[0].private = false;
                 snap.pull_requests[0].confirmed_public = true;
                 snap.pull_requests[0].private_observed_at = None;
             }
-            *github.private_mode.lock().unwrap() = Some(mode);
+            *github.private_mode.lock().unwrap() = Some(if mode.ends_with("public_catalogue") {
+                "public_catalogue"
+            } else {
+                mode
+            });
             let facts = &mut snap.pull_requests[0].facts;
             facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
             facts.milestone_context.release_tags = Some(vec!["v1.2.3".into()]);
@@ -3776,6 +3785,11 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(601)).await;
             tokio::time::resume();
+        }
+        if mode == "public_catalogue" {
+            // The catalogue can have a newer authenticated observation than the PR details.
+            snap.pull_requests[0].facts.milestone_context.reader_access =
+                Some(catalogue_observed(h.state.dashboard.now()));
         }
         let run = h.stored_at("u2", &snap, snap.scanned_at).await;
         let observer = if mode.starts_with("late_observer_") {
@@ -3906,7 +3920,16 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         assert_eq!(keys, admitted.as_slice(), "{mode}");
         if matches!(mode, "catalogue" | "public_catalogue") {
             assert_eq!(publication(&h).await, 0);
-            assert!(!h.jobs(run).await[0].spec.prompt.contains("v1.2.3"));
+        }
+        if matches!(
+            mode,
+            "catalogue" | "public_catalogue" | "expired_public_catalogue"
+        ) {
+            assert_eq!(
+                h.jobs(run).await[0].spec.prompt.contains("v1.2.3"),
+                mode == "public_catalogue",
+                "{mode}"
+            );
         }
     }
 }
@@ -3962,7 +3985,13 @@ async fn reader_snapshot_takes_precedence_over_a_cached_repository_binding() {
 async fn repository_denial_after_partial_name_reuse_revokes_the_current_sibling() {
     use crate::dashboard::plugin::PrKey;
     for mode in ["granted", "third_identity", "repo_denied"] {
-        let (h, github, snap) = private_read_world().await;
+        let (h, github, mut snap) = private_read_world().await;
+        // A first positive binding for the sibling can differ from the stale discovery of PR 201.
+        snap.pull_requests
+            .iter_mut()
+            .find(|p| p.facts.number == 202)
+            .unwrap()
+            .repository_id = None;
         h.stored_at("u2", &snap, snap.scanned_at).await;
         let changed = |n| [PrKey::new(&snap.pull_requests[0].facts.repo, n)].into();
         *github.private_mode.lock().unwrap() = Some("mixed_reuse");
@@ -4065,6 +4094,10 @@ async fn owner_rename_during_first_target_check_fences_both_response_orders() {
 
 async fn assert_reservation_revoked(h: &Harness, run: RefreshId, floor: i64, marker: &str) {
     let dash = h.db().dashboard();
+    let sources = db::repo::dashboard::SendSources {
+        groups: [(floor, vec![marker.into()])].into(),
+        ..Default::default()
+    };
     assert_eq!(
         dash.reserve_sends(
             DEFAULT_TENANT,
@@ -4072,7 +4105,7 @@ async fn assert_reservation_revoked(h: &Harness, run: RefreshId, floor: i64, mar
             run,
             0,
             JudgeSend {
-                private_sources: Some((&[(floor, vec![marker.into()])].into(), None, &|| true)),
+                private_sources: Some((&sources, &|| true)),
                 job_id: JobId::new_random(),
                 items: 1,
                 sent_at: now(),

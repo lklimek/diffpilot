@@ -108,6 +108,7 @@ fn pr(number: u32, title: &str) -> StoredPr {
         created_at: now() - SignedDuration::from_hours(24 * 3),
         repository_id: Some(42),
         withheld_catalogue_repository_id: None,
+        withheld_catalogue_internal: false,
         partial_repository_id: None,
         denial_repository_id: None,
         denial_repository_class: None,

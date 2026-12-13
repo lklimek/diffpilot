@@ -117,9 +117,12 @@ pub struct StoredPr {
     /// Stable identity from the PR detail read, when GitHub returned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_id: Option<i64>,
-    /// Q2 identity of the reader's catalogue when a later denial cleared the assessment binding.
+    /// Q2 identity of the reader's catalogue after an incomplete read or denial cleared the assessment binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_catalogue_repository_id: Option<i64>,
+    /// INTERNAL cannot be inferred from GitHub's isPrivate flag when the active binding is cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withheld_catalogue_internal: bool,
     /// Positive PR/repository binding from an otherwise partial detail, usable for personal results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_repository_id: Option<i64>,

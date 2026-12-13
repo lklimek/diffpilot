@@ -503,6 +503,13 @@ pub(super) fn apply<T: TokenSource>(
             {
                 pr.denial_repository_class = pr.binding_class().map(str::to_owned);
                 pr.denial_repository_id = pr.binding();
+                let classified = pr
+                    .repository_id
+                    .filter(|_| pr.confirmed_public != pr.private);
+                if let Some(id) = classified.or(pr.internal_repository_id) {
+                    pr.withheld_catalogue_repository_id = Some(id);
+                    pr.withheld_catalogue_internal = classified.is_none();
+                }
                 pr.repository_id = None;
                 pr.internal_repository_id = None;
                 pr.partial_repository_id = None;
@@ -552,7 +559,14 @@ fn refreshed_pr(
     let old = &pr.facts;
     let same_catalogue = detail.base_repository.as_ref().is_some_and(|r| {
         let previous = match r.visibility_for(&item.repo) {
-            Some("PUBLIC" | "PRIVATE") if pr.auto_judge_blocked && pr.private == r.is_private => {
+            Some("INTERNAL") if pr.auto_judge_blocked && pr.withheld_catalogue_internal => {
+                pr.withheld_catalogue_repository_id
+            }
+            Some("PUBLIC" | "PRIVATE")
+                if pr.auto_judge_blocked
+                    && !pr.withheld_catalogue_internal
+                    && pr.private == r.is_private =>
+            {
                 pr.withheld_catalogue_repository_id
             }
             Some("PUBLIC") if pr.confirmed_public && !pr.private => pr.repository_id,

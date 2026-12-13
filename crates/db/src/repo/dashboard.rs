@@ -4972,6 +4972,7 @@ mod tests {
         assert_eq!(
             indexes,
             [
+                "dashboard_credential_denial",
                 "dashboard_judgements_by_judged_at",
                 "dashboard_judgements_by_last_seen",
                 "dashboard_refreshes_by_user",

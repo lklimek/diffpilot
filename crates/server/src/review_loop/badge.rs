@@ -408,6 +408,7 @@ mod tests {
             repository_id: None,
             internal_repository_id: None,
             withheld_catalogue_repository_id: None,
+            withheld_catalogue_internal: false,
             partial_repository_id: None,
             denial_repository_id: None,
             denial_repository_class: None,

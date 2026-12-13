@@ -22,6 +22,8 @@ async fn reader_scoped_repair_requires_current_access() {
         target.private = false;
         if public_catalogue {
             target.confirmed_public = true;
+            target.facts.milestone_context.reader_access =
+                Some(super::catalogue_observed(snap.scanned_at));
             target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
             target.facts.milestone_context.release_tags = Some(vec!["v1.2.3".into()]);
         } else {

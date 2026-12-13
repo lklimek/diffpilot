@@ -1146,6 +1146,18 @@ impl<'a> Ranking<'a> {
                 SendReservation::Reserved => None,
                 SendReservation::Stale => return Err(RankError::Stale),
                 SendReservation::SourcesChanged => {
+                    if generation > 0 {
+                        // A paid repair cannot become a fresh charge for a prompt stripped of its catalogue.
+                        let now = self.state.dashboard.now();
+                        for q in &pending {
+                            if q.catalogue.is_some_and(|p| {
+                                shared::expires_at(p.observed_at) <= now
+                                    || !self.private_access.matches(q)
+                            }) {
+                                self.reader_only.insert(q.item.key.clone(), None);
+                            }
+                        }
+                    }
                     return Ok(BatchEnd::Yielded(pending.into_iter().cloned().collect()));
                 }
                 SendReservation::OverRefreshCap => Some(RankingLimit::PerRefresh),
