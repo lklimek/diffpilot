@@ -2537,6 +2537,10 @@ last_call: LlmCallOutcome | null, };
  */
 export type CredentialTelemetry = {
 /**
+ * Whether the active manual provider expects the actor header.
+ */
+image_actor?: boolean,
+/**
  * Advances on account link or unlink. Token refresh keeps the same generation.
  */
 link_generation?: number | null,
@@ -8819,13 +8823,21 @@ impact: Array<ImpactRef>, };
 export type StepState = "waiting" | "running" | "done" | "failed" | "skipped";
 
 /**
- * Write-only personal key. The endpoint and user are never caller-supplied.
+ * Write-only personal key. The gateway checks the endpoint against operator policy.
  */
 export type Sub2ApiKey = {
 /**
  * Forwarded only to the scoped gateway, never returned.
  */
 api_key: string,
+/**
+ * Exact provider root, without a trailing slash. Absent for legacy clients.
+ */
+base_url?: string,
+/**
+ * Opt in to the fixed local-image-extension actor header.
+ */
+image_actor?: boolean,
 /**
  * Link observed by the user, zero before the first link.
  */

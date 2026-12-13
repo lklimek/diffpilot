@@ -49,7 +49,7 @@ const OTHER_FAILURE: &str =
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsApiError {
     /// Invalid or rejected personal key.
-    #[error("invalid Sub2API key")]
+    #[error("invalid manual provider configuration")]
     InvalidSub2ApiKey,
     /// The deployment has no credentials administration connection.
     #[error("the Codex gateway is not configured")]
@@ -123,7 +123,9 @@ impl ApiErrorSource for SettingsApiError {
             Self::Query(rejection) => rejection.public_message(),
             Self::Path(rejection) => rejection.public_message(),
             Self::Db(error) => error.public_message(),
-            Self::InvalidSub2ApiKey => Cow::Borrowed("Check your Sub2API key and try again."),
+            Self::InvalidSub2ApiKey => Cow::Borrowed(
+                "Check the API key and make sure the API base URL is allowed by your administrator.",
+            ),
             Self::InvalidModel => Cow::Borrowed("Choose a model from the available list."),
             Self::InvalidRepository => Cow::Borrowed("The repository name is not valid."),
             Self::InvalidOwners => Cow::Borrowed(

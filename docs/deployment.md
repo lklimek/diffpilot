@@ -48,8 +48,8 @@ emptied at every start. `<project>` is the compose project name: `diffpilot` by 
 - For GitHub webhooks, Traefik **3.6.4 or newer** on v3 or **2.11.32 or newer** on v2. These releases include
   fixes for [CVE-2025-47952](https://github.com/traefik/traefik/security/advisories/GHSA-vrch-868g-9jx5) and
   [CVE-2025-66490](https://github.com/traefik/traefik/security/advisories/GHSA-gm3x-23wp-hc2c).
-- A GitHub account that can create a GitHub App (section 4), and either ChatGPT device login or a personal Sub2API key (see [provider setup](runbook.md#llm-credential-settings-linking-and-relinking)).
-- Outbound HTTPS from the host to GitHub, Docker Hub and the LLM provider (`chatgpt.com` and `openai.com` for plans, `sub2api.manago.cloud` for personal keys); with
+- A GitHub account that can create a GitHub App (section 4), and either ChatGPT device login or a personal Responses API key (see [provider setup](runbook.md#llm-credential-settings-linking-and-relinking)).
+- Outbound HTTPS from the host to GitHub, Docker Hub and the LLM provider (`chatgpt.com` and `openai.com` for plans, approved Responses API endpoints for personal keys); with
   `SR_PR_HYGIENE_URL` set, also from the server to that PR Hygiene host; with `SR_THEPASTACLAW_STATUS_URL` set, to
   that host (`thepastaclaw.github.io`) (ADR-022). Notification channels (ntfy, webhook) and agent push targets are
   outbound destinations the users and their agents choose (ADR-023): the server reaches whatever `http`/`https`

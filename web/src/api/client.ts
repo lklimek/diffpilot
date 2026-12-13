@@ -613,10 +613,14 @@ export function createApiClient(baseUrl = "") {
     getCodexLink: (sessionScope: number) => call<CredentialStatus>("getCodexLink", { sessionScope }),
     linkCodex: (sessionScope: number) =>
       call<DeviceLink>("linkCodex", { sessionScope, body: { mode: "chatgpt_plan" } }),
-    setSub2Api: (sessionScope: number, api_key: string, link_generation: number) =>
+    setSub2Api: (
+      sessionScope: number,
+      config: Omit<import("./generated/types").Sub2ApiKey, "link_generation">,
+      link_generation: number,
+    ) =>
       call<void>("setSub2Api", {
         sessionScope,
-        body: { api_key, link_generation } satisfies import("./generated/types").Sub2ApiKey,
+        body: { ...config, link_generation } satisfies import("./generated/types").Sub2ApiKey,
       }),
     unlinkCodex: (sessionScope: number, link_generation?: number) =>
       call<void>("deleteCodex", {

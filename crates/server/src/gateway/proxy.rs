@@ -151,10 +151,10 @@ impl Gateway {
         access: &Access,
         etag: Option<&str>,
     ) -> Result<reqwest::Response, Error> {
-        let backend = if access.account.is_some() {
-            &self.upstream.backend
-        } else {
-            &self.upstream.sub2api
+        let backend = match (&access.account, &access.endpoint) {
+            (Some(_), None) => &self.upstream.backend,
+            (None, Some(endpoint)) => &endpoint.base_url,
+            _ => return Err(Error::Configuration),
         };
         let mut url =
             reqwest::Url::parse(&format!("{backend}/{route}")).map_err(|_| Error::Configuration)?;
@@ -177,7 +177,11 @@ impl Gateway {
             .header("accept-encoding", "identity");
         request = match &access.account {
             Some(account) => request.header("chatgpt-account-id", account),
-            None => super::sub2api::actor(request),
+            None => access
+                .endpoint
+                .as_ref()
+                .ok_or(Error::Configuration)?
+                .apply(request),
         };
         if access.fedramp {
             request = request.header("X-OpenAI-Fedramp", "true");

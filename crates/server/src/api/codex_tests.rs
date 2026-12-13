@@ -399,7 +399,7 @@ async fn sub2api_is_session_scoped_and_only_provider_status_is_mirrored() {
         ),
         (
             true,
-            json!({"api_key":"sk-test-only","link_generation":0,"base_url":"https://other.invalid"}),
+            json!({"api_key":"sk-test-only","link_generation":0,"base_url":"http://other.invalid"}),
             StatusCode::BAD_REQUEST,
         ),
         (

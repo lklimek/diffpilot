@@ -217,12 +217,17 @@ it("keeps edits through a conflicting primary and deadline change and reapplies 
   expect(screen.getByLabelText("Optional A/B deadline (UTC)")).toHaveValue("2026-11-29T00:00:00Z");
 });
 
-it("sends a write-only Sub2API key for this session and shows the active provider", async () => {
+it("sends a write-only API key for this session and shows the active provider", async () => {
   let saved = false;
   server.use(
     http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
       expect(request.headers.get("X-CSRF-Token")).toBeTruthy();
-      expect(await request.json()).toEqual({ api_key: "sk-test-only", link_generation: 0 });
+      expect(await request.json()).toEqual({
+        base_url: "https://api.example.com/v1",
+        image_actor: true,
+        api_key: "sk-test-only",
+        link_generation: 0,
+      });
       saved = true;
       return new HttpResponse(null, { status: 204 });
     }),
@@ -234,11 +239,13 @@ it("sends a write-only Sub2API key for this session and shows the active provide
   );
   renderRoute("/settings/llm");
   await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
-  const input = screen.getByLabelText("Sub2API key");
+  const input = screen.getByLabelText("API key");
   expect(input).toHaveAttribute("type", "password");
   await userEvent.type(input, "sk-test-only");
-  await userEvent.click(screen.getByRole("button", { name: "Connect Sub2API" }));
-  expect(await screen.findByText("Connected to Sub2API.")).toBeVisible();
+  await userEvent.type(screen.getByLabelText("API base URL"), "https://api.example.com/v1/");
+  await userEvent.click(screen.getByLabelText(/Send x-openai-actor-authorization/));
+  await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
+  expect(await screen.findByText("Connected to manual provider.")).toBeVisible();
   expect(screen.queryByDisplayValue("sk-test-only")).toBeNull();
   expect(screen.queryByText("Codex plan")).toBeNull();
 });
@@ -265,10 +272,11 @@ it("clears a rejected key and never replays an ambiguous provider change", async
   );
   renderRoute("/settings/llm");
   await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
-  await userEvent.type(screen.getByLabelText("Sub2API key"), "sk-test-only");
-  await userEvent.click(screen.getByRole("button", { name: "Connect Sub2API" }));
+  await userEvent.type(screen.getByLabelText("API key"), "sk-test-only");
+  await userEvent.type(screen.getByLabelText("API base URL"), "https://api.example.com/v1/");
+  await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
   expect(await screen.findByText("Check connection status.")).toBeVisible();
-  expect(screen.getByLabelText("Sub2API key")).toHaveValue("");
+  expect(screen.getByLabelText("API key")).toHaveValue("");
   expect(screen.getByText(/Linked: existing/)).toBeVisible();
   expect(writes).toBe(1);
 });
@@ -293,7 +301,7 @@ it("binds removal to the confirmed provider and refreshes on conflict", async ()
     }),
   );
   renderRoute("/settings/llm");
-  await userEvent.click(await screen.findByRole("button", { name: "Remove Sub2API key" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Remove API key" }));
   await userEvent.click(screen.getByRole("button", { name: "Confirm removal" }));
   expect(await screen.findByText(/Linked: new account/)).toBeVisible();
   expect(screen.getByText("Your provider changed.")).toBeVisible();
@@ -313,14 +321,20 @@ it("reports a rejected key change after refreshing to a different personal key",
       }),
     ),
     http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
-      expect(await request.json()).toEqual({ api_key: "sk-fake-only", link_generation: 9 });
+      expect(await request.json()).toEqual({
+        base_url: "https://api.example.com/v1",
+        image_actor: false,
+        api_key: "sk-fake-only",
+        link_generation: 9,
+      });
       generation++;
       return HttpResponse.json({ code: "conflict", message: "Your provider changed." }, { status: 409 });
     }),
   );
   renderRoute("/settings/llm");
-  await userEvent.type(await screen.findByLabelText("Sub2API key"), "sk-fake-only");
-  await userEvent.click(screen.getByRole("button", { name: "Connect Sub2API" }));
+  await userEvent.type(await screen.findByLabelText("API key"), "sk-fake-only");
+  await userEvent.type(screen.getByLabelText("API base URL"), "https://api.example.com/v1/");
+  await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
   expect(await screen.findByText("Your provider changed.")).toBeVisible();
-  expect(screen.getByLabelText("Sub2API key")).toHaveValue("");
+  expect(screen.getByLabelText("API key")).toHaveValue("");
 });

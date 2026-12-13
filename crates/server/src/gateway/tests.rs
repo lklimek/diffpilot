@@ -2663,6 +2663,10 @@ async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
     let gateway = || {
         let mut gateway = Gateway::for_test(dir.path(), &plan.uri()).unwrap();
         gateway.upstream.sub2api = up.uri();
+        gateway
+            .upstream
+            .manual_endpoints
+            .push(gateway.upstream.sub2api.clone());
         Arc::new(gateway)
     };
     let g = gateway();
@@ -2914,4 +2918,45 @@ async fn sub2api_removal_is_local_and_requires_the_observed_generation() {
         CredentialState::RelinkNeeded
     );
     assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn manual_endpoint_is_payer_scoped_and_rechecked_after_restart() {
+    let (dir, up, g, u) = fixture().await;
+    let url = "https://provider.example/v1";
+    let route = "/admin/credentials/payer-1/sub2api";
+    let command =
+        json!({"base_url":url,"image_actor":false,"api_key":"fake-only","link_generation":0});
+    assert_eq!(
+        call(g.admin_router(), "PUT", route, &"c".repeat(32), command)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(up.received_requests().await.unwrap().is_empty());
+    let mut tx = g.store.lock(&u).await.unwrap();
+    tx.record.sub2api = Some("fake-only".into());
+    tx.record.manual_endpoint = Some(super::sub2api::Endpoint {
+        base_url: url.into(),
+        image_actor: false,
+    });
+    tx.commit_link(Some(200), None).unwrap();
+    drop(tx);
+    let mut allowed = Gateway::for_test(dir.path(), &up.uri()).unwrap();
+    allowed.upstream.manual_endpoints.push(url.into());
+    let status = allowed.status(&u).await.unwrap();
+    assert_eq!(status.label.as_deref(), Some(url));
+    assert_eq!(status.telemetry.image_actor, Some(false));
+    let endpoint = allowed.access(&u, None).await.unwrap().endpoint.unwrap();
+    assert_eq!(endpoint.base_url, url);
+    let request = endpoint
+        .apply(allowed.upstream.client.get(url))
+        .build()
+        .unwrap();
+    assert!(
+        !request
+            .headers()
+            .contains_key("x-openai-actor-authorization")
+    );
+    assert!(g.access(&u, None).await.is_err());
 }

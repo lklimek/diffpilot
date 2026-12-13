@@ -108,13 +108,16 @@ them, and never revokes upstream credentials. Do not run against another install
 
 ## LLM credential (Settings linking and relinking)
 
-Each payer chooses a provider under Settings → LLM & usage → Codex account. For Sub2API, use HTTPS,
-select Sub2API, enter a personal key and click Connect Sub2API. Allow gateway HTTPS access to
-`sub2api.manago.cloud`. Keep request bodies out of reverse proxy logs. Only the gateway persists the key.
+Select Manual configuration under Settings → LLM & usage → Codex account. Enter a Responses API base URL
+and personal key, then click Connect provider. The gateway supports `https://api.openai.com/v1` and
+`https://sub2api.manago.cloud/v1` by default. For the latter, enable the local-image-extension header.
+Operators can replace these defaults with a comma-separated list of trusted HTTPS roots in
+`SR_GATEWAY_MANUAL_ENDPOINTS` (no trailing slash, credentials, query or fragment). Recreate the gateway
+to apply changes. Removed endpoints stop working for existing links. Keep request bodies out of logs.
 The default model is `gpt-6.1-sol`. Check that your selected model is available for this key. The catalog
-check does not verify inference or balance. Spending limits belong to Sub2API. Existing queued jobs and
+check does not verify inference or balance. Spending limits belong to the provider. Existing queued jobs and
 conversation history can go to the new provider. Wait for active jobs to finish before switching.
-Switching replaces the stored credential. To return, link again. To revoke a key, use Sub2API itself.
+Switching replaces the stored credential. To return, link again. To revoke a key, use the provider dashboard.
 
 For ChatGPT, select ChatGPT plan and click Link Codex account. Read the visible warning: linking may sign Codex
 out on other CLI machines; isolation from those sessions is not guaranteed. Only the owner completes the device

@@ -151,6 +151,7 @@ struct Upstream {
     auth: String,
     backend: String,
     sub2api: String,
+    manual_endpoints: Vec<String>,
 }
 
 impl Upstream {
@@ -170,6 +171,15 @@ impl Upstream {
             auth: auth.into(),
             backend: backend.into(),
             sub2api: "https://sub2api.manago.cloud/v1".into(),
+            manual_endpoints: std::env::var("SR_GATEWAY_MANUAL_ENDPOINTS")
+                .unwrap_or_else(|_| {
+                    "https://api.openai.com/v1,https://sub2api.manago.cloud/v1".into()
+                })
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
         })
     }
 }
@@ -382,6 +392,10 @@ impl Gateway {
         )?;
         gateway.upstream = Upstream::new(url, url)?;
         gateway.upstream.sub2api = url.into();
+        gateway
+            .upstream
+            .manual_endpoints
+            .push(gateway.upstream.sub2api.clone());
         Ok(gateway)
     }
 }

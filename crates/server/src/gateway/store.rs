@@ -23,6 +23,8 @@ pub(super) struct Record {
     pub bundle: Option<Bundle>,
     #[serde(default)]
     pub sub2api: Option<super::auth::Token>,
+    #[serde(default)]
+    pub manual_endpoint: Option<super::sub2api::Endpoint>,
     pub inflight: bool,
     pub reason: Option<RelinkReason>,
     #[serde(default)]

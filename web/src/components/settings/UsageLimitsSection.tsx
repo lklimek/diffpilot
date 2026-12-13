@@ -205,8 +205,8 @@ export function UsageLimitsSection({
           )}
         </Tile>
         {codex?.mode === "sub2api" ? (
-          <Tile title="Sub2API">
-            <p>Check your balance at sub2api.manago.cloud.</p>
+          <Tile title="Manual configuration">
+            <p>Check your balance with your API provider.</p>
           </Tile>
         ) : (
           <Tile title="Codex plan">

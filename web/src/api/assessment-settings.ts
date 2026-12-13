@@ -9,7 +9,7 @@ export function useCodexAccount(now: number, scope: number) {
   const link = useMutation({ mutationFn: () => api.linkCodex(scope), retry: false });
   const [savingKey, setSavingKey] = useState(false);
   // Never put a personal key in mutation variables or query data.
-  const connect = async (value: string, generation: number) => {
+  const connect = async (value: Parameters<typeof api.setSub2Api>[1], generation: number) => {
     setSavingKey(true);
     link.reset();
     unlink.reset();

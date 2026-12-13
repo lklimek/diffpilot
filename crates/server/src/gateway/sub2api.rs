@@ -10,8 +10,34 @@ use contracts::{gateway::Sub2ApiKey, ids::UserId};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 
-pub(super) fn actor(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    request.header("x-openai-actor-authorization", "local-image-extension")
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Endpoint {
+    pub base_url: String,
+    pub image_actor: bool,
+}
+
+impl Endpoint {
+    pub fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.image_actor {
+            request.header("x-openai-actor-authorization", "local-image-extension")
+        } else {
+            request
+        }
+    }
+}
+
+impl super::Upstream {
+    // Recheck stored destinations on every call so policy changes take effect after restart.
+    pub(super) fn endpoint(&self, saved: Option<&Endpoint>) -> Result<Endpoint, Error> {
+        let endpoint = saved.cloned().unwrap_or_else(|| Endpoint {
+            base_url: self.sub2api.clone(),
+            image_actor: true,
+        });
+        if !self.manual_endpoints.contains(&endpoint.base_url) {
+            return Err(Error::Body);
+        }
+        Ok(endpoint)
+    }
 }
 
 pub(super) async fn connect(
@@ -27,14 +53,19 @@ pub(super) async fn connect(
     if g.store.lock(&user).await?.record.link_generation != command.link_generation {
         return Err(Error::LinkChanged);
     }
+    let selected = command.base_url.map(|base_url| Endpoint {
+        base_url,
+        image_actor: command.image_actor.unwrap_or(false),
+    });
+    let endpoint = g.upstream.endpoint(selected.as_ref())?;
     let key = command.api_key.expose();
     let request = g
         .upstream
         .client
-        .get(format!("{}/models", g.upstream.sub2api))
+        .get(format!("{}/models", endpoint.base_url))
         .bearer_auth(key)
         .timeout(Duration::from_secs(10));
-    let response = actor(request).send().await?;
+    let response = endpoint.apply(request).send().await?;
     if matches!(
         response.status(),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -69,6 +100,7 @@ pub(super) async fn connect(
     }
     if tx.record.reason.is_none()
         && tx.record.link_attempt.is_none()
+        && tx.record.manual_endpoint == selected
         && tx
             .record
             .sub2api
@@ -84,6 +116,7 @@ pub(super) async fn connect(
     }
     g.store.retire_active_keys(&mut tx.record)?;
     tx.record.bundle = None;
+    tx.record.manual_endpoint = selected;
     tx.record.sub2api = Some(key.into());
     tx.commit_link(Some(200), None)?;
     Ok(StatusCode::NO_CONTENT)

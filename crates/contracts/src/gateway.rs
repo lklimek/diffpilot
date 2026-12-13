@@ -42,7 +42,7 @@ pub enum CredentialMode {
     /// Gateway-run ChatGPT-plan device linking.
     #[default]
     ChatgptPlan,
-    /// Personal key for the fixed Sub2API upstream.
+    /// Manual Responses provider. Retain the original wire name for existing clients.
     Sub2api,
 }
 
@@ -54,7 +54,7 @@ pub enum DeviceMode {
     ChatgptPlan,
 }
 
-/// Write-only personal key. The endpoint and user are never caller-supplied.
+/// Write-only personal key. The gateway checks the endpoint against operator policy.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct Sub2ApiKey {
@@ -63,9 +63,17 @@ pub struct Sub2ApiKey {
     #[schemars(
         with = "String",
         length(min = 4, max = 512),
-        regex(pattern = "^sk-[a-zA-Z0-9_-]+$")
+        regex(pattern = "^[a-zA-Z0-9._~-]+$")
     )]
     pub api_key: Secret,
+    /// Exact provider root, without a trailing slash. Absent for legacy clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_url: Option<String>,
+    /// Opt in to the fixed local-image-extension actor header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub image_actor: Option<bool>,
     /// Link observed by the user, zero before the first link.
     pub link_generation: u32,
 }
@@ -75,10 +83,20 @@ impl Sub2ApiKey {
     pub fn valid(&self) -> bool {
         let value = self.api_key.expose();
         (4..=512).contains(&value.len())
-            && value.starts_with("sk-")
+            && match &self.base_url {
+                Some(url) => {
+                    url.starts_with("https://")
+                        && url.len() <= 512
+                        && !url.ends_with('/')
+                        && url
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b":/.-_".contains(&b))
+                }
+                None => self.image_actor.is_none() && value.starts_with("sk-"),
+            }
             && value
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
     }
 }
 
@@ -121,6 +139,10 @@ pub struct PlanUsage {
 /// Safe account observations; gateway fills plan data and server fills payer job data.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct CredentialTelemetry {
+    /// Whether the active manual provider expects the actor header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub image_actor: Option<bool>,
     /// Advances on account link or unlink. Token refresh keeps the same generation.
     #[serde(default)]
     #[ts(optional = nullable)]

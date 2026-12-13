@@ -80,6 +80,7 @@ pub(super) struct Bundle {
 pub(super) struct Access {
     pub token: Token,
     pub account: Option<String>,
+    pub endpoint: Option<super::sub2api::Endpoint>,
     pub fedramp: bool,
     pub generation: u64,
     pub link_generation: u32,
@@ -113,6 +114,10 @@ impl Gateway {
         });
         Ok(CredentialStatus {
             telemetry: contracts::gateway::CredentialTelemetry {
+                image_actor: r
+                    .sub2api
+                    .as_ref()
+                    .map(|_| r.manual_endpoint.as_ref().is_none_or(|e| e.image_actor)),
                 link_generation: (r.link_generation != 0).then_some(r.link_generation),
                 linked_at: r
                     .linked_at
@@ -139,7 +144,13 @@ impl Gateway {
             } else {
                 reason
             },
-            label: b.map(|b| b.label.clone()),
+            label: b.map(|b| b.label.clone()).or_else(|| {
+                r.sub2api.as_ref().map(|_| {
+                    r.manual_endpoint
+                        .as_ref()
+                        .map_or_else(|| self.upstream.sub2api.clone(), |e| e.base_url.clone())
+                })
+            }),
             plan: b.map(|b| b.plan.clone()),
             paused_until: r
                 .resets_at
@@ -170,6 +181,7 @@ impl Gateway {
             return Ok(Access {
                 token: key.clone(),
                 account: None,
+                endpoint: Some(self.upstream.endpoint(tx.record.manual_endpoint.as_ref())?),
                 fedramp: false,
                 generation: tx.record.generation,
                 link_generation: tx.record.link_generation,
@@ -333,6 +345,7 @@ impl Gateway {
                     if tx.record.sub2api.take().is_some() {
                         store.retire_active_keys(&mut tx.record)?;
                     }
+                    tx.record.manual_endpoint = None;
                     tx.record.bundle = Some(bundle);
                     tx.commit_link(status,id.take())?;
                     return Ok::<_, Error>(());
@@ -373,6 +386,7 @@ impl Gateway {
         tx.record.replace_link()?;
         self.store.retire_active_keys(&mut tx.record)?;
         tx.record.sub2api = None;
+        tx.record.manual_endpoint = None;
         let bundle = tx.record.bundle.take();
         tx.record.reason = Some(RelinkReason::Terminal);
         tx.record.inflight = false;
@@ -468,6 +482,7 @@ fn model_access(record: &super::store::Record) -> Result<Access, Error> {
     Ok(Access {
         token: bundle.access.clone(),
         account: Some(bundle.account.clone()),
+        endpoint: None,
         fedramp: bundle.fedramp,
         generation: record.generation,
         link_generation: record.link_generation,

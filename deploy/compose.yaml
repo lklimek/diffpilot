@@ -175,6 +175,7 @@ services:
       SR_GATEWAY_MODEL_ADDR: ${SR_GATEWAY_MODEL_ADDR:-172.29.75.2}:8090
       SR_GATEWAY_JUDGE_ADDR: ${SR_GATEWAY_JUDGE_ADDR:-172.29.76.2}:8090
       SR_GATEWAY_ADMIN_ADDR: ${SR_GATEWAY_ADMIN_ADDR:-172.29.71.5}:8091
+      SR_GATEWAY_MANUAL_ENDPOINTS: ${SR_GATEWAY_MANUAL_ENDPOINTS-https://api.openai.com/v1,https://sub2api.manago.cloud/v1}
       SR_GATEWAY_STORE: /var/lib/diffpilot-gateway
       SR_GATEWAY_SECRET_KEY_FILE: /run/secrets/gateway-secret-key
       SR_GATEWAY_CREDENTIALS_TOKEN_FILE: /run/secrets/gateway-credentials-token

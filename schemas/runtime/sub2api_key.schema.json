@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Sub2ApiKey",
-  "description": "Write-only personal key. The endpoint and user are never caller-supplied.",
+  "description": "Write-only personal key. The gateway checks the endpoint against operator policy.",
   "type": "object",
   "properties": {
     "api_key": {
@@ -9,7 +9,21 @@
       "type": "string",
       "minLength": 4,
       "maxLength": 512,
-      "pattern": "^sk-[a-zA-Z0-9_-]+$"
+      "pattern": "^[a-zA-Z0-9._~-]+$"
+    },
+    "base_url": {
+      "description": "Exact provider root, without a trailing slash. Absent for legacy clients.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "image_actor": {
+      "description": "Opt in to the fixed local-image-extension actor header.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "link_generation": {
       "description": "Link observed by the user, zero before the first link.",

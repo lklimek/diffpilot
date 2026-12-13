@@ -1,6 +1,6 @@
 # ADR-025: Per-payer containers and gateway boundary
 
-- Status: accepted, implemented container runtime; KL1-A amended for personal Sub2API keys.
+- Status: accepted, implemented container runtime; KL1-A amended for manual provider keys.
 - Source: [design v3.3](http://agentic/diffpilot/2026-11-23/v13-containers/design-v3.md),
   S14-1/2/3/4/5, 2026-11-23; integrated claudius 13.7.0 source pin `71096d7` (W5-authorized update from 13.5.0 `460e5fd`).
 
@@ -27,8 +27,8 @@ KL1-A originally selected gateway-run device linking with singleton `mode: chatg
 API keys and base URLs; migration 0030 constrains mode and state. Linking may log Codex out elsewhere;
 Settings must disclose this risk. No paid fallback or secret export is authorized.
 
-The personal Sub2API option amends KL1-A. The separate Settings key submission passes through the server
-to the credentials-scoped gateway. Only the gateway persists it, encrypted. The upstream is fixed.
+The manual provider option amends KL1-A. The separate Settings key submission passes through the server
+to the credentials-scoped gateway. Only the gateway persists it, encrypted. The gateway checks the selected HTTPS root against the operator’s allowlist on connect and use.
 Migration 0062 adds the provider name to the allowed modes. One payer has one active provider, selected
 explicitly. A successful provider change retires worker keys. No automatic fallback is allowed.
 See [CCR10](../contracts/containers.md#per-payer-credentials-ccr10).

@@ -1,4 +1,4 @@
-import { Sub2ApiForm } from "./Sub2ApiForm";
+import { ManualProviderForm, type ManualConfig } from "./ManualProviderForm";
 import { Tooltip } from "../tooltip/Tooltip";
 import { useEffect, useRef, useState } from "react";
 import type { CredentialStatus, DeviceLink } from "../../api/generated/types";
@@ -37,7 +37,7 @@ export function CodexAccountCard({
   error?: string;
   onLink: () => void;
   onUnlink: () => void;
-  onConnect?: (key: string) => Promise<string | undefined>;
+  onConnect?: (key: ManualConfig) => Promise<string | undefined>;
 }) {
   const generation = status?.telemetry.link_generation ?? 0;
   const [choice, setChoice] = useState<{ generation: number; provider: string }>();
@@ -83,13 +83,15 @@ export function CodexAccountCard({
             }}
           >
             <option value="chatgpt_plan">ChatGPT plan</option>
-            <option value="sub2api">Sub2API</option>
+            <option value="sub2api">Manual configuration</option>
           </select>
         </label>
       )}
       {selectingKey && onConnect ? (
-        <Sub2ApiForm
+        <ManualProviderForm
           key={generation}
+          currentUrl={sub ? status?.label : undefined}
+          imageActor={status?.telemetry.image_actor}
           busy={busy || confirm}
           onConnect={async (key) => {
             setKeyError(undefined);
@@ -98,7 +100,7 @@ export function CodexAccountCard({
         />
       ) : (
         <>
-          {sub && <p>Finishing device login replaces your Sub2API key for future requests.</p>}
+          {sub && <p>Finishing device login replaces your API key for future requests.</p>}
           <p>Use your ChatGPT plan for jobs you start.</p>
           <p className="rounded border border-border bg-surface-2 p-2">
             Linking may log your Codex out on other machines. You may need to sign in there again. The scope
@@ -106,7 +108,7 @@ export function CodexAccountCard({
           </p>
         </>
       )}
-      {sub && status.state === "linked" && <p>Connected to Sub2API.</p>}
+      {sub && status.state === "linked" && <p>Connected to {status.label ?? "manual provider"}.</p>}
       {!status && !error && <p role="status">Loading your Codex account…</p>}
       {!sub && status?.state === "linked" && (
         <p>
@@ -116,7 +118,7 @@ export function CodexAccountCard({
       {status?.state === "relink_needed" && (
         <p>
           {sub && selectingKey
-            ? "Enter a new Sub2API key to continue."
+            ? "Enter a new API key to continue."
             : status.relink_reason === "quarantined"
               ? "Link paused because a credential exchange outcome is uncertain. Relink to continue; the exchange will not be repeated."
               : "Your Codex account needs linking before jobs can run."}
@@ -199,7 +201,7 @@ export function CodexAccountCard({
               ref={unlinkButton}
               onClick={() => !busy && setConfirmedGeneration(generation)}
             >
-              {sub ? "Remove Sub2API key" : "Unlink Codex account"}
+              {sub ? "Remove API key" : "Unlink Codex account"}
             </button>
           </Tooltip>
         )}
@@ -212,7 +214,7 @@ export function CodexAccountCard({
         >
           <p>
             {sub ? (
-              "Remove the saved key from DiffPilot? This ends worker access. The key stays valid at Sub2API."
+              "Remove the saved key from DiffPilot? This ends worker access. The key stays valid with the provider."
             ) : (
               <>
                 Unlink revokes this account's access and refresh token. Running turns will end with “Codex

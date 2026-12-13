@@ -3,7 +3,7 @@
 ## Personal provider amendment
 
 [ADR-025](ADR-025-container-runtime.md) supersedes the plan-only restriction below. A payer can
-submit a personal Sub2API key through Settings. Only the gateway persists that key.
+submit a personal Responses API key through Settings. Only the gateway persists that key.
 
 ## Historical v1.3 container amendment (2026-11-24)
 
