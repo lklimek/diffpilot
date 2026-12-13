@@ -238,11 +238,11 @@ export function DashboardScreen() {
           </Tooltip>
         </StatusMessage>
       )}
-      {page.p0Suppression.isError && (
+      {page.p0Suppression.failure && (
         <StatusMessage kind="error">
-          Could not update this P0 alarm. {errorText(page.p0Suppression.error)}{" "}
+          Could not update this P0 alarm. {errorText(page.p0Suppression.failure.error)}{" "}
           <Tooltip tip="Dismiss this P0 alarm error message">
-            <button type="button" className="underline" onClick={page.p0Suppression.reset}>
+            <button type="button" className="underline" onClick={page.p0Suppression.dismissError}>
               Dismiss
             </button>
           </Tooltip>

@@ -428,18 +428,26 @@ export function useWatchItem() {
 /** Changes the reader's P0 alarm preference and reloads the affected ordering and counts. */
 export function useP0Suppression() {
   const client = useQueryClient();
+  const [failure, setFailure] = useState<{ key: string; error: Error; suppressed: boolean } | null>(null);
   const pendingKeys = usePendingKeys("p0-suppression");
   const mutation = useMutation({
     mutationKey: ["p0-suppression"],
-    mutationFn: ({ key, suppressed }: { key: string; suppressed: boolean }) =>
-      api.setP0Suppressed(key, suppressed),
+    mutationFn: async ({ key, suppressed }: { key: string; suppressed: boolean }) => {
+      try {
+        await api.setP0Suppressed(key, suppressed);
+        setFailure((current) => (current?.key === key ? null : current));
+      } catch (error) {
+        setFailure({ key, error: error instanceof Error ? error : new Error(String(error)), suppressed });
+        throw error;
+      }
+    },
     onSettled: () =>
       Promise.all([
         client.invalidateQueries({ queryKey: SUMMARY_KEY }),
         client.invalidateQueries({ queryKey: ["dashboard-items"] }),
       ]),
   });
-  return { ...mutation, pendingKeys };
+  return { ...mutation, pendingKeys, failure, dismissError: () => setFailure(null) };
 }
 
 /** Snooze of a ranked item (R12, owner SN1): persists server-side; the summary is read again. */

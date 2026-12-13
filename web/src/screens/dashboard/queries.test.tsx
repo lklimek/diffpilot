@@ -29,6 +29,7 @@ import {
   useSaveBrowserTimeZone,
   useStartRefresh,
   useHideMention,
+  useP0Suppression,
 } from "./queries";
 
 const ITEMS = (itemsJson as unknown as ItemPage).items;
@@ -494,6 +495,44 @@ it("keeps real hide failures and clears them after another hide succeeds", async
   act(() => hook.result.current.mutate("two"));
   await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
   expect(hook.result.current.error).toBeNull();
+});
+
+it("keeps a P0 failure when a later update of another row succeeds first", async () => {
+  const { client, wrapper: w } = wrapper();
+  const replies = new Map<string, (response: Response) => void>();
+  server.use(
+    http.put(
+      "/api/v1/dashboard/items/:key/p0-suppression",
+      ({ params }) => new Promise<Response>((resolve) => replies.set(String(params.key), resolve)),
+    ),
+  );
+  const hook = renderHook(useP0Suppression, { wrapper: w });
+  act(() => hook.result.current.mutate({ key: "first", suppressed: true }));
+  await waitFor(() => expect(replies.has("first")).toBe(true));
+  act(() => hook.result.current.mutate({ key: "second", suppressed: true }));
+  await waitFor(() => expect(replies.size).toBe(2));
+  await act(async () => replies.get("second")!(new HttpResponse(null, { status: 204 })));
+  await waitFor(() =>
+    expect(
+      client
+        .getMutationCache()
+        .getAll()
+        .find((mutation) => mutation.state.variables?.key === "second")?.state.status,
+    ).toBe("success"),
+  );
+  await act(async () =>
+    replies.get("first")!(HttpResponse.json({ code: "internal", message: "Try again" }, { status: 500 })),
+  );
+  await waitFor(() =>
+    expect(
+      client
+        .getMutationCache()
+        .getAll()
+        .find((mutation) => mutation.state.variables?.key === "first")?.state.status,
+    ).toBe("error"),
+  );
+  await waitFor(() => expect(hook.result.current.failure?.key).toBe("first"));
+  expect(hook.result.current.failure?.suppressed).toBe(true);
 });
 
 describe("hidden My work presence", () => {
