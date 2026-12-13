@@ -1725,6 +1725,54 @@ fn shared_source_requires_agreement_from_each_compiling_target() {
 }
 
 #[test]
+fn macro_attachments_in_another_target_prevent_a_direct_jump() {
+    let query = lookup(
+        "src/shared.rs",
+        "pub fn shared()->u8{crate::target()}",
+        "target()",
+    )
+    .unwrap();
+    let lib = "mod shared; fn target()->u8{1}";
+    for (binary, exact) in [
+        ("macro_rules! mount{()=>{mod shared;}} mount!();", false),
+        ("mod shared{include!(\"shared.rs\");}", false),
+        ("macro_rules! mount{()=>{mod shared;}}", true),
+        ("#[cfg(any())] mod shared{include!(\"shared.rs\");}", true),
+        ("#[cfg(any())] mount!();", true),
+    ] {
+        let main = format!("{binary} fn target()->u8{{2}} fn main(){{}}");
+        let (found, complete) = query.resolve([("src/lib.rs", lib), ("src/main.rs", &main)]);
+        assert_eq!(complete, exact, "{binary}: {found:?}");
+        if exact {
+            assert_eq!(found[0].path, "src/lib.rs");
+        }
+    }
+}
+
+#[test]
+fn fixed_macro_items_can_shadow_an_outer_method_receiver() {
+    let defs = "struct A; impl A{fn m(self)->u8{1}} #[derive(Copy,Clone)] struct B; impl B{fn m(self)->u8{2}} macro_rules! shadow{()=>{static x:B=B;}}";
+    for (body, exact) in [
+        ("shadow!(); x.m()", false),
+        ("let n=x.m(); shadow!(); n", false),
+        ("#[cfg(any())] shadow!(); x.m()", true),
+        ("{shadow!();} x.m()", true),
+        (
+            "macro_rules! bind{()=>{fn x(){}}} bind!(); {let x:crate::A=A; x.m()}",
+            true,
+        ),
+    ] {
+        let source = format!("{defs} fn probe(x:A)->u8{{{{{body}}}}}");
+        let found = precise_target(&source, "m()");
+        assert_eq!(
+            found.map(|d| d.label).as_deref(),
+            exact.then_some("A::m"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn disabled_binary_discovery_respects_a_path_module_and_nested_binary_root() {
     let manifest = format!("{PACKAGE}autobins=false");
     let worker = "pub fn run()->u32{1} pub fn check()->u32{crate::run()}";
