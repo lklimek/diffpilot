@@ -39,11 +39,9 @@ function loadShowUnchanged() {
   }
 }
 
-const openKey = (id: AnalysisId) => `diffpilot.deps.open.${id}`;
-
-function loadOpen(id: AnalysisId): Record<string, boolean> {
+function loadOpen(key: string): Record<string, boolean> {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(openKey(id)) ?? "{}");
+    const stored: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
     return stored && typeof stored === "object" && !Array.isArray(stored)
       ? Object.fromEntries(Object.entries(stored).filter(([, v]) => typeof v === "boolean"))
       : {};
@@ -93,7 +91,7 @@ export function DependenciesScreen() {
       </Shell>
     );
   }
-  if (!tour.data || !files.data) {
+  if (!reader || !tour.data || !files.data) {
     return (
       <Shell login={login}>
         <StatusMessage kind="loading">Loading the dependencies…</StatusMessage>
@@ -102,11 +100,11 @@ export function DependenciesScreen() {
   }
   return (
     <DependenciesView
-      key={JSON.stringify([analysisId, reader?.sessionScope])}
+      key={JSON.stringify([analysisId, reader.sessionScope])}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}
-      login={login}
+      login={reader.login}
     />
   );
 }
@@ -178,12 +176,13 @@ function DependenciesView({
   analysisId: AnalysisId;
   tour: Tour;
   files: FilesResponse;
-  login: string | null;
+  login: string;
 }) {
   const navigate = useNavigate();
   const deps = useDependencies(analysisId);
   const mainRef = useRef<HTMLElement>(null);
-  const [open, setOpen] = useState(() => loadOpen(analysisId));
+  const openKey = `diffpilot.deps.open.${JSON.stringify([login, analysisId])}`;
+  const [open, setOpen] = useState(() => loadOpen(openKey));
   const [showUnchanged, setShowUnchanged] = useState(loadShowUnchanged);
   const location = useLocation();
   const target = crateFromHash(location.hash);
@@ -216,7 +215,7 @@ function DependenciesView({
       void navigate({ ...location, hash: "" }, { replace: true });
     }
     try {
-      localStorage.setItem(openKey(analysisId), JSON.stringify(next));
+      localStorage.setItem(openKey, JSON.stringify(next));
     } catch {
       /* Storage unavailable: the levels stay as toggled on this page. */
     }

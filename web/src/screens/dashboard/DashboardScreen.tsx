@@ -93,7 +93,8 @@ function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSess
   // The shell (layout route) shows My work's count, this page's help and its refresh control.
   const { setCount, setHelp } = useShellSlots();
   const count = snapshot ? (summary?.mentions ?? []).filter((m) => !m.is_bot).length : null;
-  useEffect(() => setCount(count), [count, setCount]);
+  const scope = session.reader?.sessionScope;
+  useEffect(() => setCount(count, scope), [count, scope, setCount]);
   const signedIn = user !== null;
   useEffect(() => {
     setHelp(signedIn ? () => setHelpOpen(true) : null);

@@ -30,11 +30,12 @@ interface AssessmentBannerProps {
   progress: AssessmentProgress;
   head: string;
   prKey: string;
+  login: string;
   now: Date;
   onHide: () => void;
 }
 
-export function AssessmentBanner({ progress, head, prKey, now, onHide }: AssessmentBannerProps) {
+export function AssessmentBanner({ progress, head, prKey, login, now, onHide }: AssessmentBannerProps) {
   const signature = JSON.stringify([
     progress.running,
     progress.in_pass,
@@ -42,10 +43,11 @@ export function AssessmentBanner({ progress, head, prKey, now, onHide }: Assessm
     progress.limited,
     head,
   ]);
+  const storageKey = `diffpilot:assessment-banner:${JSON.stringify([login, prKey])}`;
   return (
     <BannerState
-      key={prKey}
-      storageKey={`diffpilot:assessment-banner:${prKey}`}
+      key={storageKey}
+      storageKey={storageKey}
       signature={signature}
       text={activeAssessmentText(progress, now)}
       onHide={onHide}

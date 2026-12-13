@@ -158,3 +158,69 @@ test("a review-loop notification opens the PR page without starting an assessmen
   await expect(page).toHaveURL("/pr/acme/node-client/482");
   expect(assessments).toHaveLength(0);
 });
+
+for (const timing of ["queued", "shown"] as const) {
+  test(`an account switch in another tab suppresses a ${timing} notification's next action`, async ({
+    page,
+    context,
+  }) => {
+    await recordNotifications(page, { optedIn: true, focused: false });
+    await page.addInitScript(() => {
+      const original = window.fetch;
+      window.fetch = (...args) => {
+        const input = args[0];
+        const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+        if (url.pathname === "/api/v1/me" && document.cookie.includes("test-reader=bob")) {
+          sessionStorage.setItem("read-replacement", "yes");
+          return Promise.resolve(Response.json({ user: { login: "bob" }, csrf_token: "bob-session" }));
+        }
+        return original(...args);
+      };
+    });
+    const other = await context.newPage();
+    await other.goto("/favicon.ico");
+    if (timing === "queued") {
+      await other.evaluate(() => {
+        void navigator.locks.request(
+          "diffpilot.notify",
+          () =>
+            new Promise<void>((resolve) =>
+              window.addEventListener("release-notification", () => resolve(), { once: true }),
+            ),
+        );
+      });
+      await expect
+        .poll(() =>
+          other.evaluate(async () =>
+            (await navigator.locks.query()).held?.some((lock) => lock.name === "diffpilot.notify"),
+          ),
+        )
+        .toBe(true);
+    }
+    await page.goto("/prs?scenario=review-loop-notification");
+    if (timing === "queued") {
+      await expect
+        .poll(() =>
+          other.evaluate(async () =>
+            (await navigator.locks.query()).pending?.some((lock) => lock.name === "diffpilot.notify"),
+          ),
+        )
+        .toBe(true);
+    } else {
+      await expect.poll(() => page.evaluate(() => window.__notifications.length)).toBe(1);
+    }
+    await other.evaluate(() => {
+      document.cookie = "test-reader=bob; Path=/";
+      window.dispatchEvent(new Event("release-notification"));
+    });
+    if (timing === "shown") {
+      await page.evaluate(() =>
+        window.__notifications[0]!.onclick!(new Event("click", { cancelable: true })),
+      );
+    }
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem("read-replacement"))).toBe("yes");
+    await expect(page.getByRole("button", { name: /^bob/ })).toBeVisible();
+    await expect(page).toHaveURL(/\/prs\?scenario=review-loop-notification$/);
+    expect(await page.evaluate(() => window.__notifications.length)).toBe(timing === "queued" ? 0 : 1);
+  });
+}

@@ -484,8 +484,9 @@ function CommentsPage({
             />
           </div>
         )}
-        {o && (
+        {o && reader && (
           <AssessmentBanner
+            login={reader.login}
             progress={o.assessment}
             head={o.head}
             prKey={display}

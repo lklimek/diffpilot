@@ -90,7 +90,6 @@ import { LineAnnotationsControls, useFileLineAnnotations } from "./LineAnnotatio
 import { analysisPath, analysisProgressPath, commentsPath, prPath } from "../pr/paths";
 
 const short = (sha: string) => sha.slice(0, 7);
-const lastKey = (id: AnalysisId) => `diffpilot.files.last.${id}`;
 
 /** Files (brief §4.5): file tree, one file, Inspector; the same analysis as the Flows view. */
 export function FilesScreen() {
@@ -125,7 +124,7 @@ export function FilesScreen() {
       </Shell>
     );
   }
-  if (!tour.data || !files.data || review.status === "loading") {
+  if (!reader || !tour.data || !files.data || review.status === "loading") {
     return (
       <Shell login={login}>
         <StatusMessage kind="loading">Loading the files…</StatusMessage>
@@ -141,14 +140,14 @@ export function FilesScreen() {
   }
   return (
     <FilesView
-      key={JSON.stringify([analysisId, reader?.sessionScope])}
-      scope={reader?.sessionScope}
+      key={JSON.stringify([analysisId, reader.sessionScope])}
+      scope={reader.sessionScope}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}
       ticked={review.state.ticked_steps}
       ticksUnread={review.status === "unreadable" ? errorText(review.loadError) : null}
-      login={login}
+      login={reader.login}
     />
   );
 }
@@ -165,14 +164,14 @@ function Shell({ login, children }: { login: string | null; children: ReactNode 
 }
 
 interface FilesViewProps {
-  scope: number | undefined;
+  scope: number;
   analysisId: AnalysisId;
   tour: Tour;
   files: FilesResponse;
   ticked: readonly StepId[];
   /** Why the step ticks could not be read; null when they were. */
   ticksUnread: string | null;
-  login: string | null;
+  login: string;
 }
 
 /** The file of `link` (by its head path, or its base path for a link to removed lines). */
@@ -247,14 +246,14 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
   const say = (text: string) => setNotice((n) => ({ text, nonce: (n?.nonce ?? 0) + 1 }));
 
   const ordered = useMemo(() => treeOrder(files.files), [files.files]);
-  // The URL decides what is open; without a fragment, the last place of this analysis in this browser (Q3).
+  const lastKey = `diffpilot.files.last.${JSON.stringify([login, analysisId])}`;
   const stored = useMemo(() => {
     try {
-      return parseFilesHash(localStorage.getItem(lastKey(analysisId)) ?? "");
+      return parseFilesHash(localStorage.getItem(lastKey) ?? "");
     } catch {
       return undefined;
     }
-  }, [analysisId]);
+  }, [lastKey]);
   const asked = parseFilesHash(location.hash) ?? (location.hash ? undefined : stored);
   const known = fileOf(files.files, asked);
   // FilesScreen renders this view only for a pull request with files.
@@ -310,11 +309,11 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
   }, [hash, known, location, navigate]);
   useEffect(() => {
     try {
-      localStorage.setItem(lastKey(analysisId), hash);
+      localStorage.setItem(lastKey, hash);
     } catch {
       /* Storage unavailable: the URL still holds the place. */
     }
-  }, [analysisId, hash]);
+  }, [lastKey, hash]);
   useEffect(() => {
     openPath.current = file.path;
   });

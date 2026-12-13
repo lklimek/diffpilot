@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -61,6 +62,91 @@ it.each(["/", "/review"])("signs out from %s using the existing session route", 
   expect(requestBody).toEqual({ everywhere: false });
   expect(window.sessionStorage.getItem(draft)).toBeNull();
 });
+
+it("finishes confirmed sign-out when the reader's Files view has already unmounted", async () => {
+  let signedOut = false;
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  server.use(
+    http.post("/auth/logout", () => {
+      signedOut = true;
+      return new HttpResponse(null, { status: 204 });
+    }),
+    http.get("/api/v1/me", async () => {
+      if (!signedOut) return HttpResponse.json({ user: { login: "alice" }, csrf_token: "alice" });
+      await gate;
+      return HttpResponse.json({ user: null, csrf_token: null });
+    }),
+  );
+  const router = renderRoute("/pr/acme/node-client/482/analyses/6d3a2f1e-0482-4c5e-9a7b-000000000482/files");
+  await screen.findByRole("navigation", { name: "Files" });
+  await userEvent.click(await accountButton());
+  await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  await waitFor(() => expect(screen.queryByRole("navigation", { name: "Files" })).toBeNull());
+  finish();
+  await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+});
+
+it.each(["/prs", "/settings/account"])("keeps the mention badge on %s only for its reader", async (path) => {
+  let login = "alice";
+  server.use(http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })));
+  const client = new QueryClient();
+  const router = renderRoute("/", client);
+  const badge = await screen.findByRole("link", { name: /^My work, \d+ unanswered/ });
+  await act(() => router.navigate(path));
+  expect(badge).toHaveAccessibleName(/^My work, \d+ unanswered/);
+  login = "bob";
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  await screen.findByRole("button", { name: /^bob/ });
+  expect(badge).toHaveAccessibleName("My work");
+});
+
+it.each(["recovery", "before response"])(
+  "preserves the replacement reader when logout discovers them %s",
+  async (timing) => {
+    let login = "alice";
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    server.use(
+      http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })),
+      http.post("/auth/logout", async () => {
+        await gate;
+        return HttpResponse.json(
+          { code: "unauthenticated", message: "Session already ended." },
+          { status: 401 },
+        );
+      }),
+    );
+    const client = new QueryClient();
+    const router = renderRoute("/settings/memcan", client);
+    const sentinel = ["replacement-cache"];
+    await userEvent.click(await accountButton());
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(client.isMutating()).toBe(1));
+    login = "bob";
+    if (timing === "before response") {
+      await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+      await userEvent.click(await screen.findByRole("button", { name: /^bob/ }));
+      expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
+      await userEvent.click(screen.getByRole("button", { name: /^bob/ }));
+      await userEvent.click(await screen.findByRole("checkbox", { name: "Show my MemCan TODOs" }));
+    }
+    client.setQueryData(sentinel, "keep");
+    finish();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    await screen.findByRole("button", { name: /^bob/ });
+    expect(client.getQueryData(sentinel)).toBe("keep");
+    expect(router.state.location.pathname).toBe("/settings/memcan");
+    if (timing === "before response") {
+      await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
+      expect(await screen.findByRole("alertdialog", { name: "Unsaved settings" })).toBeVisible();
+    }
+  },
+);
 
 it("takes the activity route's last call and pause as authoritative without fetching Settings or Codex", async () => {
   const settings = vi.fn(() => HttpResponse.json(SETTINGS));

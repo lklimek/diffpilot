@@ -108,6 +108,47 @@ describe("notifyWorkDone", () => {
     localStorage.setItem("diffpilot.notify-when-done", "on");
   });
 
+  beforeEach(() => {
+    vi.spyOn(api, "currentSessionScope").mockReturnValue(1);
+    vi.spyOn(api, "getBrowserSession").mockResolvedValue({
+      user: { login: "alice", name: null, avatar_url: null, language: "en" },
+      csrf_token: "alice-session",
+      sessionScope: 1,
+    });
+  });
+
+  it("drops a queued notification when another tab replaces the browser session", async () => {
+    visible = false;
+    const pending = notifyWorkDone(EVENT, vi.fn());
+    vi.mocked(api.getBrowserSession).mockResolvedValue({
+      user: { login: "bob", name: null, avatar_url: null, language: "en" },
+      csrf_token: "bob-session",
+      sessionScope: 2,
+    });
+    await settle(pending);
+    expect(FakeNotification.shown).toHaveLength(0);
+  });
+
+  it("drops the event if the current browser session cannot be verified", async () => {
+    visible = false;
+    vi.mocked(api.getBrowserSession).mockRejectedValue(new Error("offline"));
+    await settle(notifyWorkDone(EVENT, vi.fn()));
+    expect(FakeNotification.shown).toHaveLength(0);
+  });
+
+  it("closes a previous reader's notification without following it", async () => {
+    visible = false;
+    const open = vi.fn();
+    await settle(notifyWorkDone(EVENT, open));
+    vi.mocked(api.getBrowserSession).mockResolvedValue({ user: null, csrf_token: null, sessionScope: 2 });
+    const shown = FakeNotification.shown[0]!;
+    const click = new Event("click", { cancelable: true });
+    await shown.onclick!(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(open).not.toHaveBeenCalled();
+    expect(shown.close).toHaveBeenCalledOnce();
+  });
+
   it("shows nothing while the choice is off", async () => {
     disableNotifications();
     visible = false;
@@ -127,7 +168,7 @@ describe("notifyWorkDone", () => {
     expect(FakeNotification.shown).toHaveLength(1);
     const [shown] = FakeNotification.shown;
     expect(shown!.title).toBe(EVENT.title);
-    expect(shown!.options).toMatchObject({ body: EVENT.body, tag: "diffpilot:a1:question:q1" });
+    expect(shown!.options).toMatchObject({ body: EVENT.body, tag: 'diffpilot:["alice","a1:question:q1"]' });
   });
 
   it("checks the originating session again before a delayed notification reaches the OS", async () => {
@@ -183,7 +224,7 @@ describe("notifyWorkDone", () => {
     const open = vi.fn();
     await settle(notifyWorkDone(EVENT, open));
     const [shown] = FakeNotification.shown;
-    shown!.onclick!(new Event("click"));
+    await shown!.onclick!(new Event("click"));
     expect(focus).toHaveBeenCalled();
     expect(open).toHaveBeenCalledWith("/pr/acme/node-client/482/analyses/a1#s5");
     expect(shown!.close).toHaveBeenCalled();

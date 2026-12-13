@@ -133,8 +133,8 @@ function claim(key: string): boolean {
 }
 
 /** Runs `run` while holding the cross-tab lock, where the browser has one. */
-const exclusively = (run: () => void): Promise<void> =>
-  navigator.locks ? navigator.locks.request("diffpilot.notify", run).then(() => {}) : Promise.resolve(run());
+const exclusively = (run: () => Promise<void>): Promise<void> =>
+  navigator.locks ? navigator.locks.request("diffpilot.notify", run) : run();
 
 /**
  * Shows `event` when the opt-in is on and this tab is hidden or unfocused, once across tabs: a watching tab claims
@@ -148,21 +148,37 @@ export async function notifyWorkDone(
   if (!notificationsOn()) return;
   const watched = () => document.visibilityState === "visible" && document.hasFocus();
   if (!watched()) await new Promise((resolve) => setTimeout(resolve, NOTIFY_HANDOVER_MS));
-  await exclusively(() => {
-    if (scope !== api.currentSessionScope() || !claim(event.key) || watched()) return;
-    try {
-      const shown = new window.Notification(event.title, { body: event.body, tag: `diffpilot:${event.key}` });
-      shown.onclick = () => {
-        if (scope === api.currentSessionScope()) {
-          window.focus();
-          open(event.path);
-        }
-        shown.close();
-      };
-    } catch {
-      // Mobile browsers allow notifications from a service worker only.
-    }
-  });
+  // Another tab can replace the cookie without changing this tab's in-memory scope.
+  const withOrigin = async (act: (login: string) => void) => {
+    if (scope !== api.currentSessionScope() || !notificationsOn()) return;
+    const session = await api.getBrowserSession().catch(() => null);
+    if (
+      session?.user &&
+      session.sessionScope === scope &&
+      api.currentSessionScope() === scope &&
+      notificationsOn()
+    )
+      act(session.user.login);
+  };
+  await exclusively(() =>
+    withOrigin((login) => {
+      const key = JSON.stringify([login, event.key]);
+      if (!claim(key) || watched()) return;
+      try {
+        const shown = new window.Notification(event.title, { body: event.body, tag: `diffpilot:${key}` });
+        shown.onclick = (click) => {
+          click.preventDefault();
+          shown.close();
+          return withOrigin(() => {
+            window.focus();
+            open(event.path);
+          });
+        };
+      } catch {
+        // Mobile browsers allow notifications from a service worker only.
+      }
+    }),
+  );
 }
 
 const reviewPath = (pr: PrRef, id: AnalysisId, fragment?: string) =>

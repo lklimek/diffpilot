@@ -51,7 +51,7 @@ export function SettingsScreen({ page }: { page: SettingsPage }) {
   const [dirty, setDirty] = useState(false);
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
-      dirty && !signOut.leaving.current && currentLocation.pathname !== nextLocation.pathname,
+      dirty && !signOut.leaving() && currentLocation.pathname !== nextLocation.pathname,
   );
   useEffect(() => {
     if (!dirty) return;

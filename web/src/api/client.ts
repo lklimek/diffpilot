@@ -290,11 +290,13 @@ export function createApiClient(baseUrl = "") {
   let csrfToken: string | null | undefined;
   // Private forms and cache keys use this local identifier instead of the session token.
   let sessionScope = 0;
+  let lastSignedInScope: number | undefined;
   let streamReader: string | null = null;
   let sessionRead = 0;
   let lastSessionRead = 0;
   const sessionListeners = new Set<() => void>();
   const changeSession = (token: string | null | undefined) => {
+    if (csrfToken) lastSignedInScope = sessionScope;
     csrfToken = token;
     sessionScope++;
     for (const listener of sessionListeners) listener();
@@ -449,6 +451,8 @@ export function createApiClient(baseUrl = "") {
     getMe,
     getBrowserSession,
     currentSessionScope: () => sessionScope,
+    /** The confirmed signed-out browser immediately followed this signed-in session. */
+    sessionEndedFrom: (scope: number) => csrfToken === null && lastSignedInScope === scope,
     requireSessionScope,
     subscribeSession(listener: () => void) {
       sessionListeners.add(listener);
@@ -461,8 +465,10 @@ export function createApiClient(baseUrl = "") {
     /** Ends the session (`POST /auth/logout`); the CSRF token of the old session is dropped. */
     logout: async (body: LogoutRequest, sessionScope: number) => {
       await call<void>("authLogout", { body, sessionScope });
+      requireSessionScope(sessionScope);
       lastSessionRead = ++sessionRead;
       changeSession(undefined);
+      await getBrowserSession();
     },
     resolvePr: (body: ResolvePrRequest, sessionScope: number) =>
       call<ResolvePrResponse>("resolvePr", { body, sessionScope }),

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -60,6 +60,26 @@ describe("Files view (brief §4.5)", () => {
     expect(screen.getByRole("button", { name: "View: Files" })).toBeVisible();
     expect(inspector()).toHaveTextContent("Select lines by their numbers in the code");
     expectTrustWording(document.body.textContent ?? "");
+  });
+
+  it("restores only the admitted reader's last selection and ignores the legacy browser key", async () => {
+    const selection = "#lines?file=src%2Frpc%2Fclient.rs&side=head&line=100&end=102";
+    localStorage.setItem(`diffpilot.files.last.${ID}`, selection);
+    let login = "alice";
+    server.use(http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })));
+    await open();
+    expect(fileHeading()).toHaveTextContent("src/config.rs");
+    cleanup();
+    await open(selection);
+    expect(inspectorHeading()).toHaveTextContent("client.rs lines 100–102");
+    cleanup();
+    login = "bob";
+    await open();
+    expect(fileHeading()).toHaveTextContent("src/config.rs");
+    cleanup();
+    login = "alice";
+    await open();
+    expect(inspectorHeading()).toHaveTextContent("client.rs lines 100–102");
   });
 
   it("a permalink to lines opens them as the reader's selection; Ask is anchored to them and their one step", async () => {
