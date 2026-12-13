@@ -358,7 +358,7 @@ impl Bindings {
             && value
                 .get("isPrivate")
                 .and_then(Value::as_bool)
-                .is_some_and(|private| private != (*class == "PRIVATE"))
+                .is_some_and(|private| private != matches!(*class, "PRIVATE" | "INTERNAL"))
         {
             denied.insert(PrivateSource::Repository(old).marker());
         }

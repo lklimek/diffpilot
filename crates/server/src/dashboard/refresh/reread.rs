@@ -38,6 +38,22 @@ pub(crate) enum RereadError {
     Incomplete { missing: usize },
 }
 
+fn stored_repository_class(
+    confirmed_public: bool,
+    private: bool,
+    internal_repository_id: Option<i64>,
+) -> Option<&'static str> {
+    if confirmed_public {
+        Some("PUBLIC")
+    } else if internal_repository_id.is_some() {
+        Some("INTERNAL")
+    } else if private {
+        Some("PRIVATE")
+    } else {
+        None
+    }
+}
+
 /// Bind names only to verified snapshot identities. Signed lifecycle requests may use a renamed spelling.
 pub(super) fn reader_access(
     state: &AppState,
@@ -49,13 +65,8 @@ pub(super) fn reader_access(
         .into_iter()
         .flat_map(|snap| snap.pull_requests.iter())
         .filter_map(|pr| {
-            let class = if pr.confirmed_public {
-                Some("PUBLIC")
-            } else if pr.private {
-                Some("PRIVATE")
-            } else {
-                pr.internal_repository_id.map(|_| "INTERNAL")
-            };
+            let class =
+                stored_repository_class(pr.confirmed_public, pr.private, pr.internal_repository_id);
             Some((pr.item_ref(), pr.binding()?, class))
         });
     state
@@ -537,4 +548,24 @@ fn refreshed_pr(
     new.facts.dependents.clone_from(&old.dependents);
     new.facts.stacked_on.clone_from(&old.stacked_on);
     new
+}
+
+#[cfg(test)]
+mod unit {
+    use super::stored_repository_class;
+
+    #[test]
+    fn stored_repository_class_prefers_verified_visibility() {
+        assert_eq!(stored_repository_class(true, false, None), Some("PUBLIC"));
+        assert_eq!(stored_repository_class(false, true, None), Some("PRIVATE"));
+        assert_eq!(
+            stored_repository_class(false, true, Some(43)),
+            Some("INTERNAL")
+        );
+        assert_eq!(
+            stored_repository_class(false, false, Some(43)),
+            Some("INTERNAL")
+        );
+        assert_eq!(stored_repository_class(false, false, None), None);
+    }
 }
