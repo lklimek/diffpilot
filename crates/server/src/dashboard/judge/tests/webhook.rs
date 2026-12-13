@@ -2073,7 +2073,7 @@ async fn private_fixture(h: &Harness) -> Snapshot {
         pr.repository_id = None;
     }
     // Reading the fixture's placeholder titles should not seed either participant's denial history.
-    add_user(h.db(), "fixture", "fixture", 33).await;
+    add_user(h.db(), "fixture", "fixture", 44).await;
     sign_in(h, "fixture").await;
     let mut snap = refresh::reread::assessment_sources(
         &h.state,
@@ -3413,7 +3413,7 @@ async fn incomplete_private_read(
     user: &str,
     snap: &Snapshot,
     expected: &[u32],
-    repository_changed: bool,
+    displaced_repositories: &[i64],
     missing: Option<usize>,
 ) {
     use crate::dashboard::plugin::PrKey;
@@ -3446,7 +3446,11 @@ async fn incomplete_private_read(
         expected
             .iter()
             .flat_map(|&n| [key(n).as_str().to_owned(), format!("github:42#{n}")])
-            .chain(repository_changed.then(|| "github:42".to_owned()))
+            .chain(
+                displaced_repositories
+                    .iter()
+                    .map(|id| format!("github:{id}"))
+            )
             .collect()
     );
     assert_eq!(
@@ -3493,7 +3497,7 @@ async fn incomplete_private_read_fences_changed_sources_and_keeps_independent_ca
             } else {
                 &[203]
             },
-            repository_changed,
+            if repository_changed { &[42, 88] } else { &[] },
             match mode {
                 "mixed_denied_page" => Some(2),
                 "mixed_page" => None,
@@ -3543,7 +3547,7 @@ async fn changed_private_sibling_blocks_in_flight_publication_on_incomplete_read
         [key(201), key(202)].into()
     );
     *github.private_mode.lock().unwrap() = Some("mixed_denied_page");
-    incomplete_private_read(&h, "u1", &snap, &[202, 203], false, Some(2)).await;
+    incomplete_private_read(&h, "u1", &snap, &[202, 203], &[], Some(2)).await;
     h.complete(&job, succeeded(neutral(&input))).await;
     assert_eq!(h.ranked("u1", id).await.judged, 2);
     assert_eq!(h.judgements("u1", &snap).await.len(), 3);
