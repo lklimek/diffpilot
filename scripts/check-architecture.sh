@@ -112,7 +112,7 @@ source_violations() {
         session_flags = line ~ /--(ask-for-approval|dangerously-bypass-approvals-and-sandbox|skip-git-repo-check)([^[:alnum:]_-]|$)/
         docker = line ~ /(^|[^[:alnum:]_])bollard[[:space:]]*::|(use|extern crate)[[:space:]]+bollard([^[:alnum:]_]|$)|docker\.sock([^[:alnum:]_]|$)|(^|[^[:alnum:]_])DOCKER_HOST([^[:alnum:]_]|$)/
         if (gateway && db) print "gateway must not use the application database|" FNR
-        if (!gateway && !provider && (session_flags || (!launcher && codex_command)))
+        if (!provider && (session_flags || (!gateway && !launcher && codex_command)))
           print "Codex CLI ownership violation|" FNR
         if (!launcher && docker) print "Docker access belongs to the runner launcher|" FNR
       }' "$file")
@@ -261,6 +261,7 @@ self_test() {
   expect_source "provider owns Codex commands" pass crates/runner/src/provider/mod.rs 'Command::new("codex");'
   expect_source "launcher owns worker command" pass crates/runner/src/launcher/template.rs 'cmd.arg("app-server");'
   expect_source "gateway owns upstream config" pass crates/server/src/gateway/auth.rs 'env::var("CODEX_HOME")'
+  expect_source "gateway cannot set session policy" fail crates/server/src/gateway/session.rs 'cmd.arg("--ask-for-approval");'
   expect_source "API may name the gateway" pass crates/server/src/api/settings.rs 'router.route("/api/v1/settings/codex", get(status));'
   expect_source "Docker socket outside launcher" fail crates/runner/src/worker.rs 'let socket = "unix:///var/run/docker.sock";'
   expect_source "Docker client outside launcher" fail crates/server/src/api.rs 'use bollard::Docker;'
