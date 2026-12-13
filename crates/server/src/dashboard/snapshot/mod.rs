@@ -120,6 +120,9 @@ pub struct StoredPr {
     /// Q2 identity of the reader's catalogue when a later denial cleared the assessment binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_catalogue_repository_id: Option<i64>,
+    /// Positive PR/repository binding from an otherwise partial detail, usable for personal results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_repository_id: Option<i64>,
     /// Authenticated repository binding for denial checks on incomplete details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denial_repository_id: Option<i64>,
@@ -190,6 +193,7 @@ impl StoredPr {
     pub(super) fn binding(&self) -> Option<i64> {
         self.repository_id
             .or(self.internal_repository_id)
+            .or(self.partial_repository_id)
             .or(self.denial_repository_id)
             .filter(|id| *id > 0)
     }
@@ -266,10 +270,14 @@ pub async fn load(
     };
     restore_bindings(state, tenant_id, user_id, &mut snapshot).await?;
     admit_catalogues(state, tenant_id, user_id, &mut snapshot).await?;
-    if !settings::effective(&state.db, tenant_id, user_id)
-        .await?
-        .include_todos
-    {
+    let settings = settings::effective(&state.db, tenant_id, user_id).await?;
+    if settings.include_todos {
+        let projects = settings.memcan_projects();
+        snapshot
+            .todos
+            .retain(|task| projects.contains(&task.project));
+        snapshot.checked.todo = u32::try_from(snapshot.todos.len()).unwrap_or(u32::MAX);
+    } else {
         hide_todos(&mut snapshot);
     }
     let hidden = state

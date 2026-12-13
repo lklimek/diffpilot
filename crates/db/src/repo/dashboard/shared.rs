@@ -712,6 +712,30 @@ impl SendSources {
         user: &str,
         now: impl Fn() -> Timestamp,
     ) -> Result<bool, DbError> {
+        if !self.pulls.is_empty() {
+            // A live recheck may have supplied an ID absent from the stored snapshot. Its
+            // original proof is valid only for the same node and any known repository binding.
+            let eligible: bool = sqlx::query_scalar(concat!(
+                "WITH current AS (
+                    SELECT lower((p.value->>'$.facts.repo.owner') || '~' || (p.value->>'$.facts.repo.name') ||
+                           '~pr~' || (p.value->>'$.facts.number')) AS item_key,
+                           p.value->>'$.node_id' AS node_id,
+                           COALESCE(p.value->>'$.repository_id', p.value->>'$.internal_repository_id',
+                                    p.value->>'$.partial_repository_id') AS repository_id,
+                           p.value->>'$.denial_repository_id' AS denial_id
+                    FROM dashboard_refreshes r, json_each(r.snapshot, '$.pull_requests') p WHERE r.id = (",
+                current_snapshot_id!(),
+                "))
+                 SELECT NOT EXISTS (SELECT 1 FROM json_each(?3) src WHERE NOT EXISTS (
+                     SELECT 1 FROM current c WHERE c.item_key=src.key AND c.node_id=src.value->>'$.node_id'
+                     AND COALESCE(c.repository_id, CASE WHEN src.value->>'$.reader_verified'
+                         THEN COALESCE(c.denial_id, src.value->>'$.repository_id') END)=src.value->>'$.repository_id'
+                 ))"
+            )).bind(tenant).bind(user).bind(serde_json::to_string(&self.pulls)?).fetch_one(&mut **tx).await?;
+            if !eligible {
+                return Ok(false);
+            }
+        }
         if !self.todos.is_empty() {
             let projects = read_settings(&mut **tx, tenant, user)
                 .await?
@@ -777,7 +801,7 @@ pub(in crate::repo) async fn reserved_sources_current(
     if raw == "null" {
         return Ok(!require_reservation);
     }
-    // Older reservations cannot attest to every independent catalogue and task in the prompt.
+    // Older reservations cannot attest to every PR target, catalogue and task in the prompt.
     let Ok(sources) = serde_json::from_str::<SendSources>(&raw) else {
         return Ok(false);
     };

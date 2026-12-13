@@ -108,6 +108,7 @@ fn pr(number: u32, title: &str) -> StoredPr {
         created_at: now() - SignedDuration::from_hours(24 * 3),
         repository_id: Some(42),
         withheld_catalogue_repository_id: None,
+        partial_repository_id: None,
         denial_repository_id: None,
         denial_repository_class: None,
         internal_repository_id: None,
@@ -1512,17 +1513,14 @@ async fn bulk_rejudge_only_requests_old_items_that_fit_after_new_work() {
         let h = harness().await;
         let never_judged = [key(REFRESH_CAP + 3), key(REFRESH_CAP + 4)];
         let snap = snapshot(prs(REFRESH_CAP + 4), vec![], vec![]);
-        let keys: Vec<_> = (1..=REFRESH_CAP + 2).map(key).collect();
-        let stored: Vec<_> = keys
-            .iter()
-            .cloned()
-            .map(|item_key| StoredJudgement {
-                item_key,
+        let stored: Vec<_> = (1..=REFRESH_CAP + 2)
+            .map(|number| StoredJudgement {
+                item_key: key(number),
                 input_fingerprint: "old facts".to_owned(),
                 input_version: JUDGE_INPUT_VERSION,
                 prompt_version: JUDGE_PROMPT_VERSION,
                 body: json!({"parts": [], "eligibility": null, "also_keys": [], "alarm": null,
-                         "why": "Previous", "next": ""}),
+                         "pull_identity": {"node_id": format!("PR_{number}"), "repository_id": 42}, "why": "Previous", "next": ""}),
                 refresh_id: None,
                 job_id: None,
                 model: "fixture".to_owned(),
@@ -1558,6 +1556,7 @@ async fn bulk_rejudge_only_requests_old_items_that_fit_after_new_work() {
             sent.ends_with(&never_judged),
             "bulk requests go first, with room left for new items: {sent:?}"
         );
+        let keys: Vec<_> = stored.iter().map(|r| r.item_key.clone()).collect();
         let unsent: Vec<_> = keys
             .iter()
             .filter(|key| !sent.contains(key))
@@ -4559,10 +4558,10 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
     let snap = snapshot(prs(401), vec![], vec![]);
     let id = h.stored("u1", &snap).await;
     let dashboard = h.db().dashboard();
-    let alarms: Vec<_> = fingerprints(&snap).into_iter().map(|(item_key, input_fingerprint)| StoredJudgement {
-        item_key, input_fingerprint, input_version: JUDGE_INPUT_VERSION, prompt_version: JUDGE_PROMPT_VERSION,
+    let alarms: Vec<_> = candidates(&snap, LlmLanguage::En).into_iter().map(|c| StoredJudgement {
+        item_key: c.item.key, input_fingerprint: c.fingerprint, input_version: JUDGE_INPUT_VERSION, prompt_version: JUDGE_PROMPT_VERSION,
         body: json!({"parts": [], "eligibility": null, "also_keys": [], "alarm": "Active incident.",
-                    "why": "Production incident", "next": "Investigate"}),
+                    "pull_identity": {"node_id": match c.source { input::Source::Pr(pr) => pr.node_id.as_deref().unwrap(), _ => unreachable!() }, "repository_id": 42}, "why": "Production incident", "next": "Investigate"}),
         refresh_id: None, job_id: None, model: "fixture".into(), judged_at: now(), last_seen_at: now(),
         rejudge_requested_at: None,
     }).collect();
@@ -5865,6 +5864,13 @@ async fn prompt_source_contract_todo_snapshot_at_claim() {
 }
 
 #[tokio::test]
+async fn paid_pr_reservation_refunds_replaced_and_unknown_targets_at_claim() {
+    for case in ["replaced-pr", "replaced-repo", "unknown-pr", "unknown-repo"] {
+        check_prompt_source_at_claim(case).await;
+    }
+}
+
+#[tokio::test]
 async fn prompt_source_contract_catalogue_sign_in_at_claim() {
     check_prompt_source_at_claim("sign-in").await;
 }
@@ -5880,7 +5886,10 @@ async fn check_prompt_source_at_claim(case: &str) {
     target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
     target.facts.milestone_context.release_tags = Some(vec!["v1".into()]);
     target.facts.milestone_context.reader_access = Some(catalogue_observed(now()));
-    let mut snap = if matches!(case, "sign-in" | "expiry") {
+    let mut snap = if matches!(
+        case,
+        "sign-in" | "expiry" | "replaced-pr" | "replaced-repo" | "unknown-pr" | "unknown-repo"
+    ) {
         snapshot(vec![target], vec![], vec![])
     } else {
         snapshot(vec![], vec![], vec![todo("Confirm release")])
@@ -5912,12 +5921,18 @@ async fn check_prompt_source_at_claim(case: &str) {
                     .unwrap();
             }
         }
-        "task" | "edited-task" => {
-            if case == "task" {
-                snap.todos.clear();
-            } else {
-                snap.todos[0].change_key = "subsequent version".into();
-                snap.todos[0].description = Some("Updated release checklist".into());
+        "task" | "edited-task" | "replaced-pr" | "replaced-repo" | "unknown-pr"
+        | "unknown-repo" => {
+            match case {
+                "task" => snap.todos.clear(),
+                "replaced-pr" => snap.pull_requests[0].node_id = Some("replacement".into()),
+                "replaced-repo" => snap.pull_requests[0].repository_id = Some(99),
+                "unknown-pr" => snap.pull_requests[0].node_id = None,
+                "unknown-repo" => snap.pull_requests[0].repository_id = None,
+                _ => {
+                    snap.todos[0].change_key = "subsequent version".into();
+                    snap.todos[0].description = Some("Updated release checklist".into());
+                }
             }
             db.dashboard()
                 .replace_current_snapshot(DEFAULT_TENANT, "u1", refresh, &snap)
@@ -6163,4 +6178,169 @@ async fn queued_todo_survives_removal_of_only_one_source_of_its_project() {
         assert_eq!(claimed.is_some(), keep);
         assert_eq!(h.sent_since(now()).await, u32::from(keep));
     }
+}
+
+#[tokio::test]
+async fn paid_pr_judgement_belongs_to_the_original_node_and_repository() {
+    let h = harness().await;
+    let original = snapshot(vec![pr(1, "Template PR")], vec![], vec![]);
+    let (first, _) = h.rank_all("u1", &original).await;
+    let old_job = h.jobs(first).await.pop().unwrap();
+    let old_targets = h
+        .db()
+        .dashboard()
+        .reserved_sources(DEFAULT_TENANT, "u1", old_job.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pulls;
+    assert_eq!(old_targets[&key(1)].identity.node_id, "PR_1");
+    for (node, repository) in [
+        (Some("PR_other"), Some(42)),
+        (Some("PR_1"), Some(99)),
+        (None, Some(42)),
+        (Some("PR_1"), None),
+    ] {
+        let mut current = original.clone();
+        current.pull_requests[0].node_id = node.map(str::to_owned);
+        current.pull_requests[0].repository_id = repository;
+        assert!(
+            h.judgements("u1", &current).await.is_empty(),
+            "{node:?} {repository:?}"
+        );
+    }
+    let mut replacement = original.clone();
+    replacement.pull_requests[0].node_id = Some("PR_other".into());
+    let id = h.stored("u1", &replacement).await;
+    assert!(matches!(
+        request_rejudge(&h.state, &scope("u1"), &key(1), false).await,
+        Err(RejudgeError::NotOutdated)
+    ));
+    h.rank_stored("u1", id, RankMode::Scan);
+    let (job, input) = h.claim_input("u1").await;
+    assert_ne!(job.id, old_job.id);
+    assert!(input.items[0].previous.is_none());
+    h.complete(&job, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u1", id).await.reused, 0);
+    assert_eq!(
+        h.db()
+            .dashboard()
+            .reserved_sources(DEFAULT_TENANT, "u1", old_job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pulls,
+        old_targets
+    );
+    assert_eq!(
+        h.db()
+            .dashboard()
+            .reserved_sources(DEFAULT_TENANT, "u1", job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pulls[&key(1)]
+            .identity
+            .node_id,
+        "PR_other"
+    );
+}
+
+#[tokio::test]
+async fn legacy_payer_row_without_a_pr_identity_is_unjudged() {
+    let h = harness().await;
+    let mut target = pr(1, "Internal PR");
+    target.confirmed_public = false;
+    target.internal_repository_id = target.repository_id.take();
+    let snap = snapshot(vec![target], vec![], vec![]);
+    h.rank_all("u1", &snap).await;
+    let dashboard = h.db().dashboard();
+    let mut rows = dashboard
+        .judgements(DEFAULT_TENANT, "u1", &[key(1)])
+        .await
+        .unwrap();
+    assert!(rows[0].job_id.is_some());
+    rows[0]
+        .body
+        .as_object_mut()
+        .unwrap()
+        .remove("pull_identity");
+    dashboard
+        .save_judgements(DEFAULT_TENANT, "u1", &rows)
+        .await
+        .unwrap();
+    assert!(h.judgements("u1", &snap).await.is_empty());
+    assert_eq!(
+        dashboard
+            .judgements(DEFAULT_TENANT, "u1", &[key(1)])
+            .await
+            .unwrap()[0]
+            .body,
+        rows[0].body
+    );
+}
+
+#[tokio::test]
+async fn revoked_todo_in_a_queued_suggestion_rebuilds_the_remaining_issue() {
+    let h = harness().await;
+    let task = todo("Follow up acme/wallet-ui#1");
+    let snap = snapshot(vec![], vec![issue(1, "Remaining")], vec![task]);
+    let id = h.rank("u1", &snap).await;
+    h.wait_until("u1", id, |s| {
+        s.ranking.as_ref().is_some_and(|r| r.total == 2)
+    })
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while h.jobs(id).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    h.db()
+        .dashboard()
+        .save_settings(DEFAULT_TENANT, "u1", &DashboardSettings::default(), now())
+        .await
+        .unwrap();
+    let (sent, _) = h
+        .serve_until_ended("u1", id, |input| {
+            assert_eq!(input.items.len(), 1);
+            assert!(input.items[0].suggested_merges.is_empty());
+            succeeded(neutral(input))
+        })
+        .await;
+    assert_eq!(sent, 1);
+    assert_eq!(h.sent_since(now()).await, 1);
+    let stale = snapshot(vec![], vec![], snap.todos);
+    let next = h.rank("u1", &stale).await;
+    assert_eq!(h.ranked("u1", next).await.judged, 0);
+    assert!(h.jobs(next).await.is_empty());
+}
+
+#[tokio::test]
+async fn removing_a_project_hides_paid_issue_text_from_its_suggestion_group() {
+    let h = harness().await;
+    let snap = snapshot(
+        vec![],
+        vec![issue(1, "Remaining")],
+        vec![todo("Follow up acme/wallet-ui#1")],
+    );
+    let (_, status) = h.rank_all("u1", &snap).await;
+    assert_eq!(status.judged, 2);
+    assert_eq!(h.judgements("u1", &snap).await.len(), 2);
+
+    h.db()
+        .dashboard()
+        .save_settings(DEFAULT_TENANT, "u1", &DashboardSettings::default(), now())
+        .await
+        .unwrap();
+    let (_, filtered) = snapshot::load(&h.state, DEFAULT_TENANT, "u1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(filtered.todos.is_empty());
+    assert!(h.judgements("u1", &filtered).await.is_empty());
+
+    let (_, rebuilt) = h.rank_all("u1", &snap).await;
+    assert_eq!(rebuilt.judged, 1);
 }

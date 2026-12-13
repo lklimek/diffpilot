@@ -382,6 +382,7 @@ pub(super) fn pr(
         created_at: detail.created_at,
         repository_id,
         withheld_catalogue_repository_id: None,
+        partial_repository_id: identity.filter(|_| detail.incomplete && visibility.is_some()),
         denial_repository_id: None,
         denial_repository_class: None,
         internal_repository_id,

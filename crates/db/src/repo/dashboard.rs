@@ -51,7 +51,15 @@ const LOCAL_DATE: &str = "%Y-%m-%d";
 /// Stored judgements of a user's items by `(tenant, user, JSON array of item keys)`: one primary-key lookup per
 /// item, so "nothing changed, no job" stays cheap.
 const JUDGEMENTS_SQL: &str = "SELECT * FROM dashboard_judgements
-    WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3)) ORDER BY item_key";
+    WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3))
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(COALESCE(body->'$.todo_sources', (
+            SELECT s.source_proof->'$.todos' FROM dashboard_sends s
+            WHERE s.tenant_id=?1 AND s.user_id=?2 AND s.job_id=dashboard_judgements.job_id
+        ))) task JOIN dashboard_private_pr_denials d ON d.tenant_id=?1 AND d.user_id=?2
+          AND d.item_key IN ('memcan:opt-out', 'memcan:project:' || (task.value->>'$.project'))
+          AND d.generation > (task.value->>'$.generation')
+      ) ORDER BY item_key";
 /// LLM judgements a user's refreshes started since a time made (index `dashboard_refreshes_by_user`).
 const JUDGED_SINCE_SQL: &str = "SELECT COALESCE(SUM(judged), 0) FROM dashboard_refreshes
     WHERE tenant_id = ?1 AND user_id = ?2 AND started_at >= ?3";
@@ -347,11 +355,33 @@ pub struct TodoSource {
     pub generation: i64,
 }
 
+/// Immutable GitHub target of a paid PR assessment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullIdentity {
+    /// Global GitHub pull request node.
+    pub node_id: String,
+    /// Immutable GitHub repository ID.
+    pub repository_id: i64,
+}
+
+/// Positive target evidence in the original job, including a live recheck of a partial snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservedPull {
+    /// Immutable target of the personal or shared assessment.
+    #[serde(flatten)]
+    pub identity: PullIdentity,
+    /// The authenticated live read supplied the absent repository ID in the snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reader_verified: bool,
+}
+
 /// A paid prompt's sources, checked at reservation, claim and publication.
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct SendSources {
     /// Denial markers grouped by the generation of their observation.
     pub groups: std::collections::BTreeMap<i64, Vec<String>>,
+    /// Immutable targets recorded with this job, including when its current judgement is later replaced.
+    pub pulls: std::collections::BTreeMap<ItemKey, ReservedPull>,
     /// Immutable reader-only catalogue repositories, grouped by the floor of their catalogue reads.
     pub catalogues: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>>,
     /// First source to expire.
@@ -1470,6 +1500,27 @@ impl Dashboard<'_> {
             refresh: send_count(refresh)?,
             day,
         })
+    }
+
+    /// Original targets and sources of the paid job. Legacy reservations may predate this manifest.
+    pub async fn reserved_sources(
+        &self,
+        tenant: &str,
+        user: &str,
+        job: JobId,
+    ) -> Result<Option<SendSources>, DbError> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT source_proof FROM dashboard_sends
+             WHERE tenant_id=? AND user_id=? AND job_id=? AND released_at IS NULL
+             AND json_type(source_proof, '$.pulls')='object'",
+        )
+        .bind(tenant)
+        .bind(user)
+        .bind(job.to_string())
+        .fetch_optional(self.pool)
+        .await?
+        .flatten();
+        Ok(raw.map(|json| serde_json::from_str(&json)).transpose()?)
     }
 
     /// Releases a job's send from daily usage once, including after its refresh ends.

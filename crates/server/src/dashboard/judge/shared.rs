@@ -7,7 +7,7 @@ use super::{
 use crate::{
     dashboard::{
         refresh::{self, Scope},
-        snapshot::Snapshot,
+        snapshot::{Snapshot, StoredPr},
     },
     state::AppState,
 };
@@ -32,26 +32,45 @@ pub(super) struct Neutral {
     pub family: String,
     pub variant: String,
     pub model: ModelChoice,
+    node_id: Option<String>,
+    pub repository_id: Option<i64>,
     pub confirmed_public: bool,
     private_repository: Option<i64>,
     pub(super) public_source: Option<PublicSource>,
 }
 
-fn digest(item: &JudgeItem) -> Result<[u8; 32], serde_json::Error> {
-    Ok(Sha256::digest(serde_json::to_vec(item)?).into())
+fn digest(item: &JudgeItem, node: Option<&str>) -> Result<[u8; 32], serde_json::Error> {
+    Ok(Sha256::digest(serde_json::to_vec(&(node, item))?).into())
 }
 
 impl Neutral {
     fn new(
+        pr: &StoredPr,
         item: JudgeItem,
         model: &ModelChoice,
         language: LlmLanguage,
         profile: &str,
-        confirmed_public: bool,
-        private_repository: Option<i64>,
-        public_repository: Option<i64>,
     ) -> Result<Self, DbError> {
-        let digest = digest(&item)?;
+        let node_id = pr.node_id.as_deref().filter(|id| !id.is_empty());
+        let repository_id = pr
+            .repository_id
+            .or(pr.internal_repository_id)
+            .or(pr.partial_repository_id)
+            .filter(|id| *id > 0);
+        let public_repository = pr
+            .repository_id
+            .filter(|id| *id > 0 && node_id.is_some() && pr.confirmed_public && !pr.private);
+        let confirmed_public = public_repository.is_some()
+            && (item.facts.release_context.is_none()
+                || pr.facts.milestone_context.public_repository_id == public_repository);
+        let private_repository = pr.repository_id.filter(|id| {
+            *id > 0
+                && node_id.is_some()
+                && pr.private
+                && !pr.confirmed_public
+                && item.facts.release_context.is_none()
+        });
+        let digest = digest(&item, node_id)?;
         let facts = hex::encode(digest);
         // Do not accept assessments from before public-only publication or across a visibility change.
         let visibility = if confirmed_public {
@@ -61,19 +80,31 @@ impl Neutral {
         } else {
             "local".to_owned()
         };
-        let family = format!("{visibility}-{profile}.{facts}");
+        let family = format!(
+            "{visibility}-{profile}-{}.{facts}",
+            repository_id.unwrap_or(0)
+        );
         let variant = hex::encode(Sha256::digest(serde_json::to_vec(&(&family, language))?));
         Ok(Self {
             item,
             family,
             variant,
             model: model.clone(),
+            node_id: node_id.map(str::to_owned),
+            repository_id,
             confirmed_public,
             private_repository,
             public_source: public_repository.map(|repository| PublicSource {
                 repository,
                 facts: digest,
             }),
+        })
+    }
+
+    pub fn identity(&self, verified_repository: Option<i64>) -> Option<super::store::PullIdentity> {
+        Some(super::store::PullIdentity {
+            node_id: self.node_id.clone()?,
+            repository_id: self.repository_id.or(verified_repository)?,
         })
     }
 
@@ -140,22 +171,11 @@ pub(super) fn prepare(
     for c in candidates {
         if let Source::Pr(pr) = c.source {
             c.neutral = Some(Neutral::new(
+                pr,
                 input::neutral_pr(pr, &c.item.key, c.item.facts.release_context.clone()),
                 model,
                 language,
                 &profile,
-                pr.confirmed_public
-                    && pr.repository_id.is_some_and(|id| id > 0)
-                    && !pr.private
-                    && (c.item.facts.release_context.is_none()
-                        || (pr.repository_id.is_some()
-                            && pr.facts.milestone_context.public_repository_id
-                                == pr.repository_id)),
-                pr.repository_id.filter(|_| {
-                    pr.private && !pr.confirmed_public && c.item.facts.release_context.is_none()
-                }),
-                pr.repository_id
-                    .filter(|id| *id > 0 && pr.confirmed_public && !pr.private),
             )?);
         }
     }
@@ -163,8 +183,16 @@ pub(super) fn prepare(
 }
 
 /// Per-reader imports have no job. Keep only the same proven visibility/identity boundary,
-/// rejecting pre-provenance public sibling results. A reader's own job remains available.
+/// rejecting pre-provenance public sibling results. A payer's job follows the same immutable target.
 pub(super) fn usable_record(candidate: &Candidate<'_>, record: &StoredJudgement) -> bool {
+    usable_record_at(candidate, record, None)
+}
+
+pub(super) fn usable_record_at(
+    candidate: &Candidate<'_>,
+    record: &StoredJudgement,
+    verified_repository: Option<i64>,
+) -> bool {
     if matches!(candidate.source, Source::Issue(_)) {
         // Pre-upgrade personal results have no independently verifiable target identity.
         return candidate
@@ -176,6 +204,17 @@ pub(super) fn usable_record(candidate: &Candidate<'_>, record: &StoredJudgement)
                     .split_once('.')
                     .is_some_and(|(old, _)| old == identity)
             });
+    }
+    if let Some(neutral) = &candidate.neutral {
+        let Some(identity) = neutral.identity(verified_repository) else {
+            return false;
+        };
+        let target = &record.body["pull_identity"];
+        if target["node_id"].as_str() != Some(identity.node_id.as_str())
+            || target["repository_id"].as_i64() != Some(identity.repository_id)
+        {
+            return false;
+        }
     }
     record.job_id.is_some()
         || !record.input_fingerprint.contains(':')
@@ -231,7 +270,8 @@ pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
                     {
                         return None;
                     }
-                    let facts = digest(&input::neutral_pr(pr, &key, release)).ok()?;
+                    let node = pr.node_id.as_deref().filter(|id| !id.is_empty())?;
+                    let facts = digest(&input::neutral_pr(pr, &key, release), Some(node)).ok()?;
                     Some(PublicProof {
                         source: PublicSource { repository, facts },
                         generation: snapshot.private_generation.unwrap_or(0),
@@ -482,10 +522,14 @@ impl PrivateAccess {
                             id: todo.facts.id,
                             project: todo.project.clone(),
                             change_key: todo.change_key.clone(),
-                            generation: versions
-                                .get(db::repo::dashboard::TODO_OPT_OUT)
-                                .copied()
-                                .unwrap_or(generation),
+                            generation: [
+                                db::repo::dashboard::TODO_OPT_OUT,
+                                &db::repo::dashboard::todo_project_marker(&todo.project),
+                            ]
+                            .into_iter()
+                            .filter_map(|m| versions.get(m))
+                            .copied()
+                            .fold(generation, i64::max),
                         },
                         c.fingerprint.clone(),
                     ),
@@ -535,7 +579,7 @@ impl PrivateAccess {
                 Evidence::Catalogue
             } else if (pr.confirmed_public && !bound_public)
                 || at.is_none()
-                || id.is_none()
+                || n.repository_id.is_none()
                 || pr.binding_class().is_none()
                 || (!pr.private && !pr.confirmed_public && pr.internal_repository_id.is_none())
             {
@@ -1045,6 +1089,12 @@ pub(super) fn versioned_projection(
         return Ok(None);
     };
     let mut body: Body = serde_json::from_value(answer.body.clone())?;
+    if !neutral
+        .identity(None)
+        .is_some_and(|id| body.pull_identity.as_ref() == Some(&id))
+    {
+        return Ok(None);
+    }
     if exact.is_none() {
         for part in &mut body.parts {
             part.basis.clear();

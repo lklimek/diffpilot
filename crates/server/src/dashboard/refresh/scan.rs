@@ -443,6 +443,7 @@ pub(super) async fn scan<T: TokenSource>(
             pr.private_watermark = None;
             pr.denial_repository_id = id;
             pr.withheld_catalogue_repository_id = pr.repository_id.take();
+            pr.partial_repository_id = None;
             pr.confirmed_public = false;
         }
         pr.denial_repository_class = binding

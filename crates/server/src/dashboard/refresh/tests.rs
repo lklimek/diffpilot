@@ -3342,3 +3342,47 @@ async fn memcan_outage_retains_only_current_projects() {
     assert!(!retained.todos.is_empty());
     assert!(retained.todos.iter().all(|task| task.project == *keep));
 }
+
+#[tokio::test]
+async fn removed_todo_project_revises_current_items_and_expires_their_cursor() {
+    let w = world().await;
+    w.refreshed().await;
+    let first = w.items("?limit=1").await;
+    let cursor = first.next_cursor.unwrap();
+    let (_, initial) = plugin::stored(&w).await;
+    let keep = &initial.todos[0].project;
+    let kept = initial.todos.iter().filter(|t| t.project == *keep).count();
+    assert!(kept < initial.todos.len());
+    let mut settings = initial.settings;
+    settings.repositories.retain(|r| r.repo.name == *keep);
+    settings.memcan_extra_projects = vec![keep.clone()];
+    w.state
+        .db
+        .dashboard()
+        .save_settings(DEFAULT_TENANT, "u1", &settings, now())
+        .await
+        .unwrap();
+    let page = w.items("").await;
+    assert_eq!(
+        page.items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Todo)
+            .count(),
+        kept
+    );
+    let summary = w.summary(ALICE).await;
+    assert_eq!(summary.snapshot.unwrap().checked.todo as usize, kept);
+    assert_eq!(summary.revision, page.revision);
+    assert_ne!(page.revision, first.revision);
+    let (status, code) = w
+        .error_code(
+            "GET",
+            &format!("/api/v1/dashboard/items?cursor={cursor}"),
+            ALICE,
+        )
+        .await;
+    assert_eq!(
+        (status, code),
+        (StatusCode::CONFLICT, json!("cursor_expired"))
+    );
+}

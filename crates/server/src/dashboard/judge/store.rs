@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dashboard::score::{EligibilityJudgement, Freshness, JudgedPart, Judgement};
 
+pub(super) use db::repo::dashboard::PullIdentity;
+
 /// A validated judge answer as stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Body {
@@ -27,6 +29,12 @@ pub(super) struct Body {
     /// Language of the texts; absent in judgements stored before it was recorded.
     #[serde(default)]
     pub language: Option<LlmLanguage>,
+    /// PR node and repository observed for the prompt, also retained on shared projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_identity: Option<PullIdentity>,
+    /// Every TODO in the paid prompt, including siblings that may influence this answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_sources: Vec<db::repo::dashboard::TodoSource>,
     /// Complete provenance for a personal answer produced by a singleton TODO prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo_source: Option<db::repo::dashboard::TodoSource>,
@@ -89,7 +97,9 @@ impl Body {
             why: answer.why,
             next: answer.next,
             language: Some(language),
+            todo_sources: Vec::new(),
             todo_source: None,
+            pull_identity: None,
         }
     }
 
