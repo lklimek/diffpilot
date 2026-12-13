@@ -90,3 +90,18 @@ it.each(['"note //"', 'r##"note /*"##', "/* nested /* note // */ ok */"])(
     );
   },
 );
+
+it.each(['world"', 'world"#'])("keeps the call after a multiline string ending in %s", (end) => {
+  const text = `${end}; run("arg");`;
+  const lookup = vi.fn();
+  render(<SymbolText text={text} tokens={undefined} side="head" line={2} lookup={lookup} />);
+  fireEvent.click(screen.getByRole("button", { name: "Inspect run" }), { ctrlKey: true });
+  expect(lookup).toHaveBeenCalledWith("head", 2, text.indexOf("run"), true);
+});
+
+it("skips a whole non-call identifier before punctuation", () => {
+  const text = `${"x".repeat(4000)} += r#run::<T>();`;
+  const lookup = vi.fn();
+  render(<SymbolText text={text} tokens={undefined} side="head" line={1} lookup={lookup} />);
+  expect(screen.getAllByRole("button").map((el) => el.textContent)).toEqual(["r#run"]);
+});

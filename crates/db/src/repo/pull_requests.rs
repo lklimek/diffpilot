@@ -585,7 +585,7 @@ mod tests {
                 .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
                 .await
                 .unwrap(),
-            Some(fork)
+            Some(fork.clone())
         );
         requests
             .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, None, now)
@@ -597,6 +597,29 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+        let history: (String, String) = sqlx::query_as(
+            "SELECT owner, name FROM pr_head_sources WHERE tenant_id=? AND pull_request_id=? AND head_sha=?",
+        )
+        .bind(DEFAULT_TENANT).bind(first).bind(&pr("a").head_sha.0)
+        .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(history, (fork.owner.clone(), fork.name.clone()));
+        requests
+            .record_head_source(
+                DEFAULT_TENANT,
+                first,
+                &pr("a").head_sha,
+                Some(&fork),
+                now + jiff::SignedDuration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, first, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            Some(fork)
         );
     }
 

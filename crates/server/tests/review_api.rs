@@ -9,6 +9,7 @@ mod diff_count;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -1089,33 +1090,95 @@ async fn files_own_every_changed_line_once_and_agree_with_the_tour() {
     }
 }
 
+struct Gate(Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Gate {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "diffpilot::pr_diff"
+            && let Some((started, release)) = self.0.lock().expect("diff gate").take()
+        {
+            started.send(()).expect("waiting reader");
+            let _ = release.recv_timeout(Duration::from_secs(15));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_manual_preparation_and_analysis_share_two_slots_while_a_duplicate_waits() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let remote = MockServer::start().await;
+    let mut h = Harness::new().await;
+    Arc::get_mut(&mut h.state.config).unwrap().github.api_url = remote.uri().parse().unwrap();
+    h.github_tokens(ALICE.1).await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(&read_json(&fixtures().join("github/rest/pull.json"))["response"]),
+        )
+        .expect(1)
+        .mount(&remote)
+        .await;
+    let h = Arc::new(h);
+    let pos = "path=src/rpc/client.rs&side=head&line=95&column=28";
+    let manual = format!(
+        "/api/v1/prs/acme/node-client/482/files/symbol?{pos}&head_sha={}&base_sha={}",
+        h.pr.head_sha.0, h.pr.base_sha.0
+    );
+    let analysis = |id| format!("/api/v1/analyses/{id}/symbol?{pos}");
+    let first = analysis(h.analysis(true).await);
+    let second = analysis(h.analysis(false).await);
+
+    let start_blocked = |url: String| {
+        let h = h.clone();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        let subscriber =
+            tracing_subscriber::registry().with(Gate(Mutex::new(Some((entered, gate)))));
+        let request = tokio::spawn(async move { h.get(&url).await }.with_subscriber(subscriber));
+        (request, waiting, release)
+    };
+    let (reader, preparing, release_manual) = start_blocked(manual.clone());
+    preparing.await.unwrap();
+    let duplicate = h.get(&manual);
+    tokio::pin!(duplicate);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut duplicate)
+            .await
+            .is_err()
+    );
+    let (reader2, preparing, release_analysis) = start_blocked(first);
+    tokio::time::timeout(Duration::from_secs(5), preparing)
+        .await
+        .unwrap()
+        .unwrap();
+    reader.abort();
+    assert!(reader.await.unwrap_err().is_cancelled());
+
+    let reads = diff_count::DiffReads::default();
+    let subscriber = tracing_subscriber::registry().with(reads.clone());
+    let (status, _) = h.get(&second).with_subscriber(subscriber).await;
+    release_manual.send(()).unwrap();
+    release_analysis.send(()).unwrap();
+    assert_eq!(reader2.await.unwrap().0, StatusCode::OK);
+    assert_eq!(duplicate.await.0, StatusCode::OK);
+    assert_eq!(
+        reads.count(),
+        0,
+        "a third cold preparation must wait for capacity"
+    );
+    assert!(!status.is_success());
+    assert_eq!(h.get(&second).await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn renewed_manual_admission_joins_an_inflight_diff_after_ttl() {
-    use std::sync::{Arc, Mutex, mpsc};
     use tracing_subscriber::prelude::*;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
     };
-
-    // Pause the elected diff on its own runtime while the reader's clock and authorization advance.
-    struct Gate(Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Gate {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if event.metadata().target() == "diffpilot::pr_diff"
-                && let Some((started, release)) = self.0.lock().unwrap().take()
-            {
-                started.send(()).unwrap();
-                release
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("reader reauthorized");
-            }
-        }
-    }
 
     let remote = MockServer::start().await;
     let mut h = Harness::new().await;
@@ -1212,7 +1275,7 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
         .and(path("/api/repos/acme/node-client/pulls/482"))
         .and(header("authorization", "Bearer ghu_test_u-alice"))
         .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
-        .expect(2)
+        .expect(1)
         .mount(&remote)
         .await;
 
@@ -1365,18 +1428,30 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     );
     let before = diffs.count();
     assert!(before > 0);
+    remote.verify().await;
+    remote.reset().await;
+    pull["response"]["head"]["repo"] = Value::Null;
+    Mock::given(method("GET"))
+        .and(path("/api/repos/acme/node-client/pulls/482"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
+        .expect(1)
+        .mount(&remote)
+        .await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::time::resume();
     let (status, again) = h.get(&symbol).await;
     assert_eq!(status, StatusCode::OK, "{again}");
-    assert_eq!(again, definition);
+    let mut deleted_fork = definition;
+    deleted_fork["repository"] = Value::Null;
+    assert_eq!(again, deleted_fork);
+    assert_eq!(h.get(&analysis_symbol).await.1["repository"], Value::Null);
     assert_eq!(
         diffs.count(),
         before,
         "renewed GitHub admission reuses immutable visibility"
     );
-    assert_eq!(h.get(&symbol).await.1, definition);
+    assert_eq!(h.get(&symbol).await.1, deleted_fork);
     assert_eq!(
         h.send("GET", &symbol, Some(BOB), false, None).await.0,
         StatusCode::UNAUTHORIZED
