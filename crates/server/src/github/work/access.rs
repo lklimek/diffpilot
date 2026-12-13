@@ -731,7 +731,7 @@ impl ReaderAccess {
             let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
             for (repo, id) in repositories {
                 let name = repo_name(&repo).to_ascii_lowercase();
-                bindings.names.entry(name.clone()).or_insert(id);
+                bindings.names.entry(name.clone()).or_default().insert(id);
                 bindings.identities.entry(id).or_insert((name, None));
                 bindings.keys.entry(id).or_default();
             }
