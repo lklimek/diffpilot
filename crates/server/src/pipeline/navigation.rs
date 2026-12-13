@@ -393,11 +393,32 @@ impl Resolver {
 }
 
 #[cfg(test)]
+fn fixture_git(directory: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(directory)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use analysis::diff::{FileDiff, FileStatus};
     use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
-    use std::{fs, process::Command};
+    use std::fs;
 
     #[test]
     fn visibility_tracks_renames_and_hidden_paths_on_each_side() {
@@ -457,25 +478,7 @@ mod tests {
     #[tokio::test]
     async fn pinned_git_lookups_project_custom_extension_definitions_by_side() {
         let dir = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .current_dir(dir.path())
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
+        let git = |args: &[&str]| super::fixture_git(dir.path(), args);
         git(&["init", "-q"]);
         fs::create_dir(dir.path().join("src")).unwrap();
         fs::write(

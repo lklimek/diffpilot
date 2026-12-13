@@ -890,25 +890,7 @@ fn init_git_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, CommitSha) {
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(&full, body).unwrap();
     }
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(dir.path())
-            .args([
-                "-c",
-                "user.name=T",
-                "-c",
-                "user.email=t@e.invalid",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let git = |args: &[&str]| super::fixture_git(dir.path(), args);
     git(&["init", "-q"]);
     git(&["add", "."]);
     git(&["commit", "-qm", "fixture"]);
