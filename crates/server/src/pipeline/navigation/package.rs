@@ -8,10 +8,22 @@ use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 enum EvidenceError {
+    #[error("symbol processing budget exhausted")]
+    Budget,
     #[error("incomplete pinned source evidence")]
     Incomplete,
     #[error(transparent)]
     Git(#[from] blob::BlobError),
+}
+
+impl EvidenceError {
+    fn discovery(plan: &SymbolLookup) -> Self {
+        if plan.processing_exhausted() {
+            Self::Budget
+        } else {
+            Self::Incomplete
+        }
+    }
 }
 
 fn read(
@@ -57,6 +69,7 @@ async fn evidence<T: Send + 'static>(
     {
         Ok(value) => Ok(Some(value)),
         Err(EvidenceError::Incomplete) => Ok(None),
+        Err(EvidenceError::Budget) => Err(LinesError::SymbolBudget),
         Err(EvidenceError::Git(error)) => {
             Err(mirror::blob_error(error, "read Rust target evidence", WAIT).into())
         }
@@ -130,28 +143,49 @@ pub(super) async fn lookup(
                             sources.manifests.push((p, bytes));
                         }
                         Blob::Missing if pass == 0 => {}
-                        _ => return Err(Incomplete),
+                        _ => plan.mark_workspace_partial(),
                     }
                 }
                 if pass == 1 {
                     break;
                 }
                 let docs = sources.documents().ok_or(Incomplete)?;
-                let dirs = SymbolLookup::member_directories(&docs).ok_or(Incomplete)?;
-                list_slots = usize::checked_sub(list_slots, dirs.len()).ok_or(Incomplete)?;
-                let entries =
-                    blob::shallow_entries(repo, rev, &dirs, 4, WAIT)?.ok_or(Incomplete)?;
-                names = plan.member_paths(&docs, &entries).ok_or(Incomplete)?;
+                let dirs = plan
+                    .member_directories(&docs)
+                    .ok_or_else(|| EvidenceError::discovery(&plan))?;
+                let Some(left) = usize::checked_sub(list_slots, dirs.len()) else {
+                    plan.mark_workspace_partial();
+                    break;
+                };
+                list_slots = left;
+                let Some(entries) = blob::shallow_entries(repo, rev, &dirs, 4, WAIT)? else {
+                    plan.mark_workspace_partial();
+                    break;
+                };
+                names = plan
+                    .member_paths(&docs, &entries)
+                    .ok_or_else(|| EvidenceError::discovery(&plan))?;
                 names.retain(|m| !docs.iter().any(|(p, _)| *p == m));
+                if names.len() > read_slots {
+                    plan.mark_workspace_partial();
+                    break;
+                }
                 if names.is_empty() {
                     break;
                 }
             }
             let docs = sources.documents().ok_or(Incomplete)?;
-            let dirs = SymbolLookup::package_directories(&docs).ok_or(Incomplete)?;
-            let entries =
-                blob::shallow_entries(repo, rev, &dirs, list_slots, WAIT)?.ok_or(Incomplete)?;
-            plan.paths = plan.package_paths(&docs, &entries).ok_or(Incomplete)?;
+            let dirs = plan
+                .package_directories(&docs)
+                .ok_or_else(|| EvidenceError::discovery(&plan))?;
+            let entries = blob::shallow_entries(repo, rev, &dirs, list_slots, WAIT)?
+                .unwrap_or_else(|| {
+                    plan.mark_workspace_partial();
+                    Vec::new()
+                });
+            plan.paths = plan
+                .package_paths(&docs, &entries)
+                .ok_or_else(|| EvidenceError::discovery(&plan))?;
             Ok((plan, sources))
         })
         .await?;

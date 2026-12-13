@@ -129,6 +129,7 @@ fn auto(
 
 /// Candidate target files in one pinned Cargo package.
 pub(super) fn targets<'a>(
+    work: &super::Work,
     manifest: &str,
     source: &str,
     entries: impl Iterator<Item = &'a str>,
@@ -178,6 +179,7 @@ pub(super) fn targets<'a>(
         let mut names = BTreeSet::new();
         if let Some(targets) = explicit {
             for target in targets {
+                work.visit().then_some(())?;
                 let name = target.get("name")?.as_str()?;
                 if !names.insert(name) || name.contains('/') {
                     return None;
@@ -200,6 +202,7 @@ pub(super) fn targets<'a>(
             add("src/main.rs")?;
         }
         for relative in &entries {
+            work.visit().then_some(())?;
             let Some(tail) = relative
                 .strip_prefix(directory)
                 .and_then(|s| s.strip_prefix('/'))

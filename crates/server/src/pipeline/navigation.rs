@@ -611,7 +611,26 @@ async fn platform_navigation_budget() {
         read(&head, query(2649, 26), 5558)
     );
     let after_pair = memory();
-    let peak = after_pair.1;
+    let cross_file = SymbolQuery {
+        path: "packages/rs-platform-wallet-ffi/src/invitation_persistence.rs".into(),
+        side: LineSide::Head,
+        line: 59,
+        column: 54,
+    };
+    let found = resolve(&dir, &head, &cross_file, reserve().await.unwrap())
+        .await
+        .unwrap();
+    assert!(!found.precise, "{found:?}");
+    let [target] = found.definitions.as_slice() else {
+        panic!("{found:?}")
+    };
+    assert_eq!(
+        target.path,
+        "packages/rs-platform-wallet-ffi/src/asset_lock_persistence.rs"
+    );
+    assert_eq!(target.line, 147);
+    assert!(target.documentation.contains("4-byte little-endian vout"));
+    let peak = memory().1;
     println!(
         "lookup cold_us={cold} warm_us={warm} concurrent_us=[{a},{b}] process_rss_hwm_kib initial={initial:?} after_cold={after_cold:?} after_pair={after_pair:?}"
     );
