@@ -321,3 +321,23 @@ fn device_link_response_contains_only_the_public_code_url_and_expiry() {
     let link: contracts::gateway::DeviceLink = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(link).unwrap(), value);
 }
+
+#[test]
+fn sub2api_key_schema_and_runtime_agree() {
+    use contracts::gateway::Sub2ApiKey;
+    let schema = serde_json::to_value(schemars::schema_for!(Sub2ApiKey)).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for (key, valid) in [
+        ("sk-a_b-9".into(), true),
+        ("sk-".into(), false),
+        ("sk- ".into(), false),
+        ("sk-a\n".into(), false),
+        ("sk-key".repeat(100), false),
+    ] {
+        let value = json!({"api_key":key,"link_generation":0});
+        assert_eq!(validator.is_valid(&value), valid);
+        let parsed = serde_json::from_value::<Sub2ApiKey>(value).unwrap();
+        assert_eq!(parsed.valid(), valid);
+        assert!(!format!("{parsed:?}").contains("sk-"));
+    }
+}

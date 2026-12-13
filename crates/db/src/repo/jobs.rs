@@ -802,7 +802,7 @@ impl Jobs<'_> {
         self.enqueue_inner(job, now, false).await
     }
 
-    /// Atomically admits a container job only while its payer has a linked plan credential.
+    /// Atomically admits a container job only while its payer has a linked provider credential.
     pub async fn enqueue_linked(&self, job: NewJob, now: Timestamp) -> Result<JobRecord, DbError> {
         self.enqueue_inner(job, now, true).await
     }

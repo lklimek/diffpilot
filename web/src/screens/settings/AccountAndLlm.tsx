@@ -111,8 +111,8 @@ export function LlmPage({
         />
       </div>
       <CodexAccountCard
-        key={scope}
-        onConnect={codex.connect}
+        key={`provider-${scope}-${codex.status.data?.telemetry.link_generation ?? 0}`}
+        onConnect={(value) => codex.connect(value, codex.status.data?.telemetry.link_generation ?? 0)}
         status={codex.status.data}
         challenge={codex.challenge}
         now={now}
@@ -122,7 +122,7 @@ export function LlmPage({
           codex.unlink.reset();
           codex.link.mutate();
         }}
-        onUnlink={() => codex.unlink.mutate()}
+        onUnlink={() => codex.unlink.mutate(codex.status.data?.telemetry.link_generation ?? 0)}
       />
       {settings.data?.llm_selection && sessionScope !== undefined && (
         <LlmSelectionCard

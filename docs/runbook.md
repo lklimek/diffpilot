@@ -425,7 +425,7 @@ Every Settings option, with when it is used and an example: `docs/settings.md` (
      first visit to "My work" if none is set; without a zone the schedule does not run. Choose another zone here.
    - Save. A refused value names its field.
 2. **Refresh.** The "Refresh" button on "My work" starts a scan (about one minute) and then the ranking. A refresh
-   scans GitHub with your sign-in. New ranking jobs use the payer’s linked plan.
+   scans GitHub with your sign-in. New ranking jobs use the payer’s chosen provider.
 3. **Schedule.** The scheduler checks every minute. It runs once per local day at the set time; a run missed (server
    stopped, user not seen) is caught up once on the same local date, so the first visit after the time normally
    triggers one refresh within about a minute. A manual refresh that succeeded after the scheduled time cancels the

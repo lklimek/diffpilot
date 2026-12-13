@@ -219,7 +219,7 @@ export function CodexAccountCard({
                   }
                 }}
               >
-                Confirm unlink
+                {sub ? "Confirm removal" : "Confirm unlink"}
               </button>
             </Tooltip>
             <Tooltip
@@ -236,7 +236,7 @@ export function CodexAccountCard({
                 ref={keepButton}
                 onClick={() => !busy && closeConfirmation()}
               >
-                Keep linked
+                {sub ? "Keep key" : "Keep linked"}
               </button>
             </Tooltip>
           </div>

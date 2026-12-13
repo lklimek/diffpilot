@@ -48,6 +48,9 @@ pub enum Error {
     /// Lock ownership could not be acquired.
     #[error("gateway lock task failed")]
     Join(#[source] tokio::task::JoinError),
+    /// The caller confirmed a different link.
+    #[error("provider connection changed")]
+    LinkChanged,
     /// No valid local virtual key.
     #[error("invalid_virtual_key")]
     Key,
@@ -109,6 +112,7 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         self.log_storage();
         let (status, code) = match &self {
+            Self::LinkChanged => (StatusCode::CONFLICT, "link_changed"),
             Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "gateway_busy"),
             Self::Key => (StatusCode::UNAUTHORIZED, "invalid_virtual_key"),
             Self::Unlinked => (StatusCode::FORBIDDEN, "credential_unlinked"),

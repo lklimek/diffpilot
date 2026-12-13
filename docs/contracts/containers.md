@@ -23,7 +23,7 @@ command to the worker socket. `server::gateway` owns upstream authentication and
 `CredentialStatus` and the database store connection state, safe relink reason, optional provider label/plan,
 payer pause and last model call. Migration 0062 adds `sub2api` alongside `chatgpt_plan` and preserves existing links.
 `LinkCredential` still accepts only device login. The separate credentials-scoped
-`PUT /admin/credentials/{user}/sub2api` accepts only `Sub2ApiKey`. The gateway checks the catalog at
+`PUT /admin/credentials/{user}/sub2api` accepts only `Sub2ApiKey` (key and observed link generation). The gateway checks the catalog at
 `https://sub2api.manago.cloud/v1/models` before replacing a link. It stores one encrypted upstream credential
 per payer. Personal keys use bearer authentication and the fixed actor header
 `x-openai-actor-authorization: local-image-extension` on models and Responses requests. They never enter
@@ -241,12 +241,12 @@ question/stage, kind and absence of assessment attribution. A partial unique ind
 successful jobs for one private question/generation. Queue admission and claim use immediate write transactions;
 results and checkpoint publication retain their existing fencing. No assessment pass or daily quota row is
 created, including when the payer has already used all 80 daily assessment slots. Ask's own hourly/PR limits
-and linked-plan admission still apply. Only unapplied 0030 is amended, with its checksum re-recorded.
+and provider admission still apply. Only unapplied 0030 is amended, with its checksum re-recorded.
 
 
 ### Admission and checkpoint failures
 
-Atomic linked-plan admission returns a distinct missing-connection error, including a link lost between
+Atomic provider admission returns a distinct missing-connection error, including a link lost between
 analysis stages or before Ask submission. Analysis and Ask retain the Settings linking sentence.
 Checkpoint metadata disagreement discards only the checkpoint and logs a warning; a current attempt's answer
 is still stored. A required first-Ask compaction that is skipped or unconfirmed instead records the non-retryable

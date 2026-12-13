@@ -411,7 +411,7 @@ async fn container_point_bindings_stay_within_their_pull_request() {
 }
 
 #[tokio::test]
-async fn assessment_storage_and_plan_only_constraints_exist() {
+async fn assessment_storage_and_provider_constraints_exist() {
     let db = Db::in_memory().await.unwrap();
     analyses::testing::seed_analysis(&db).await.unwrap();
     for table in [

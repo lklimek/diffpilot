@@ -86,6 +86,11 @@ pub enum SettingsApiError {
 impl ApiErrorSource for SettingsApiError {
     fn code(&self) -> ApiErrorCode {
         match self {
+            Self::Gateway(crate::gateway::client::Error::Http(e))
+                if e.status() == Some(StatusCode::CONFLICT) =>
+            {
+                ApiErrorCode::Conflict
+            }
             Self::GatewayNotConfigured | Self::Gateway(_) => ApiErrorCode::Unavailable,
             Self::Auth(error) => error.code(),
             Self::Json(rejection) => rejection.code(),
@@ -101,6 +106,11 @@ impl ApiErrorSource for SettingsApiError {
 
     fn public_message(&self) -> Cow<'static, str> {
         match self {
+            Self::Gateway(crate::gateway::client::Error::Http(e))
+                if e.status() == Some(StatusCode::CONFLICT) =>
+            {
+                Cow::Borrowed("Your provider changed. Check the current connection and try again.")
+            }
             Self::GatewayNotConfigured | Self::Gateway(_) => {
                 Cow::Borrowed("The Codex connection is unavailable. Try again later.")
             }

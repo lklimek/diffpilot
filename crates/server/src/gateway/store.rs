@@ -337,6 +337,24 @@ impl Store {
 }
 
 impl Locked {
+    /// Commit the chosen credential and reset observations in one sealed revision.
+    pub fn commit_link(
+        &mut self,
+        status: Option<u16>,
+        request_id: Option<String>,
+    ) -> Result<(), Error> {
+        self.record.replace_link()?;
+        self.record.generation = self.record.generation.checked_add(1).ok_or(Error::Usage)?;
+        self.record.link_attempt = None;
+        self.record.challenge = None;
+        self.record.reason = None;
+        self.record.inflight = false;
+        self.record.linked_at = Some(now());
+        self.outcome("link", "committed", status, None, request_id);
+        self.save()?;
+        self.finish_refresh()
+    }
+
     fn load(&self) -> Result<(Record, bool), Error> {
         let path = self.store.record_path(&self.user);
         // The fsynced redo journal closes the record/witness rename window without accepting rollback.

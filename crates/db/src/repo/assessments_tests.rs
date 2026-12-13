@@ -2182,3 +2182,44 @@ async fn payer_telemetry_uses_utc_boundaries_isolates_payers_and_lists_claimed_c
     assert!(other.tokens_today.is_none());
     assert_eq!(other.live_containers, Some(vec![]));
 }
+
+#[tokio::test]
+async fn sub2api_migration_preserves_quota_and_allows_personal_assessments() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .in_memory(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    migrate(&pool, migration_count_through(61)).await.unwrap();
+    let db = Db::from_pool(pool.clone());
+    seed(&db).await;
+    sqlx::query("UPDATE llm_credentials SET link_generation=7, quota_sync_version=11, quota_sync_due='2026-11-23T12:00:00Z' WHERE user_id='u1'")
+        .execute(&pool).await.unwrap();
+    migrate(&pool, MIGRATIONS.len()).await.unwrap();
+    let stored:(String,i64,i64,String)=sqlx::query_as("SELECT mode,link_generation,quota_sync_version,quota_sync_due FROM llm_credentials WHERE user_id='u1'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        stored,
+        ("chatgpt_plan".into(), 7, 11, "2026-11-23T12:00:00Z".into())
+    );
+    let mut status = db.llm_credentials().status("u1").await.unwrap().unwrap();
+    status.mode = CredentialMode::Sub2api;
+    status.telemetry.link_generation = Some(8);
+    db.llm_credentials()
+        .put_status("default", "u1", &status)
+        .await
+        .unwrap();
+    db.assessments()
+        .admit(
+            "default",
+            &user(),
+            &request("personal", false),
+            at("2026-11-23T12:00:00Z"),
+        )
+        .await
+        .unwrap();
+}

@@ -2,7 +2,7 @@
 use contracts::gateway::CredentialState;
 use db::{error::DbError, repo::Db};
 
-/// A job requires a linked ChatGPT plan belonging to its payer.
+/// A job requires a linked provider belonging to its payer.
 #[derive(Debug, thiserror::Error)]
 pub enum PayerError {
     /// No usable connection is stored for this user.

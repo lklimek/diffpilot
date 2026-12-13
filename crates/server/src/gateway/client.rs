@@ -133,13 +133,16 @@ impl Admin {
     }
 
     /// Explicit user unlink is the only server action that authorizes upstream revocation.
-    pub async fn unlink(&self, user: &UserId) -> Result<(), Error> {
+    pub async fn unlink(&self, user: &UserId, link_generation: Option<u32>) -> Result<(), Error> {
         let response = self
             .request(
                 user,
                 None,
                 Method::DELETE,
-                Some(&UnlinkCredential { user: user.clone() }),
+                Some(&UnlinkCredential {
+                    user: user.clone(),
+                    link_generation,
+                }),
             )
             .await?;
         if response.status() != reqwest::StatusCode::NO_CONTENT {

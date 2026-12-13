@@ -8825,7 +8825,11 @@ export type Sub2ApiKey = {
 /**
  * Forwarded only to the scoped gateway, never returned.
  */
-api_key: string, };
+api_key: string,
+/**
+ * Link observed by the user, zero before the first link.
+ */
+link_generation: number, };
 
 /**
  * Submit a standalone comment or a GitHub comment annotation (agent token only).
@@ -9062,6 +9066,10 @@ export type UnexplainedReason = "too_large_for_prompt";
  * Explicit user-authorized upstream unlink; distinct from retiring a local virtual key.
  */
 export type UnlinkCredential = {
+/**
+ * Only remove the link confirmed by the user. Older clients omit this for ChatGPT.
+ */
+link_generation?: number,
 /**
  * User whose credential and local keys are unlinked.
  */

@@ -265,7 +265,7 @@ async fn key_rotation_is_local_and_explicit_unlink_revokes_only_its_payer() {
         .expect(1)
         .mount(&up)
         .await;
-    g.unlink(&u).await.expect("best effort unlink");
+    g.unlink(&u, None).await.expect("best effort unlink");
     assert!(g.access(&other, None).await.is_ok());
     assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
@@ -1108,7 +1108,7 @@ async fn unlink_during_device_start_cannot_resurrect_connection() {
     })
     .await
     .expect("request");
-    g.unlink(&u).await.expect("unlink");
+    g.unlink(&u, None).await.expect("unlink");
     assert!(!task.await.expect("link task"));
     assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
@@ -1172,7 +1172,7 @@ async fn replica_unlink_fences_a_pending_device_link() {
         .await;
     g.begin_link(&u).await.expect("start");
     let other = Gateway::for_test(d.path(), &up.uri()).expect("replica");
-    other.unlink(&u).await.expect("unlink");
+    other.unlink(&u, None).await.expect("unlink");
     tokio::time::sleep(Duration::from_millis(1300)).await;
     assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
@@ -2578,7 +2578,7 @@ async fn late_quota(change: Change) {
                     .expect(1)
                     .mount(&upstream)
                     .await;
-                g.unlink(&user).await.unwrap();
+                g.unlink(&user, None).await.unwrap();
                 1
             }
         };
@@ -2654,12 +2654,56 @@ async fn same_link_quota_never_shortens_an_existing_pause() {
 #[tokio::test]
 async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
     use wiremock::matchers::header;
-    let (dir, up, g, u) = fixture().await;
+    let (dir, plan, _, u) = fixture().await;
+    let up = MockServer::start().await;
+    let gateway = || {
+        let mut gateway = Gateway::for_test(dir.path(), &plan.uri()).unwrap();
+        gateway.upstream.sub2api = up.uri();
+        Arc::new(gateway)
+    };
+    let g = gateway();
     seed(&g, &u, bundle(now() + 3600)).await;
     let container = ContainerId::Judge { payer: u.clone() };
     let old = g.mint(&container).await.unwrap();
     let route = "/admin/credentials/payer-1/sub2api";
-    let key = json!({"api_key":"sk-test-only"});
+    for (name, template, expected) in [
+        (
+            "sk-rejected",
+            ResponseTemplate::new(401),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "sk-malformed",
+            ResponseTemplate::new(200).set_body_json(json!({"data":[null]})),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "sk-oversize",
+            ResponseTemplate::new(200).set_body_bytes(vec![0; 4 * 1024 * 1024 + 1]),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        Mock::given(path("/models"))
+            .and(header("authorization", format!("Bearer {name}")))
+            .respond_with(template)
+            .expect(1)
+            .mount(&up)
+            .await;
+        assert_eq!(
+            call(
+                g.admin_router(),
+                "PUT",
+                route,
+                &"c".repeat(32),
+                json!({"api_key":name,"link_generation":0})
+            )
+            .await
+            .status(),
+            expected
+        );
+        assert!(g.authenticate(old.key.expose()).await.is_ok());
+    }
+    let key = json!({"api_key":"sk-test-only","link_generation":0});
     assert_eq!(
         call(g.admin_router(), "PUT", route, &"k".repeat(32), key.clone())
             .await
@@ -2685,7 +2729,7 @@ async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
             "PUT",
             route,
             &"c".repeat(32),
-            json!({"api_key":"sk-invalid"})
+            json!({"api_key":"sk-invalid","link_generation":0})
         )
         .await
         .status()
@@ -2706,7 +2750,7 @@ async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
     let sealed = std::fs::read(g.store.record_path(&u)).unwrap();
     assert!(!String::from_utf8_lossy(&sealed).contains("sk-test-only"));
     drop(g);
-    let g = Arc::new(Gateway::for_test(dir.path(), &up.uri()).unwrap());
+    let g = gateway();
     assert!(
         g.mint(&ContainerId::Judge {
             payer: UserId("other".into())
@@ -2725,7 +2769,7 @@ async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
             "PUT",
             route,
             &"c".repeat(32),
-            json!({"api_key":"sk-test-only"})
+            json!({"api_key":"sk-test-only","link_generation":1})
         )
         .await
         .status(),
@@ -2764,7 +2808,42 @@ async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
             .input_tokens,
         10
     );
-    g.unlink(&u).await.unwrap();
+    assert!(matches!(
+        g.unlink(&u, Some(0)).await,
+        Err(Error::LinkChanged)
+    ));
+    assert!(g.authenticate(token).await.is_ok());
+    Mock::given(path("/models"))
+        .and(header("authorization", "Bearer sk-replacement"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"models":[{"slug":"gpt-6.1-sol"}]})),
+        )
+        .expect(1)
+        .mount(&up)
+        .await;
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
+            json!({"api_key":"sk-replacement","link_generation":generation})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(g.authenticate(token).await.is_err());
+    let replacement = g.mint(&container).await.unwrap();
+    assert!(g.authenticate(replacement.key.expose()).await.is_ok());
+    g.unlink(&u, Some(2)).await.unwrap();
+    assert!(g.authenticate(replacement.key.expose()).await.is_err());
+    seed(&g, &u, bundle(now() + 3600)).await;
+    assert!(matches!(
+        g.unlink(&u, generation).await,
+        Err(Error::LinkChanged)
+    ));
+    assert!(plan.received_requests().await.unwrap().is_empty());
     assert!(g.authenticate(token).await.is_err());
     for req in up.received_requests().await.unwrap() {
         assert!(!req.headers.contains_key("chatgpt-account-id"));

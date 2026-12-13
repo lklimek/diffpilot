@@ -138,3 +138,19 @@ test("Settings keeps a draft after a concurrent primary and deadline update", as
   await expect(card.getByText(/changed elsewhere/)).toHaveCount(0);
   await expectTrustWording(page);
 });
+
+test("connect and remove a personal Sub2API key on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto("/settings/llm");
+  const card = page.getByRole("region", { name: "Codex account" });
+  await card.getByLabel("Provider").selectOption("sub2api");
+  await card.getByLabel("Sub2API key").fill("sk-fake-only");
+  await card.getByRole("button", { name: "Connect Sub2API" }).click();
+  await expect(card).toContainText("Connected to Sub2API.");
+  await expect(card.getByLabel("Sub2API key")).toHaveValue("");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await expectAccessible(page);
+  await card.getByRole("button", { name: "Remove Sub2API key" }).click();
+  await card.getByRole("button", { name: "Confirm removal" }).click();
+  await expect(card.getByRole("button", { name: "Link Codex account", exact: true })).toBeVisible();
+});

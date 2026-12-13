@@ -364,7 +364,12 @@ export function createApiClient(baseUrl = "") {
       response = await send(name, options, requestCsrf());
     }
     // A provider switch can succeed even if the subsequent status read fails.
-    if (name !== "setSub2Api" && response.status === 503 && IDEMPOTENT_METHODS.has(route.method)) {
+    if (
+      name !== "setSub2Api" &&
+      name !== "deleteCodex" &&
+      response.status === 503 &&
+      IDEMPOTENT_METHODS.has(route.method)
+    ) {
       const error = await errorOf(response.clone());
       if (error.code !== "unavailable") throw error;
       await new Promise((resolve) => setTimeout(resolve, retryAfterMs(response)));
@@ -608,12 +613,16 @@ export function createApiClient(baseUrl = "") {
     getCodexLink: (sessionScope: number) => call<CredentialStatus>("getCodexLink", { sessionScope }),
     linkCodex: (sessionScope: number) =>
       call<DeviceLink>("linkCodex", { sessionScope, body: { mode: "chatgpt_plan" } }),
-    setSub2Api: (sessionScope: number, api_key: string) =>
+    setSub2Api: (sessionScope: number, api_key: string, link_generation: number) =>
       call<void>("setSub2Api", {
         sessionScope,
-        body: { api_key } satisfies import("./generated/types").Sub2ApiKey,
+        body: { api_key, link_generation } satisfies import("./generated/types").Sub2ApiKey,
       }),
-    unlinkCodex: (sessionScope: number) => call<void>("deleteCodex", { sessionScope }),
+    unlinkCodex: (sessionScope: number, link_generation?: number) =>
+      call<void>("deleteCodex", {
+        sessionScope,
+        query: link_generation === undefined ? undefined : { link_generation },
+      }),
     getAssessmentSettings: (sessionScope: number) =>
       call<AssessmentSettings>("getAssessmentSettings", { sessionScope }),
     setAssessmentSettings: (body: AssessmentSettingsUpdate, sessionScope: number) =>

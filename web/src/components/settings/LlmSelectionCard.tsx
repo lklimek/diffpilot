@@ -68,7 +68,11 @@ export function LlmSelectionCard({
   };
   return (
     <Section title="Model and effort">
-      <FormRow label="Model" htmlFor={`${id}-model`} help="The model used by new jobs on your linked plan.">
+      <FormRow
+        label="Model"
+        htmlFor={`${id}-model`}
+        help="The model used by new jobs with your selected provider."
+      >
         <select
           id={`${id}-model`}
           value={model}

@@ -378,20 +378,24 @@ async fn sub2api_is_session_scoped_and_only_provider_status_is_mirrored() {
             .unwrap(),
     );
     let route = "/api/v1/settings/codex/sub2api";
-    let key = json!({"api_key":"sk-test-only"});
+    let key = json!({"api_key":"sk-test-only","link_generation":0});
     for (csrf, body, expected) in [
         (false, key.clone(), StatusCode::FORBIDDEN),
         (
             true,
-            json!({"api_key":"sk-test-only","user":"u2"}),
+            json!({"api_key":"sk-test-only","link_generation":0,"user":"u2"}),
             StatusCode::BAD_REQUEST,
         ),
         (
             true,
-            json!({"api_key":"sk-test-only","base_url":"https://other.invalid"}),
+            json!({"api_key":"sk-test-only","link_generation":0,"base_url":"https://other.invalid"}),
             StatusCode::BAD_REQUEST,
         ),
-        (true, json!({"api_key":""}), StatusCode::BAD_REQUEST),
+        (
+            true,
+            json!({"api_key":"","link_generation":0}),
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
         let (status, result) = h
             .send("PUT", route, Some(&h.cookie), csrf, Some(body))
@@ -435,5 +439,34 @@ async fn sub2api_is_session_scoped_and_only_provider_status_is_mirrored() {
             .await
             .unwrap()
             .contains(&"u1".to_string())
+    );
+
+    Mock::given(method("DELETE"))
+        .and(path("/admin/credentials/u1"))
+        .and(wiremock::matchers::body_json(
+            json!({"user":"u1","link_generation":9}),
+        ))
+        .respond_with(ResponseTemplate::new(409))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    let (status, _) = h
+        .send(
+            "DELETE",
+            "/api/v1/settings/codex?link_generation=9",
+            Some(&h.cookie),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        h.state
+            .db
+            .llm_credentials()
+            .status("u1")
+            .await
+            .unwrap()
+            .is_some()
     );
 }

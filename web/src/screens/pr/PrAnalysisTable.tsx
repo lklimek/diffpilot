@@ -113,7 +113,7 @@ function WorkRow({
               busy
                 ? "Another request is being saved."
                 : action === "Assess new comments"
-                  ? "Uses your linked Codex plan to assess comments that need an update."
+                  ? "Uses your selected LLM provider to assess comments that need an update."
                   : "Requests the remaining work for this analysis."
             }
           >

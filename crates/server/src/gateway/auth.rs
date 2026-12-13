@@ -330,20 +330,11 @@ impl Gateway {
                     let active = links.lock().await;
                     if tx.record.link_attempt != Some((attempt, deadline)) || now() >= deadline
                         || !active.get(&user).is_some_and(|entry| entry.id == attempt) { return Err(Error::Link); }
-                    tx.record.link_attempt = None;
                     if tx.record.sub2api.take().is_some() {
                         store.retire_active_keys(&mut tx.record)?;
                     }
                     tx.record.bundle = Some(bundle);
-                    tx.record.linked_at = Some(now());
-                    tx.record.challenge = None;
-                    tx.record.replace_link()?;
-                    tx.record.reason = None;
-                    tx.record.inflight = false;
-                    tx.record.generation = tx.record.generation.checked_add(1).ok_or(Error::Usage)?;
-                    tx.outcome("link", "committed", status, None, id.take());
-                    tx.save()?;
-                    tx.finish_refresh()?;
+                    tx.commit_link(status,id.take())?;
                     return Ok::<_, Error>(());
                 }
             }.await;
@@ -363,9 +354,14 @@ impl Gateway {
         Ok(code)
     }
 
-    pub(super) async fn unlink(&self, user: &UserId) -> Result<(), Error> {
+    pub(super) async fn unlink(&self, user: &UserId, expected: Option<u32>) -> Result<(), Error> {
         // Lock ordering is always credential -> link attempts. A refresh cannot overlap revoke.
         let mut tx = self.store.lock(user).await?;
+        if expected.map_or(tx.record.sub2api.is_some(), |generation| {
+            generation != tx.record.link_generation
+        }) {
+            return Err(Error::LinkChanged);
+        }
         if let Some(entry) = self.links.lock().await.remove(user)
             && let Some(task) = entry.task
         {

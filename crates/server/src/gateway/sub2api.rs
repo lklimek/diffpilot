@@ -1,6 +1,6 @@
 //! A personal key replaces the active link only after a bounded catalog check.
 
-use super::{Error, Gateway, now, proxy::bounded_bytes};
+use super::{Error, Gateway, proxy::bounded_bytes};
 use axum::{
     Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -24,7 +24,9 @@ pub(super) async fn connect(
         return Err(Error::Body);
     }
     let user = UserId(user);
-    let initial = g.store.lock(&user).await?.record.link_generation;
+    if g.store.lock(&user).await?.record.link_generation != command.link_generation {
+        return Err(Error::LinkChanged);
+    }
     let key = command.api_key.expose();
     let request = g
         .upstream
@@ -42,18 +44,28 @@ pub(super) async fn connect(
     if !response.status().is_success() {
         return Err(Error::Link);
     }
-    let catalog: Value = serde_json::from_slice(&bounded_bytes(response, 4 * 1024 * 1024).await?)
-        .map_err(|_| Error::Link)?;
+    let catalog: Value = serde_json::from_slice(
+        &bounded_bytes(response, 4 * 1024 * 1024)
+            .await
+            .map_err(|_| Error::Link)?,
+    )
+    .map_err(|_| Error::Link)?;
     if !["data", "models"].iter().any(|name| {
-        catalog[*name]
-            .as_array()
-            .is_some_and(|models| !models.is_empty())
+        catalog[*name].as_array().is_some_and(|models| {
+            models.iter().any(|model| {
+                ["id", "slug"].iter().any(|field| {
+                    model[*field]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty())
+                })
+            })
+        })
     }) {
         return Err(Error::Link);
     }
     let mut tx = g.store.lock(&user).await?;
-    if tx.record.link_generation != initial {
-        return Err(Error::Busy);
+    if tx.record.link_generation != command.link_generation {
+        return Err(Error::LinkChanged);
     }
     if tx.record.reason.is_none()
         && tx.record.link_attempt.is_none()
@@ -71,17 +83,8 @@ pub(super) async fn connect(
         task.abort();
     }
     g.store.retire_active_keys(&mut tx.record)?;
-    tx.record.replace_link()?;
-    tx.record.generation = tx.record.generation.checked_add(1).ok_or(Error::Usage)?;
     tx.record.bundle = None;
     tx.record.sub2api = Some(key.into());
-    tx.record.link_attempt = None;
-    tx.record.challenge = None;
-    tx.record.reason = None;
-    tx.record.inflight = false;
-    tx.record.linked_at = Some(now());
-    tx.outcome("link", "committed", Some(200), None, None);
-    tx.save()?;
-    tx.finish_refresh()?;
+    tx.commit_link(Some(200), None)?;
     Ok(StatusCode::NO_CONTENT)
 }

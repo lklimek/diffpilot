@@ -60,7 +60,14 @@ pub enum DeviceMode {
 pub struct Sub2ApiKey {
     /// Forwarded only to the scoped gateway, never returned.
     #[ts(type = "string")]
+    #[schemars(
+        with = "String",
+        length(min = 4, max = 512),
+        regex(pattern = "^sk-[a-zA-Z0-9_-]+$")
+    )]
     pub api_key: Secret,
+    /// Link observed by the user, zero before the first link.
+    pub link_generation: u32,
 }
 
 impl Sub2ApiKey {
@@ -160,6 +167,10 @@ pub struct CredentialStatus {
 /// Explicit user-authorized upstream unlink; distinct from retiring a local virtual key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct UnlinkCredential {
+    /// Only remove the link confirmed by the user. Older clients omit this for ChatGPT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub link_generation: Option<u32>,
     /// User whose credential and local keys are unlinked.
     pub user: UserId,
 }

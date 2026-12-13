@@ -205,7 +205,7 @@ async fn unlink(
     if command.user != UserId(user) {
         return Err(Error::Body);
     }
-    g.unlink(&command.user).await?;
+    g.unlink(&command.user, command.link_generation).await?;
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 async fn usage(State(g): State<Arc<Gateway>>, Path(user): Path<String>) -> Result<Response, Error> {

@@ -159,13 +159,19 @@ async fn sub2api(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+struct UnlinkQuery {
+    link_generation: Option<u32>,
+}
+
 async fn unlink(
     State(state): State<AppState>,
     SessionCsrf(session): SessionCsrf,
+    axum::extract::Query(query): axum::extract::Query<UnlinkQuery>,
 ) -> Result<StatusCode> {
     let _guard = lock(&UserId(session.user_id.clone())).await;
     admin(&state)?
-        .unlink(&UserId(session.user_id.clone()))
+        .unlink(&UserId(session.user_id.clone()), query.link_generation)
         .await
         .map_err(failure)?;
     state

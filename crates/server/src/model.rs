@@ -58,7 +58,7 @@ pub fn select_model(
     }
 }
 
-/// Resolves effective preferences for the user whose linked plan pays for this job.
+/// Resolves effective preferences for the user who pays for this job.
 pub async fn select_model_for_payer(
     db: &Db,
     payer: &UserId,

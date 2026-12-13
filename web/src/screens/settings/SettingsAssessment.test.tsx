@@ -222,7 +222,7 @@ it("sends a write-only Sub2API key for this session and shows the active provide
   server.use(
     http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
       expect(request.headers.get("X-CSRF-Token")).toBeTruthy();
-      expect(await request.json()).toEqual({ api_key: "sk-test-only" });
+      expect(await request.json()).toEqual({ api_key: "sk-test-only", link_generation: 0 });
       saved = true;
       return new HttpResponse(null, { status: 204 });
     }),
@@ -271,4 +271,31 @@ it("clears a rejected key and never replays an ambiguous provider change", async
   expect(screen.getByLabelText("Sub2API key")).toHaveValue("");
   expect(screen.getByText(/Linked: existing/)).toBeVisible();
   expect(writes).toBe(1);
+});
+
+it("binds removal to the confirmed provider and refreshes on conflict", async () => {
+  let changed = false;
+  server.use(
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json({
+        ...unlinkedCodex,
+        mode: changed ? "chatgpt_plan" : "sub2api",
+        label: changed ? "new account" : null,
+        state: "linked",
+        relink_reason: null,
+        telemetry: { ...unlinkedCodex.telemetry, link_generation: changed ? 10 : 9 },
+      }),
+    ),
+    http.delete("/api/v1/settings/codex", ({ request }) => {
+      expect(new URL(request.url).searchParams.get("link_generation")).toBe("9");
+      changed = true;
+      return HttpResponse.json({ code: "conflict", message: "Your provider changed." }, { status: 409 });
+    }),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.click(await screen.findByRole("button", { name: "Remove Sub2API key" }));
+  await userEvent.click(screen.getByRole("button", { name: "Confirm removal" }));
+  expect(await screen.findByText(/Linked: new account/)).toBeVisible();
+  expect(screen.getByText("Your provider changed.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Confirm removal" })).toBeNull();
 });
