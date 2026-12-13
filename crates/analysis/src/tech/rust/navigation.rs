@@ -1,6 +1,8 @@
 //! Source-only navigation in a bounded Rust syntax tree. Only syntax proven by a definition or call is queried.
 mod generics;
+mod receiver;
 use generics::{Nominal, blanket_arity};
+use receiver::{Receiver, method_receiver};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -10,6 +12,7 @@ use tree_sitter::{Node, ParseOptions, Parser, Point, Tree};
 #[derive(Clone, Debug)]
 pub struct SymbolDefinition {
     unproven: bool,
+    trait_method: bool,
     blanket_arity: Option<usize>,
     /// File on the requested revision.
     pub path: String,
@@ -47,6 +50,7 @@ pub struct SymbolLookup {
     owner: Option<String>,
     kind: CallKind,
     generic_receiver: bool,
+    receiver: Option<Receiver>,
     nominal: Nominal,
     origin: String,
     children: Vec<String>,
@@ -525,7 +529,7 @@ fn pattern_mentions(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool
         if !work.visit_depth(depth) {
             break;
         }
-        if n.kind() == "identifier" && text(n, s) == name {
+        if matches!(n.kind(), "identifier" | "shorthand_field_identifier") && text(n, s) == name {
             return true;
         }
         let mut c = n.walk();
@@ -627,11 +631,12 @@ fn receiver_type<'tree>(
     node: Node<'tree>,
     s: &str,
     receiver: &str,
-) -> Option<Node<'tree>> {
+) -> Option<(Node<'tree>, Option<Receiver>)> {
     if receiver == "self" {
-        return ancestors(work, node)
-            .find(|n| n.kind() == "impl_item")
-            .and_then(|n| n.child_by_field_name("type"));
+        let method = ancestors(work, node).find(|n| function(*n))?;
+        let owner = associated_container(method)?.child_by_field_name("type")?;
+        let (form, _) = method_receiver(work, method, s)?;
+        return Some((owner, form.filter(|_| owner.kind() != "reference_type")));
     }
     if !ident(receiver) {
         return None;
@@ -656,7 +661,8 @@ fn receiver_type<'tree>(
                 if field(decl, "pattern", s) != Some(receiver) {
                     return None;
                 }
-                return decl.child_by_field_name("type");
+                let ty = decl.child_by_field_name("type")?;
+                return Some((ty, Receiver::from_type(work, ty)));
             }
         }
         if matches!(
@@ -668,14 +674,14 @@ fn receiver_type<'tree>(
         if function(scope) {
             let params = scope.child_by_field_name("parameters")?;
             let mut cursor = params.walk();
+            // The annotation describes the whole parameter. A field or tuple element
+            // can have a different type, even if it has a method with the same name.
             let param = params
                 .named_children(&mut cursor)
                 .take_while(|_| work.visit())
-                .find(|n| {
-                    n.child_by_field_name("pattern")
-                        .is_some_and(|p| pattern_mentions(work, p, s, receiver))
-                })?;
-            return param.child_by_field_name("type");
+                .find(|p| field(*p, "pattern", s) == Some(receiver))?;
+            let ty = param.child_by_field_name("type")?;
+            return Some((ty, Receiver::from_type(work, ty)));
         }
     }
     None
@@ -883,6 +889,7 @@ fn definition(
     label.push(text(name, s).to_owned());
     Some(SymbolDefinition {
         unproven: false,
+        trait_method: false,
         blanket_arity: None,
         path: path.to_string(),
         line: u32::try_from(name.start_position().row + 1).ok()?,
@@ -950,46 +957,6 @@ fn declaration_scope(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option
     })
 }
 
-// Only the first parameter can be a receiver. Typed receivers use a different
-// grammar node from shorthand forms such as `&mut self`.
-fn receiver_gate(work: &Work, item: Node<'_>, s: &str) -> Gate {
-    let Some(params) = item.child_by_field_name("parameters") else {
-        return Gate::Inactive;
-    };
-    let mut cursor = params.walk();
-    let first = params
-        .named_children(&mut cursor)
-        .take_while(|_| work.visit())
-        .find(|n| {
-            !matches!(
-                n.kind(),
-                "line_comment" | "block_comment" | "attribute_item"
-            )
-        });
-    let Some(first) = first.filter(|p| {
-        !p.has_error()
-            && (p.kind() == "self_parameter"
-                || (p.kind() == "parameter"
-                    && p.child_by_field_name("pattern")
-                        .is_some_and(|p| p.kind() == "self")))
-    }) else {
-        return Gate::Inactive;
-    };
-    let mut gate = attached(work, first, s, false);
-    if let Some(ty) = first.child_by_field_name("type") {
-        // Calling through Box, Pin, aliases or nested references needs receiver adjustment.
-        let base = if ty.kind() == "reference_type" {
-            ty.child_by_field_name("type")
-        } else {
-            Some(ty)
-        };
-        if !base.is_some_and(|t| t.kind() == "type_identifier" && text(t, s) == "Self") {
-            gate = gate.max(Gate::Possible);
-        }
-    }
-    gate
-}
-
 fn matches_in(
     work: &Work,
     path: &str,
@@ -1028,22 +995,24 @@ fn matches_in(
                 continue;
             }
             let receiver = if q.kind == CallKind::Method {
-                receiver_gate(work, n, s)
+                let Some((form, gate)) = method_receiver(work, n, s) else {
+                    continue;
+                };
+                // Rust searches the expression type before borrowing or dereferencing it.
+                // A trait outside the inspected source may win at an earlier receiver type.
+                if form.is_some() && form == q.receiver {
+                    gate
+                } else {
+                    gate.max(Gate::Possible)
+                }
             } else {
                 Gate::Active
             };
             if receiver == Gate::Inactive {
                 continue;
             }
-            // Concrete receiver dispatch through traits requires type checking. An inherent
-            // declaration remains eligible when a trait implementation uses the same method name.
             let trait_impl = container.is_some_and(|i| i.child_by_field_name("trait").is_some());
             if q.owner.is_some() && container.is_some_and(|i| i.kind() == "trait_item") {
-                // A default can participate in receiver adjustment without a method body on
-                // the concrete impl. Resolving trait applicability requires more than the name.
-                incomplete |= (q.kind == CallKind::Method)
-                    && n.child_by_field_name("body").is_some()
-                    && conditional(work, n, s, origin) != Gate::Inactive;
                 continue;
             }
             if q.owner.is_some() && trait_impl && q.kind != CallKind::Method {
@@ -1071,6 +1040,7 @@ fn matches_in(
                 incomplete = true;
                 continue;
             };
+            d.trait_method = trait_impl;
             d.unproven = trait_impl || gate == Gate::Possible || receiver == Gate::Possible;
             if scope.specialized || q.generic_receiver {
                 d.blanket_arity = container.and_then(|i| blanket_arity(work, n, i, s));
@@ -1078,6 +1048,7 @@ fn matches_in(
             }
             out.push(d);
             if out.len() > MAX_HITS {
+                incomplete = true;
                 break;
             }
         } else if matches!(
@@ -1220,11 +1191,16 @@ impl SymbolLookup {
                 nominal.include(other);
             }
         }
-        complete &= found.iter().all(|d| {
+        let proven = |d: &SymbolDefinition| {
             !d.unproven
                 && d.blanket_arity
                     .is_none_or(|arity| nominal == Nominal::Plain(arity))
-        });
+        };
+        // At the first receiver type, an applicable inherent method precedes traits.
+        if complete && self.kind == CallKind::Method && found.iter().any(proven) {
+            found.retain(|d| !d.trait_method);
+        }
+        complete &= found.iter().all(proven);
         found.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
         found.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.column == b.column);
         work.complete().then_some((found, complete))
@@ -1318,7 +1294,8 @@ fn lookup_with_work(
     let here = q.module.clone();
     if callee.kind() == "field_expression" {
         q.kind = CallKind::Method;
-        if let Some(declaration) = receiver_type(work, n, s, field(callee, "value", s)?) {
+        if let Some((declaration, form)) = receiver_type(work, n, s, field(callee, "value", s)?) {
+            q.receiver = form;
             let mut ty = type_path(work, path, declaration, s)?;
             q.generic_receiver = ty.specialized;
             q.owner = ty.segments.pop();
@@ -1353,7 +1330,9 @@ fn lookup_with_work(
                 return None;
             }
             if q.owner.as_deref() == Some("Self") {
-                let ty = receiver_type(work, n, s, "self")?;
+                let ty = ancestors(work, n)
+                    .find(|p| p.kind() == "impl_item")?
+                    .child_by_field_name("type")?;
                 let owner = type_path(work, path, ty, s)?;
                 q.generic_receiver = owner.specialized;
                 qualified = owner.segments;

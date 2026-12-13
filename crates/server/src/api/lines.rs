@@ -1,5 +1,6 @@
 //! File content by line range: request validation and the tenant check; reading lives in `pipeline::lines`.
 
+use analysis::tech::supports_symbol_navigation;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
@@ -56,7 +57,7 @@ pub(crate) fn check_range(query: &RangeQuery) -> Result<(), AnalysisApiError> {
 }
 
 pub(super) fn check_position(q: &SymbolQuery) -> Result<(), AnalysisApiError> {
-    if !q.path.ends_with(".rs") || !is_tree_path(&q.path) {
+    if !supports_symbol_navigation(&q.path) || !is_tree_path(&q.path) {
         return Err(AnalysisApiError::InvalidPath);
     }
     if q.line == 0 || q.line > 1_048_576 || q.column > 1_048_576 {

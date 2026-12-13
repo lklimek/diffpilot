@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use analysis::blob::{Blob, Limits};
-use analysis::tech::{SymbolDefinition, SymbolLookup, plugin_for};
+use analysis::tech::{SymbolDefinition, SymbolLookup, plugin_for, supports_symbol_navigation};
 use contracts::api::navigation::{SymbolCandidate, SymbolQuery, SymbolResponse};
 use contracts::common::{LineSide, RepoRef};
 use contracts::ids::CommitSha;
@@ -200,13 +200,13 @@ impl Visibility {
         let mut out = Self::default();
         for file in files {
             for side in [LineSide::Head, LineSide::Base] {
-                if let Some(path) = file.path_on(side).filter(|p| p.ends_with(".rs")) {
+                if let Some(path) = file.path_on(side).filter(|p| supports_symbol_navigation(p)) {
                     out.side_mut(side).insert(path.to_owned(), true);
                 }
             }
         }
         for item in &prepass.not_rendered {
-            if item.file.ends_with(".rs") {
+            if supports_symbol_navigation(&item.file) {
                 out.side_mut(item.side).insert(item.file.clone(), false);
             }
         }
@@ -364,6 +364,41 @@ pub(crate) async fn read(
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    #[test]
+    fn visibility_uses_navigation_eligibility_for_renames_and_hidden_paths() {
+        use analysis::diff::{FileDiff, FileStatus};
+        use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
+
+        let repo = RepoRef {
+            owner: "test".into(),
+            name: "fixture".into(),
+        };
+        let files = [("old.txt", "new.rs"), ("old.rs", "new.txt")].map(|(old, new)| FileDiff {
+            old_path: Some(old.into()),
+            path: new.into(),
+            status: FileStatus::Renamed,
+            binary: false,
+            hunks: vec![],
+        });
+        let mut data = prepass(&repo, &files, &[], &|_, _| None).unwrap();
+        for path in ["hidden.rs", "hidden.rs.txt"] {
+            data.not_rendered.push(NotRendered {
+                file: path.into(),
+                side: LineSide::Base,
+                reason: NotRenderedReason::Generated,
+            });
+        }
+        let visible = Visibility::from_diff(&files, &data);
+        assert_eq!(
+            visible.head.into_iter().collect::<Vec<_>>(),
+            [("new.rs".into(), true)]
+        );
+        assert_eq!(
+            visible.base.into_iter().collect::<Vec<_>>(),
+            [("hidden.rs".into(), false), ("old.rs".into(), true)]
+        );
+    }
 
     #[tokio::test]
     async fn cancellation_keeps_the_permit_until_the_admitted_operation_finishes() {

@@ -2280,6 +2280,8 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
             .contains("HTTP request")
     );
     for invalid in [
+        url.replace("src/rpc/client.rs", "src/rpc/client.ts"),
+        url.replace("src/rpc/client.rs", "src/rpc/client.RS"),
         url.replace("src/rpc/client.rs", "../escape.rs"),
         url.replace("line=95", "line=0"),
         url.replace("column=28", "column=2000000"),
@@ -2402,6 +2404,50 @@ fn run(w: &Wallet<u8>) {
                 assert_eq!(candidates[0]["path"], "src/user.rs");
                 assert_eq!(candidates[0]["line"], line);
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_withholds_unproven_dot_targets_on_both_revisions() {
+    let h = harness().await;
+    let (base, head) = h.remote_repo("adjustments", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let source = r#"struct Wallet;
+struct Token;
+struct Envelope(Wallet);
+impl Wallet { fn into(&self)->u8 {0} fn open(self) {} }
+impl Envelope { fn open(self) {} }
+impl From<Wallet> for Token {fn from(_: Wallet)->Token{Token}}
+fn converted(w: Wallet)->Token {w.into()}
+fn inspect(Envelope(w): Envelope) {w.open()}
+fn direct(w: &Wallet)->u8 {w.into()}"#;
+        let base = commit(repo, &[("src/lib.rs", source)], "baseline");
+        let head = commit(
+            repo,
+            &[("src/lib.rs", &source.replace("{0}", "{1}"))],
+            "change inherent return",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("adjustments", &base, &head).await;
+    for (side, commit) in [("base", base), ("head", head)] {
+        for (line, column, precise, labels) in [
+            (7, 34, false, vec!["Wallet::into"]),
+            (8, 38, false, vec!["Wallet::open", "Envelope::open"]),
+            (9, 30, true, vec!["Wallet::into"]),
+        ] {
+            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={line}&column={column}")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            assert_eq!(found["precise"], precise, "{found}");
+            let candidates: Vec<_> = found["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["label"].as_str().unwrap())
+                .collect();
+            assert_eq!(candidates, labels, "{found}");
         }
     }
 }

@@ -162,7 +162,7 @@ pub fn open(&self) -> u8 { 1 } } }
 mod b { pub struct Wallet; impl Wallet { /// From b.
 pub fn open(&self) -> u8 { 2 } } }
 use crate::a::Wallet;
-fn inspect(w: Wallet) -> u8 { use crate::b::Wallet; let _ = Wallet; w.open() }
+fn inspect(w: &Wallet) -> u8 { use crate::b::Wallet; let _ = Wallet; w.open() }
 "#;
     let q = lookup("src/lib.rs", source, "open() }").unwrap();
     let (hits, complete) = q.resolve([]);
@@ -454,20 +454,20 @@ fn run(w: Wallet) { let _ = w.to_string(); let _ = Wallet::to_string(); }
 
 #[test]
 fn dot_call_eligibility_recognizes_the_first_parameter_as_self() {
-    for receiver in [
-        "self",
-        "mut self",
-        "&self",
-        "&mut self",
-        "&'a self",
-        "self: Self",
-        "self: &Self",
-        "mut self: Self",
-        "/* source */ self: &Self",
-        "#[allow(unused)] self: &Self",
+    for (receiver, expression_type) in [
+        ("self", "Wallet"),
+        ("mut self", "Wallet"),
+        ("&self", "&Wallet"),
+        ("&mut self", "&mut Wallet"),
+        ("&'a self", "&Wallet"),
+        ("self: Self", "Wallet"),
+        ("self: &Self", "&Wallet"),
+        ("mut self: Self", "Wallet"),
+        ("/* source */ self: &Self", "&Wallet"),
+        ("#[allow(unused)] self: &Self", "&Wallet"),
     ] {
         let source = format!(
-            "struct Wallet; impl Wallet {{fn run<'a>({receiver}) {{}}}} fn use_it(mut w: Wallet) {{ w.run(); }}"
+            "struct Wallet; impl Wallet {{fn run<'a>({receiver}) {{}}}} fn use_it(w: {expression_type}) {{ w.run(); }}"
         );
         let (found, complete) = lookup("src/lib.rs", &source, "run();").unwrap().resolve([]);
         assert!(complete, "{receiver}");
@@ -524,4 +524,79 @@ fn a_wrapped_or_gated_receiver_needs_further_proof() {
         assert_eq!(found.len(), expected, "{receiver}");
         assert!(!(complete && found.len() == 1), "{receiver}");
     }
+}
+
+#[test]
+fn destructured_parameters_do_not_inherit_the_outer_type() {
+    for (param, outer) in [
+        (
+            "Envelope { wallet: w }: Envelope",
+            "struct Envelope { wallet: Wallet }",
+        ),
+        ("Envelope(w): Envelope", "struct Envelope(Wallet)"),
+    ] {
+        let s = format!(
+            "struct Wallet; {outer} impl Wallet {{ /// Field.\n fn open(self) {{}} }} impl Envelope {{ /// Envelope.\n fn open(self) {{}} }} fn inspect({param}) {{ w.open(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &s, "open();").unwrap().resolve([]);
+        assert!(!complete, "{param}: {found:?}");
+        assert!(found.iter().any(|d| d.documentation == "Field."));
+        let plain = s.replace(param, "w: Wallet");
+        let (found, complete) = lookup("src/lib.rs", &plain, "open();").unwrap().resolve([]);
+        assert!(complete);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].documentation, "Field.");
+    }
+}
+
+#[test]
+fn external_blanket_methods_can_precede_an_autoborrowed_inherent_receiver() {
+    let source = r#"struct Wallet; struct Token;
+impl Wallet { fn into(&self)->u8 {0} fn to_string(&mut self)->String {String::new()} }
+impl From<Wallet> for Token {fn from(_:Wallet)->Token{Token}}
+impl std::fmt::Display for Wallet {fn fmt(&self, out:&mut std::fmt::Formatter<'_>)->std::fmt::Result{out.write_str("wallet")}}
+fn convert(w:Wallet)->Token {w.into()}
+fn display(w:Wallet)->String {w.to_string()}
+fn borrowed(w:&Wallet)->u8 {w.into()}
+fn mutable(w:&mut Wallet)->String {w.to_string()}
+fn associated(w:&Wallet)->u8 {Wallet::into(w)}"#;
+    for (call, precise, label) in [
+        ("into()}\nfn display", false, "Wallet::into"),
+        ("to_string()}\nfn borrowed", false, "Wallet::to_string"),
+        ("into()}\nfn mutable", true, "Wallet::into"),
+        ("to_string()}\nfn associated", true, "Wallet::to_string"),
+        ("into(w)}", true, "Wallet::into"),
+    ] {
+        let (found, complete) = lookup("src/lib.rs", source, call).unwrap().resolve([]);
+        assert_eq!(complete, precise, "{call}: {found:?}");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, label);
+    }
+}
+
+#[test]
+fn direct_inherent_receiver_precedes_even_an_in_scope_trait() {
+    let s = "struct Wallet; trait Open { fn open(&self) {} } impl Open for Wallet {} impl Wallet {fn open(&self) {} fn again(&self) { self.open(); }} fn run(w:&Wallet) {w.open();}";
+    for source in [
+        s.to_owned(),
+        s.replace(
+            "impl Open for Wallet {}",
+            "impl Open for Wallet {fn open(&self) {}}",
+        ),
+    ] {
+        for call in ["open(); }", "open();}"] {
+            let (found, complete) = lookup("src/lib.rs", &source, call).unwrap().resolve([]);
+            assert!(complete, "{call}: {found:?}");
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].label, "Wallet::open");
+        }
+    }
+}
+
+#[test]
+fn a_destructured_shorthand_local_shadows_a_typed_parameter() {
+    let source = "struct Outer; struct Wallet; struct Envelope {w: Wallet} impl Outer {fn open(self){}} impl Wallet {fn open(self){}} fn run(w: Outer, e: Envelope){let Envelope{w} = e; w.open();}";
+    let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(!complete);
+    assert_eq!(found.len(), 2);
 }

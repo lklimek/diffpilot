@@ -152,7 +152,10 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   can retry the same position.
   Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
   supported, including simple block-local type aliases. An associated call matches the implementation
-  owner resolved in the implementation's own scope. Dot calls require a declared self receiver.
+  owner resolved in the implementation's own scope. Dot calls require a declared self receiver. A direct target requires the receiver
+  expression type to match the inherent method's receiver. Automatic borrowing or dereferencing may
+  bring an uninspected trait into play, so such methods remain possible targets. Destructured
+  bindings need independent evidence of the field's type.
   An unconstrained inherent impl covering every type parameter of a proven, non-defaulted type
   can resolve directly, including through `Self`. Trait dispatch, generic specialization and implementations
   outside the inspected modules can remain unresolved. Direct declarations take precedence over a

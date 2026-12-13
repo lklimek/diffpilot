@@ -52,6 +52,11 @@ pub fn plugin_for(path: &str) -> &'static dyn TechPlugin {
     if Rust.detect(path) { &Rust } else { &Generic }
 }
 
+/// Whether the path is handled by a source navigation provider.
+pub fn supports_symbol_navigation(path: &str) -> bool {
+    Rust.detect(path)
+}
+
 /// One side of a changed file as a plugin sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileSource<'a> {
