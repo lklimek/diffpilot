@@ -83,6 +83,10 @@ pub struct PlanUsage {
 /// Safe account observations; gateway fills plan data and server fills payer job data.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct CredentialTelemetry {
+    /// Advances on account link or unlink. Token refresh keeps the same generation.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub link_generation: Option<u32>,
     /// Gateway commit time of the current account link; refresh does not change it.
     pub linked_at: Option<Timestamp>,
     /// Last observed primary plan window.

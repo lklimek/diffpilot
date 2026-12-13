@@ -945,6 +945,12 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
     seed(&g, &u, bundle(now() + 3600)).await;
     {
         let mut tx = g.store.lock(&u).await.unwrap();
+        tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
+            at: Timestamp::now(),
+            status: contracts::job::result::LlmCallStatus::NotWorking {
+                message: "old quota".into(),
+            },
+        });
         tx.record.observe_limits(
             [("x-codex-primary-used-percent".into(), "80".into())].into(),
             Timestamp::now(),
@@ -1033,6 +1039,8 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
         "fake-refresh-1"
     );
     let linked = g.status(&u).await.unwrap();
+    assert!(linked.last_call.is_none());
+    assert_eq!(linked.telemetry.link_generation, Some(1));
     assert!(linked.telemetry.linked_at.is_some());
     assert!(linked.telemetry.primary.is_none());
     assert!(g.status_view(&u, true).await.unwrap().challenge.is_none());

@@ -84,7 +84,7 @@ impl LlmCredentials<'_> {
         Ok(removed)
     }
 
-    /// Merges gateway status, retaining longer pauses and calls without a newer gateway observation.
+    /// Merges observations from the current link and drops credential effects on replacement.
     pub async fn put_status(
         &self,
         tenant: &str,
@@ -92,8 +92,14 @@ impl LlmCredentials<'_> {
         status: &contracts::gateway::CredentialStatus,
     ) -> Result<(), DbError> {
         let mut tx = super::write_tx(self.pool).await?;
-        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message)
-            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,relink_reason=excluded.relink_reason,
+        let generation = status.telemetry.link_generation.unwrap_or_default();
+        sqlx::query("DELETE FROM llm_credentials WHERE user_id = ? AND link_generation < ?")
+            .bind(user)
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message,link_generation)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,relink_reason=excluded.relink_reason,
             plan=excluded.plan,label=excluded.label,
             paused_until=CASE WHEN excluded.paused_until IS NULL THEN llm_credentials.paused_until
                 ELSE MAX(COALESCE(llm_credentials.paused_until,excluded.paused_until),excluded.paused_until) END,
@@ -104,12 +110,14 @@ impl LlmCredentials<'_> {
             last_call_message=CASE WHEN excluded.last_call_at>COALESCE(llm_credentials.last_call_at,'')
                 THEN excluded.last_call_message ELSE llm_credentials.last_call_message END,
             last_call_failure=CASE WHEN excluded.last_call_at>COALESCE(llm_credentials.last_call_at,'')
-                THEN NULL ELSE llm_credentials.last_call_failure END")
+                THEN NULL ELSE llm_credentials.last_call_failure END
+            WHERE excluded.link_generation = llm_credentials.link_generation")
             .bind(user).bind(tenant).bind(crate::repo::jobs::wire_name(status.state)?)
             .bind(status.relink_reason.map(crate::repo::jobs::wire_name).transpose()?).bind(&status.plan).bind(&status.label)
             .bind(status.paused_until.map(ts)).bind(status.last_call.as_ref().map(|c|ts(c.at)))
             .bind(status.last_call.as_ref().map(|c|matches!(c.status,LlmCallStatus::Working)))
             .bind(status.last_call.as_ref().and_then(|c|match &c.status {LlmCallStatus::Working=>None,LlmCallStatus::NotWorking {message}=>Some(message)}))
+            .bind(generation)
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -128,7 +136,11 @@ impl LlmCredentials<'_> {
         tx.commit().await?;
         row.map(|r| {
             Ok(contracts::gateway::CredentialStatus {
-                telemetry: Default::default(),
+                telemetry: contracts::gateway::CredentialTelemetry {
+                    link_generation: Some(r.try_get::<u32, _>("link_generation")?)
+                        .filter(|&g| g != 0),
+                    ..Default::default()
+                },
                 challenge: None,
                 mode: contracts::gateway::CredentialMode::ChatgptPlan,
                 state: crate::repo::jobs::parse_wire(

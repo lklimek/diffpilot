@@ -2537,6 +2537,10 @@ last_call: LlmCallOutcome | null, };
  */
 export type CredentialTelemetry = {
 /**
+ * Advances on account link or unlink. Token refresh keeps the same generation.
+ */
+link_generation?: number | null,
+/**
  * Gateway commit time of the current account link; refresh does not change it.
  */
 linked_at: string | null,

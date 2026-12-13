@@ -438,6 +438,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "dashboard_p0_identities",
         include_str!("../../migrations/0059_dashboard_p0_identities.sql"),
     ),
+    (
+        60,
+        "credential_link_generation",
+        include_str!("../../migrations/0060_credential_link_generation.sql"),
+    ),
 ];
 
 /// Starts a transaction that may write: `BEGIN IMMEDIATE` takes the write lock at once and waits on the busy

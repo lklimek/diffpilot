@@ -18,6 +18,8 @@ use std::{
 pub(super) struct Record {
     pub revision: u64,
     pub generation: u64,
+    #[serde(default)]
+    pub link_generation: u32,
     pub bundle: Option<Bundle>,
     pub inflight: bool,
     pub reason: Option<RelinkReason>,
