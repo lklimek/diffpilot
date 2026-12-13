@@ -1,5 +1,3 @@
-mod paid_visibility;
-
 use std::sync::Mutex;
 
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
