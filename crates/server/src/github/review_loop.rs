@@ -322,6 +322,15 @@ pub(crate) async fn facts(
     Ok((pull, repository.database_id, repository.is_private))
 }
 
+/// Overlaps two reads while keeping the first one's error authoritative and dropping unneeded work.
+async fn read_in_order<A, B>(
+    first: impl Future<Output = Result<A, ReadError>>,
+    second: impl Future<Output = Result<B, ReadError>>,
+) -> Result<(A, B), ReadError> {
+    let (a, b) = tokio::try_join!(first, async { Ok(second.await) })?;
+    Ok((a, b?))
+}
+
 /// Reads Q-L1–Q-L4 of `pr` with the user's token.
 pub(crate) async fn read(
     config: &GithubConfig,
@@ -330,25 +339,27 @@ pub(crate) async fn read(
     budget: Option<ReadBudget<'_>>,
 ) -> Result<PrRead, ReadError> {
     let (pull, repo_github_id, private) = facts(config, token, pr, budget).await?;
-    let (threads, threads_complete) = pages(
+    let threads = pages(
         config,
         token,
         pr,
         REVIEW_THREADS,
         budget,
         |p: ThreadsPull| p.review_threads,
-    )
-    .await?;
-    let (reviews, reviews_complete) =
-        pages(config, token, pr, REVIEWS, budget, |p: ReviewsPull| {
-            p.reviews
-        })
-        .await?;
-    let (comments, comments_complete) =
-        pages(config, token, pr, PR_COMMENTS, budget, |p: CommentsPull| {
-            p.comments
-        })
-        .await?;
+    );
+    let reviews = pages(config, token, pr, REVIEWS, budget, |p: ReviewsPull| {
+        p.reviews
+    });
+    let comments = pages(config, token, pr, PR_COMMENTS, budget, |p: CommentsPull| {
+        p.comments
+    });
+    let ((threads, threads_complete), ((reviews, reviews_complete), (comments, comments_complete))) =
+        if budget.is_some() || private {
+            // Each webhook page's cost determines whether the following request may start.
+            (threads.await?, (reviews.await?, comments.await?))
+        } else {
+            read_in_order(threads, read_in_order(reviews, comments)).await?
+        };
     Ok(PrRead {
         repo_github_id,
         private,
@@ -454,6 +465,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_earlier_connections_auth_error_wins_over_a_faster_later_error() {
+        let server = MockServer::start().await;
+        mount_fixtures(&server).await;
+        for (marker, status, delay_ms) in [
+            ("reviewThreads(first:100", 401, 100),
+            ("reviews(first:100", 429, 0),
+        ] {
+            Mock::given(method("POST"))
+                .and(body_string_contains(marker))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_delay(std::time::Duration::from_millis(delay_ms)),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        let result = read(
+            &github_config(&server),
+            &SecretString::from("fixture"),
+            &pr482(),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ReadError::Graphql(GraphqlError::Unauthorized))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_missing_pull_request_is_not_found() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -462,6 +504,7 @@ pub(crate) mod tests {
                 json!({"data": {"repository": {"databaseId": 1, "isPrivate": false,
                         "pullRequest": null}}}),
             ))
+            .expect(1)
             .mount(&server)
             .await;
         let result = read(
