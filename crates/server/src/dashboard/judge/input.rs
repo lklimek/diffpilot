@@ -345,7 +345,10 @@ fn milestone_title(milestone: &Milestone) -> Option<String> {
 }
 
 /// Releases and milestones of the repository, only while the scorer asks the judge to map the milestone.
-fn release_context(scored: &Scored, context: &score::MilestoneContext) -> Option<String> {
+pub(super) fn release_context(
+    scored: &Scored,
+    context: &score::MilestoneContext,
+) -> Option<String> {
     if !scored.asks.contains(&ScoreComponent::MilestoneBonus) {
         return None;
     }

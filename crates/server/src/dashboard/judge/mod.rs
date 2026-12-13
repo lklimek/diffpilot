@@ -57,13 +57,20 @@ use crate::model::{ModelContext, select_model_for_payer};
 use crate::state::AppState;
 use db::repo::dashboard::SharedPrAssessment;
 
-/// Private assessments use the neutral PR without a shared repository catalogue.
-pub(super) fn same_private_input(
+/// Compare the same neutral input used for a paid request, including reader-local release context.
+pub(super) fn same_assessed_input(
     old: &snapshot::StoredPr,
     current: &snapshot::StoredPr,
     key: &ItemKey,
+    rules: &ScoreRules,
+    at: Timestamp,
 ) -> bool {
-    input::neutral_pr(old, key, None) == input::neutral_pr(current, key, None)
+    let assessed = |pr: &snapshot::StoredPr| {
+        let score = super::score::score_pr(rules, &pr.facts, None, at).ok()?;
+        let release = input::release_context(&score, &pr.facts.milestone_context);
+        Some(input::neutral_pr(pr, key, release))
+    };
+    assessed(old).is_some_and(|previous| Some(previous) == assessed(current))
 }
 
 /// Version of the judge prompt and output schema; a mismatch makes a stored judgement stale.

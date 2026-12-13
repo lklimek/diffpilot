@@ -267,26 +267,72 @@ async fn read_locked(
     }
 }
 
-/// Index the previous private facts once across all physical Q2 batches in a scan.
+/// Index the prior assessed facts, including targets whose first authenticated binding may arrive during the scan.
 pub(super) struct PriorSources<'a> {
-    pulls: BTreeMap<(i64, u32), Vec<&'a StoredPr>>,
+    pulls: BTreeMap<ItemKey, Vec<&'a StoredPr>>,
     rules: ScoreRules,
+    scanned_at: Timestamp,
 }
 
 impl<'a> PriorSources<'a> {
     pub(super) fn new(snapshot: &'a Snapshot) -> Self {
         let mut pulls: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for pr in &snapshot.pull_requests {
-            if !pr.confirmed_public
-                && let Some(id) = pr.binding()
-            {
-                pulls.entry((id, pr.facts.number)).or_default().push(pr);
+            if let Some(key) = pr.item_ref().pr_key() {
+                pulls.entry(key).or_default().push(pr);
             }
         }
         Self {
             pulls,
+            scanned_at: snapshot.scanned_at,
             rules: ScoreRules::new(&snapshot.own_login, &snapshot.settings),
         }
+    }
+
+    /// Repository transitions are fenced at receipt. Compare assessed facts only for the same target.
+    fn invalidated(
+        &self,
+        item: &ItemRef,
+        signed: Option<i64>,
+        detail: &PullDetail,
+    ) -> Option<BTreeSet<String>> {
+        let base = detail.base_repository.as_ref()?;
+        let id = base.github_id().filter(|id| *id > 0)?;
+        let current = ItemRef::parse(&base.name_with_owner, item.number)?;
+        let matches_lookup = match signed {
+            Some(expected) => expected == id,
+            None => super::scan::same_repo(&current.repo, &item.repo),
+        };
+        if !matches_lookup {
+            return None;
+        }
+        let key = current.pr_key()?;
+        let mut previous = self
+            .pulls
+            .get(&key)?
+            .iter()
+            .filter(|pr| pr.binding().is_none_or(|old| old == id));
+        let changed = match detail.state.as_str() {
+            "MERGED" | "CLOSED" => previous.next().is_some(),
+            "OPEN" if base.visibility_for(&current.repo).is_some() => previous.any(|pr| {
+                let fresh = refreshed_pr(pr, &current, detail, &self.rules);
+                !crate::dashboard::judge::same_assessed_input(
+                    pr,
+                    &fresh,
+                    &key,
+                    &self.rules,
+                    self.scanned_at,
+                )
+            }),
+            _ => false,
+        };
+        changed.then(|| {
+            [
+                key.as_str().to_owned(),
+                db::repo::dashboard::PrivateSource::Pull(id, item.number).marker(),
+            ]
+            .into()
+        })
     }
 }
 
@@ -303,22 +349,8 @@ pub(super) async fn read_changes<T: TokenSource>(
     let writes = std::sync::Mutex::new(Vec::new());
     let read = client
         .read_details(pulls, stacks, |item, detail| {
-            let Some(id) = detail.base_repository.as_ref().and_then(|r| r.github_id()) else {
-                return;
-            };
-            let Some(previous) = prior.pulls.get(&(id, item.number)) else {
-                return;
-            };
             let signed = event_ids.get(&PrKey::new(&item.repo, item.number)).copied();
-            let mut sources = BTreeSet::new();
-            for pr in previous {
-                if let Some(key) = invalidated_source(pr, item, id, signed, detail, &prior.rules) {
-                    sources.insert(key.as_str().to_owned());
-                    sources
-                        .insert(db::repo::dashboard::PrivateSource::Pull(id, item.number).marker());
-                }
-            }
-            if !sources.is_empty() {
+            if let Some(sources) = prior.invalidated(item, signed, detail) {
                 let write =
                     state
                         .db
@@ -337,41 +369,6 @@ pub(super) async fn read_changes<T: TokenSource>(
         write.await.map_err(|_| WorkError::Interrupted)??;
     }
     Ok(read)
-}
-
-/// Resolves an observation to the key in existing manifests. Signed events identify it across renames.
-fn invalidated_source(
-    pr: &StoredPr,
-    item: &ItemRef,
-    id: i64,
-    signed_id: Option<i64>,
-    detail: &PullDetail,
-    rules: &ScoreRules,
-) -> Option<ItemKey> {
-    if signed_id.is_some_and(|signed| signed != id)
-        || (signed_id.is_none() && !super::scan::same_repo(&pr.facts.repo, &item.repo))
-    {
-        return None;
-    }
-    let stored = ItemRef {
-        repo: pr.facts.repo.clone(),
-        number: item.number,
-    };
-    let key = stored.pr_key()?;
-    let base = detail.base_repository.as_ref()?;
-    let current = ItemRef::parse(&base.name_with_owner, item.number)?;
-    let visibility = base.visibility_for(&current.repo);
-    // Repository transitions have already fenced their immutable ID at response receipt.
-    let changed = super::scan::same_repo(&current.repo, &stored.repo)
-        && (matches!(detail.state.as_str(), "MERGED" | "CLOSED")
-            || (detail.state == "OPEN"
-                && matches!(visibility, Some("PRIVATE" | "INTERNAL"))
-                && !crate::dashboard::judge::same_private_input(
-                    pr,
-                    &refreshed_pr(pr, &current, detail, rules),
-                    &key,
-                )));
-    changed.then_some(key)
 }
 
 pub(super) enum SnapshotUnavailable {

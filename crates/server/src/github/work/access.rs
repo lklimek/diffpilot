@@ -114,7 +114,7 @@ struct PullRead {
 #[derive(Default)]
 struct Bindings {
     identities: BTreeMap<i64, (String, Option<&'static str>)>,
-    names: BTreeMap<String, i64>,
+    names: BTreeMap<String, BTreeSet<i64>>,
     keys: BTreeMap<i64, BTreeMap<u32, BTreeSet<ItemKey>>>,
     pulls: BTreeMap<ItemKey, PullBinding>,
     signed: BTreeMap<(String, u32), i64>,
@@ -148,7 +148,7 @@ impl Bindings {
                     visibility,
                 },
             );
-            self.names.insert(name, id);
+            self.names.entry(name).or_default().insert(id);
             self.keys
                 .entry(id)
                 .or_default()
@@ -260,19 +260,30 @@ impl Bindings {
         }
     }
 
+    fn unique_name_binding(&self, name: &str) -> Option<i64> {
+        self.names
+            .get(name)
+            .filter(|ids| ids.len() == 1)?
+            .first()
+            .copied()
+    }
+
     fn record_identity(
         &mut self,
-        previous: Option<i64>,
         (id, canonical, class): (i64, String, &'static str),
         receipt: &mut Receipt,
     ) {
-        if let Some(old) = previous.filter(|old| *old != id && self.keys.contains_key(old)) {
-            receipt
-                .denied
-                .insert(PrivateSource::Repository(old).marker());
+        let bound = self.names.entry(canonical.clone()).or_default();
+        for &old in bound.iter() {
+            if old != id && self.keys.contains_key(&old) {
+                receipt
+                    .denied
+                    .insert(PrivateSource::Repository(old).marker());
+            }
         }
+        bound.clear();
+        bound.insert(id);
         receipt.observe(&canonical, None, Some((id, class)));
-        self.names.insert(canonical.clone(), id);
         if let Some(known) = self.identities.get_mut(&id) {
             if known.0 != canonical || known.1.is_some_and(|previous| previous != class) {
                 receipt
@@ -306,8 +317,7 @@ impl Bindings {
                 continue;
             }
             if let Some(identity) = repository_identity(node) {
-                let previous = self.names.get(&identity.1).copied();
-                self.record_identity(previous, identity, receipt);
+                self.record_identity(identity, receipt);
             }
         }
     }
@@ -337,7 +347,7 @@ impl Bindings {
                     .and_then(|key| self.pulls.get(key))
                     .map(|b| b.repository_id)
             })
-            .or_else(|| self.names.get(&name).copied());
+            .or_else(|| self.unique_name_binding(&name));
         let pull = &value["pullRequest"];
         if floor.is_some()
             && !matches!(evidence, Evidence::Denied(_))
@@ -360,14 +370,7 @@ impl Bindings {
             {
                 return;
             }
-            // A matching delivery authenticates the result. The current name binding
-            // independently identifies the repository displaced by that result.
-            let previous = if signed.is_some() && canonical == name {
-                self.names.get(&name).copied()
-            } else {
-                expected
-            };
-            self.record_identity(previous, (id, canonical, class), receipt);
+            self.record_identity((id, canonical, class), receipt);
         } else if evidence == Evidence::Complete
             && floor.is_none()
             && value.get("id").is_some_and(|id| !id.is_null())
@@ -566,7 +569,7 @@ impl SourceObservers {
                 if bindings
                     .names
                     .get(&name)
-                    .is_some_and(|id| *id != identity.0)
+                    .is_some_and(|ids| ids.iter().any(|id| *id != identity.0))
                     || bindings
                         .identities
                         .get(&identity.0)
@@ -738,7 +741,7 @@ impl ReaderAccess {
         let pull = bindings.pulls.get(key);
         let id = pull
             .map(|p| p.repository_id)
-            .or_else(|| bindings.names.get(&name).copied());
+            .or_else(|| bindings.unique_name_binding(&name));
         let binding = id.map(|id| PullBinding {
             repository_id: id,
             q2_generation: pull.and_then(|p| p.q2_generation),
