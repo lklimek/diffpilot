@@ -707,6 +707,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_schema_requires_the_reader_denial_to_end_sign_in() {
+        let db = db_with_signed_in_user().await;
+        sqlx::query("DROP TABLE dashboard_private_pr_denials")
+            .execute(&db.pool)
+            .await
+            .expect("simulate damaged schema");
+
+        let result = db
+            .user_tokens()
+            .end_sign_in("u-1", PairCondition::Any)
+            .await;
+        assert!(result.is_err());
+        assert!(db.user_tokens().get("u-1").await.unwrap().is_some());
+        assert_eq!(session_count(&db).await, 1);
+    }
+
+    #[tokio::test]
     async fn end_sign_in_is_one_transaction() {
         let db = db_with_signed_in_user().await;
         sqlx::query(

@@ -502,6 +502,13 @@ pub(in crate::repo) async fn record_sign_in_denial(
     tx: &mut SqliteConnection,
     user: &str,
 ) -> Result<(), DbError> {
+    // Migration 0051 introduced shared assessments and their reader-denial table together.
+    let version: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&mut *tx)
+        .await?;
+    if version.is_some_and(|version| version < 51) {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT OR REPLACE INTO dashboard_private_pr_denials(tenant_id,user_id,item_key)
                  SELECT tenant_id,user_id,? FROM memberships WHERE user_id=?",
