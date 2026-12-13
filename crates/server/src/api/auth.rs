@@ -284,9 +284,9 @@ async fn complete_login(
     Ok(Cookie::Session.set(&session_token, SESSION_TTL, transport.https))
 }
 
-/// `POST /auth/logout`: ends this session, or with `everywhere` every session and personal access token of the
-/// user; the stored GitHub tokens end with the user's last live session (unless the dashboard schedule keeps them,
-/// ADR-020) and always with sign-out everywhere.
+/// `POST /auth/logout` ends this session. A dashboard schedule or watched PR can retain the GitHub
+/// tokens after the last live session ends (ADR-020). Sign-out everywhere ends every session,
+/// deletes the GitHub tokens and revokes the user's personal access tokens.
 async fn logout(
     State(state): State<AppState>,
     SessionCsrf(session): SessionCsrf,

@@ -30,8 +30,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   session lasts 7 days, ends after 24 h unused, and only while its user stays on the tenant's allowlist (ADR-007
   addendum). `POST /auth/logout` revokes this session on the server (`everywhere`: all of the user's). The
   response leaves the browser cookie untouched so it cannot overwrite a concurrent sign-in. On its own, the
-  revoked cookie grants no access while it remains in the browser. The stored GitHub tokens end
-  with the user's last session unless scheduled refresh keeps them (ADR-020).
+  revoked cookie grants no access while it remains in the browser. After ordinary sign-out, the stored GitHub
+  tokens end with the last live session unless a scheduled refresh or watched PR keeps them under ADR-020's
+  30-day sign-in limit. Sign out everywhere deletes the GitHub tokens and revokes personal access tokens.
 - `session_csrf`: session plus header `X-CSRF-Token` equal to `MeResponse.csrf_token`. Every non-GET public
   route with a cookie is `session_csrf` (contract test). CSRF applies to cookie-authenticated routes only; runner routes use
   bearer tokens.
