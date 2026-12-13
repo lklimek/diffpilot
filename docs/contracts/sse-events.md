@@ -67,7 +67,8 @@ and include exactly one `reader` parameter in the stream URL. Obtain a fresh val
   can tell an open but silent stream from a dead one. It replaces the former keep-alive comment. Each tick
   checks the stream's session again (one indexed read: sign-out, expiry, idle timeout, allow-list removal), or its
   access token (revoked, expired, allow-list removal; ADR-019); the stream ends at the first tick after the
-  session or token ended, and the client's reconnect gets 401.
+  session or token ended. Reconnecting with missing or expired credentials returns 401. A valid replacement
+  session paired with the old `reader` returns 403. Open a new stream for the current session.
 - The server's stop signal ends every open stream, so a graceful shutdown does not wait for the browsers.
   Events carry no secrets and no raw agent output (summaries only).
 
