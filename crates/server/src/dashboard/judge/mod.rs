@@ -240,6 +240,11 @@ struct Queued {
     points: f64,
 }
 
+enum LookupStage {
+    BeforeSelection,
+    Selected,
+}
+
 #[derive(PartialEq)]
 enum BatchScope {
     Public,
@@ -554,7 +559,9 @@ impl<'a> Ranking<'a> {
     ) -> Result<Option<End>, RankError> {
         let (tenant, user) = self.scope();
         let dashboard = self.state.db.dashboard();
-        let queue = self.reuse_shared(queue).await?;
+        let queue = self
+            .reuse_shared(queue, LookupStage::BeforeSelection)
+            .await?;
         let sent = dashboard
             .sent_totals(
                 tenant,
@@ -598,10 +605,17 @@ impl<'a> Ranking<'a> {
         while !queue.is_empty() {
             let (selected, mut claims) = self.next_batch(&mut queue).await?;
             // Another payer may have published between our first lookup and acquiring this batch.
-            let before = selected.len();
-            let selected = self.reuse_shared(selected).await?;
-            // A hit after the wait did not consume its reserved place in the admission window.
-            let free = (before - selected.len()).min(deferred.len());
+            // next_batch groups equal generations. Only an actual hit before the first
+            // send frees capacity. A stale observation still needs its slot on rebuild.
+            let unpaid = self.generation(&selected[0]) == 0;
+            let reused = self.counts.reused;
+            let selected = self.reuse_shared(selected, LookupStage::Selected).await?;
+            let free = if unpaid {
+                usize::try_from(self.counts.reused - reused).unwrap_or_default()
+            } else {
+                0
+            }
+            .min(deferred.len());
             for next in deferred.drain(..free) {
                 if !next.requested && !next.new {
                     self.bulk_rejudges
@@ -833,7 +847,11 @@ impl<'a> Ranking<'a> {
                         .is_some_and(|at| self.state.dashboard.now() < at)))
     }
 
-    async fn reuse_shared(&mut self, mut queue: Vec<Queued>) -> Result<Vec<Queued>, RankError> {
+    async fn reuse_shared(
+        &mut self,
+        mut queue: Vec<Queued>,
+        stage: LookupStage,
+    ) -> Result<Vec<Queued>, RankError> {
         let (tenant, _) = self.scope();
         let now = self.state.dashboard.now();
         let keys: Vec<_> = queue
@@ -872,7 +890,13 @@ impl<'a> Ranking<'a> {
                     shared::matches_public_sources(&self.private_access.public, &r.version.public)
                 })
             });
-            queue.retain(|q| self.private_access.matches(q));
+            queue.retain_mut(|q| {
+                if matches!(stage, LookupStage::BeforeSelection) {
+                    self.private_access
+                        .renew_observation(q, self.generation(q) == 0);
+                }
+                self.private_access.matches(q)
+            });
             let requested = queue
                 .iter()
                 .filter(|q| (q.requested && !q.force) || unknown.contains(&q.item.key))

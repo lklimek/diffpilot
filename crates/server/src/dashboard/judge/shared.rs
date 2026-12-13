@@ -775,6 +775,35 @@ impl PrivateAccess {
         self.todos.get(&id).map(|(task, _)| task)
     }
 
+    /// Before selection a new observation can arrive during lookup. Keep the original
+    /// inputs and markers for matches() to verify, including any paid catalogue proof.
+    pub fn renew_observation(&self, queued: &mut super::Queued, unpaid: bool) {
+        use super::CatalogueProof::Public;
+        let key = &queued.item.key;
+        let Some(target) = self.targets.get(key) else {
+            return;
+        };
+        if let Some(generation) = target.issue_generation
+            && generation > queued.source.0
+        {
+            queued.source.0 = generation;
+            queued.scan_expires_at = target.expires_at;
+        }
+        if unpaid
+            && let (
+                Some(Public { repository, floor }),
+                Some(Public {
+                    repository: current,
+                    floor: renewed,
+                }),
+            ) = (queued.catalogue, target.catalogue)
+            && repository == current
+            && floor < renewed
+        {
+            queued.catalogue = target.catalogue;
+        }
+    }
+
     pub fn matches(&self, queued: &super::Queued) -> bool {
         let key = &queued.item.key;
         if !queued.todos.iter().all(|task| {

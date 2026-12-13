@@ -6576,6 +6576,201 @@ async fn public_catalogue_denial_before_repair_reservation_keeps_only_the_siblin
     );
 }
 
+async fn renew_issue_access(h: &Harness, issue: &mut StoredIssue, key: &ItemKey) {
+    let proof = issue.access.as_mut().unwrap();
+    let floor = h
+        .db()
+        .queue_issue_change(
+            DEFAULT_TENANT,
+            "u1",
+            key,
+            Some((proof.repository_id, proof.generation)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(floor > proof.generation);
+    proof.generation = floor;
+}
+
+#[tokio::test]
+async fn renewal_after_selection_keeps_the_admitted_issue_in_the_last_slot() {
+    let h = harness().await;
+    let mut snap = snapshot(prs(1), vec![issue(1, "First"), issue(2, "Second")], vec![]);
+    h.rank_all("u1", &snap).await;
+    sent_earlier(&h, "u1", DAILY_CAP - 5).await;
+    for issue in &mut snap.issues {
+        issue.facts.title.push('!');
+    }
+    let db = h.db().dashboard();
+    db.request_rejudgements(DEFAULT_TENANT, "u1", &[key(1)], now(), None)
+        .await
+        .unwrap();
+    let run = h.rank_mode("u1", &snap, RankMode::ScanWithRejudge).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items[0].key, key(1));
+    let selected = db
+        .refresh(DEFAULT_TENANT, "u1", run)
+        .await
+        .unwrap()
+        .progress
+        .bulk_rejudge_keys;
+    assert_eq!(selected.len(), 1);
+    let ItemTarget::Issue { number, .. } = selected[0].target() else {
+        panic!("selected issue")
+    };
+    let issue = snap
+        .issues
+        .iter_mut()
+        .find(|i| i.facts.number == number)
+        .unwrap();
+    renew_issue_access(&h, issue, &selected[0]).await;
+    db.replace_current_snapshot(DEFAULT_TENANT, "u1", run, &snap)
+        .await
+        .unwrap();
+    h.complete(&first, succeeded(neutral(&input))).await;
+
+    let (job, retry) = h.serve(|i| succeeded(neutral(i))).await;
+    assert_eq!(job.generation, 0);
+    assert_eq!(retry.items.len(), 1);
+    assert_eq!(retry.items[0].key, selected[0]);
+    assert_eq!(h.ranked("u1", run).await.judged, 2);
+    assert_eq!(h.sent_since(now()).await, DAILY_CAP);
+}
+
+#[tokio::test]
+async fn renewal_after_a_paid_failure_does_not_promote_a_deferred_replacement() {
+    let h = harness().await;
+    let mut snap = snapshot(vec![], (1..=3).map(|n| issue(n, "Old")).collect(), vec![]);
+    h.rank_all("u1", &snap).await;
+    sent_earlier(&h, "u1", DAILY_CAP - 5).await;
+    for issue in &mut snap.issues {
+        issue.facts.title = "Updated".into();
+    }
+    let run = h.rank_mode("u1", &snap, RankMode::ScanWithRejudge).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    for item in input.items {
+        let ItemTarget::Issue { number, .. } = item.key.target() else {
+            panic!("selected issue")
+        };
+        let issue = snap
+            .issues
+            .iter_mut()
+            .find(|i| i.facts.number == number)
+            .unwrap();
+        renew_issue_access(&h, issue, &item.key).await;
+    }
+    h.db()
+        .dashboard()
+        .replace_current_snapshot(DEFAULT_TENANT, "u1", run, &snap)
+        .await
+        .unwrap();
+    fail_paid(&h, &first).await;
+    let done = h.ranked("u1", run).await;
+    assert_eq!(done.ranking.unwrap().state, RankingState::Finished);
+    assert_eq!(h.jobs(run).await.len(), 1);
+    assert_eq!(h.sent_since(now()).await, DAILY_CAP);
+}
+
+#[tokio::test]
+async fn renewal_during_initial_cache_lookup_preserves_the_bulk_candidate() {
+    let h = harness().await;
+    h.rank_all("u1", &snapshot(vec![], vec![issue(1, "Old")], vec![]))
+        .await;
+    h.link_payer("u2").await;
+    let other = h.rank("u2", &snapshot(prs(1), vec![], vec![])).await;
+    let (job, input) = h.claim_input("u2").await;
+    h.complete(&job, succeeded(neutral(&input))).await;
+    h.ranked("u2", other).await;
+    let mut snap = snapshot(prs(1), vec![issue(1, "Updated")], vec![]);
+    let run = RankRun {
+        scope: scope("u1"),
+        refresh_id: h.stored("u1", &snap).await,
+        mode: RankMode::ScanWithRejudge,
+        attempt: 0,
+    };
+    let mut ranking = Ranking::new(&h.state, &run);
+    ranking.reload_private_access().await.unwrap();
+    let issue_key = candidates(&snap, LlmLanguage::En)[1].item.key.clone();
+    let db = h.db().dashboard();
+    let prior = db
+        .judgements(DEFAULT_TENANT, "u1", std::slice::from_ref(&issue_key))
+        .await
+        .unwrap();
+    let stored = prior.into_iter().map(|j| (j.item_key.clone(), j)).collect();
+    let items = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
+        .await
+        .unwrap();
+    let (queue, _) = ranking.queue(&snap, &items, &stored, &HashSet::new(), true);
+    assert_eq!(queue.len(), 2);
+    assert!(!queue[0].new && queue[0].item.key == issue_key);
+
+    // Advance the observation between building the queue and rechecking the shared hit.
+    renew_issue_access(&h, &mut snap.issues[0], &issue_key).await;
+    db.replace_current_snapshot(DEFAULT_TENANT, "u1", run.refresh_id, &snap)
+        .await
+        .unwrap();
+    let remaining = ranking
+        .reuse_shared(queue, LookupStage::BeforeSelection)
+        .await
+        .unwrap();
+    assert_eq!(ranking.counts.reused, 1);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].item.key, issue_key);
+    assert_eq!(
+        remaining[0].source.0,
+        snap.issues[0].access.unwrap().generation
+    );
+}
+
+#[tokio::test]
+async fn renewal_before_selection_keeps_paid_public_catalogues_bound() {
+    let h = harness().await;
+    let mut snap = catalogue_target(true);
+    public_catalogue(&mut snap);
+    let run = RankRun {
+        scope: scope("u1"),
+        refresh_id: h.stored("u1", &snap).await,
+        mode: RankMode::ScanWithRejudge,
+        attempt: 0,
+    };
+    let mut ranking = Ranking::new(&h.state, &run);
+    ranking.reload_private_access().await.unwrap();
+    let items = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
+        .await
+        .unwrap();
+    let (mut queue, _) = ranking.queue(&snap, &items, &HashMap::new(), &HashSet::new(), true);
+    let original = queue.remove(0);
+    assert!(matches!(
+        original.catalogue,
+        Some(CatalogueProof::Public { .. })
+    ));
+
+    deny_catalogue(&h).await;
+    let db = h.db().dashboard();
+    let generation = db.reader_generation(DEFAULT_TENANT, "u1").await.unwrap();
+    snap.pull_requests[0]
+        .facts
+        .milestone_context
+        .reader_access
+        .as_mut()
+        .unwrap()
+        .generation = generation;
+    db.replace_current_snapshot(DEFAULT_TENANT, "u1", run.refresh_id, &snap)
+        .await
+        .unwrap();
+    ranking.reload_private_access().await.unwrap();
+    for unpaid in [true, false] {
+        let mut queued = original.clone();
+        ranking
+            .private_access
+            .renew_observation(&mut queued, unpaid);
+        assert_eq!(ranking.can_send(&queued), unpaid);
+    }
+}
+
 #[tokio::test]
 async fn renewed_issue_floor_rebuilds_an_identical_paid_repair() {
     renewed_issue_repair(RankMode::Scan).await;
@@ -6612,21 +6807,7 @@ async fn renewed_issue_repair(mode: RankMode) {
     let fingerprint = original.fingerprint;
     let issue = &mut snap.issues[0];
     issue.facts.body.push('b');
-    let proof = issue.access.as_mut().unwrap();
-    let floor = h
-        .db()
-        .queue_issue_change(
-            DEFAULT_TENANT,
-            "u1",
-            &key,
-            Some((proof.repository_id, proof.generation)),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(floor > proof.generation);
-    proof.generation = floor;
+    renew_issue_access(&h, issue, &key).await;
     assert_eq!(
         candidates(&snap, LlmLanguage::En)[0].fingerprint,
         fingerprint
