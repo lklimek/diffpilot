@@ -913,6 +913,7 @@ async fn authenticated_private_observation_requires_an_immutable_id_and_explicit
                 }
                 Some("acme/consensus") => {
                     r["visibility"] = json!("INTERNAL");
+                    r["isPrivate"] = json!(true);
                 }
                 _ => {}
             }

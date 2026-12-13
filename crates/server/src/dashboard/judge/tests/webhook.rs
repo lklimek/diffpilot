@@ -278,15 +278,21 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
     if mode == Some("hold") {
         std::future::pending::<()>().await;
     }
-    if mode == Some("split_timeout")
-        && document.contains("pullRequest(number: 201)")
-        && document.contains("pullRequest(number: 210)")
-    {
-        return graphql(json!({"data":null,"errors":[{"message":"fixture split"}]}));
+    if mode == Some("split_timeout") {
+        if document.contains("pullRequest(number: 201)")
+            && document.contains("pullRequest(number: 210)")
+        {
+            return graphql(json!({"data":null,"errors":[{"message":"fixture split"}]}));
+        }
+        // The shared deadline expires during the second half, ahead of its own HTTP timeout.
+        tokio::time::pause();
+        tokio::time::advance(crate::github::work::HTTP_TIMEOUT / 2 + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        if document.contains("pullRequest(number: 206)") {
+            std::future::pending::<()>().await;
+        }
     }
-    if mode == Some("timeout")
-        || (mode == Some("split_timeout") && document.contains("pullRequest(number: 206)"))
-    {
+    if mode == Some("timeout") {
         tokio::time::pause();
         tokio::time::advance(crate::github::work::HTTP_TIMEOUT + Duration::from_secs(1)).await;
         tokio::time::resume();
@@ -355,14 +361,20 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                 }
                 if mode == "internal" {
                     pr["baseRepository"]["visibility"] = json!("INTERNAL");
-                    pr["baseRepository"]["isPrivate"] = json!(false);
+                    pr["baseRepository"]["isPrivate"] = json!(true);
+                }
+                if matches!(mode, "internal_private_flag" | "internal_without_id") {
+                    pr["baseRepository"]["visibility"] = json!("INTERNAL");
+                    if mode == "internal_without_id" {
+                        pr["baseRepository"]["fullDatabaseId"] = Value::Null;
+                    }
                 }
                 if matches!(mode, "signed_internal" | "signed_rename") {
                     pr["state"] = json!("CLOSED");
                     pr["baseRepository"]["nameWithOwner"] = json!("acme/renamed-wallet");
                     if mode == "signed_internal" {
                         pr["baseRepository"]["visibility"] = json!("INTERNAL");
-                        pr["baseRepository"]["isPrivate"] = json!(false);
+                        pr["baseRepository"]["isPrivate"] = json!(true);
                     }
                 }
                 pr["author"] = json!({"__typename":"User","login":"alice"});
@@ -2061,6 +2073,63 @@ async fn private_read_world() -> (Harness, Github, Snapshot) {
     private_world_in(Db::in_memory().await.unwrap()).await
 }
 
+#[tokio::test]
+async fn reread_compares_visibility_to_the_last_verified_repository_identity() {
+    let internal = Some("internal_private_flag");
+    let legacy = Some("internal");
+    let private = Some("granted");
+    let missing = Some("internal_without_id");
+    for (first, middle, last, changed) in [
+        (internal, internal, internal, false),
+        (internal, missing, internal, false),
+        (legacy, missing, internal, false),
+        (private, missing, internal, true),
+        (None, missing, internal, true),
+        (private, missing, private, false),
+        (None, missing, None, false),
+        (Some("child"), missing, internal, true),
+    ] {
+        let (h, github, mut snap) = private_read_world().await;
+        snap.pull_requests.truncate(1);
+        let pr = &mut snap.pull_requests[0];
+        pr.repository_id = None;
+        // A legacy denial-only binding has no accompanying verified class.
+        pr.denial_repository_id = (first == legacy).then_some(42);
+        let pulls = [crate::dashboard::plugin::PrKey::new(
+            &pr.facts.repo,
+            pr.facts.number,
+        )]
+        .into();
+        h.stored_at("u2", &snap, snap.scanned_at).await;
+        for (mode, denied) in [(first, false), (middle, false), (last, changed)] {
+            *github.private_mode.lock().unwrap() = mode;
+            let result = refresh::reread::reread(&h.state, &scope("u2"), &pulls)
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                refresh::reread::Reread::Written {
+                    updated: 1,
+                    closed: 0
+                }
+            ));
+            if mode == missing || mode == Some("child") {
+                let stored = read(&h, "u2").await;
+                let partial = &stored.pull_requests[0];
+                assert_eq!(partial.denial_repository_id, Some(42));
+                assert!(
+                    partial.repository_id.is_none() && partial.internal_repository_id.is_none()
+                );
+            }
+            assert_eq!(
+                denials(h.db(), "u2").await.contains("github:42"),
+                denied,
+                "first={first:?}, middle={middle:?}, current={mode:?}"
+            );
+        }
+    }
+}
+
 async fn private_world_in(db: Db) -> (Harness, Github, Snapshot) {
     let (h, github) = setup_with_db("alice", 1, 5000, db).await;
     *github.private_mode.lock().unwrap() = Some("granted");
@@ -2727,8 +2796,12 @@ async fn partial_private_recheck_keeps_earlier_physical_batches() {
     let needed = (201..=211).map(key).collect();
     for (mode, upper) in [("later_rate", 211), ("split_timeout", 206)] {
         *github.private_mode.lock().unwrap() = Some(mode);
-        let current = refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &needed)
+        let scope = scope("u2");
+        let read = refresh::reread::assessment_sources(&h.state, &scope, &snap, &needed);
+        let budget = crate::github::work::HTTP_TIMEOUT;
+        let current = tokio::time::timeout(budget + budget / 3, read)
             .await
+            .expect("the shared deadline must expire before the second half's HTTP timeout")
             .unwrap();
         assert_eq!(
             current

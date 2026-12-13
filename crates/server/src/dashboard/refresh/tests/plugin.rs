@@ -224,7 +224,7 @@ async fn internal_repository_keeps_its_reader_milestone_score_across_rereads() {
             .find(|r| r["nameWithOwner"] == "acme/platform")
             .unwrap();
         repo["visibility"] = json!("INTERNAL");
-        repo["isPrivate"] = json!(false);
+        repo["isPrivate"] = json!(true);
     })
     .await;
     w.refreshed().await;

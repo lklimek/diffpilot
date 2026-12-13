@@ -959,7 +959,7 @@ mod tests {
                     .insert((repo_name(&lookup.repo).to_ascii_lowercase(), 2), signed);
             }
             let data = json!({"pullRequest":{"number":2,"baseRepository":{"nameWithOwner":name,
-                "fullDatabaseId":id,"visibility":class,"isPrivate":class=="PRIVATE"}}});
+                "fullDatabaseId":id,"visibility":class,"isPrivate":class!="PUBLIC"}}});
             let mut receipt = Receipt::default();
             bindings.observe(
                 (1, Some(12), 2),
@@ -995,6 +995,30 @@ mod tests {
                     Some(13)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn partial_privacy_observation_preserves_an_internal_identity() {
+        let item = ItemRef::new("Acme", "Wallet", 100).unwrap();
+        for (private, changes) in [(true, false), (false, true)] {
+            let mut bindings = Bindings::default();
+            bindings.bind(&item, 42, Some("INTERNAL"), None);
+            let mut receipt = Receipt::default();
+            bindings.observe(
+                (1, None, 2),
+                &item.repo,
+                None,
+                &json!({"id":"node", "isPrivate":private}),
+                Evidence::Complete,
+                &mut receipt,
+            );
+            assert_eq!(
+                receipt
+                    .denied
+                    .contains(&PrivateSource::Repository(42).marker()),
+                changes
+            );
         }
     }
 
