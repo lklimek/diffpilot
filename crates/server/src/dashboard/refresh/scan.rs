@@ -705,8 +705,8 @@ async fn milestone_context<T: TokenSource>(
             ));
         }
         Err(error) if error.ends_refresh() => return Err(error),
-        Err(error) => error.to_string(),
-        Ok(None) => "incomplete or inconsistent GitHub data, or the page limit was reached".into(),
+        Err(error) => catalogue_failure(&error),
+        Ok(None) => "incomplete or inconsistent GitHub data, or the page limit was reached",
     };
     // REST list responses do not attest the repository and would be discarded at snapshot load.
     Ok((
@@ -716,6 +716,21 @@ async fn milestone_context<T: TokenSource>(
             repo_name(repo)
         ))],
     ))
+}
+
+fn catalogue_failure(error: &WorkError) -> &'static str {
+    match error {
+        WorkError::Refused(_) => "GitHub declined the request",
+        WorkError::NotFound => "the repository was unavailable",
+        WorkError::NotJson(_) | WorkError::Malformed(_) => "GitHub returned unreadable data",
+        _ => "the request to GitHub failed",
+    }
+}
+
+#[test]
+fn catalogue_refusal_explains_the_failure_without_provider_codes() {
+    let error = WorkError::Refused(vec!["GRAPHQL_VALIDATION_FAILED".into()]);
+    assert_eq!(catalogue_failure(&error), "GitHub declined the request");
 }
 
 /// The MemCan TODOs (plan §G): read when shown and configured; an unavailable MemCan keeps the previous
