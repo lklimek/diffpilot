@@ -122,7 +122,9 @@ export function CodexPlanUsage({
   if (status?.state !== "linked") return <p>Plan usage has not been reported.</p>;
   return (
     <>
-      {status.paused_until && <p>Plan usage paused until {timeText(status.paused_until, timeZone)}.</p>}
+      {status.paused_until && Date.parse(status.paused_until) > now.getTime() && (
+        <p>Plan usage paused until {timeText(status.paused_until, timeZone)}.</p>
+      )}
       <PlanWindow label="Primary plan usage" usage={status.telemetry.primary} now={now} timeZone={timeZone} />
       <PlanWindow
         label="Secondary plan usage"
