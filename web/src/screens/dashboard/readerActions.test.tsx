@@ -178,7 +178,7 @@ it.each([
       release = resolve;
     });
     server.use(
-      http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+      http.get("/api/v1/me", () => sessionResponse(login)),
       http.get("/api/v1/prs/acme/node-client/482", () =>
         HttpResponse.json({ ...prPage(), title: `${login}'s PR` }),
       ),
