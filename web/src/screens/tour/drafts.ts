@@ -1,6 +1,6 @@
 // Unsent comment texts and unconfirmed posts of one user and analysis: kept in memory and in sessionStorage, so
 // neither navigation nor a reload loses one. Drafts live outside React state: typing re-renders only the composer.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useReducer, useState } from "react";
 import type { AnalysisId, CreateCommentRequest } from "../../api/generated/types";
 import type {
   CommentDrafts,
@@ -28,6 +28,7 @@ interface DraftNamespace {
 
 // Expiry keeps the login's drafts. Only a new reader during an explicit logout needs separate writes.
 const tabNamespaces = new Map<string, DraftNamespace[]>();
+const recoveryListeners = new Set<(login: string) => void>();
 const pendingLogouts = new Set<{ origins: DraftNamespace[]; isCurrent: () => boolean }>();
 const namespace = (login: string, index: number): DraftNamespace => ({
   name: index ? `${login}@${index}` : login,
@@ -77,23 +78,51 @@ export function beginDraftLogout(login: string, isCurrent: () => boolean) {
       if (kept?.length) tabNamespaces.set(login, kept);
       else tabNamespaces.delete(login);
     },
-    finish: () => pendingLogouts.delete(logout),
+    finish() {
+      if (pendingLogouts.delete(logout)) {
+        for (const recover of recoveryListeners) recover(login);
+      }
+    },
   };
 }
 
 function draftStorage(login: string | null, id: AnalysisId, keyOf: typeof storageKey) {
   if (login === null) return null;
   const owners = activeNamespaces(login);
-  return { owner: owners.at(-1)!, keys: owners.map(({ name }) => keyOf(name, id)) };
+  const key = ({ name }: DraftNamespace) => keyOf(name, id);
+  return { login, owner: owners.at(-1)!, key, keys: owners.map(key) };
 }
 type DraftStorage = ReturnType<typeof draftStorage>;
 
-function records(storage: DraftStorage): Record<string, unknown> {
-  const entries = Object.create(null) as Record<string, unknown>;
-  for (const key of storage?.keys ?? []) {
+/** A failed sign-out can make older generations available to an already mounted editor. */
+function onRecovery(storage: DraftStorage, restore: (keys: string[]) => void) {
+  if (!storage) return;
+  const recover = (login: string) => {
+    if (login !== storage.login || storage.owner.revoked) return;
+    const owners = activeNamespaces(login);
+    if (owners.at(-1) !== storage.owner) return;
+    const keys = owners.map(storage.key).filter((key) => !storage.keys.includes(key));
+    if (!keys.length) return;
+    storage.keys = [...keys, ...storage.keys];
+    restore(keys);
+  };
+  recoveryListeners.add(recover);
+  recover(storage.login);
+  return () => {
+    recoveryListeners.delete(recover);
+  };
+}
+
+/** A target normally has a single record. Keep collisions newest first, including across reloads. */
+function records(keys: string[] = []) {
+  const entries: [string, unknown][] = [];
+  for (const key of [...keys].reverse()) {
     try {
       const row: unknown = JSON.parse(window.sessionStorage.getItem(key) ?? "{}");
-      if (row && typeof row === "object" && !Array.isArray(row)) Object.assign(entries, row);
+      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+      for (const [target, value] of Object.entries(row)) {
+        for (const entry of Array.isArray(value) ? value : [value]) entries.push([target, entry]);
+      }
     } catch {
       // Damaged or inaccessible entries do not hide drafts from another generation.
     }
@@ -101,15 +130,18 @@ function records(storage: DraftStorage): Record<string, unknown> {
   return entries;
 }
 
-// After a failed logout or a reload before confirmation, both generations are recoverable.
-// Consolidate them on a successful write, with newer edits winning for the same target.
-function persist(storage: DraftStorage, value: string | null) {
-  if (!storage || storage.owner.revoked) return;
+function persist(storage: DraftStorage, rows: Map<string, unknown[]>, keys = storage?.keys) {
+  if (!storage || !keys || storage.owner.revoked) return;
   try {
-    const current = storage.keys.at(-1)!;
-    if (value === null) window.sessionStorage.removeItem(current);
-    else window.sessionStorage.setItem(current, value);
-    for (const key of storage.keys.slice(0, -1)) window.sessionStorage.removeItem(key);
+    const current = keys.at(-1)!;
+    const entries = Array.from(rows, ([target, values]) => [
+      target,
+      values.length === 1 ? values[0] : values,
+    ]);
+    if (entries.length) window.sessionStorage.setItem(current, JSON.stringify(Object.fromEntries(entries)));
+    else window.sessionStorage.removeItem(current);
+    // Retire old copies only after all versions have been saved together.
+    for (const key of keys.slice(0, -1)) window.sessionStorage.removeItem(key);
   } catch {
     // When storage is unavailable or full, keep the page's drafts in memory.
   }
@@ -187,13 +219,15 @@ function afterEdit(draft: KeptDraft, text: string): DraftSuggestion[] {
   );
 }
 
-function read(storage: DraftStorage): Map<string, KeptDraft> {
-  const drafts = new Map<string, KeptDraft>();
-  for (const [target, value] of Object.entries(records(storage))) {
+function read(keys?: string[]) {
+  const drafts = new Map<string, KeptDraft[]>();
+  for (const [target, value] of records(keys)) {
     // Text-only entries are also written by older versions.
     const entry = typeof value === "string" ? { text: value } : (value as Partial<KeptDraft> | null);
     if (typeof entry?.text === "string" && entry.text !== "") {
-      drafts.set(target, { text: entry.text, suggestions: readSuggestions(entry.text, entry.suggestions) });
+      const versions = drafts.get(target) ?? [];
+      versions.push({ text: entry.text, suggestions: readSuggestions(entry.text, entry.suggestions) });
+      drafts.set(target, versions);
     }
   }
   return drafts;
@@ -216,26 +250,50 @@ function clearDraftNamespace(login: string): void {
 
 interface DraftStore extends CommentDrafts {
   /** Tracks page exits and retires this store when its owner leaves. */
-  listen: () => () => void;
+  listen: (refresh: () => void) => () => void;
 }
 
 function createStore(id: AnalysisId, login: string | null): DraftStore {
   const storage = draftStorage(login, id, storageKey);
   let active = true;
-  const drafts = read(storage);
+  const drafts = new Map<string, KeptDraft>();
+  const recovered = read(storage?.keys);
+  for (const [target, versions] of recovered) drafts.set(target, versions.shift()!);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const flush = () => {
     if (timer === undefined) return;
     clearTimeout(timer);
     timer = undefined;
     if (!storage || storage.owner.revoked) return;
-    const entries = Array.from(drafts, ([target, draft]) => [
-      target,
-      draft.suggestions.length ? draft : draft.text,
-    ]);
-    persist(storage, JSON.stringify(Object.fromEntries(entries)));
+    const rows = new Map<string, unknown[]>();
+    for (const target of new Set([...drafts.keys(), ...recovered.keys()])) {
+      const activeDraft = drafts.get(target);
+      const older = recovered.get(target) ?? [];
+      const versions = activeDraft ? [activeDraft, ...older] : older;
+      if (versions.length)
+        rows.set(
+          target,
+          versions.map((draft) => (draft.suggestions.length ? draft : draft.text)),
+        );
+    }
+    persist(storage, rows);
+  };
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = setTimeout(flush, DRAFT_WRITE_MS);
   };
   return {
+    hasRecovered: (target) => Boolean(recovered.get(target)?.length),
+    nextDraft: (target) => {
+      if (!active || storage?.owner.revoked) return;
+      const versions = recovered.get(target);
+      if (!versions?.length) return;
+      const next = versions.shift()!;
+      const previous = drafts.get(target);
+      if (previous) versions.push(previous);
+      drafts.set(target, next);
+      schedule();
+    },
     get: (target) => drafts.get(target)?.text ?? "",
     suggestions: (target) => drafts.get(target)?.suggestions ?? [],
     set: (target, text, ...updates) => {
@@ -251,13 +309,20 @@ function createStore(id: AnalysisId, login: string | null): DraftStore {
           .concat(updated);
         drafts.set(target, { text, suggestions });
       }
-      clearTimeout(timer);
-      timer = setTimeout(flush, DRAFT_WRITE_MS);
+      schedule();
     },
-    listen: () => {
+    listen: (refresh) => {
       active = true;
+      const unsubscribe = onRecovery(storage, (keys) => {
+        // Never overwrite text being edited. The composer lets the reader switch drafts explicitly.
+        for (const [target, versions] of read(keys)) {
+          recovered.set(target, [...(recovered.get(target) ?? []), ...versions]);
+        }
+        refresh();
+      });
       window.addEventListener("pagehide", flush);
       return () => {
+        unsubscribe?.();
         window.removeEventListener("pagehide", flush);
         flush();
         active = false;
@@ -269,7 +334,8 @@ function createStore(id: AnalysisId, login: string | null): DraftStore {
 /** Comment drafts of `login` on analysis `id`; without a login they live in memory only. */
 export function useCommentDrafts(id: AnalysisId, login: string | null): CommentDrafts {
   const store = useMemo(() => createStore(id, login), [id, login]);
-  useEffect(() => store.listen(), [store]);
+  const [, refresh] = useReducer((version: number) => version + 1, 0);
+  useEffect(() => store.listen(refresh), [store]);
   return store;
 }
 
@@ -285,18 +351,42 @@ const isRequest = (value: unknown): value is CreateCommentRequest => {
   );
 };
 
-function readPosts(storage: DraftStorage): UnresolvedPosts {
-  const posts: Record<string, UnresolvedPost> = {};
-  for (const [target, value] of Object.entries(records(storage))) {
+type PostQueues = Map<string, UnresolvedPost[]>;
+
+function readPosts(keys?: string[]) {
+  const posts: PostQueues = new Map();
+  for (const [target, value] of records(keys)) {
     const post = value as Partial<UnresolvedPost> | null;
-    if (typeof post !== "object" || post === null || !isRequest(post.request)) continue;
-    posts[target] = {
-      request: post.request,
-      suggestions: readSuggestions(post.request.body, post.suggestions),
+    if (!isRequest(post?.request)) continue;
+    const request = post.request;
+    const queue = posts.get(target) ?? [];
+    if (queue.some((entry) => entry.request.idempotency_key === request.idempotency_key)) continue;
+    queue.push({
+      request,
+      suggestions: readSuggestions(request.body, post.suggestions),
       error: typeof post.error === "string" ? post.error : LEFT_IN_FLIGHT,
-    };
+    });
+    posts.set(target, queue);
   }
   return posts;
+}
+
+/** One visible retry at a time. Resolving it reveals the next exact request for this target. */
+function visiblePosts(queues: PostQueues): UnresolvedPosts {
+  return Object.fromEntries(Array.from(queues, ([target, queue]) => [target, queue[0]!]));
+}
+
+function updateQueues(queues: PostQueues, next: UnresolvedPosts) {
+  const updated: PostQueues = new Map();
+  for (const target of new Set([...queues.keys(), ...Object.keys(next)])) {
+    const queue = queues.get(target) ?? [];
+    const post = next[target];
+    const remaining = post
+      ? [post, ...queue.filter((old) => old.request.idempotency_key !== post.request.idempotency_key)]
+      : queue.slice(1);
+    if (remaining.length) updated.set(target, remaining);
+  }
+  return updated;
 }
 
 /**
@@ -308,16 +398,39 @@ export function useUnresolvedPosts(
   login: string | null,
 ): [UnresolvedPosts, (update: (posts: UnresolvedPosts) => UnresolvedPosts) => void] {
   const owner = useMemo(() => ({ storage: draftStorage(login, id, postsKey) }), [id, login]);
-  const [state, setState] = useState(() => ({ owner, posts: readPosts(owner.storage) }));
-  if (state.owner !== owner) setState({ owner, posts: readPosts(owner.storage) });
+  const initial = () => ({ owner, keys: owner.storage?.keys, queues: readPosts(owner.storage?.keys) });
+  const [state, setState] = useState(initial);
+  if (state.owner !== owner) setState(initial());
   useEffect(() => {
-    persist(state.owner.storage, Object.keys(state.posts).length ? JSON.stringify(state.posts) : null);
+    // A render started before recovery may only retire the generations it actually read.
+    persist(state.owner.storage, state.queues, state.keys);
   }, [state]);
+  useEffect(
+    () =>
+      onRecovery(owner.storage, (keys) => {
+        const recovered = readPosts(keys);
+        const mergedKeys = owner.storage?.keys;
+        setState((current) => {
+          if (current.owner !== owner) return current;
+          const queues = new Map(current.queues);
+          for (const [target, older] of recovered) {
+            const queue = queues.get(target) ?? [];
+            const seen = new Set(queue.map((post) => post.request.idempotency_key));
+            queues.set(target, [
+              ...queue,
+              ...older.filter((post) => !seen.has(post.request.idempotency_key)),
+            ]);
+          }
+          return { owner, keys: mergedKeys, queues };
+        });
+      }),
+    [owner],
+  );
   const update = (change: (posts: UnresolvedPosts) => UnresolvedPosts) =>
     setState((current) =>
       current.owner === owner && !owner.storage?.owner.revoked
-        ? { owner, posts: change(current.posts) }
+        ? { ...current, queues: updateQueues(current.queues, change(visiblePosts(current.queues))) }
         : current,
     );
-  return [state.posts, update];
+  return [visiblePosts(state.queues), update];
 }

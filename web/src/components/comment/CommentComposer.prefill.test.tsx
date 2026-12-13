@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { CommentTarget, CreateCommentResponse } from "../../api/generated/types";
 import { CommentComposer, type CommentDrafts, type CommentLine } from "./CommentComposer";
-import { useCommentDrafts, useUnresolvedPosts } from "../../screens/tour/drafts";
+import { beginDraftLogout, useCommentDrafts, useUnresolvedPosts } from "../../screens/tour/drafts";
 import { answerComment } from "./prefill";
 
 const target: CommentTarget = { path: "src/rpc/client.rs", side: "head", start_line: 96, line: 99 };
@@ -411,12 +411,93 @@ it("appends to a draft already open on the line after a blank line", async () =>
   await waitFor(() => expect(field()).toHaveValue("My own note\n\nSuggested"));
 });
 
+it("offers the recovered version without replacing the comment being edited", async () => {
+  const login = "recover-drafts";
+  function Editor() {
+    const drafts = useCommentDrafts("test", login);
+    return <Harness prefill={null} drafts={drafts} postLogin={login} onPrefilled={() => {}} />;
+  }
+  const user = userEvent.setup();
+  const first = render(<Editor />);
+  await user.type(field(), "Alpha");
+  first.unmount();
+  let current = true;
+  const logout = beginDraftLogout(login, () => current);
+  current = false;
+  const second = render(<Editor />);
+  await user.type(field(), "Beta");
+  expect(screen.queryByRole("button", { name: "Switch draft" })).toBeNull();
+  act(() => logout.finish());
+  expect(field()).toHaveValue("Beta");
+  const change = () => user.click(screen.getByRole("button", { name: "Switch draft" }));
+  await change();
+  expect(field()).toHaveValue("Alpha");
+  await user.type(field(), " edited");
+  await change();
+  expect(field()).toHaveValue("Beta");
+  second.unmount();
+  const third = render(<Editor />);
+  await change();
+  expect(field()).toHaveValue("Alpha edited");
+  third.unmount();
+  beginDraftLogout(login, () => true).revoke();
+});
+
 describe("a prefill while a post on the line is unsettled is kept (shown once the post settles)", () => {
   const unknown = () => Object.assign(new Error("GitHub did not answer."), { code: "github_unavailable" });
   const createdComment = {
     comment: { id: 1, kind: "line" },
     missed_by_llm_recorded: false,
   } as unknown as CreateCommentResponse;
+
+  it("retries each recovered comment on the same line with its own original key", async () => {
+    const login = "recover-posts";
+    const user = userEvent.setup();
+    const onCreate = vi
+      .fn()
+      .mockRejectedValueOnce(unknown())
+      .mockRejectedValueOnce(unknown())
+      .mockResolvedValue(createdComment);
+    const open = () =>
+      render(
+        <Harness
+          prefill={null}
+          drafts={store()}
+          postLogin={login}
+          onPrefilled={() => {}}
+          onCreate={onCreate}
+        />,
+      );
+    const send = async (text: string) => {
+      await user.type(field(), text);
+      await user.click(screen.getByRole("button", { name: "Add to GitHub pending review" }));
+      await screen.findByRole("button", { name: "Retry" });
+    };
+    const first = open();
+    await send("Alpha");
+    first.unmount();
+    let current = true;
+    const logout = beginDraftLogout(login, () => current);
+    current = false;
+    const second = open();
+    await send("Beta");
+    act(() => logout.finish());
+    second.unmount();
+    const third = open();
+    for (const [index, text] of [
+      [1, "Beta"],
+      [0, "Alpha"],
+    ] as const) {
+      expect(field()).toHaveAttribute("readonly");
+      expect(field()).toHaveValue(text);
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+      expect(onCreate.mock.calls.at(-1)).toEqual(onCreate.mock.calls[index]);
+    }
+    expect(onCreate).toHaveBeenCalledTimes(4);
+    expect(field()).not.toHaveAttribute("readonly");
+    third.unmount();
+    beginDraftLogout(login, () => true).revoke();
+  });
   const add = () => screen.getByRole("button", { name: "Add to GitHub pending review" });
 
   it.each(["refusal", "remounted Discard", "success"])(

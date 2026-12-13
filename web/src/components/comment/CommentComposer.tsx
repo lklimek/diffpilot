@@ -146,6 +146,9 @@ export interface DraftSuggestion {
 
 /** Unsent comment texts by comment target (path, side, start line, line), kept outside React state. */
 export interface CommentDrafts {
+  /** Switch between unsent versions recovered for the same target after an interrupted sign-out. */
+  hasRecovered?: (key: string) => boolean;
+  nextDraft?: (key: string) => void;
   /** The kept text of a target; "" when there is none. */
   get: (key: string) => string;
   /** Keeps the text of a target; "" removes it. */
@@ -636,6 +639,26 @@ function Draft({
             Whether this becomes a line comment or a file comment is decided when it is posted.
           </p>
         )}
+        {!locked && drafts.hasRecovered?.(draftKey) && (
+          <div className="flex items-center justify-between gap-2">
+            <span>Another draft for this line was recovered.</span>
+            <button
+              type="button"
+              className={BUTTON}
+              onClick={() => {
+                stopTranslation();
+                drafts.nextDraft?.(draftKey);
+                setTextState(kept());
+                setEmpty(false);
+                setDone(null);
+                setSettled(null);
+                requestAnimationFrame(() => growField(field.current));
+              }}
+            >
+              Switch draft
+            </button>
+          </div>
+        )}
         <textarea
           ref={(el) => {
             field.current = el;
@@ -744,7 +767,7 @@ function Draft({
             </span>
           </p>
         )}
-        {done && (
+        {done && !locked && (
           <p role="status" className="text-[12px]">
             Added to your GitHub pending review as {KIND[done.comment.kind]}
             {preview && preview !== done.comment.kind && `, not as the ${preview} comment previewed`}.

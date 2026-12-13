@@ -198,6 +198,84 @@ it("without storage (or with damaged data) the drafts still live in memory", () 
   expect(result.current.get("k")).toBe("text");
 });
 
+it.each([true, false])(
+  "keeps same-line draft versions after failed logout (edited before failure: %s)",
+  (early) => {
+    const open = () => renderHook(() => useCommentDrafts("same", "alice"));
+    const first = open();
+    const suggestion = { source: "First", contribution: "Alpha", start: 0 };
+    act(() => first.result.current.set("line", "Alpha", suggestion));
+    first.unmount();
+    let current = true;
+    const logout = beginDraftLogout("alice", () => current);
+    current = false;
+    const editor = open();
+    expect(editor.result.current.get("line")).toBe("");
+    if (early) act(() => editor.result.current.set("line", "Beta"));
+    act(() => logout.finish());
+    expect(editor.result.current.hasRecovered?.("line")).toBe(true);
+    if (!early) act(() => editor.result.current.set("line", "Beta"));
+    editor.unmount();
+    const restored = open();
+    expect(restored.result.current.get("line")).toBe("Beta");
+    act(() => restored.result.current.set("other", "Unrelated"));
+    restored.unmount();
+    const again = open();
+    expect(again.result.current.get("line")).toBe("Beta");
+    act(() => again.result.current.nextDraft?.("line"));
+    expect(again.result.current.get("line")).toBe("Alpha");
+    expect(again.result.current.suggestions("line")).toEqual([suggestion]);
+    act(() => again.result.current.set("line", ""));
+    act(() => again.result.current.nextDraft?.("line"));
+    expect(again.result.current.get("line")).toBe("Beta");
+    expect(again.result.current.hasRecovered?.("line")).toBe(false);
+    expect(renderHook(() => useCommentDrafts("same", "bob")).result.current.get("line")).toBe("");
+    again.unmount();
+    beginDraftLogout("alice", () => true).revoke();
+  },
+);
+
+it.each([true, false])(
+  "recovers both requests on one line after failed logout (posted before failure: %s)",
+  (early) => {
+    const open = () => renderHook(() => useUnresolvedPosts("same", "alice"));
+    const first = open();
+    act(() => first.result.current[1](() => ({ line: { request, error: "Unknown" } })));
+    first.unmount();
+    let current = true;
+    const logout = beginDraftLogout("alice", () => current);
+    current = false;
+    const replacement = open();
+    const next = { ...request, body: "Second", idempotency_key: "second" };
+    const start = () => replacement.result.current[1](() => ({ line: { request: next, error: null } }));
+    if (early) act(start);
+    act(() => logout.finish());
+    if (!early) {
+      expect(replacement.result.current[0].line?.request).toEqual(request);
+      act(start);
+    }
+    expect(replacement.result.current[0].line?.request).toEqual(next);
+    expect(replacement.result.current[0].line?.error).toBeNull();
+    act(() => replacement.result.current[1](() => ({ line: { request: next, error: "Still unknown" } })));
+    replacement.unmount();
+    const restored = open();
+    expect(restored.result.current[0].line?.request).toEqual(next);
+    act(() => restored.result.current[1]((posts) => ({ ...posts, other: { request, error: "Other" } })));
+    restored.unmount();
+    const again = open();
+    const complete = () => again.result.current[1]((posts) => ({ other: posts.other! }));
+    act(complete);
+    expect(again.result.current[0].line?.request).toEqual(request);
+    expect(again.result.current[0].line?.error).toBe("Unknown");
+    act(complete);
+    expect(again.result.current[0].line).toBeUndefined();
+    expect(again.result.current[0].other).toBeDefined();
+    expect(renderHook(() => useUnresolvedPosts("same", "bob")).result.current[0]).toEqual({});
+    again.unmount();
+    beginDraftLogout("alice", () => true).revoke();
+  },
+);
+
 it("keeps both generations after an unconfirmed logout and ignores a duplicate confirmation", () => {
   const write = (target: string, text: string) => {
     const view = renderHook(() => useCommentDrafts("a1", "alice"));
