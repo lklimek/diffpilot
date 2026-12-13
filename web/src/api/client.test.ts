@@ -139,16 +139,21 @@ describe("api client", () => {
     await expect(api.assessComment(pr, 14, sessionScope)).resolves.toBeUndefined();
   });
 
-  it("does not send the CSRF header on GET routes", async () => {
+  it("distinguishes unscoped and session-scoped Tour reads", async () => {
     let header: string | null = "unset";
     server.use(
+      me("tour-session"),
       http.get(`${BASE}/api/v1/analyses/:id/tour`, ({ request }) => {
         header = request.headers.get("X-CSRF-Token");
         return HttpResponse.json({});
       }),
     );
-    await createApiClient(BASE).getTour("a1");
+    const client = createApiClient(BASE);
+    await client.getTour("a1");
     expect(header).toBeNull();
+    const { sessionScope } = await client.getBrowserSession();
+    await client.getTour("a1", sessionScope);
+    expect(header).toBe("tour-session");
   });
 
   it("refreshes the CSRF token once when the server rejects it", async () => {

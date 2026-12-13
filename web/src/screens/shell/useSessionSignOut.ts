@@ -48,7 +48,7 @@ export function useSessionSignOut(login: string | null) {
     visibleError instanceof ApiError &&
     visibleError.status === 401 &&
     visibleError.code === "unauthenticated"
-      ? "your session had already ended, so nothing was revoked. Other sessions and personal access tokens still work; sign in and choose Sign out everywhere again."
+      ? "This session has ended. We could not confirm sign-out on other devices or revocation of personal access tokens. Sign in and choose Sign out everywhere again."
       : visibleError instanceof ApiError
         ? visibleError.message
         : visibleError
