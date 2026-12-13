@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser, Point, Tree};
+use unicode_normalization::UnicodeNormalization;
 
 /// One callable declaration present in the pinned source.
 #[derive(Clone, Debug)]
@@ -61,6 +62,7 @@ pub struct SymbolLookup {
 /// The largest Rust source parsed for a hover. Includes the 656 KB Platform persistence module.
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 48;
+const MAX_LABEL: usize = 1024;
 const MAX_DOC: usize = 8192;
 const MAX_HITS: usize = 12;
 
@@ -138,12 +140,35 @@ where
 fn function(node: Node<'_>) -> bool {
     matches!(node.kind(), "function_item" | "function_signature_item")
 }
+fn bare(s: &str) -> &str {
+    s.strip_prefix("r#").unwrap_or(s)
+}
 fn ident(s: &str) -> bool {
-    let s = s.strip_prefix("r#").unwrap_or(s);
-    !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c == '_' || c.is_alphanumeric())
+    let s = bare(s);
+    s.len() <= 200 && ra_ap_rustc_lexer::is_ident(s)
+}
+fn same_ident(a: &str, b: &str) -> bool {
+    let (a, b) = (bare(a), bare(b));
+    a == b || ((!a.is_ascii() || !b.is_ascii()) && a.nfc().eq(b.nfc()))
+}
+fn named(node: Node<'_>, s: &str, name: &str) -> bool {
+    field(node, "name", s).is_some_and(|n| same_ident(n, name))
+}
+fn same_module(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_ident(a, b))
+}
+fn module_dir(module: &[impl AsRef<str>]) -> String {
+    module
+        .iter()
+        .map(|p| bare(p.as_ref()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+fn prefix_bytes(parts: &[impl AsRef<str>]) -> usize {
+    parts.iter().map(|p| p.as_ref().len() + 2).sum()
 }
 
-fn module_path(path: &str) -> (String, Vec<String>) {
+fn module_path(path: &str) -> (String, Vec<&str>) {
     let (root, relative) = if let Some((root, p)) = path.rsplit_once("/src/") {
         (format!("{root}/src/"), p)
     } else if let Some(p) = path.strip_prefix("src/") {
@@ -151,30 +176,25 @@ fn module_path(path: &str) -> (String, Vec<String>) {
     } else {
         (String::new(), path)
     };
-    let mut module: Vec<_> = relative
-        .trim_end_matches(".rs")
-        .split('/')
-        .map(str::to_string)
-        .collect();
+    let mut module: Vec<_> = relative.trim_end_matches(".rs").split('/').collect();
     if module
         .last()
-        .is_some_and(|s| matches!(s.as_str(), "lib" | "main" | "mod"))
+        .is_some_and(|s| matches!(*s, "lib" | "main" | "mod"))
     {
         module.pop();
     }
     (root, module)
 }
 
-fn node_module(work: &Work, path: &str, node: Node<'_>, s: &str) -> Vec<String> {
+fn node_module(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option<Vec<String>> {
     let mut module = module_path(path).1;
-    let mut nested = ancestors(work, node)
+    let nested = ancestors(work, node)
         .filter(|n| n.kind() == "mod_item")
         .filter_map(|n| field(n, "name", s))
         .take(MAX_DEPTH)
         .collect::<Vec<_>>();
-    nested.reverse();
-    module.extend(nested.into_iter().map(str::to_string));
-    module
+    module.extend(nested.into_iter().rev());
+    (prefix_bytes(&module) <= MAX_LABEL).then(|| module.into_iter().map(str::to_owned).collect())
 }
 
 #[derive(Default)]
@@ -224,7 +244,7 @@ fn imports(
             }
         }
         "use_as_clause" => {
-            if field(node, "alias", s) == Some(name)
+            if field(node, "alias", s).is_some_and(|alias| same_ident(alias, name))
                 && let Some(p) = field(node, "path", s)
             {
                 out.explicit.push(join(p))
@@ -232,7 +252,11 @@ fn imports(
         }
         "identifier" | "scoped_identifier" => {
             let raw = text(node, s);
-            if raw.rsplit("::").next() == Some(name) {
+            if raw
+                .rsplit("::")
+                .next()
+                .is_some_and(|part| same_ident(part, name))
+            {
                 out.explicit.push(join(raw));
             }
         }
@@ -462,7 +486,7 @@ fn binding(
                         | "mod_item"
                 ),
             };
-            if !relevant || field(child, "name", s) != Some(name) {
+            if !relevant || !named(child, s, name) {
                 continue;
             }
             let gate = conditional(work, child, s, Some(node.start_byte()));
@@ -529,7 +553,9 @@ fn pattern_mentions(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool
         if !work.visit_depth(depth) {
             break;
         }
-        if matches!(n.kind(), "identifier" | "shorthand_field_identifier") && text(n, s) == name {
+        if matches!(n.kind(), "identifier" | "shorthand_field_identifier")
+            && same_ident(text(n, s), name)
+        {
             return true;
         }
         let mut c = n.walk();
@@ -545,7 +571,7 @@ fn pattern_mentions(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool
 // A local item or binding in the value namespace can shadow a module-level function.
 fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
     for scope in ancestors(work, node) {
-        if condition_binds(work, scope, s, name) {
+        if scope_binds(work, scope, node.start_byte(), s, name) {
             return true;
         }
         match scope.kind() {
@@ -554,7 +580,7 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
                 for child in scope.named_children(&mut c).take_while(|_| work.visit()) {
                     let shadows = ((function(child)
                         || matches!(child.kind(), "const_item" | "static_item"))
-                        && field(child, "name", s) == Some(name))
+                        && named(child, s, name))
                         || (child.kind() == "let_declaration"
                             && child.end_byte() <= node.start_byte()
                             && child
@@ -565,7 +591,7 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
                     }
                 }
             }
-            "match_arm" | "for_expression" | "closure_expression" => {
+            "match_arm" | "closure_expression" => {
                 let pattern = scope
                     .child_by_field_name("pattern")
                     .or_else(|| scope.child_by_field_name("parameters"));
@@ -601,31 +627,39 @@ fn generic_parameter(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
             params
                 .named_children(&mut c)
                 .take_while(|_| work.visit())
-                .any(|p| p.kind() == "type_parameter" && field(p, "name", s) == Some(name))
+                .any(|p| p.kind() == "type_parameter" && named(p, s, name))
         })
 }
 
-fn condition_binds(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
-    let Some(cond) = node.child_by_field_name("condition") else {
+fn scope_binds(work: &Work, scope: Node<'_>, at: usize, s: &str, name: &str) -> bool {
+    let binds = |n: Node<'_>| {
+        n.child_by_field_name("pattern")
+            .is_some_and(|p| pattern_mentions(work, p, s, name))
+    };
+    if scope.kind() == "for_expression" {
+        return scope
+            .child_by_field_name("body")
+            .is_some_and(|b| b.byte_range().contains(&at))
+            && binds(scope);
+    }
+    if scope
+        .child_by_field_name("alternative")
+        .is_some_and(|n| n.byte_range().contains(&at))
+    {
+        return false;
+    }
+    let Some(cond) = scope.child_by_field_name("condition") else {
         return false;
     };
-    if cond.kind() == "let_condition" {
-        return cond
-            .child_by_field_name("pattern")
-            .is_some_and(|p| pattern_mentions(work, p, s, name));
-    }
+    let visible = |n: Node<'_>| n.kind() == "let_condition" && n.end_byte() <= at && binds(n);
     if cond.kind() == "let_chain" {
         let mut c = cond.walk();
-        return cond
-            .named_children(&mut c)
+        cond.named_children(&mut c)
             .take_while(|_| work.visit())
-            .filter(|n| n.kind() == "let_condition")
-            .any(|n| {
-                n.child_by_field_name("pattern")
-                    .is_some_and(|p| pattern_mentions(work, p, s, name))
-            });
+            .any(visible)
+    } else {
+        visible(cond)
     }
-    false
 }
 
 fn receiver_type<'tree>(
@@ -656,7 +690,7 @@ fn receiver_type<'tree>(
             return Some(gate);
         }
         // The annotation belongs to the whole binding, never to a destructured field.
-        if text(pattern, s) != receiver {
+        if !same_ident(text(pattern, s), receiver) {
             return None;
         }
         let ty = binding.child_by_field_name("type")?;
@@ -671,7 +705,7 @@ fn receiver_type<'tree>(
         Some(gate)
     };
     for scope in ancestors(work, node) {
-        if condition_binds(work, scope, s, receiver) {
+        if scope_binds(work, scope, node.start_byte(), s, receiver) {
             return None;
         }
         if scope.kind() == "block" {
@@ -686,10 +720,7 @@ fn receiver_type<'tree>(
                 }
             }
         }
-        if matches!(
-            scope.kind(),
-            "closure_expression" | "match_arm" | "for_expression"
-        ) {
+        if matches!(scope.kind(), "closure_expression" | "match_arm") {
             return None;
         }
         if function(scope) {
@@ -746,11 +777,13 @@ fn destination(
             }
         }
         // Without an explicit local root, external crates and prelude symbols cannot be inferred.
-        name if imported.is_some() && name != first => return None,
+        name if imported.is_some() && !same_ident(name, first) => return None,
         _ => {}
     }
+    let mut bytes = prefix_bytes(&base);
     for part in all {
-        if !ident(part) || base.len() >= MAX_DEPTH {
+        bytes += part.len() + 2;
+        if !ident(part) || base.len() >= MAX_DEPTH || bytes - 2 > MAX_LABEL {
             return None;
         }
         base.push(part.to_string());
@@ -758,12 +791,12 @@ fn destination(
     Some(base)
 }
 
-fn module_files(path: &str, module: &[String]) -> Vec<String> {
+fn module_files(path: &str, module: &[impl AsRef<str>]) -> Vec<String> {
     let (root, _) = module_path(path);
     let mut files = Vec::new();
     // A module may be defined inline in one of its ancestor files.
     for depth in (1..=module.len()).rev().take(6) {
-        let dir = module[..depth].join("/");
+        let dir = module_dir(&module[..depth]);
         files.extend([format!("{root}{dir}.rs"), format!("{root}{dir}/mod.rs")]);
     }
     files.extend([format!("{root}lib.rs"), format!("{root}main.rs")]);
@@ -902,10 +935,15 @@ fn definition(
     if signature.len() > 2048 || name.has_error() {
         return None;
     }
+    let trait_name = associated_container(node).and_then(|item| field(item, "trait", s));
+    let bytes = prefix_bytes(&label)
+        + trait_name.map_or(0, |name| name.len() + 6)
+        + name.byte_range().len();
+    if bytes > MAX_LABEL {
+        return None;
+    }
     if !label.is_empty()
-        && let Some(trait_name) = associated_container(node)
-            .and_then(|item| field(item, "trait", s))
-            .filter(|name| name.len() <= 200)
+        && let Some(trait_name) = trait_name
     {
         label = vec![format!("<{} as {trait_name}>", label.join("::"))];
     }
@@ -954,7 +992,7 @@ fn type_path(work: &Work, path: &str, ty: Node<'_>, s: &str) -> Option<Declarati
                 if generic_parameter(work, ty, s, name) {
                     return None;
                 }
-                let here = node_module(work, path, ty, s);
+                let here = node_module(work, path, ty, s)?;
                 return Some(DeclarationPath {
                     segments: destination(work, name, Namespace::Type, &here, ty, s)?,
                     specialized,
@@ -971,9 +1009,13 @@ fn declaration_scope(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option
     if let Some(item) = container.filter(|n| n.kind() == "impl_item") {
         return type_path(work, path, item.child_by_field_name("type")?, s);
     }
-    let mut segments = node_module(work, path, node, s);
+    let mut segments = node_module(work, path, node, s)?;
     if let Some(item) = container {
-        segments.push(field(item, "name", s)?.to_owned());
+        let name = field(item, "name", s)?;
+        if prefix_bytes(&segments) + name.len() > MAX_LABEL {
+            return None;
+        }
+        segments.push(name.to_owned());
     }
     Some(DeclarationPath {
         segments,
@@ -998,10 +1040,8 @@ fn matches_in(
             break;
         }
         if matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
-            && q.owner
-                .as_deref()
-                .is_some_and(|o| field(n, "name", s) == Some(o))
-            && node_module(work, path, n, s) == q.module
+            && q.owner.as_deref().is_some_and(|o| named(n, s, o))
+            && node_module(work, path, n, s).is_some_and(|m| same_module(&m, &q.module))
         {
             nominal.include(Nominal::declaration(
                 work,
@@ -1011,7 +1051,7 @@ fn matches_in(
             ));
         }
         if function(n) {
-            if field(n, "name", s) != Some(&q.name) {
+            if !named(n, s, &q.name) {
                 continue;
             }
             let container = associated_container(n);
@@ -1043,6 +1083,7 @@ fn matches_in(
                 continue;
             }
             let Some(scope) = declaration_scope(work, path, n, s) else {
+                incomplete = true;
                 continue;
             };
             let (module, own) = if q.kind != CallKind::Free {
@@ -1053,7 +1094,11 @@ fn matches_in(
             } else {
                 (scope.segments.as_slice(), None)
             };
-            if module != q.module || q.owner.as_ref().is_some_and(|o| Some(o) != own) {
+            if !same_module(module, &q.module)
+                || q.owner
+                    .as_ref()
+                    .is_some_and(|o| !own.is_some_and(|name| same_ident(name, o)))
+            {
                 continue;
             }
             let gate = conditional(work, n, s, origin);
@@ -1107,7 +1152,10 @@ fn children(work: &Work, path: &str, s: &str, tree: &Tree, wanted: &[String]) ->
                 continue;
             }
             if node.child_by_field_name("body").is_none() {
-                let module = node_module(work, path, node, s).join("/");
+                let Some(parts) = node_module(work, path, node, s) else {
+                    continue;
+                };
+                let module = module_dir(&parts);
                 for file in [
                     format!("{root}{module}.rs"),
                     format!("{root}{module}/mod.rs"),
@@ -1268,23 +1316,22 @@ fn lookup_with_work(
     {
         return None;
     }
+    let name = text(n, s);
+    if !ident(name) {
+        return None;
+    }
     let parent = n.parent()?;
     let mut q = SymbolLookup {
         origin: path.to_owned(),
-        name: text(n, s).to_string(),
-        module: node_module(work, path, n, s),
+        name: name.to_owned(),
+        module: node_module(work, path, n, s)?,
         ..Default::default()
     };
-    if !ident(&q.name) {
-        return None;
-    }
     if function(parent) && parent.child_by_field_name("name") == Some(n) {
         if conditional(work, parent, s, Some(n.start_byte())) == Gate::Inactive {
             return None;
         }
-        let scope = declaration_scope(work, path, parent, s)
-            .map(|p| p.segments)
-            .unwrap_or_default();
+        let scope = declaration_scope(work, path, parent, s)?.segments;
         q.local.push(definition(work, path, parent, s, scope)?);
         if !work.complete() {
             return None;
@@ -1345,7 +1392,7 @@ fn lookup_with_work(
         q.name = qualified.pop()?;
         if qualified
             .last()
-            .is_some_and(|last| last.starts_with(char::is_uppercase))
+            .is_some_and(|last| bare(last).starts_with(char::is_uppercase))
         {
             q.kind = CallKind::Associated;
             q.owner = qualified.pop();
@@ -1371,7 +1418,7 @@ fn lookup_with_work(
     q.nominal = nominal;
     q.local = hits;
     q.uncertain |= incomplete;
-    if q.module != here {
+    if !same_module(&q.module, &here) {
         q.paths = module_files(path, &q.module);
         q.paths.extend(module_files(path, &module_path(path).1));
         q.paths.sort();
