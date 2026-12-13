@@ -800,6 +800,29 @@ mod tests {
             .expect("refresh");
         let mut spec = db::repo::analyses::testing::judge_spec(refresh);
         spec.skills = vec!["severity".to_owned()];
+        let now = Timestamp::now();
+        let reservation =
+            s.db.dashboard()
+                .reserve_sends(
+                    db::repo::DEFAULT_TENANT,
+                    &spec.payer.0,
+                    refresh,
+                    0,
+                    db::repo::dashboard::JudgeSend {
+                        private_sources: Some((&Default::default(), None, &|| true)),
+                        job_id: spec.job_id,
+                        items: 1,
+                        sent_at: now,
+                        day_start: now,
+                    },
+                    db::repo::dashboard::SendCaps {
+                        per_refresh: None,
+                        per_day: 120,
+                    },
+                )
+                .await
+                .unwrap();
+        assert_eq!(reservation, db::repo::dashboard::SendReservation::Reserved);
         let job = QueueExecutor::new(s.db.clone(), ProgressHub::default())
             .submit(crate::jobs::executor::JobRequest {
                 spec,

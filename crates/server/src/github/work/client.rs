@@ -108,6 +108,14 @@ pub enum WorkError {
 }
 
 impl WorkError {
+    /// GitHub definitively rejected the credential or its sign-in has ended.
+    pub(crate) fn sign_in_required(&self) -> bool {
+        matches!(
+            self,
+            Self::Unauthorized | Self::Token(UserTokenError::SignInRequired)
+        )
+    }
+
     /// The refresh fails: no token, rejected token, or a rate limit.
     pub fn ends_refresh(&self) -> bool {
         matches!(
