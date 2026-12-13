@@ -1,4 +1,6 @@
 //! Source-only navigation in a bounded Rust syntax tree. Only syntax proven by a definition or call is queried.
+mod generics;
+use generics::{Nominal, blanket_arity};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -8,6 +10,7 @@ use tree_sitter::{Node, ParseOptions, Parser, Point, Tree};
 #[derive(Clone, Debug)]
 pub struct SymbolDefinition {
     unproven: bool,
+    blanket_arity: Option<usize>,
     /// File on the requested revision.
     pub path: String,
     /// One-based line of the identifier.
@@ -43,6 +46,8 @@ pub struct SymbolLookup {
     module: Vec<String>,
     owner: Option<String>,
     kind: CallKind,
+    generic_receiver: bool,
+    nominal: Nominal,
     origin: String,
     children: Vec<String>,
     work: Work,
@@ -878,6 +883,7 @@ fn definition(
     label.push(text(name, s).to_owned());
     Some(SymbolDefinition {
         unproven: false,
+        blanket_arity: None,
         path: path.to_string(),
         line: u32::try_from(name.start_position().row + 1).ok()?,
         column: u32::try_from(name.start_position().column).ok()?,
@@ -944,6 +950,46 @@ fn declaration_scope(work: &Work, path: &str, node: Node<'_>, s: &str) -> Option
     })
 }
 
+// Only the first parameter can be a receiver. Typed receivers use a different
+// grammar node from shorthand forms such as `&mut self`.
+fn receiver_gate(work: &Work, item: Node<'_>, s: &str) -> Gate {
+    let Some(params) = item.child_by_field_name("parameters") else {
+        return Gate::Inactive;
+    };
+    let mut cursor = params.walk();
+    let first = params
+        .named_children(&mut cursor)
+        .take_while(|_| work.visit())
+        .find(|n| {
+            !matches!(
+                n.kind(),
+                "line_comment" | "block_comment" | "attribute_item"
+            )
+        });
+    let Some(first) = first.filter(|p| {
+        !p.has_error()
+            && (p.kind() == "self_parameter"
+                || (p.kind() == "parameter"
+                    && p.child_by_field_name("pattern")
+                        .is_some_and(|p| p.kind() == "self")))
+    }) else {
+        return Gate::Inactive;
+    };
+    let mut gate = attached(work, first, s, false);
+    if let Some(ty) = first.child_by_field_name("type") {
+        // Calling through Box, Pin, aliases or nested references needs receiver adjustment.
+        let base = if ty.kind() == "reference_type" {
+            ty.child_by_field_name("type")
+        } else {
+            Some(ty)
+        };
+        if !base.is_some_and(|t| t.kind() == "type_identifier" && text(t, s) == "Self") {
+            gate = gate.max(Gate::Possible);
+        }
+    }
+    gate
+}
+
 fn matches_in(
     work: &Work,
     path: &str,
@@ -951,7 +997,8 @@ fn matches_in(
     tree: &Tree,
     q: &SymbolLookup,
     origin: Option<usize>,
-) -> (Vec<SymbolDefinition>, bool) {
+) -> (Vec<SymbolDefinition>, bool, Nominal) {
+    let mut nominal = Nominal::Missing;
     let mut stack = vec![(tree.root_node(), 0)];
     let mut out = Vec::new();
     let mut incomplete = false;
@@ -959,12 +1006,33 @@ fn matches_in(
         if !work.visit_depth(depth) {
             break;
         }
+        if matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
+            && q.owner
+                .as_deref()
+                .is_some_and(|o| field(n, "name", s) == Some(o))
+            && node_module(work, path, n, s) == q.module
+        {
+            nominal.include(Nominal::declaration(
+                work,
+                n,
+                s,
+                conditional(work, n, s, origin),
+            ));
+        }
         if function(n) {
             if field(n, "name", s) != Some(&q.name) {
                 continue;
             }
             let container = associated_container(n);
             if container.is_some() != (q.kind != CallKind::Free) {
+                continue;
+            }
+            let receiver = if q.kind == CallKind::Method {
+                receiver_gate(work, n, s)
+            } else {
+                Gate::Active
+            };
+            if receiver == Gate::Inactive {
                 continue;
             }
             // Concrete receiver dispatch through traits requires type checking. An inherent
@@ -975,9 +1043,6 @@ fn matches_in(
                 // the concrete impl. Resolving trait applicability requires more than the name.
                 incomplete |= (q.kind == CallKind::Method)
                     && n.child_by_field_name("body").is_some()
-                    && n.child_by_field_name("parameters")
-                        .and_then(|p| p.named_child(0))
-                        .is_some_and(|p| p.kind() == "self_parameter")
                     && conditional(work, n, s, origin) != Gate::Inactive;
                 continue;
             }
@@ -1006,7 +1071,11 @@ fn matches_in(
                 incomplete = true;
                 continue;
             };
-            d.unproven = scope.specialized || trait_impl || gate == Gate::Possible;
+            d.unproven = trait_impl || gate == Gate::Possible || receiver == Gate::Possible;
+            if scope.specialized || q.generic_receiver {
+                d.blanket_arity = container.and_then(|i| blanket_arity(work, n, i, s));
+                d.unproven |= d.blanket_arity.is_none();
+            }
             out.push(d);
             if out.len() > MAX_HITS {
                 break;
@@ -1023,7 +1092,7 @@ fn matches_in(
             );
         }
     }
-    (out, incomplete)
+    (out, incomplete, nominal)
 }
 
 /// Conventional module relationships relevant to this lookup. Custom path attributes and macro expansion
@@ -1104,6 +1173,7 @@ impl SymbolLookup {
         let mut graph = BTreeMap::from([(self.origin.clone(), self.children.clone())]);
         let mut candidates = Vec::new();
         let mut incomplete_paths = Vec::new();
+        let mut remote_nominals = Vec::new();
         let mut complete = !self.uncertain;
         let mut wanted = self.paths.clone();
         wanted.push(self.origin.clone());
@@ -1116,7 +1186,8 @@ impl SymbolLookup {
                     path.to_owned(),
                     children(work, path, source, &tree, &wanted),
                 );
-                let (hits, incomplete) = matches_in(work, path, source, &tree, self, None);
+                let (hits, incomplete, nominal) = matches_in(work, path, source, &tree, self, None);
+                remote_nominals.push((path, nominal));
                 candidates.extend(hits);
                 if incomplete {
                     incomplete_paths.push(path);
@@ -1143,7 +1214,17 @@ impl SymbolLookup {
                 .filter(|d| allowed.contains(d.path.as_str())),
         );
         complete &= !incomplete_paths.iter().any(|path| allowed.contains(path));
-        complete &= !found.iter().any(|d| d.unproven);
+        let mut nominal = self.nominal;
+        for (path, other) in remote_nominals {
+            if allowed.contains(path) {
+                nominal.include(other);
+            }
+        }
+        complete &= found.iter().all(|d| {
+            !d.unproven
+                && d.blanket_arity
+                    .is_none_or(|arity| nominal == Nominal::Plain(arity))
+        });
         found.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
         found.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.column == b.column);
         work.complete().then_some((found, complete))
@@ -1239,7 +1320,7 @@ fn lookup_with_work(
         q.kind = CallKind::Method;
         if let Some(declaration) = receiver_type(work, n, s, field(callee, "value", s)?) {
             let mut ty = type_path(work, path, declaration, s)?;
-            q.uncertain = ty.specialized;
+            q.generic_receiver = ty.specialized;
             q.owner = ty.segments.pop();
             q.module = ty.segments;
         } else {
@@ -1274,14 +1355,15 @@ fn lookup_with_work(
             if q.owner.as_deref() == Some("Self") {
                 let ty = receiver_type(work, n, s, "self")?;
                 let owner = type_path(work, path, ty, s)?;
-                q.uncertain = owner.specialized;
+                q.generic_receiver = owner.specialized;
                 qualified = owner.segments;
                 q.owner = qualified.pop();
             }
         }
         q.module = qualified;
     }
-    let (hits, incomplete) = matches_in(work, path, s, &tree, &q, Some(n.start_byte()));
+    let (hits, incomplete, nominal) = matches_in(work, path, s, &tree, &q, Some(n.start_byte()));
+    q.nominal = nominal;
     q.local = hits;
     q.uncertain |= incomplete;
     if q.module != here {

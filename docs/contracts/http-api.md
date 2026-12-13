@@ -152,7 +152,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   can retry the same position.
   Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
   supported, including simple block-local type aliases. An associated call matches the implementation
-  owner resolved in the implementation's own scope. Trait dispatch, generic specialization and implementations
+  owner resolved in the implementation's own scope. Dot calls require a declared self receiver.
+  An unconstrained inherent impl covering every type parameter of a proven, non-defaulted type
+  can resolve directly, including through `Self`. Trait dispatch, generic specialization and implementations
   outside the inspected modules can remain unresolved. Direct declarations take precedence over a
   wildcard in the same scope. Known inactive definitions are omitted. Alternative feature-gated
   declarations can appear as possible destinations. A derive-only conditional attribute keeps its

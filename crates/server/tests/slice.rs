@@ -2355,6 +2355,58 @@ fn call(){pick();}"#;
 }
 
 #[tokio::test]
+async fn symbol_route_distinguishes_dot_and_associated_calls_on_generic_receivers() {
+    let h = harness().await;
+    let (base, head) = h.remote_repo("receivers", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let root = "mod user; pub struct Wallet<T>(T);";
+        let user = r#"use crate::Wallet;
+impl<T> Wallet<T> {
+    fn open(&self) {}
+    fn to_string() -> String { String::new() }
+    fn again() -> String { Self::to_string() }
+}
+impl<T> std::fmt::Display for Wallet<T> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { out.write_str("wallet") }
+}
+fn run(w: &Wallet<u8>) {
+    w.open();
+    w.to_string();
+}"#;
+        let base = commit(
+            repo,
+            &[("src/lib.rs", root), ("src/user.rs", user)],
+            "baseline",
+        );
+        let head = commit(
+            repo,
+            &[("src/user.rs", &user.replace("wallet", "updated"))],
+            "change display text",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("receivers", &base, &head).await;
+    for (side, commit) in [("base", base), ("head", head)] {
+        for (line, column, expected) in [(11, 7, Some(3)), (12, 7, None), (5, 34, Some(4))] {
+            let (status, found) = h
+                .get(&format!(
+                    "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line={line}&column={column}"
+                ))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            assert_eq!(found["precise"], expected.is_some(), "{found}");
+            let candidates = found["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), usize::from(expected.is_some()), "{found}");
+            if let Some(line) = expected {
+                assert_eq!(candidates[0]["path"], "src/user.rs");
+                assert_eq!(candidates[0]["line"], line);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn five_analysis_views_evict_the_least_recently_read_revision() {
     let h = harness().await;
     let (count, _capture) = diff_count::DiffReads::capture();

@@ -428,3 +428,100 @@ fn run(){make();}
     assert!(!complete);
     assert_eq!(found.iter().map(|d| d.line).collect::<Vec<_>>(), [2, 3]);
 }
+
+#[test]
+fn receiverless_associated_function_is_never_a_dot_method() {
+    let source = r#"
+struct Wallet;
+impl Wallet { fn to_string() -> String { "associated function".into() } }
+impl std::fmt::Display for Wallet {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { out.write_str("ToString trait") }
+}
+fn run(w: Wallet) { let _ = w.to_string(); let _ = Wallet::to_string(); }
+"#;
+    let (dot, _) = lookup("src/lib.rs", source, "to_string(); let")
+        .unwrap()
+        .resolve([]);
+    assert!(dot.is_empty(), "{dot:?}");
+    let (associated, complete) = lookup("src/lib.rs", source, "to_string(); }")
+        .unwrap()
+        .resolve([]);
+    assert!(complete);
+    assert_eq!(associated.len(), 1);
+    assert_eq!(associated[0].line, 3);
+    assert_eq!(associated[0].label, "Wallet::to_string");
+}
+
+#[test]
+fn dot_call_eligibility_recognizes_the_first_parameter_as_self() {
+    for receiver in [
+        "self",
+        "mut self",
+        "&self",
+        "&mut self",
+        "&'a self",
+        "self: Self",
+        "self: &Self",
+        "mut self: Self",
+        "/* source */ self: &Self",
+        "#[allow(unused)] self: &Self",
+    ] {
+        let source = format!(
+            "struct Wallet; impl Wallet {{fn run<'a>({receiver}) {{}}}} fn use_it(mut w: Wallet) {{ w.run(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "run();").unwrap().resolve([]);
+        assert!(complete, "{receiver}");
+        assert_eq!(found.len(), 1, "{receiver}");
+    }
+    let source =
+        "struct Wallet; impl Wallet {fn run(value: Self) {}} fn use_it(w: Wallet) { w.run(); }";
+    assert!(
+        lookup("src/lib.rs", source, "run();")
+            .unwrap()
+            .resolve([])
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unconstrained_inherent_impl_is_precise_for_a_generic_receiver_and_self() {
+    let source = "struct Wallet<T>(T); impl<T> Wallet<T> { fn open(&self) {} fn again(&self) { Self::open(self); } } fn run(w: &Wallet<u8>) { w.open(); }";
+    for marker in ["open(self);", "open();"] {
+        let (found, complete) = lookup("src/lib.rs", source, marker).unwrap().resolve([]);
+        assert!(complete, "{marker}: {found:?}");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "Wallet::open");
+    }
+}
+
+#[test]
+fn concrete_and_defaulted_impls_stay_possible_for_a_generic_receiver() {
+    for source in [
+        "struct Wallet<T>(T); impl Wallet<u8> { fn open(&self){} } impl Wallet<u16> { fn open(&self){} } fn run(w: &Wallet<u8>) {w.open();}",
+        "struct Wallet<T=bool>(T); impl<T> Wallet<T> { fn open(&self){} } fn run(w:&Wallet<u8>){w.open();}",
+        "struct Wallet<T,U=bool>(T,U); impl<T> Wallet<T> {fn open(&self){}} fn run(w:&Wallet<u8,u8>){w.open();}",
+        "struct Wallet<T>(T); impl<T> Wallet<T> where T: Copy { fn open(&self){} } fn run(w:&Wallet<u8>){w.open();}",
+        "struct Wallet<T>(T); impl<T> Wallet<T> { fn open(&self) where T: Copy {} } fn run(w:&Wallet<u8>){w.open();}",
+        "struct Wallet<T,U>(T,U); impl<T> Wallet<T,T> {fn open(&self){}} fn run(w:&Wallet<u8,u16>){w.open();}",
+    ] {
+        let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+        assert!(!complete && !found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn a_wrapped_or_gated_receiver_needs_further_proof() {
+    for (receiver, expected) in [
+        ("self: Box<Self>", 1),
+        ("#[cfg(feature=\"fast\")] &self", 1),
+        ("#[cfg(any())] &self", 0),
+    ] {
+        let s = format!(
+            "struct Wallet; impl Wallet {{fn run({receiver}) {{}}}} fn use_it(w: Wallet) {{ w.run(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &s, "run();").unwrap().resolve([]);
+        assert_eq!(found.len(), expected, "{receiver}");
+        assert!(!(complete && found.len() == 1), "{receiver}");
+    }
+}
