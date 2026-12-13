@@ -1359,6 +1359,28 @@ async fn mention_query_is_light_and_q2_excludes_review_bodies() {
 }
 
 #[tokio::test]
+async fn q2_logs_the_failure_category_without_the_invalid_number() {
+    let capture = LogCapture::start();
+    let mock = MockServer::start().await;
+    let data = json!({"a0":{"pullRequest":{"number":"invalid-number-sample"}}});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":data})))
+        .mount(&mock)
+        .await;
+    let read = mock_client(&mock)
+        .pull_requests(&[item("acme/platform#1203")])
+        .await
+        .unwrap();
+    assert!(read.found.is_empty());
+    let logs = capture.text();
+    assert!(
+        logs.contains("category=Data") && logs.contains("acme/platform#1203"),
+        "{logs}"
+    );
+    assert!(!logs.contains("invalid-number-sample"));
+}
+
+#[tokio::test]
 async fn q2_reports_only_explicit_source_scoped_absences() {
     let mock = MockServer::start().await;
     let rows: Vec<_> = (1..=7)

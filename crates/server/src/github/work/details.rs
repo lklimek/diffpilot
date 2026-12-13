@@ -709,7 +709,7 @@ impl<T: TokenSource> WorkClient<T> {
                     Some(detail)
                 }
                 Err(error) => {
-                    tracing::debug!(%pr,%error,"GitHub pull request details did not parse");
+                    tracing::debug!(%pr, category = ?error.classify(), "GitHub pull request details did not parse");
                     None
                 }
                 _ => None,
@@ -781,8 +781,8 @@ impl<T: TokenSource> WorkClient<T> {
             let mut data = match self.fields("", &[lookup], 1).await {
                 Ok(data) => data,
                 Err(error) if error.ends_refresh() => return Err(error),
-                Err(error) => {
-                    tracing::debug!(%pr, ?error, "could not read the next GitHub stack page");
+                Err(_) => {
+                    tracing::debug!(%pr, category = "read_failed", "could not read the next GitHub stack page");
                     break;
                 }
             };
