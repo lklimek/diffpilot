@@ -1121,13 +1121,23 @@ async fn graphql_milestones_filter_before_paginating() {
         .graphql(
             r#"{
                 open: repository(owner: "acme", name: "platform") {
-                    milestones(states: [OPEN], first: 1) {
+                    milestones(states: [OPEN], first: 1, orderBy: {field: DUE_DATE, direction: ASC}) {
                         totalCount pageInfo { hasNextPage } nodes { title }
                     }
                 }
                 closed: repository(owner: "acme", name: "platform") {
                     milestones(states: [CLOSED], first: 1) {
                         totalCount pageInfo { hasNextPage } nodes { title }
+                    }
+                }
+                oldest: repository(owner: "acme", name: "platform") {
+                    releases(first: 1, orderBy: {field: CREATED_AT, direction: ASC}) {
+                        nodes { tagName }
+                    }
+                }
+                newest: repository(owner: "acme", name: "platform") {
+                    releases(first: 1, orderBy: {field: CREATED_AT, direction: DESC}) {
+                        nodes { tagName }
                     }
                 }
             }"#,
@@ -1150,6 +1160,14 @@ async fn graphql_milestones_filter_before_paginating() {
     assert_eq!(
         answer["data"]["closed"]["milestones"]["nodes"][0]["title"],
         "v2.3"
+    );
+    assert_eq!(
+        answer["data"]["oldest"]["releases"]["nodes"][0]["tagName"],
+        "v2.2.1"
+    );
+    assert_eq!(
+        answer["data"]["newest"]["releases"]["nodes"][0]["tagName"],
+        "v2.4.0-rc.1"
     );
 }
 

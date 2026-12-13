@@ -324,12 +324,26 @@ impl Executor<'_> {
             }
             ("Repository", "releases") => {
                 let key = name_with_owner(parent).to_ascii_lowercase();
-                let rows = world
+                let mut releases: Vec<_> = world
                     .rest
                     .releases
                     .get(&key)
                     .into_iter()
                     .flatten()
+                    .collect();
+                if let Some(order) = arg("orderBy") {
+                    // The fixture's published timestamp is its release creation timestamp.
+                    releases.sort_by(|a, b| {
+                        a["published_at"]
+                            .as_str()
+                            .cmp(&b["published_at"].as_str())
+                    });
+                    if order["direction"] == "DESC" {
+                        releases.reverse();
+                    }
+                }
+                let rows = releases
+                    .into_iter()
                     .map(|release| {
                         json!({
                             "__typename":"Release",
@@ -343,7 +357,7 @@ impl Executor<'_> {
             }
             ("Repository", "milestones") => {
                 let key = name_with_owner(parent).to_ascii_lowercase();
-                let rows = world
+                let mut milestones: Vec<_> = world
                     .rest
                     .milestones
                     .get(&key)
@@ -357,6 +371,24 @@ impl Executor<'_> {
                             .as_ref()
                             .is_some_and(|state| allows(arg("states"), state))
                     })
+                    .collect();
+                if let Some(order) = arg("orderBy") {
+                    // Dated milestones precede undated ones in ascending due-date order.
+                    milestones.sort_by(|a, b| match (
+                        a["due_on"].as_str(),
+                        b["due_on"].as_str(),
+                    ) {
+                        (Some(a), Some(b)) => a.cmp(b),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    });
+                    if order["direction"] == "DESC" {
+                        milestones.reverse();
+                    }
+                }
+                let rows = milestones
+                    .into_iter()
                     .map(|milestone| {
                         json!({"__typename":"Milestone", "title":milestone["title"]})
                     })
