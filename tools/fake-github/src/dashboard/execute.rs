@@ -332,11 +332,10 @@ impl Executor<'_> {
                     .flatten()
                     .collect();
                 if let Some(order) = arg("orderBy") {
-                    // The fixture's published timestamp is its release creation timestamp.
                     releases.sort_by(|a, b| {
-                        a["published_at"]
+                        a["created_at"]
                             .as_str()
-                            .cmp(&b["published_at"].as_str())
+                            .cmp(&b["created_at"].as_str())
                     });
                     if order["direction"] == "DESC" {
                         releases.reverse();

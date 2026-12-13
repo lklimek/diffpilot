@@ -1115,7 +1115,7 @@ async fn releases_and_milestones_answer_q7_and_q8() {
 }
 
 #[tokio::test]
-async fn graphql_milestones_filter_before_paginating() {
+async fn graphql_catalogue_filters_and_orders_before_paginating() {
     let fake = spawn().await;
     let answer = fake
         .graphql(
@@ -1163,11 +1163,11 @@ async fn graphql_milestones_filter_before_paginating() {
     );
     assert_eq!(
         answer["data"]["oldest"]["releases"]["nodes"][0]["tagName"],
-        "v2.2.1"
+        "v2.4.0-rc.1"
     );
     assert_eq!(
         answer["data"]["newest"]["releases"]["nodes"][0]["tagName"],
-        "v2.4.0-rc.1"
+        "v2.3.0"
     );
 }
 

@@ -6,6 +6,7 @@
         "name": "v2.4.0-rc.1",
         "draft": false,
         "prerelease": true,
+        "created_at": "2026-09-01T10:00:00Z",
         "published_at": "2026-11-12T10:00:00Z",
         "html_url": "https://github.com/acme/platform/releases/tag/v2.4.0-rc.1"
       },
@@ -14,6 +15,7 @@
         "name": "v2.3.0",
         "draft": false,
         "prerelease": false,
+        "created_at": "2026-10-25T10:00:00Z",
         "published_at": "2026-10-28T10:00:00Z",
         "html_url": "https://github.com/acme/platform/releases/tag/v2.3.0"
       },
@@ -22,6 +24,7 @@
         "name": "v2.2.1",
         "draft": false,
         "prerelease": false,
+        "created_at": "2026-09-28T10:00:00Z",
         "published_at": "2026-09-30T10:00:00Z",
         "html_url": "https://github.com/acme/platform/releases/tag/v2.2.1"
       }
@@ -32,6 +35,7 @@
         "name": "v2.4.1",
         "draft": false,
         "prerelease": false,
+        "created_at": "2026-11-01T10:00:00Z",
         "published_at": "2026-11-03T10:00:00Z",
         "html_url": "https://github.com/acme/wallet-ui/releases/tag/v2.4.1"
       }
@@ -42,6 +46,7 @@
         "name": "v1.9.0-draft",
         "draft": true,
         "prerelease": false,
+        "created_at": "2026-11-14T10:00:00Z",
         "published_at": "2026-11-16T10:00:00Z",
         "html_url": "https://github.com/acme/node-client/releases/tag/v1.9.0-draft"
       },
@@ -50,6 +55,7 @@
         "name": "v1.8.2",
         "draft": false,
         "prerelease": false,
+        "created_at": "2026-10-30T10:00:00Z",
         "published_at": "2026-11-01T10:00:00Z",
         "html_url": "https://github.com/acme/node-client/releases/tag/v1.8.2"
       }
@@ -60,6 +66,7 @@
         "name": "v1.8.0",
         "draft": false,
         "prerelease": false,
+        "created_at": "2026-10-13T10:00:00Z",
         "published_at": "2026-10-15T10:00:00Z",
         "html_url": "https://github.com/acme/consensus/releases/tag/v1.8.0"
       }
