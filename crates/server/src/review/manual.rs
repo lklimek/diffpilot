@@ -1,11 +1,11 @@
 //! Deterministic manual review of an admitted pull request, independent of analysis jobs and documents.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::pipeline::navigation::{Prepared, Visibility};
+use crate::pipeline::navigation::{Prepared, Revision, Visibility};
 use analysis::diff::FileDiff;
 use analysis::prepass::Prepass;
 use contracts::api::files::ReviewRevision;
@@ -45,18 +45,25 @@ pub(crate) struct Review {
     pub(crate) pr_id: i64,
     pub(crate) repo_github_id: i64,
     base_tip: contracts::ids::CommitSha,
+    code: Arc<Code>,
+    admission: Weak<Admitted>,
+}
+
+/// Only commit-derived data is shared across independent GitHub admissions.
+#[derive(Debug)]
+struct Code {
     view: Arc<Prepared>,
-    pub(crate) files: Vec<FileDiff>,
-    pub(crate) prepass: Prepass,
+    files: Vec<FileDiff>,
+    prepass: Prepass,
 }
 
 impl Review {
     pub(crate) fn source(&self) -> lines::Source<'_> {
         lines::Source {
             pr: &self.pr,
-            mirror: &self.view.mirror,
-            files: &self.files,
-            prepass: &self.prepass,
+            mirror: &self.code.view.mirror,
+            files: &self.code.files,
+            prepass: &self.code.prepass,
         }
     }
 
@@ -149,16 +156,17 @@ impl<T: Send + Sync + 'static> Entry<T> {
 }
 
 pub(crate) struct Admitted {
-    tenant: String,
+    revision: Revision,
     checked_at: Instant,
     pub(crate) pr: PrSummary,
     pub(crate) pr_id: i64,
     repo_github_id: i64,
-    review: Arc<Entry<Review>>,
+    code: Arc<Entry<Code>>,
 }
 
 struct Inner {
     entries: Mutex<HashMap<ReaderPr, Arc<Entry<Admitted>>>>,
+    revisions: Mutex<HashMap<Revision, Weak<Entry<Code>>>>,
     preparations: Arc<Semaphore>,
 }
 
@@ -178,6 +186,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self(Arc::new(Inner {
             entries: Mutex::default(),
+            revisions: Mutex::default(),
             preparations: Arc::new(Semaphore::new(2)),
         }))
     }
@@ -194,8 +203,7 @@ impl Cache {
         if entries
             .get(&key)
             .and_then(|entry| entry.value.get())
-            .and_then(|admitted| admitted.review.value.get())
-            .is_some_and(|review| std::ptr::eq(review.as_ref(), observed))
+            .is_some_and(|admitted| Weak::ptr_eq(&Arc::downgrade(admitted), &observed.admission))
         {
             entries.remove(&key);
         }
@@ -231,6 +239,24 @@ impl Cache {
         Ok(entry)
     }
 
+    fn revision_entry(&self, revision: &Revision) -> Result<Arc<Entry<Code>>, LoadError> {
+        let mut entries = self
+            .0
+            .revisions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get(revision).and_then(Weak::upgrade) {
+            return Ok(entry);
+        }
+        entries.retain(|_, entry| entry.strong_count() > 0);
+        if entries.len() >= MAX_ENTRIES {
+            return Err(LoadError::Busy);
+        }
+        let entry = Entry::new();
+        entries.insert(revision.clone(), Arc::downgrade(&entry));
+        Ok(entry)
+    }
+
     pub(crate) async fn admit(
         &self,
         state: &AppState,
@@ -243,13 +269,21 @@ impl Cache {
         entry
             .get_or_prepare(slots, async move {
                 let (pull, pr_id) = ingest::fetch_pull(&state, &session, &pr).await?;
-                Ok(Admitted {
+                let revision = Revision::Manual {
                     tenant: session.tenant_id.clone(),
+                    pr_id,
+                    repo_github_id: pull.repo_github_id,
+                    base_tip: pull.summary.base_sha.clone(),
+                    head: pull.summary.head_sha.clone(),
+                };
+                let code = state.manual_reviews.revision_entry(&revision)?;
+                Ok(Admitted {
+                    revision,
                     checked_at: Instant::now(),
                     pr: pull.summary,
                     pr_id,
                     repo_github_id: pull.repo_github_id,
-                    review: Entry::new(),
+                    code,
                 })
             })
             .await
@@ -263,7 +297,17 @@ impl Cache {
         pr: &PrRef,
     ) -> Result<Arc<Review>, LoadError> {
         let admitted = self.admit(state, session, pr).await?;
-        self.review(state, &admitted).await
+        let code = self.code(state, &admitted).await?;
+        let mut pr = admitted.pr.clone();
+        let base_tip = std::mem::replace(&mut pr.base_sha, code.view.base_sha.clone());
+        Ok(Arc::new(Review {
+            pr,
+            base_tip,
+            pr_id: admitted.pr_id,
+            repo_github_id: admitted.repo_github_id,
+            admission: Arc::downgrade(&admitted),
+            code,
+        }))
     }
 
     /// Reuse immutable rendering facts only after this reader's current GitHub admission.
@@ -272,29 +316,27 @@ impl Cache {
         state: &AppState,
         admitted: &Arc<Admitted>,
     ) -> Result<Arc<Prepared>, LoadError> {
-        let key = admitted.revision();
-        if let Some(view) = state.navigation_views.ready(&key) {
+        if let Some(view) = state.navigation_views.ready(&admitted.revision) {
             return Ok(view);
         }
-        let view = self.review(state, admitted).await?.view.clone();
-        state.navigation_views.publish(key, view.clone());
+        let view = self.code(state, admitted).await?.view.clone();
+        state
+            .navigation_views
+            .publish(admitted.revision.clone(), view.clone());
         Ok(view)
     }
 
-    async fn review(
+    async fn code(
         &self,
         state: &AppState,
         admitted: &Arc<Admitted>,
-    ) -> Result<Arc<Review>, LoadError> {
-        let entry = admitted.review.clone();
+    ) -> Result<Arc<Code>, LoadError> {
+        let entry = admitted.code.clone();
         let state = state.clone();
         let slots = self.0.preparations.clone();
-        let key = admitted.revision();
-        let admitted = admitted.clone();
+        let mut pr = admitted.pr.clone();
         entry
             .get_or_prepare(slots, async move {
-                let mut pr = admitted.pr.clone();
-                let base_tip = pr.base_sha.clone();
                 let mirror =
                     mirror::ensure_commits(&state.config, &pr.repo, &[&pr.base_sha, &pr.head_sha])
                         .await?;
@@ -306,12 +348,7 @@ impl Cache {
                     mirror,
                     visibility: Visibility::from_diff(&files, &prepass),
                 });
-                state.navigation_views.publish(key, view.clone());
-                Ok(Review {
-                    pr,
-                    pr_id: admitted.pr_id,
-                    repo_github_id: admitted.repo_github_id,
-                    base_tip,
+                Ok(Code {
                     view,
                     files,
                     prepass,
@@ -328,18 +365,6 @@ async fn prepare_slot(
         .await
         .map_err(|_| LoadError::Busy)?
         .map_err(|_| LoadError::Busy)
-}
-
-impl Admitted {
-    fn revision(&self) -> crate::pipeline::navigation::Revision {
-        crate::pipeline::navigation::Revision::Manual {
-            tenant: self.tenant.clone(),
-            pr_id: self.pr_id,
-            repo_github_id: self.repo_github_id,
-            base_tip: self.pr.base_sha.clone(),
-            head: self.pr.head_sha.clone(),
-        }
-    }
 }
 
 #[cfg(test)]

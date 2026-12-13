@@ -10,11 +10,12 @@ export const getSymbol = route(
     const q = new URL(request.url).searchParams;
     const { pr } = seedNow("analysis") as AnalysisSummary;
     const path = "src/rpc/client.rs";
+    const base = q.get("side") === "base";
     const found =
       q.get("path") === path &&
-      q.get("side") === "head" &&
-      ((q.get("line") === "95" && q.get("column") === "28") ||
-        (q.get("line") === "113" && q.get("column") === "7"));
+      (base || q.get("side") === "head") &&
+      ((q.get("line") === (base ? "54" : "95") && q.get("column") === (base ? "24" : "28")) ||
+        (q.get("line") === (base ? "174" : "113") && q.get("column") === "7"));
     return HttpResponse.json<SymbolResponse>({
       commit: q.get("side") === "base" ? pr.base_sha : pr.head_sha,
       repository: pr.repo,
@@ -23,7 +24,7 @@ export const getSymbol = route(
         ? [
             {
               path,
-              line: 113,
+              line: base ? 174 : 113,
               column: 7,
               label: "RpcClient::build_request",
               signature: "fn build_request(&self, req: &Request) -> Result<HttpRequest, RpcError>",

@@ -737,7 +737,7 @@ export function moveLineFocus(event: KeyboardEvent<HTMLElement>) {
     view.contains(target) &&
     !target.closest("input,textarea,[contenteditable=true]")
   ) {
-    const scope = target.closest("[data-line]") ?? view;
+    const scope = target.closest("[data-line],[data-diff-line]") ?? view;
     const first = scope.querySelector<HTMLElement>("[data-rust-symbol]");
     if (first) {
       event.preventDefault();

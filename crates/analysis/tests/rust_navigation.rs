@@ -199,3 +199,62 @@ fn waiting_between_parser_phases_does_not_consume_semantic_work() {
     assert!(complete);
     assert_eq!(hits[0].label, "api::call");
 }
+
+#[test]
+fn gated_declarations_imports_and_parents_do_not_prove_a_call() {
+    for source in [
+        "#[cfg(any())] fn drop(_: u8) {} fn run(){ drop(1); }",
+        "struct Wallet; #[cfg_attr(feature=\"switch\",cfg(any()))] impl Wallet {fn drop(){}} fn run(){ Wallet::drop(); }",
+        "#[cfg(any())] mod api {pub fn drop(){}} fn run(){ crate::api::drop(); }",
+        "mod api {pub fn drop(){}} #[cfg(any())] use crate::api::drop; fn run(){ drop(); }",
+    ] {
+        if let Some(q) = lookup("src/lib.rs", source, "drop(") {
+            let (hits, complete) = q.resolve([]);
+            assert!(!complete || hits.is_empty(), "{source}: {hits:?}");
+        }
+    }
+}
+
+#[test]
+fn local_alias_and_same_scope_items_have_rust_precedence() {
+    let source = "mod first {pub struct Wallet; impl Wallet {pub fn open(){}}} mod second {pub struct Wallet; impl Wallet {pub fn open(){}}} use crate::first::Wallet; fn actual(){ type Wallet = crate::second::Wallet; Wallet::open(); }";
+    let (hits, complete) = lookup("src/lib.rs", source, "open()").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(hits[0].label, "second::Wallet::open");
+    let source = "#[cfg(test)] mod tests {use super::*; fn helper(){} fn test(){ helper(); }}";
+    let (hits, complete) = lookup("src/lib.rs", source, "helper();")
+        .unwrap()
+        .resolve([]);
+    assert!(complete);
+    assert_eq!(hits[0].label, "tests::helper");
+    let source = "use crate::prelude::*; struct Wallet; impl Wallet { fn open(){} } fn run(){ Wallet::open(); }";
+    let (hits, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].label, "Wallet::open");
+}
+
+#[test]
+fn external_definition_requires_unconditional_module_membership() {
+    for (edge, source, expected) in [
+        (
+            "#[cfg(any())] /* gap */ #[allow(unused)] mod api;",
+            API,
+            false,
+        ),
+        ("#[cfg_attr(test, path=\"other.rs\")] mod api;", API, false),
+        ("mod api;", "#![cfg(any())]\npub fn actual() {}", false),
+        ("#[doc=\"Network\"] mod api;", API, true),
+    ] {
+        let root = format!("mod user; {edge}");
+        let query = lookup(
+            "src/user.rs",
+            "use crate::api::actual; fn check(){actual();}",
+            "actual()",
+        )
+        .unwrap();
+        let (found, complete) =
+            query.resolve([("src/lib.rs", root.as_str()), ("src/api.rs", source)]);
+        assert_eq!(complete && found.len() == 1, expected, "{edge}, {source}");
+    }
+}

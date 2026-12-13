@@ -136,9 +136,11 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   concurrently. The resolver builds one Rust syntax tree at a time. An admitted operation holds its
   slot through completion if its reader disconnects.
   Concurrent requests for the same analysis revision share preparation. The application retains the
-  changed Rust paths and their visibility for the four most recently used analysis or manual revisions.
+  changed Rust paths and their visibility for the four most recently inspected analysis or manual revisions.
+  Opening the manual file list alone does not occupy a navigation entry.
   After 60 seconds Manual Files verifies the PR again with the reader's GitHub credentials. A verified
-  matching tenant, PR, repository, base tip and head can reuse the same visibility without another diff.
+  matching tenant, PR, repository, base tip and head can join an in-flight preparation or reuse cached
+  visibility without another diff. PR metadata still comes from the current admission.
   Cold preparation uses the normal diff limits (64 MiB output and 120 seconds) and up to 128 MiB of
   blob reads when the prepass is missing. Only the elected manual preparation reserves a worker.
   It returns 503 if a worker is unavailable for 60 seconds.
@@ -149,9 +151,11 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   budget. If candidate verification exhausts that budget, the route returns 503 and a later request
   can retry the same position.
   Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
-  supported. An unresolved wildcard import, macro, external crate, custom module path or unknown type
-  can leave the result unresolved.
-  Hover over a callable in Files or Flows for its signature and documentation. Ctrl/Cmd-click opens its
+  supported, including simple block-local type aliases. Direct declarations take precedence over a
+  wildcard in the same scope. Conditional declarations or module edges, a nearer wildcard, macros,
+  external crates, custom module paths and unknown types can leave a call unresolved.
+  Hover over a callable in Files or Flows, including visible removed lines and the classic diff, for its
+  signature and documentation. Ctrl/Cmd-click opens its
   definition in a new tab. From the code region or a line action, F2 focuses its first symbol. Left and
   Right move between symbols. Enter requests details, and Enter again focuses the first candidate link.
 - **Ranges** (`lines`, `diff`): query `path`, `side` (`head` | `base`), `from`, `to`; `1 ≤ from ≤ to`,

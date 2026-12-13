@@ -221,7 +221,7 @@ pub(crate) struct Prepared {
     pub(crate) visibility: Visibility,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Revision {
     Analysis(contracts::ids::AnalysisId, CommitSha, CommitSha),
     Manual {

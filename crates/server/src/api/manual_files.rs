@@ -304,7 +304,8 @@ async fn list(
             review = current;
         }
     }
-    let mut files = files::project_manual(&review.files, &review.prepass);
+    let source = review.source();
+    let mut files = files::project_manual(source.files, source.prepass);
     for file in &mut files {
         file.viewed = viewed.files.get(&file.path).copied();
     }
@@ -334,7 +335,7 @@ async fn set_viewed(
         &state,
         &session.user_id,
         &review.pr,
-        &review.files,
+        review.source().files,
         &request.change.path,
         request.change.viewed,
     )
@@ -514,6 +515,7 @@ async fn range(
         return Err(failure(ManualError::RevisionChanged));
     }
     if !review
+        .source()
         .files
         .iter()
         .any(|file| file.path_on(range.side) == Some(range.path.as_str()))

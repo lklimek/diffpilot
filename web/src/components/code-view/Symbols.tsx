@@ -8,12 +8,10 @@ export type SymbolResult = {
   precise: boolean;
   candidates: (SymbolCandidate & { href: string | null; viaBase?: boolean })[];
 };
-export type SymbolLookup = (
-  side: LineSide,
-  line: number,
-  column: number,
-  open?: boolean,
-) => Promise<SymbolResult>;
+export interface SymbolLookup {
+  (side: LineSide, line: number, column: number, open?: boolean): Promise<SymbolResult>;
+  supports?: (side: LineSide) => boolean;
+}
 
 // Rustdoc is repository content. Emit only React text and these formatting elements.
 function inline(text: string) {
@@ -118,6 +116,7 @@ export function SymbolText({
     },
     [lookup, side, line, text],
   );
+  if (lookup.supports && !lookup.supports(side)) return <CodeText text={text} tokens={tokens} />;
   const close = () => {
     clear();
     seq.current++;

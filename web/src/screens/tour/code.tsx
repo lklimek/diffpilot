@@ -152,20 +152,22 @@ function codeRelocations(ctx: Pick<CodeContext, "pr" | "relocations">, path: str
   return byLine;
 }
 
-/** A code view of fetched lines, or their loading / error state; truncated removed blocks load on demand. */
-export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
-  // Removed blocks whose rest the user asked for, by their first base line.
-  const [opened, setOpened] = useState<readonly number[]>([]);
-  const githubLine = useGithubLines(ctx, lines.data?.path);
-  const positionPath = lines.data?.path;
-  const positionSide = lines.data?.side;
-  const symbolLookup = useMemo<SymbolLookup | undefined>(() => {
+function useSymbolLookup(
+  ctx: Pick<CodeContext, "pr" | "files">,
+  revision: CodeRevision,
+  positionPath?: string,
+  positionSide?: LineSide,
+) {
+  return useMemo<SymbolLookup | undefined>(() => {
     const pr = ctx.pr;
-    if (!pr || !positionPath || !positionSide || !positionPath.endsWith(".rs")) return;
+    if (!pr || !positionPath || !positionSide) return;
     const displayed = ctx.files?.find((f) => pathOn(f, positionSide) === positionPath);
-    return (side, line, column, open) =>
+    const pathAt = (side: LineSide) => (displayed ? pathOn(displayed, side) : positionPath);
+    const supports = (side: LineSide) => pathAt(side).endsWith(".rs");
+    if (!supports("base") && !supports("head")) return;
+    const lookup: SymbolLookup = (side, line, column, open) =>
       lookupDefinition(open, async () => {
-        const path = displayed ? pathOn(displayed, side) : positionPath;
+        const path = pathAt(side);
         const position = { path, side, line, column };
         const response =
           typeof revision === "string"
@@ -177,7 +179,17 @@ export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
               );
         return symbolLinks(pr, revision, side, response);
       });
+    lookup.supports = supports;
+    return lookup;
   }, [ctx.pr, ctx.files, positionPath, positionSide, revision]);
+}
+
+/** A code view of fetched lines, or their loading / error state; truncated removed blocks load on demand. */
+export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
+  // Removed blocks whose rest the user asked for, by their first base line.
+  const [opened, setOpened] = useState<readonly number[]>([]);
+  const githubLine = useGithubLines(ctx, lines.data?.path);
+  const symbolLookup = useSymbolLookup(ctx, revision, lines.data?.path, lines.data?.side);
   if (lines.isPending) return <StatusMessage kind="loading">Loading the code…</StatusMessage>;
   if (lines.isError) {
     return <StatusMessage kind="error">Cannot show the code: {errorText(lines.error)}</StatusMessage>;
@@ -423,6 +435,7 @@ export function DiffCode({
   >;
 }) {
   const diff = useDiff(revision, query);
+  const symbolLookup = useSymbolLookup(comments ?? {}, revision, diff.data?.path, diff.data?.side);
   const githubLine = useGithubLines(comments ?? {}, query.path);
   if (diff.isPending) return <StatusMessage kind="loading">Loading the diff…</StatusMessage>;
   if (diff.isError) {
@@ -431,6 +444,7 @@ export function DiffCode({
   return (
     <ClassicDiff
       diff={diff.data}
+      symbolLookup={symbolLookup}
       relocations={codeRelocations(comments ?? {}, diff.data.path)}
       githubLine={githubLine}
       highlight={highlight}
