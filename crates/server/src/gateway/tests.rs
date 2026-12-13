@@ -2502,7 +2502,11 @@ async fn late_quota_and_health_survive_a_token_refresh() {
 }
 
 async fn late_quota(change: Change) {
-    for status in [429, 200] {
+    for (status, code) in [
+        (429, "usage_limit_reached"),
+        (200, "usage_limit_reached"),
+        (200, "quota_exceeded"),
+    ] {
         let (_dir, upstream, g, user) = fixture().await;
         seed(&g, &user, bundle(now() + 86400)).await;
         let key = g
@@ -2512,7 +2516,7 @@ async fn late_quota(change: Change) {
             .await
             .unwrap();
         let reset = now() + 900;
-        let quota = json!({"code":"usage_limit_reached","resets_at":reset});
+        let quota = json!({"code":code,"resets_at":reset});
         let response = if status == 429 {
             ResponseTemplate::new(status).set_body_json(json!({"error":quota}))
         } else {

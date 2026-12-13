@@ -476,6 +476,7 @@ impl Gateway {
                             code,
                             Some(
                                 "usage_limit_reached"
+                                    | "quota_exceeded"
                                     | "insufficient_quota"
                                     | "usage_not_included"
                                     | "credit_balance_exhausted"
