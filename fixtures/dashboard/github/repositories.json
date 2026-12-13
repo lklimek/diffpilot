@@ -10,7 +10,6 @@
     },
     "url": "https://github.com/acme/platform",
     "isPrivate": false,
-    "visibility": "PUBLIC",
     "viewerPermission": "WRITE",
     "isArchived": false,
     "defaultBranchRef": {
@@ -29,7 +28,6 @@
     },
     "url": "https://github.com/acme/wallet-ui",
     "isPrivate": false,
-    "visibility": "PUBLIC",
     "viewerPermission": "WRITE",
     "isArchived": false,
     "defaultBranchRef": {
@@ -47,7 +45,6 @@
     },
     "url": "https://github.com/acme/node-client",
     "isPrivate": false,
-    "visibility": "PUBLIC",
     "viewerPermission": "WRITE",
     "isArchived": false,
     "defaultBranchRef": {
@@ -65,7 +62,6 @@
     },
     "url": "https://github.com/acme/docs-site",
     "isPrivate": false,
-    "visibility": "PUBLIC",
     "viewerPermission": "WRITE",
     "isArchived": false,
     "defaultBranchRef": {
@@ -84,7 +80,6 @@
     },
     "url": "https://github.com/acme/consensus",
     "isPrivate": false,
-    "visibility": "PUBLIC",
     "viewerPermission": "WRITE",
     "isArchived": false,
     "defaultBranchRef": {
@@ -102,7 +97,6 @@
     },
     "url": "https://github.com/acme/review-policies",
     "isPrivate": false,
-    "visibility": "PUBLIC",
     "viewerPermission": "WRITE",
     "isArchived": false,
     "defaultBranchRef": {
@@ -120,7 +114,6 @@
     },
     "url": "https://github.com/acme/ops-runbooks",
     "isPrivate": true,
-    "visibility": "PRIVATE",
     "viewerPermission": "WRITE",
     "isArchived": false,
     "defaultBranchRef": {
@@ -138,7 +131,6 @@
     },
     "url": "https://github.com/acme/legacy-wallet",
     "isPrivate": false,
-    "visibility": "PUBLIC",
     "viewerPermission": "READ",
     "isArchived": true,
     "defaultBranchRef": {
