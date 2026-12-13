@@ -754,6 +754,7 @@ mod tests {
         for (visibility, private, public) in [
             (None, false, false),
             (Some("PUBLIC"), false, true),
+            (Some("INTERNAL"), false, false),
             (Some("INTERNAL"), true, false),
             (Some("PRIVATE"), true, false),
             (Some("PUBLIC"), true, false),

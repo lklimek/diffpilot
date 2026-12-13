@@ -218,13 +218,19 @@ async fn a_current_statement_holds_a_pull_request_out_of_ready_to_merge_and_note
 
 #[tokio::test]
 async fn internal_repository_keeps_its_reader_milestone_score_across_rereads() {
+    for internal_private_flag in [false, true] {
+        check_internal_milestone_score(internal_private_flag).await;
+    }
+}
+
+async fn check_internal_milestone_score(internal_private_flag: bool) {
     let w = world_with_fixture("repositories.json", |repos| {
         let repo = repos
             .iter_mut()
             .find(|r| r["nameWithOwner"] == "acme/platform")
             .unwrap();
         repo["visibility"] = json!("INTERNAL");
-        repo["isPrivate"] = json!(true);
+        repo["isPrivate"] = json!(internal_private_flag);
     })
     .await;
     w.refreshed().await;

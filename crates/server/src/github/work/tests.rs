@@ -891,15 +891,16 @@ async fn invalid_logins_and_repositories_never_reach_a_search() {
 async fn public_catalogue_requires_matching_identity_and_visibility_on_the_catalogue_read() {
     let server = MockServer::start().await;
     let client = mock_client(&server);
-    for (visibility, name, id, next, ok) in [
-        ("PUBLIC", "acme/app", 41, false, true),
-        ("PRIVATE", "acme/app", 41, false, false),
-        ("INTERNAL", "acme/app", 41, false, false),
-        ("PUBLIC", "acme/redirect", 41, false, false),
-        ("PUBLIC", "acme/app", 99, false, false),
-        ("PUBLIC", "acme/app", 41, true, false),
+    for (visibility, private, name, id, next, ok) in [
+        ("PUBLIC", false, "acme/app", 41, false, true),
+        ("PRIVATE", true, "acme/app", 41, false, false),
+        ("INTERNAL", false, "acme/app", 41, false, false),
+        ("INTERNAL", true, "acme/app", 41, false, false),
+        ("PUBLIC", false, "acme/redirect", 41, false, false),
+        ("PUBLIC", false, "acme/app", 99, false, false),
+        ("PUBLIC", false, "acme/app", 41, true, false),
     ] {
-        let source = json!({"nameWithOwner":name,"fullDatabaseId":id,"visibility":visibility,"isPrivate":visibility!="PUBLIC",
+        let source = json!({"nameWithOwner":name,"fullDatabaseId":id,"visibility":visibility,"isPrivate":private,
             "releases":{"pageInfo":{"hasNextPage":next},"nodes":[{"tagName":"stable","isDraft":false,"isPrerelease":false},{"tagName":"draft","isDraft":true,"isPrerelease":false}]},
             "milestones":{"pageInfo":{"hasNextPage":false},"nodes":[{"title":"shipping"}]}});
         let _only = Mock::given(method("POST"))

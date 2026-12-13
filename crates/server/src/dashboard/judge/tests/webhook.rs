@@ -375,22 +375,26 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                         pr["state"] = json!(state);
                     }
                 }
-                if mode == "internal" {
+                if matches!(
+                    mode,
+                    "internal" | "internal_private_flag" | "internal_without_id"
+                ) {
                     pr["baseRepository"]["visibility"] = json!("INTERNAL");
-                    pr["baseRepository"]["isPrivate"] = json!(true);
-                }
-                if matches!(mode, "internal_private_flag" | "internal_without_id") {
-                    pr["baseRepository"]["visibility"] = json!("INTERNAL");
+                    pr["baseRepository"]["isPrivate"] = json!(mode != "internal");
                     if mode == "internal_without_id" {
                         pr["baseRepository"]["fullDatabaseId"] = Value::Null;
                     }
                 }
-                if matches!(mode, "signed_internal" | "signed_rename") {
+                if matches!(
+                    mode,
+                    "signed_internal" | "signed_internal_private_flag" | "signed_rename"
+                ) {
                     pr["state"] = json!("CLOSED");
                     pr["baseRepository"]["nameWithOwner"] = json!("acme/renamed-wallet");
-                    if mode == "signed_internal" {
+                    if mode != "signed_rename" {
                         pr["baseRepository"]["visibility"] = json!("INTERNAL");
-                        pr["baseRepository"]["isPrivate"] = json!(true);
+                        pr["baseRepository"]["isPrivate"] =
+                            json!(mode == "signed_internal_private_flag");
                     }
                 }
                 pr["author"] = json!({"__typename":"User","login":"alice"});
@@ -2092,25 +2096,27 @@ async fn private_read_world() -> (Harness, Github, Snapshot) {
 #[tokio::test]
 async fn reread_compares_visibility_to_the_last_verified_repository_identity() {
     let internal = Some("internal_private_flag");
-    let legacy = Some("internal");
+    let internal_public_flag = Some("internal");
     let private = Some("granted");
     let missing = Some("internal_without_id");
-    for (first, middle, last, changed) in [
-        (internal, internal, internal, false),
-        (internal, missing, internal, false),
-        (legacy, missing, internal, false),
-        (private, missing, internal, true),
-        (None, missing, internal, true),
-        (private, missing, private, false),
-        (None, missing, None, false),
-        (Some("child"), missing, internal, true),
+    for (first, middle, last, legacy_id, changed) in [
+        (internal, internal, internal, None, false),
+        (internal, missing, internal, None, false),
+        (internal, missing, internal, Some(42), false),
+        (internal_public_flag, missing, internal, Some(42), false),
+        (internal, missing, internal_public_flag, None, false),
+        (private, missing, internal, None, true),
+        (None, missing, internal, None, true),
+        (private, missing, private, None, false),
+        (None, missing, None, None, false),
+        (Some("child"), missing, internal, None, true),
     ] {
         let (h, github, mut snap) = private_read_world().await;
         snap.pull_requests.truncate(1);
         let pr = &mut snap.pull_requests[0];
         pr.repository_id = None;
         // A legacy denial-only binding has no accompanying verified class.
-        pr.denial_repository_id = (first == legacy).then_some(42);
+        pr.denial_repository_id = legacy_id;
         let pulls = [crate::dashboard::plugin::PrKey::new(
             &pr.facts.repo,
             pr.facts.number,
@@ -3384,6 +3390,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         ("observer_visibility", StatusCode::ACCEPTED),
         ("lost_unknown", StatusCode::ACCEPTED),
         ("lost_internal", StatusCode::ACCEPTED),
+        ("lost_internal_private_flag", StatusCode::ACCEPTED),
         ("unknown", StatusCode::NOT_FOUND),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -3412,9 +3419,14 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         if mode == "unknown" || mode.starts_with("lost_") || mode.contains("observer_") {
             let p = &mut snap.pull_requests[0];
             p.private = false;
-            p.internal_repository_id = (mode == "lost_internal").then_some(42);
-            if mode == "lost_internal" {
-                *github.private_mode.lock().unwrap() = Some("internal");
+            let internal = match mode {
+                "lost_internal" => Some("internal"),
+                "lost_internal_private_flag" => Some("internal_private_flag"),
+                _ => None,
+            };
+            p.internal_repository_id = internal.map(|_| 42);
+            if internal.is_some() {
+                *github.private_mode.lock().unwrap() = internal;
             }
             p.repository_id = None;
             p.private_observed_at = None;
@@ -3515,7 +3527,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
             assert_eq!(denials(h.db(), "u2").await, expected, "{mode}");
         }
         if mode == "observer_visibility" {
-            *github.private_mode.lock().unwrap() = Some("internal");
+            *github.private_mode.lock().unwrap() = Some("internal_private_flag");
             refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &[key(201)].into())
                 .await
                 .unwrap();
@@ -3538,7 +3550,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
                 Duration::ZERO,
             );
             *github.private_mode.lock().unwrap() = Some(if mode.ends_with("_visibility") {
-                "internal"
+                "internal_private_flag"
             } else if mode == "lost_unknown" {
                 "repo_denied"
             } else {
@@ -3832,7 +3844,12 @@ async fn check_partial_sibling(mode: &'static str, bound: bool) {
 
 #[tokio::test]
 async fn repository_denial_fences_already_paid_sibling_only_publication_after_rename() {
-    for mode in ["repo_denied", "signed_rename", "signed_internal"] {
+    for mode in [
+        "repo_denied",
+        "signed_rename",
+        "signed_internal",
+        "signed_internal_private_flag",
+    ] {
         let (h, github, mut snap) = private_read_world().await;
         let mut previous = snap.clone();
         previous.pull_requests.retain(|pr| pr.facts.number == 202);

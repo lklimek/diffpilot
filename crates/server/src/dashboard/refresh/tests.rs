@@ -899,6 +899,12 @@ impl World {
 #[tokio::test]
 async fn authenticated_private_observation_requires_an_immutable_id_and_explicit_private_visibility()
  {
+    for internal_private_flag in [false, true] {
+        check_authenticated_observation(internal_private_flag).await;
+    }
+}
+
+async fn check_authenticated_observation(internal_private_flag: bool) {
     let w = world_with_fixture("repositories.json", |repos| {
         for r in repos.iter_mut() {
             match r["nameWithOwner"].as_str() {
@@ -913,7 +919,7 @@ async fn authenticated_private_observation_requires_an_immutable_id_and_explicit
                 }
                 Some("acme/consensus") => {
                     r["visibility"] = json!("INTERNAL");
-                    r["isPrivate"] = json!(true);
+                    r["isPrivate"] = json!(internal_private_flag);
                 }
                 _ => {}
             }

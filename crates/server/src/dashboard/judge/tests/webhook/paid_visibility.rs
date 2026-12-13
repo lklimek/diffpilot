@@ -14,6 +14,7 @@ async fn reader_scoped_repair_requires_current_access() {
         (false, 30, "omitted", 1, false),
         (true, 30, "omitted", 0, false),
         (true, 601, "internal", 1, false),
+        (true, 601, "internal_private_flag", 1, false),
     ] {
         let (h, github, mut snap) = private_read_world().await;
         snap.pull_requests.truncate(1);
@@ -193,6 +194,7 @@ async fn incomplete_observer_fences_overlapping_unbound_paid_target() {
         ("repo_denied", 201, "u1", false),
         ("child", 201, "u2", false),
         ("internal", 201, "u2", true),
+        ("internal_private_flag", 201, "u2", true),
     ] {
         overlapping_unbound_read(mode, number, reader, blocked).await;
     }
