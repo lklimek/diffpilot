@@ -37,8 +37,8 @@ enum Expect {
     Bool,
     /// An enum value or a list of them.
     Enums,
-    /// An order object `{field: ENUM, direction: ASC|DESC}`.
-    Order,
+    /// An order object with the fields implemented by this resolver.
+    Order(&'static [&'static str], &'static str),
 }
 
 impl Expect {
@@ -53,8 +53,10 @@ impl Expect {
                         .as_array()
                         .is_some_and(|items| items.iter().all(Value::is_string))
             }
-            Self::Order => {
-                value["field"].is_string()
+            Self::Order(fields, _) => {
+                value["field"]
+                    .as_str()
+                    .is_some_and(|field| fields.contains(&field))
                     && matches!(value["direction"].as_str(), Some("ASC" | "DESC"))
             }
         }
@@ -66,7 +68,7 @@ impl Expect {
             Self::Int => "Int",
             Self::Bool => "Boolean",
             Self::Enums => "[Enum!]",
-            Self::Order => "IssueOrder",
+            Self::Order(_, name) => name,
         };
         format!("{name}{}", if required { "!" } else { "" })
     }
@@ -93,10 +95,29 @@ fn arg_spec(typename: &str, field: &str, connection: bool) -> ArgSpec {
             AFTER,
             ("baseRefName", Expect::Str, false),
             ("headRefName", Expect::Str, false),
-            ("orderBy", Expect::Order, false),
+            (
+                "orderBy",
+                Expect::Order(&["CREATED_AT", "UPDATED_AT"], "IssueOrder"),
+                false,
+            ),
         ],
-        ("Repository", "releases") => &[FIRST, ("orderBy", Expect::Order, false)],
-        ("Repository", "milestones") => &[FIRST, STATES, ("orderBy", Expect::Order, false)],
+        ("Repository", "releases") => &[
+            FIRST,
+            (
+                "orderBy",
+                Expect::Order(&["CREATED_AT"], "ReleaseOrder"),
+                false,
+            ),
+        ],
+        ("Repository", "milestones") => &[
+            FIRST,
+            STATES,
+            (
+                "orderBy",
+                Expect::Order(&["DUE_DATE"], "MilestoneOrder"),
+                false,
+            ),
+        ],
         ("Repository", "issues") => &[STATES, FIRST, LAST, AFTER],
         ("Organization" | "User", "repositories") => {
             &[FIRST, LAST, AFTER, ("isArchived", Expect::Bool, false)]

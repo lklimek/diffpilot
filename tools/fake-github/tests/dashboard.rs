@@ -1169,6 +1169,23 @@ async fn graphql_catalogue_filters_and_orders_before_paginating() {
         answer["data"]["newest"]["releases"]["nodes"][0]["tagName"],
         "v2.3.0"
     );
+
+    let unsupported = fake
+        .graphql(
+            r#"{
+                repository(owner: "acme", name: "platform") {
+                    releases(first: 1, orderBy: {field: NAME, direction: ASC}) {
+                        nodes { tagName }
+                    }
+                }
+            }"#,
+        )
+        .await;
+    assert!(unsupported["data"].is_null());
+    assert_eq!(
+        unsupported["errors"][0]["extensions"]["code"],
+        "argumentLiteralsIncompatible"
+    );
 }
 
 #[tokio::test]
