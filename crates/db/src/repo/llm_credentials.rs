@@ -58,17 +58,107 @@ fn updated(result: SqliteQueryResult) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Local link and quota version observed before a Settings request to the gateway.
+#[derive(Debug)]
+pub struct StatusRead {
+    user: String,
+    before: Option<(u32, i64)>,
+}
+
+/// A short reservation for one gateway status read, invalidated by a new limit or a retry.
+#[derive(Debug)]
+pub struct QuotaSync {
+    user: String,
+    /// Link that must be covered by the gateway observation.
+    pub generation: u32,
+    version: i64,
+}
+
 impl LlmCredentials<'_> {
     /// Payers linked by the gateway; runner claims cannot create or revive credentials.
     pub async fn linked_payers(&self) -> Result<Vec<String>, DbError> {
+        Ok(self.claim_payers(Timestamp::now()).await?.0)
+    }
+
+    /// The ordinary payer lookup also finds the oldest due check for queued work.
+    pub async fn claim_payers(
+        &self,
+        now: Timestamp,
+    ) -> Result<(Vec<String>, Option<UserId>), DbError> {
         let mut tx = super::read_tx(self.pool).await?;
-        let users = sqlx::query_scalar(
-            "SELECT user_id FROM llm_credentials WHERE state='linked' ORDER BY user_id",
+        let users: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT user_id, CASE WHEN quota_sync_due <= ? THEN
+                CASE WHEN EXISTS (SELECT 1 FROM jobs j WHERE j.payer_id=c.user_id AND j.state='queued')
+                    THEN quota_sync_due END END
+             FROM llm_credentials c WHERE state='linked' ORDER BY user_id",
         )
+        .bind(ts(now))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(users)
+        let due = users
+            .iter()
+            .filter_map(|(id, due)| Some((due.as_ref()?, id)))
+            .min()
+            .map(|(_, id)| UserId(id.clone()));
+        Ok((users.into_iter().map(|(id, _)| id).collect(), due))
+    }
+
+    /// Reserve a single due check. A disconnected caller leaves a bounded retry delay.
+    pub async fn reserve_quota_sync(
+        &self,
+        user: &str,
+        now: Timestamp,
+        retry: Timestamp,
+    ) -> Result<Option<QuotaSync>, DbError> {
+        let mut tx = super::write_tx(self.pool).await?;
+        let row: Option<(u32, i64)> = sqlx::query_as(
+            "UPDATE llm_credentials SET quota_sync_due=?, quota_sync_version=quota_sync_version+1
+             WHERE user_id=? AND state='linked' AND quota_sync_due<=?
+             RETURNING link_generation, quota_sync_version",
+        )
+        .bind(ts(retry))
+        .bind(user)
+        .bind(ts(now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(|(generation, version)| QuotaSync {
+            user: user.to_owned(),
+            generation,
+            version,
+        }))
+    }
+
+    /// Apply a current observation and clear its admission hold in the same transaction.
+    pub async fn reconcile_quota(
+        &self,
+        check: QuotaSync,
+        status: &contracts::gateway::CredentialStatus,
+    ) -> Result<(), DbError> {
+        if status.telemetry.link_generation.unwrap_or_default() < check.generation {
+            return Ok(());
+        }
+        let mut tx = super::write_tx(self.pool).await?;
+        let tenant: Option<String> = sqlx::query_scalar(
+            "UPDATE llm_credentials SET quota_sync_due=NULL
+             WHERE user_id=? AND state='linked' AND link_generation=? AND quota_sync_version=?
+             AND quota_sync_due IS NOT NULL RETURNING tenant_id",
+        )
+        .bind(&check.user)
+        .bind(check.generation)
+        .bind(check.version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(tenant) = tenant {
+            let read = StatusRead {
+                user: check.user,
+                before: Some((check.generation, check.version)),
+            };
+            Self::merge_status(&mut tx, &tenant, read, status).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Removes local status after an explicit gateway unlink; this never revokes an upstream credential.
@@ -84,22 +174,65 @@ impl LlmCredentials<'_> {
         Ok(removed)
     }
 
-    /// Merges observations from the current link and drops credential effects on replacement.
+    /// Snapshot the link before network I/O. A concurrent settlement can invalidate the read.
+    pub async fn begin_status_read(&self, user: &str) -> Result<StatusRead, DbError> {
+        let before = sqlx::query_as(
+            "SELECT link_generation, quota_sync_version FROM llm_credentials WHERE user_id=?",
+        )
+        .bind(user)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(StatusRead {
+            user: user.to_owned(),
+            before,
+        })
+    }
+
+    /// Store a status already in hand. For a remote read, take the snapshot before requesting it.
     pub async fn put_status(
         &self,
         tenant: &str,
         user: &str,
         status: &contracts::gateway::CredentialStatus,
     ) -> Result<(), DbError> {
+        self.finish_status_read(tenant, self.begin_status_read(user).await?, status)
+            .await
+    }
+
+    /// Merge current-link observations, discarding the old account's quota and health on replacement.
+    pub async fn finish_status_read(
+        &self,
+        tenant: &str,
+        read: StatusRead,
+        status: &contracts::gateway::CredentialStatus,
+    ) -> Result<(), DbError> {
         let mut tx = super::write_tx(self.pool).await?;
+        Self::merge_status(&mut tx, tenant, read, status).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn merge_status(
+        tx: &mut sqlx::SqliteConnection,
+        tenant: &str,
+        read: StatusRead,
+        status: &contracts::gateway::CredentialStatus,
+    ) -> Result<(), DbError> {
+        let user = &read.user;
         let generation = status.telemetry.link_generation.unwrap_or_default();
-        sqlx::query("DELETE FROM llm_credentials WHERE user_id = ? AND link_generation < ?")
-            .bind(user)
-            .bind(generation)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message,link_generation)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,relink_reason=excluded.relink_reason,
+        let replaced: Option<(u32, i64)> = sqlx::query_as(
+            "DELETE FROM llm_credentials WHERE user_id=? AND link_generation<?
+             RETURNING link_generation, quota_sync_version",
+        )
+        .bind(user)
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // A limit may have arrived after the replacement's snapshot but before this write.
+        // Recheck the new account before releasing work instead of copying the previous pause.
+        let recheck = replaced.is_some() && replaced != read.before;
+        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message,link_generation,quota_sync_due)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,relink_reason=excluded.relink_reason,
             plan=excluded.plan,label=excluded.label,
             paused_until=CASE WHEN excluded.paused_until IS NULL THEN llm_credentials.paused_until
                 ELSE MAX(COALESCE(llm_credentials.paused_until,excluded.paused_until),excluded.paused_until) END,
@@ -118,8 +251,8 @@ impl LlmCredentials<'_> {
             .bind(status.last_call.as_ref().map(|c|matches!(c.status,LlmCallStatus::Working)))
             .bind(status.last_call.as_ref().and_then(|c|match &c.status {LlmCallStatus::Working=>None,LlmCallStatus::NotWorking {message}=>Some(message)}))
             .bind(generation)
+            .bind(recheck.then(|| ts(Timestamp::now())))
             .execute(&mut *tx).await?;
-        tx.commit().await?;
         Ok(())
     }
 

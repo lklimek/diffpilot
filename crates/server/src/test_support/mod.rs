@@ -121,3 +121,32 @@ pub(crate) async fn link_payer(db: &db::repo::Db, tenant: &str, user: &str) {
         .await
         .expect("fake linked plan");
 }
+
+/// Send an authenticated result twice to cover a lost acknowledgement.
+pub(crate) async fn replay_result(
+    state: &AppState,
+    token: &str,
+    result: &contracts::job::result::JobResult,
+) {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+    let path = contracts::routes::RUNNER_RESULT
+        .path
+        .replace("{id}", &result.job_id.to_string());
+    for _ in 0..2 {
+        let response = crate::api::runner_router(state.clone())
+            .oneshot(
+                Request::post(&path)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(result).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+}

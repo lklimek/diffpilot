@@ -35,6 +35,10 @@ until the runner acknowledges cancellation or the lease expires.
 ## Claim
 - The runner polls `claim` every 1 s while idle (5 s after a failed claim), reporting successfully retired PRs
   in `retired`. `accept_job` defaults to true; false requests housekeeping and retirement only.
+- For an ambiguous quota result after relinking, a poll accepting work may check one payer’s current
+  gateway status before assignment. It picks the oldest due check with queued work and reserves it for
+  15 seconds. The check has a 2-second budget in addition to the 6-second GitHub budget, within the runner’s
+  10-second request timeout. A failure holds only that payer. Other payers remain eligible.
 - The server picks the next queued job with a usable, unpaused payer, an available payer slot and a free
   target container. Different payers can hold jobs on the same PR. Eligible interactive jobs precede batch
   jobs, with Ask first and comment assessments second, then oldest first. Claim increments `attempt`
@@ -177,9 +181,11 @@ The existing Ask tests cover early publication and reconciliation with cancellat
 - Cancel wins: if cancel was requested, any result (also `succeeded`) ends the job `cancelled` and the output is
   discarded.
 - `llm_call` updates call health only for the link recorded at claim. The job keeps its own `usage`.
-- After a link change, a usage limit can come from either account. Before settling the result, the server
-  reads the current gateway status for the payer. The current link’s own deadline blocks further claims.
-  A failed status read returns a retryable server error. A repeated settlement keeps the same usage.
+- After a link change, a usage limit can come from either account. The server commits the result, usage
+  and applicable session checkpoint immediately. In the same transaction it marks the new link for a
+  quota check before the next assignment. Only that link’s own deadline can pause it. Replaying a result
+  preserves the first receipt and a newer limit invalidates a check in progress. If a replacement status
+  reaches SQLite after a limit settled during the Settings read, the new link needs a fresh check too.
 - `usage_limited.resets_at` comes from a rollout the agent can write, and a pause does not count as an
   attempt. A time at or before receipt is stored as unknown, so the job waits the 30 minutes of an unknown
   reset (`PAUSE_WITHOUT_RESET`). A coming time is accepted between the first retry pause (1 s,

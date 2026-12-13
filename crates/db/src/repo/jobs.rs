@@ -288,8 +288,6 @@ pub enum Completion {
 /// The job-token hash with the claim it was issued for, read in one statement so they belong together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobAuthorization {
-    /// Payer of the authenticated attempt, used to serialize quota settlement with account changes.
-    pub payer: contracts::ids::UserId,
     /// Immutable job kind selecting the protocol for this attempt.
     pub kind: JobKind,
     /// Hash of the current claim's job token; none before a claim and after a lease expiry.
@@ -563,12 +561,22 @@ async fn apply_credential_effects(
     }
     match &result.outcome {
         JobOutcome::UsageLimited { resets_at } => {
-            sqlx::query("UPDATE llm_credentials SET paused_until = MAX(COALESCE(paused_until,?1),?1) WHERE user_id = ?2 AND link_generation = ?3")
-                .bind(ts(resets_at.unwrap_or(now + PAUSE_WITHOUT_RESET)))
-                .bind(credential)
-                .bind(link_generation)
-                .execute(&mut *tx)
-                .await?;
+            // The proxy may have selected a replacement after claim. Save the result now
+            // and hold new work on a different link until its own quota has been observed.
+            // Every limit invalidates gateway reads that began before this transaction.
+            sqlx::query(
+                "UPDATE llm_credentials SET quota_sync_version=quota_sync_version+1,
+                 paused_until=CASE WHEN link_generation=?1 THEN MAX(COALESCE(paused_until,?2),?2)
+                     ELSE paused_until END,
+                 quota_sync_due=CASE WHEN link_generation<>?1 THEN COALESCE(quota_sync_due,?3)
+                     ELSE quota_sync_due END WHERE user_id=?4",
+            )
+            .bind(link_generation)
+            .bind(ts(resets_at.unwrap_or(now + PAUSE_WITHOUT_RESET)))
+            .bind(ts(now))
+            .bind(credential)
+            .execute(&mut *tx)
+            .await?;
         }
         JobOutcome::Failed {
             kind:
@@ -940,7 +948,7 @@ impl Jobs<'_> {
                AND (SELECT COUNT(*) FROM jobs r WHERE r.payer_id = j.payer_id AND r.state IN ('claimed', 'running'))
                    < (SELECT llm_job_slots FROM users WHERE id = j.payer_id)
                AND NOT EXISTS (SELECT 1 FROM llm_credentials c WHERE c.user_id = j.payer_id
-                   AND (c.state <> 'linked' OR c.paused_until > ",
+                   AND (c.state <> 'linked' OR c.quota_sync_due IS NOT NULL OR c.paused_until > ",
         );
             query.push_bind(ts(params.now));
             query.push("))");
@@ -1098,27 +1106,10 @@ impl Jobs<'_> {
         Ok(recorded)
     }
 
-    /// Current credential tenant and link generation if the active attempt crossed an account change.
-    /// A replay of an already settled result needs no gateway observation.
-    pub async fn replacement_quota_link(
-        &self,
-        job: JobId,
-        attempt: u32,
-    ) -> Result<Option<(String, u32)>, DbError> {
-        Ok(sqlx::query_as(
-            "SELECT c.tenant_id, c.link_generation FROM jobs j JOIN llm_credentials c ON c.user_id=j.payer_id
-             WHERE j.id=? AND j.attempt=? AND j.state IN ('claimed','running') AND c.state='linked'
-               AND c.link_generation<>j.claimed_link_generation",
-        )
-        .bind(job.to_string())
-        .bind(attempt)
-        .fetch_optional(self.pool)
-        .await?)
-    }
-
     /// Stores the result and job transition once per attempt. In the same transaction, updates call
     /// health, quota pause and relink status only for the account link recorded at claim. The job
-    /// keeps its reported usage even if the payer has since linked a replacement account.
+    /// keeps its reported usage even after relinking. An ambiguous limit marks the replacement
+    /// for quota reconciliation before its next claim.
     pub async fn complete(
         &self,
         result: &JobResult,
@@ -1748,14 +1739,13 @@ impl Jobs<'_> {
     /// The token hash together with the attempt, state and lease it belongs to (one consistent read).
     pub async fn authorization(&self, job: JobId) -> Result<JobAuthorization, DbError> {
         let row = sqlx::query(
-            "SELECT kind, payer_id, job_token_hash, attempt, state, lease_expires_at, cancel_requested FROM jobs WHERE id = ?",
+            "SELECT kind, job_token_hash, attempt, state, lease_expires_at, cancel_requested FROM jobs WHERE id = ?",
         )
         .bind(job.to_string())
         .fetch_one(self.pool)
         .await?;
         let state: String = row.try_get("state")?;
         Ok(JobAuthorization {
-            payer: contracts::ids::UserId(row.try_get("payer_id")?),
             kind: parse_wire(row.try_get("kind")?, "jobs.kind")?,
             token_hash: row.try_get("job_token_hash")?,
             attempt: row.try_get("attempt")?,
@@ -3177,11 +3167,92 @@ mod tests {
             assert_eq!(active.paused_until, None);
             assert_eq!(active.last_call, None);
             db.jobs().resume_paused(at(6)).await.unwrap();
+            if !complete_before_relink {
+                assert!(claim(&db, 6).await.is_none());
+                let check = credentials
+                    .reserve_quota_sync(CREDENTIAL, at(6), at(21))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                credentials
+                    .reconcile_quota(check, &status(2))
+                    .await
+                    .unwrap();
+            }
             let retry = claim(&db, 7)
                 .await
                 .expect("replacement account can run immediately");
             assert_eq!((retry.id, retry.attempt), (job, 2));
         }
+    }
+
+    #[tokio::test]
+    async fn quota_sync_cannot_clear_a_newer_limit_or_modify_a_new_link() {
+        let db = db().await;
+        let analysis = seed_analysis(&db).await.unwrap();
+        register_credential(&db).await;
+        let credentials = db.llm_credentials();
+        let mut current = credentials.status(CREDENTIAL).await.unwrap().unwrap();
+        current.telemetry.link_generation = Some(2);
+        credentials
+            .put_status("default", CREDENTIAL, &current)
+            .await
+            .unwrap();
+        let job = enqueue(&db, analysis, "f1", 0).await;
+        let limited = result(job, 1, JobOutcome::UsageLimited { resets_at: None });
+        let mark = async |time| {
+            let mut tx = crate::repo::write_tx(&db.pool).await.unwrap();
+            apply_credential_effects(&mut tx, CREDENTIAL, 1, &limited, at(time))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        mark(1).await;
+        let stale = credentials
+            .reserve_quota_sync(CREDENTIAL, at(2), at(17))
+            .await
+            .unwrap()
+            .unwrap();
+        mark(3).await;
+        credentials.reconcile_quota(stale, &current).await.unwrap();
+        assert!(claim(&db, 4).await.is_none());
+        assert!(
+            credentials
+                .reserve_quota_sync(CREDENTIAL, at(5), at(20))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let next = credentials
+            .reserve_quota_sync(CREDENTIAL, at(17), at(32))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut older = current.clone();
+        older.telemetry.link_generation = Some(1);
+        credentials.reconcile_quota(next, &older).await.unwrap();
+        assert!(claim(&db, 18).await.is_none());
+        let delayed = credentials
+            .reserve_quota_sync(CREDENTIAL, at(32), at(47))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut replacement = current.clone();
+        replacement.telemetry.link_generation = Some(3);
+        credentials
+            .put_status("default", CREDENTIAL, &replacement)
+            .await
+            .unwrap();
+        current.paused_until = Some(at(999));
+        credentials
+            .reconcile_quota(delayed, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            credentials.get(CREDENTIAL).await.unwrap().paused_until,
+            None
+        );
+        assert_eq!(claim(&db, 33).await.unwrap().id, job);
     }
 
     #[tokio::test]

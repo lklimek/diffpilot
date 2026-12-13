@@ -624,6 +624,10 @@ impl Harness {
     }
 
     async fn claim_for(&self, user: &str) -> JobRecord {
+        self.claim_with_hash(user, b"hash").await
+    }
+
+    async fn claim_with_hash(&self, user: &str, hash: &[u8]) -> JobRecord {
         let claimed = tokio::time::timeout(WAIT, async {
             loop {
                 let now = self.state.dashboard.now();
@@ -632,7 +636,7 @@ impl Harness {
                     .jobs()
                     .claim(ClaimParams {
                         payer_ids: &[user.to_owned()],
-                        job_token_hash: b"hash",
+                        job_token_hash: hash,
                         lease_until: Timestamp::now() + SignedDuration::from_hours(1),
                         now,
                     })
@@ -3234,6 +3238,48 @@ async fn recovery_cancels_orphan_judge_jobs() {
         .await
         .expect("expire the cancelled claim");
     assert_eq!(h.sent_since(now()).await, 0);
+}
+
+#[tokio::test]
+async fn quota_outage_keeps_a_cancelled_judges_metered_send_after_expiry() {
+    let h = harness().await;
+    let id = h.rank("u1", &snapshot(prs(1), vec![], vec![])).await;
+    let token = "fixture-job";
+    let job = h
+        .claim_with_hash(CREDENTIAL_ID, &crate::jobs::claim::token_hash(token))
+        .await;
+    let credentials = h.db().llm_credentials();
+    let mut status = credentials.status(CREDENTIAL_ID).await.unwrap().unwrap();
+    status.telemetry.link_generation = Some(1);
+    credentials
+        .put_status(DEFAULT_TENANT, CREDENTIAL_ID, &status)
+        .await
+        .unwrap();
+    refresh::cancel(&h.state, &scope("u1"), id).await.unwrap();
+    let result = JobResult {
+        job_id: job.id,
+        attempt: job.attempt,
+        outcome: JobOutcome::UsageLimited { resets_at: None },
+        usage: Some(Usage {
+            input_tokens: 9,
+            ..Default::default()
+        }),
+        report: None,
+        assessment: None,
+        session: None,
+        skills_commit: None,
+        llm_call: None,
+    };
+    crate::test_support::replay_result(&h.state, token, &result).await;
+    h.db()
+        .jobs()
+        .expire_leases(Timestamp::now() + SignedDuration::from_hours(2))
+        .await
+        .unwrap();
+    let settled = h.db().jobs().get(job.id).await.unwrap();
+    assert_eq!(settled.state, JobState::Cancelled);
+    assert_eq!(settled.result.unwrap().usage, result.usage);
+    assert_eq!(h.sent_since(now()).await, 1);
 }
 
 #[tokio::test]
