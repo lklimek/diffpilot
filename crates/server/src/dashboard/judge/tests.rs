@@ -6095,6 +6095,59 @@ fn catalogue_observed(observed_at: Timestamp) -> crate::dashboard::score::Source
 }
 
 #[tokio::test]
+async fn denied_catalogue_cannot_restart_a_paid_repair_from_a_pending_rejudge() {
+    let h = harness().await;
+    let mut snap = snapshot(vec![pr(1, "Release")], vec![], vec![]);
+    h.rank_all("u1", &snap).await;
+    let dash = h.db().dashboard();
+    // A public rejudge request predates the same PR becoming private.
+    dash.request_rejudgements(DEFAULT_TENANT, "u1", &[key(1)], now(), None)
+        .await
+        .unwrap();
+    snap.scanned_at = h.state.dashboard.now();
+    let target = &mut snap.pull_requests[0];
+    target.private = true;
+    target.confirmed_public = false;
+    target.private_observed_at = Some(snap.scanned_at);
+    target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+    target.facts.milestone_context.release_tags = Some(vec!["private-release".into()]);
+    target.facts.milestone_context.reader_access = Some(catalogue_observed(snap.scanned_at));
+    let run = h.rank_private("u1", &snap).await;
+    let (job, _) = h.claim_input("u1").await;
+    assert!(job.spec.prompt.contains("private-release"));
+    let charged = h.sent_since(now()).await;
+    h.db()
+        .queue_source_denials(
+            DEFAULT_TENANT,
+            "u1",
+            [db::repo::dashboard::PrivateSource::Catalogue(42).marker()].into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    h.complete_with_usage(
+        &job,
+        JobOutcome::Failed {
+            kind: JobFailureKind::ProviderFailed,
+            message: "provider failed".into(),
+        },
+        Some(Usage {
+            input_tokens: 1,
+            ..Usage::default()
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        h.serve_until_ended("u1", run, |i| succeeded(neutral(i)))
+            .await,
+        (0, 0)
+    );
+    assert_eq!(h.sent_since(now()).await, charged);
+    assert_eq!(h.jobs(run).await.len(), 1);
+}
+
+#[tokio::test]
 async fn first_claim_checks_the_private_catalogue_independently_for_both_item_kinds() {
     for pull in [false, true] {
         for revoke in [false, true] {

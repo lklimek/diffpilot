@@ -382,11 +382,11 @@ impl<'a> Ranking<'a> {
                     )
                 })
             });
-            self.reader_only.extend(rows.iter().filter_map(|r| {
-                self.private_access
-                    .request_proof(r)
-                    .map(|p| (r.item_key.clone(), Some(p)))
-            }));
+            for row in &rows {
+                if let Some(proof) = self.private_access.request_proof(row) {
+                    self.grant_reader(row.item_key.clone(), proof);
+                }
+            }
             let requested: HashSet<_> = rows
                 .iter()
                 .filter(|r| r.rejudge_requested_at.is_some())
@@ -713,6 +713,13 @@ impl<'a> Ranking<'a> {
         Ok(snapshot)
     }
 
+    fn grant_reader(&mut self, key: ItemKey, proof: TargetProof) {
+        // A proof rebuilt from a stripped snapshot cannot reopen a withheld repair in this attempt.
+        if !matches!(self.reader_only.get(&key), Some(None)) {
+            self.reader_only.insert(key, Some(proof));
+        }
+    }
+
     fn personal(&self, key: &ItemKey) -> bool {
         matches!(self.reader_only.get(key), Some(Some(proof)) if proof.local)
     }
@@ -835,8 +842,9 @@ impl<'a> Ranking<'a> {
                 .await?;
             self.reader_only
                 .extend(local.denied_targets.into_iter().map(|k| (k, None)));
-            self.reader_only
-                .extend(local.grants.into_iter().map(|(k, p)| (k, Some(p))));
+            for (key, proof) in local.grants {
+                self.grant_reader(key, proof);
+            }
             Some(writer)
         } else {
             None

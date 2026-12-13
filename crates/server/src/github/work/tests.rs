@@ -961,6 +961,78 @@ async fn catalogue_attests_its_identity_and_visibility_on_the_read() {
     }
 }
 
+#[tokio::test]
+async fn catalogue_rejects_an_inconsistent_or_unfinished_chain() {
+    for (case, expected) in [
+        ("ok", 2),
+        ("new-id", 2),
+        ("redirect", 2),
+        ("visibility", 2),
+        ("partial", 2),
+        ("blank", 2),
+        ("empty", 2),
+        ("cycle", 3),
+        ("endless", reads::CATALOGUE_PAGES),
+    ] {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(move |_: &wiremock::Request| {
+                let page = calls.fetch_add(1, Ordering::SeqCst);
+                let mut row = json!({
+                    "nameWithOwner":"acme/app", "fullDatabaseId":41, "visibility":"PRIVATE", "isPrivate":true,
+                    "releases":{"pageInfo":{"hasNextPage":false},"nodes":[
+                        {"tagName":format!("r{page}"),"isDraft":false,"isPrerelease":false},
+                        {"tagName":"preview","isDraft":false,"isPrerelease":true}
+                    ]}
+                });
+                let mut errors = vec![];
+                let mut next = Some(format!("cursor-{page}"));
+                if page == 0 {
+                    row["milestones"] = json!({"pageInfo":{"hasNextPage":false},"nodes":[{"title":"shipping"}]});
+                } else {
+                    next = None;
+                    match case {
+                        "new-id" => row["fullDatabaseId"] = json!(42),
+                        "redirect" => row["nameWithOwner"] = json!("acme/new"),
+                        "visibility" => row["visibility"] = json!("INTERNAL"),
+                        "partial" => errors.push(json!({"type":"INTERNAL","path":["a0","releases","nodes"]})),
+                        "blank" => next = Some(" ".into()),
+                        "empty" => {
+                            row["releases"]["nodes"] = json!([]);
+                            next = Some("empty-page".into());
+                        }
+                        "cycle" => next = Some(format!("cursor-{}", page % 2)),
+                        "endless" => next = Some(format!("cursor-{page}")),
+                        _ => {}
+                    }
+                }
+                row["releases"]["pageInfo"] = json!({"hasNextPage":next.is_some(),"endCursor":next});
+                ResponseTemplate::new(200).set_body_json(json!({"data":{"a0":row},"errors":errors}))
+            })
+            .expect(expected as u64)
+            .mount(&server)
+            .await;
+        let result = mock_client(&server)
+            .catalogue(&repo("acme/app"))
+            .await
+            .unwrap();
+        if case == "ok" {
+            let lists = result.unwrap();
+            assert!(!lists.public);
+            assert_eq!(lists.tags, ["r0", "r1"]);
+            assert_eq!(lists.titles, ["shipping"]);
+            let requests = server.received_requests().await.unwrap();
+            let query = requests[1].body_json::<Value>().unwrap();
+            let query = query["query"].as_str().unwrap();
+            assert!(query.contains("after: \"cursor-0\"") && !query.contains("milestones("));
+        } else {
+            assert!(result.is_none(), "{case}");
+        }
+    }
+}
+
 /// A client of a wiremock server, for answers the fake cannot produce.
 fn mock_client(server: &MockServer) -> WorkClient<TestTokens> {
     WorkClient::new(

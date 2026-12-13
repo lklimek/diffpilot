@@ -1,4 +1,4 @@
-//! REST reads: ownership policy contents (Q3), pull request files (Q4), latest release (Q7), releases and
+//! Ownership policy contents (Q3), pull request files (Q4), latest release (Q7), releases and
 //! milestones (Q8) and a login's public events (Q14).
 
 use contracts::common::RepoRef;
@@ -6,7 +6,7 @@ use contracts::time::Timestamp;
 use serde::Deserialize;
 
 use super::client::{TokenSource, WorkClient, WorkError};
-use super::{HasNextPage, ItemRef, PullRepository, valid_login};
+use super::{ItemRef, PullRepository, valid_login};
 use crate::github::rest::is_valid_repo;
 
 /// GitHub serves at most 3000 files of a pull request.
@@ -70,7 +70,53 @@ pub struct RestMilestone {
 #[serde(rename_all = "camelCase")]
 struct CataloguePage<T> {
     nodes: Vec<T>,
-    page_info: HasNextPage,
+    page_info: CataloguePageInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CataloguePageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+/// Bound the paired catalogue queries per repository, including replies with endlessly changing cursors.
+pub(super) const CATALOGUE_PAGES: usize = 30;
+
+#[derive(Default)]
+struct CatalogueCursor {
+    seen: Vec<String>,
+    done: bool,
+}
+
+impl CatalogueCursor {
+    fn after(&self) -> String {
+        self.seen.last().map_or_else(String::new, |cursor| {
+            format!(", after: {}", super::batch::literal(cursor))
+        })
+    }
+
+    fn advance<T>(&mut self, page: Option<CataloguePage<T>>) -> Option<Vec<T>> {
+        if self.done {
+            return Some(Vec::new());
+        }
+        let page = page?;
+        if page.nodes.len() > 100
+            || (page.nodes.is_empty() && (page.page_info.has_next_page || !self.seen.is_empty()))
+        {
+            return None;
+        }
+        if page.page_info.has_next_page {
+            let cursor = page.page_info.end_cursor?;
+            if cursor.trim().is_empty() || self.seen.contains(&cursor) {
+                return None;
+            }
+            self.seen.push(cursor);
+        } else {
+            self.done = true;
+        }
+        Some(page.nodes)
+    }
 }
 
 #[derive(Deserialize)]
@@ -90,8 +136,8 @@ struct CatalogueMilestone {
 struct Catalogue {
     #[serde(flatten)]
     repository: PullRepository,
-    releases: CataloguePage<CatalogueRelease>,
-    milestones: CataloguePage<CatalogueMilestone>,
+    releases: Option<CataloguePage<CatalogueRelease>>,
+    milestones: Option<CataloguePage<CatalogueMilestone>>,
 }
 
 /// Release tags and milestone titles bound to the repository in their GraphQL response.
@@ -102,25 +148,57 @@ pub(crate) struct CatalogueLists {
     pub titles: Vec<String>,
 }
 
-impl Catalogue {
-    fn verified(self, repo: &RepoRef) -> Option<CatalogueLists> {
-        let visibility = self.repository.visibility_for(repo)?;
-        let repository_id = self.repository.github_id().filter(|id| *id > 0)?;
-        if self.releases.page_info.has_next_page || self.milestones.page_info.has_next_page {
+#[derive(Default)]
+struct CatalogueRead {
+    identity: Option<(i64, &'static str)>,
+    releases: CatalogueCursor,
+    milestones: CatalogueCursor,
+    tags: Vec<String>,
+    titles: Vec<String>,
+}
+
+impl CatalogueRead {
+    fn lookup(&self) -> String {
+        let mut query = String::from("nameWithOwner fullDatabaseId isPrivate visibility");
+        if !self.releases.done {
+            query.push_str(&format!(
+                " releases(first: 100, orderBy: {{field: CREATED_AT, direction: DESC}}{}) \
+                 {{ pageInfo {{hasNextPage endCursor}} nodes {{tagName isDraft isPrerelease}} }}",
+                self.releases.after()
+            ));
+        }
+        if !self.milestones.done {
+            query.push_str(&format!(
+                " milestones(first: 100, states: [OPEN, CLOSED], orderBy: {{field: DUE_DATE, direction: ASC}}{}) \
+                 {{ pageInfo {{hasNextPage endCursor}} nodes {{title}} }}",
+                self.milestones.after()
+            ));
+        }
+        query
+    }
+
+    fn append(&mut self, repo: &RepoRef, row: Catalogue) -> Option<()> {
+        let identity = (
+            row.repository.github_id().filter(|id| *id > 0)?,
+            row.repository.visibility_for(repo)?,
+        );
+        if *self.identity.get_or_insert(identity) != identity {
             return None;
         }
-        Some(CatalogueLists {
-            repository_id,
-            public: visibility == "PUBLIC",
-            tags: self
-                .releases
-                .nodes
+        self.tags.extend(
+            self.releases
+                .advance(row.releases)?
                 .into_iter()
                 .filter(|r| !r.is_draft && !r.is_prerelease)
-                .map(|r| r.tag_name)
-                .collect(),
-            titles: self.milestones.nodes.into_iter().map(|m| m.title).collect(),
-        })
+                .map(|r| r.tag_name),
+        );
+        self.titles.extend(
+            self.milestones
+                .advance(row.milestones)?
+                .into_iter()
+                .map(|m| m.title),
+        );
+        Some(())
     }
 }
 
@@ -214,28 +292,44 @@ impl<T: TokenSource> WorkClient<T> {
         }
     }
 
-    /// Q8 with visibility and identity observed in the same response. Large or unverifiable
-    /// catalogues fall back to the complete per-reader REST path.
+    /// Q8. Each connection advances independently under the same verified repository identity.
+    /// A failed or truncated chain cannot attest either list.
     pub(crate) async fn catalogue(
         &self,
         repo: &RepoRef,
     ) -> Result<Option<CatalogueLists>, WorkError> {
-        let lookup = "nameWithOwner fullDatabaseId isPrivate visibility releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { pageInfo {hasNextPage} nodes {tagName isDraft isPrerelease} } milestones(first: 100, states: [OPEN, CLOSED], orderBy: {field: DUE_DATE, direction: ASC}) { pageInfo {hasNextPage} nodes {title} }";
-        let mut data = self
-            .fields(
-                "",
-                &[super::access::Field::repository(repo, lookup).catalogue()],
-                1,
-            )
-            .await?;
-        if !data.scoped_to(&["a0"]) || data.errors.iter().any(|e| e.field() == "a0") {
-            return Ok(None);
+        let mut read = CatalogueRead::default();
+        for _ in 0..CATALOGUE_PAGES {
+            let mut data = self
+                .fields(
+                    "",
+                    &[super::access::Field::repository(repo, read.lookup()).catalogue()],
+                    1,
+                )
+                .await?;
+            if !data.scoped_to(&["a0"])
+                || data.errors.iter().any(|e| e.field() == "a0")
+                || data
+                    .fields
+                    .remove("a0")
+                    .and_then(|row| serde_json::from_value::<Catalogue>(row).ok())
+                    .and_then(|row| read.append(repo, row))
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            if read.releases.done && read.milestones.done {
+                return Ok(read
+                    .identity
+                    .map(|(repository_id, visibility)| CatalogueLists {
+                        repository_id,
+                        public: visibility == "PUBLIC",
+                        tags: read.tags,
+                        titles: read.titles,
+                    }));
+            }
         }
-        Ok(data
-            .fields
-            .remove("a0")
-            .and_then(|row| serde_json::from_value::<Catalogue>(row).ok())
-            .and_then(|row| row.verified(repo)))
+        Ok(None)
     }
 
     /// Every release (Q8).

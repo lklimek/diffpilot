@@ -244,7 +244,11 @@ async fn check_internal_milestone_score(internal_private_flag: bool) {
     })
     .await;
     w.refreshed().await;
-    let (id, mut document) = stored(&w).await;
+    let (record, mut document) = snapshot::load(&w.state, DEFAULT_TENANT, "u1")
+        .await
+        .unwrap()
+        .unwrap();
+    let id = record.id;
     let rules = crate::dashboard::score::ScoreRules::new(&document.own_login, &document.settings);
     let at = document.scanned_at;
     let score = |pr: &snapshot::StoredPr| {
@@ -259,7 +263,7 @@ async fn check_internal_milestone_score(internal_private_flag: bool) {
     };
     let scanned = pr_mut(&mut document, "acme/platform", 1203);
     let catalogue = scanned.facts.milestone_context.clone();
-    let points = score(scanned).expect("the authenticated REST catalogue maps the PR milestone");
+    let points = score(scanned).expect("the authenticated catalogue maps the PR milestone");
     let original = document.clone();
     for ((old_internal, old_public, keep), gap) in [
         (Some(43), false, true),

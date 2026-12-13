@@ -686,8 +686,7 @@ async fn milestone_context<T: TokenSource>(
     generation: i64,
     started_at: Timestamp,
 ) -> Result<(MilestoneContext, Vec<ScanNote>), WorkError> {
-    let mut notes = Vec::new();
-    match client.catalogue(repo).await {
+    let reason = match client.catalogue(repo).await {
         Ok(Some(catalogue)) => {
             let capped =
                 |list: &[String]| Some(list.iter().map(|v| facts::capped(v, 100)).collect());
@@ -702,54 +701,20 @@ async fn milestone_context<T: TokenSource>(
                     release_tags: capped(&catalogue.tags),
                     milestone_titles: capped(&catalogue.titles),
                 },
-                notes,
+                Vec::new(),
             ));
         }
         Err(error) if error.ends_refresh() => return Err(error),
-        _ => {}
-    }
-    let (releases, milestones) = tokio::join!(client.releases(repo), client.milestones(repo));
-    let mut unread = |what: &str, error: &WorkError| {
-        notes.push(note(format!(
-                "The {what} of {} could not be read ({error}); milestone bonuses there are left to the LLM",
-                repo_name(repo)
-            )));
+        Err(error) => error.to_string(),
+        Ok(None) => "incomplete or inconsistent GitHub data, or the page limit was reached".into(),
     };
-    let release_tags = match releases {
-        Ok(releases) => Some(
-            releases
-                .into_iter()
-                .filter(|r| !r.draft && !r.prerelease)
-                .map(|r| facts::capped(&r.tag_name, 100))
-                .collect(),
-        ),
-        Err(error) if error.ends_refresh() => return Err(error),
-        Err(error) => {
-            unread("releases", &error);
-            None
-        }
-    };
-    let milestone_titles = match milestones {
-        Ok(milestones) => Some(
-            milestones
-                .into_iter()
-                .map(|m| facts::capped(&m.title, 100))
-                .collect(),
-        ),
-        Err(error) if error.ends_refresh() => return Err(error),
-        Err(error) => {
-            unread("milestones", &error);
-            None
-        }
-    };
+    // REST list responses do not attest the repository and would be discarded at snapshot load.
     Ok((
-        MilestoneContext {
-            reader_access: None,
-            public_repository_id: None,
-            release_tags,
-            milestone_titles,
-        },
-        notes,
+        MilestoneContext::default(),
+        vec![note(format!(
+            "Could not verify the releases and milestones of {} ({reason}). Milestone bonuses are left to the LLM.",
+            repo_name(repo)
+        ))],
     ))
 }
 

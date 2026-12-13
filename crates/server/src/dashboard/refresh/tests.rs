@@ -710,15 +710,19 @@ async fn world_with_pr_details(edit: impl FnOnce(&mut [Value])) -> World {
 }
 
 async fn world_with_fixture(name: &str, edit: impl FnOnce(&mut [Value])) -> World {
+    world_with_document(name, |v| edit(v.as_array_mut().unwrap())).await
+}
+
+async fn world_with_document(name: &str, edit: impl FnOnce(&mut Value)) -> World {
     let dir = tempfile::tempdir().unwrap();
     for entry in std::fs::read_dir(repo_root().join("fixtures/dashboard/github")).unwrap() {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
     }
     let file = dir.path().join(name);
-    let mut prs: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    edit(&mut prs);
-    std::fs::write(&file, serde_json::to_vec(&prs).unwrap()).unwrap();
+    let mut data = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    edit(&mut data);
+    std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
     world_in(
         Arc::new(NoopRanker),
         Duration::from_secs(120),
