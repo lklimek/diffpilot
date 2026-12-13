@@ -56,7 +56,6 @@ const CLEANED: &[&str] = &[
     "working_sessions",
 ];
 const NEW: &[&str] = &[
-    "pr_head_sources",
     "app_repositories",
     "comment_decision_origins",
     "comment_visits",
