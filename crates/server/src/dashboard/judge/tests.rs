@@ -6578,11 +6578,31 @@ async fn public_catalogue_denial_before_repair_reservation_keeps_only_the_siblin
 
 #[tokio::test]
 async fn renewed_issue_floor_rebuilds_an_identical_paid_repair() {
+    renewed_issue_repair(RankMode::Scan).await;
+}
+
+#[tokio::test]
+async fn renewed_issue_floor_preserves_only_the_admitted_bulk_repair() {
+    renewed_issue_repair(RankMode::ScanWithRejudge).await;
+}
+
+async fn renewed_issue_repair(mode: RankMode) {
     let h = harness().await;
     let mut target = issue(1, "Release");
     target.facts.body = "a".repeat(301);
     let mut snap = snapshot(vec![], vec![target, issue(2, "Sibling")], vec![]);
-    let run = h.rank("u1", &snap).await;
+    if mode == RankMode::ScanWithRejudge {
+        let current = issue(3, "Current");
+        let prior = snapshot(
+            vec![],
+            vec![issue(1, "Older title"), current.clone()],
+            vec![],
+        );
+        h.rank_all("u1", &prior).await;
+        snap.issues.push(current);
+    }
+    let charged = h.sent_since(now()).await;
+    let run = h.rank_mode("u1", &snap, mode).await;
     let (first, input) = h.claim_input("u1").await;
     assert_eq!(input.items.len(), 2);
 
@@ -6611,6 +6631,10 @@ async fn renewed_issue_floor_rebuilds_an_identical_paid_repair() {
         candidates(&snap, LlmLanguage::En)[0].fingerprint,
         fingerprint
     );
+    // A replacement that became outdated only after selection has no bulk slot.
+    if mode == RankMode::ScanWithRejudge {
+        snap.issues[2].facts.title = "Changed after selection".to_owned();
+    }
     h.db()
         .dashboard()
         .replace_current_snapshot(DEFAULT_TENANT, "u1", run, &snap)
@@ -6623,12 +6647,19 @@ async fn renewed_issue_floor_rebuilds_an_identical_paid_repair() {
         .await;
     assert_eq!(items, 2);
     assert_eq!(h.ranked("u1", run).await.judged, 2);
-    assert_eq!(h.sent_since(now()).await, 4);
+    assert_eq!(h.sent_since(now()).await - charged, 4);
+    let mut retried = vec![];
     for job in h.jobs(run).await {
         if job.id != first.id {
             assert_eq!(job.generation, 1);
+            let retry = JudgeWorkInput::from_prompt(&job.spec.prompt).unwrap();
+            retried.extend(retry.items.into_iter().map(|item| item.key));
         }
     }
+    retried.sort();
+    let mut admitted: Vec<_> = input.items.into_iter().map(|item| item.key).collect();
+    admitted.sort();
+    assert_eq!(retried, admitted);
 }
 
 #[tokio::test]

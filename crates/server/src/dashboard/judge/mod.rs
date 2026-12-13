@@ -317,7 +317,8 @@ struct Ranking<'a> {
     language: LlmLanguage,
     /// Never-judged items left behind by the caps.
     left_provisional_keys: Vec<ItemKey>,
-    bulk_rejudge_keys: Vec<ItemKey>,
+    /// Selected replacements still awaiting a judgement, bound to their original inputs.
+    bulk_rejudges: std::collections::BTreeMap<ItemKey, String>,
     /// Fallback results for private answers rejected in this attempt stay with the payer.
     reader_only: HashMap<ItemKey, Option<TargetProof>>,
     repairs: HashMap<ItemKey, Repair>,
@@ -339,7 +340,7 @@ impl<'a> Ranking<'a> {
             zone: TimeZone::UTC,
             language: LlmLanguage::En,
             left_provisional_keys: Vec::new(),
-            bulk_rejudge_keys: Vec::new(),
+            bulk_rejudges: Default::default(),
             reader_only: HashMap::new(),
             repairs: HashMap::new(),
             private_access: Default::default(),
@@ -576,7 +577,8 @@ impl<'a> Ranking<'a> {
                 return false;
             }
             bulk_room -= 1;
-            self.bulk_rejudge_keys.push(q.item.key.clone());
+            self.bulk_rejudges
+                .insert(q.item.key.clone(), q.fingerprint.clone());
             true
         });
         let take = queue.len().min(room);
@@ -602,7 +604,8 @@ impl<'a> Ranking<'a> {
             let free = (before - selected.len()).min(deferred.len());
             for next in deferred.drain(..free) {
                 if !next.requested && !next.new {
-                    self.bulk_rejudge_keys.push(next.item.key.clone());
+                    self.bulk_rejudges
+                        .insert(next.item.key.clone(), next.fingerprint.clone());
                 }
                 queue.push(next);
             }
@@ -1090,6 +1093,10 @@ impl<'a> Ranking<'a> {
         rejudge_outdated: bool,
     ) -> (Vec<Queued>, u32) {
         let rules = ScoreRules::new(&snapshot.own_login, &snapshot.settings);
+        // A renewed source may eject an admitted replacement from the inner queue.
+        // Consume its admission once. rank_queue rechecks access and both caps before
+        // recording the replacements that are still eligible on this drain.
+        let admitted = std::mem::take(&mut self.bulk_rejudges);
         let mut queue = Vec::new();
         let mut reused = 0;
         for candidate in candidates.iter().filter(|c| c.asked()) {
@@ -1126,7 +1133,15 @@ impl<'a> Ranking<'a> {
                 reused += 1;
                 continue;
             }
-            if body.is_some() && !requested && !rejudge_outdated && !localization {
+            let fingerprint = candidate
+                .neutral
+                .as_ref()
+                .map_or_else(|| candidate.fingerprint.clone(), |n| n.fingerprint());
+            if body.is_some()
+                && !requested
+                && !rejudge_outdated
+                && admitted.get(&candidate.item.key) != Some(&fingerprint)
+            {
                 continue;
             }
             let inherited = record
@@ -1167,10 +1182,7 @@ impl<'a> Ranking<'a> {
                 ),
                 todos,
                 item,
-                fingerprint: candidate
-                    .neutral
-                    .as_ref()
-                    .map_or_else(|| candidate.fingerprint.clone(), |n| n.fingerprint()),
+                fingerprint,
                 neutral: candidate.neutral.clone(),
                 force: body.is_some() && !localization,
                 new: body.is_none(),
@@ -1758,10 +1770,10 @@ impl<'a> Ranking<'a> {
                 shared_answers.clear();
             }
         }
-        let before = self.bulk_rejudge_keys.len();
-        self.bulk_rejudge_keys
-            .retain(|key| !judgements.iter().any(|j| &j.item_key == key));
-        let progress = if self.bulk_rejudge_keys.len() < before {
+        let before = self.bulk_rejudges.len();
+        self.bulk_rejudges
+            .retain(|key, _| !judgements.iter().any(|j| &j.item_key == key));
+        let progress = if self.bulk_rejudges.len() < before {
             let (tenant, user) = self.scope();
             let mut record = self
                 .state
@@ -1769,10 +1781,7 @@ impl<'a> Ranking<'a> {
                 .dashboard()
                 .refresh(tenant, user, self.run.refresh_id)
                 .await?;
-            record
-                .progress
-                .bulk_rejudge_keys
-                .clone_from(&self.bulk_rejudge_keys);
+            record.progress.bulk_rejudge_keys = self.bulk_rejudges.keys().cloned().collect();
             Some((record.progress, record.log))
         } else {
             None
@@ -1855,9 +1864,7 @@ impl<'a> Ranking<'a> {
         progress
             .left_provisional_keys
             .clone_from(&self.left_provisional_keys);
-        progress
-            .bulk_rejudge_keys
-            .clone_from(&self.bulk_rejudge_keys);
+        progress.bulk_rejudge_keys = self.bulk_rejudges.keys().cloned().collect();
         if !progress.steps.iter().any(|s| s.key == ScanStepKey::Ranking) {
             progress.steps.push(ScanStep {
                 key: ScanStepKey::Ranking,
