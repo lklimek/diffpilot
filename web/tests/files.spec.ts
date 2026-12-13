@@ -78,16 +78,20 @@ test("line numbers select lines (click, Shift+click, drag); the permalink reopen
   await expect(page).toHaveURL(/line=100&end=102$/);
   await expect(inspectorTitle(page)).toHaveText("Your selection · client.rs lines 100–102");
   await expect(page.locator("[data-selected-line]")).toHaveCount(3);
-  // Drag over line numbers.
+  // Keep the intended endpoint fixed while the starting selection renders under the pointer.
   await number(104).hover();
+  const end = await number(106).boundingBox();
+  expect(end).not.toBeNull();
   await page.mouse.down();
-  await number(106).hover();
+  await expect(inspectorTitle(page)).toHaveText("Your selection · client.rs line 104");
+  await page.mouse.move(end!.x + end!.width / 2, end!.y + end!.height / 2);
   await page.mouse.up();
   await expect(inspectorTitle(page)).toHaveText("Your selection · client.rs lines 104–106");
   // The permalink opens the same selection after a reload, without a new history entry per click.
   const url = page.url();
   await page.reload();
   await expect(inspectorTitle(page)).toHaveText("Your selection · client.rs lines 104–106");
+  await expect(number(104)).toBeInViewport();
   expect(page.url()).toBe(url);
   await inspector(page).getByRole("button", { name: "Ask about these lines" }).click();
   const chat = page.getByRole("dialog", { name: "Ask" });

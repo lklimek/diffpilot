@@ -808,15 +808,17 @@ export function CodeView({
     [flashLine, lines.side],
   );
   useFlashTarget(view, flash);
+  // Center tour evidence, but keep visible line numbers stationary while selecting in Files.
+  const revealBlock = selection === undefined ? "center" : "nearest";
   useEffect(() => {
     if (revealLine === undefined) return;
     const frame = requestAnimationFrame(() => {
       view.current
         ?.querySelector<HTMLElement>(`[data-line="${revealLine}"][data-side="${lines.side}"]`)
-        ?.scrollIntoView?.({ block: "center", inline: "nearest" });
+        ?.scrollIntoView?.({ block: revealBlock, inline: "nearest" });
     });
     return () => cancelAnimationFrame(frame);
-  }, [revealLine, lines.path, lines.side, lines.from, lines.to]);
+  }, [revealLine, revealBlock, lines.path, lines.side, lines.from, lines.to]);
   // Lines (and `file`) the reader opened or closed; the rest follow `revealComment`.
   const [toggled, setToggled] = useState<ReadonlyMap<string, boolean>>(new Map());
   // One highlight call (one budget) for the range and its removed blocks, the range first.
