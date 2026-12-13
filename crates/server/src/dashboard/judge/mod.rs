@@ -191,14 +191,42 @@ enum BatchEnd {
 
 type Claims = HashMap<String, AssessmentClaim>;
 
+/// The catalogue observation used by this prompt, independent of the PR or issue read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogueProof {
+    Reader(super::score::SourceObservation),
+    Public { repository: i64, floor: i64 },
+}
+
+impl CatalogueProof {
+    fn for_item(source: input::Source<'_>, item: &JudgeItem) -> Option<Self> {
+        let catalogue = match source {
+            input::Source::Pr(pr) if item.facts.release_context.is_some() => {
+                &pr.facts.milestone_context
+            }
+            input::Source::Issue(issue) => &issue.facts.milestone_context,
+            _ => return None,
+        };
+        if catalogue.public_repository_id.is_none() {
+            return catalogue.reader_access.map(Self::Reader);
+        }
+        let (repository, floor) = catalogue.public_proof()?;
+        (item.facts.release_context.is_some() || item.facts.milestone.is_some())
+            .then_some(Self::Public { repository, floor })
+    }
+
+    fn expired(self, now: Timestamp) -> bool {
+        matches!(self, Self::Reader(proof) if shared::expires_at(proof.observed_at) <= now)
+    }
+}
+
 /// An item queued for judgement.
 #[derive(Clone, Debug)]
 struct Queued {
     /// Snapshot floor and denial markers that belong to this exact queued payload.
     source: (i64, Vec<String>),
     scan_expires_at: Option<Timestamp>,
-    catalogue: Option<super::score::SourceObservation>,
-    public_catalogue: Option<(i64, i64)>,
+    catalogue: Option<CatalogueProof>,
     todos: Vec<db::repo::dashboard::TodoSource>,
     neutral: Option<shared::Neutral>,
     force: bool,
@@ -274,8 +302,8 @@ async fn rank(state: AppState, run: RankRun) {
 /// A repair can move to a new batch or a rebuilt queue while the payer waits.
 struct Repair {
     generation: u32,
-    /// Keep a reader's catalogue bound to the exact input that required it.
-    catalogue: Option<(super::score::SourceObservation, String)>,
+    /// Keep the original catalogue proof bound to the exact input that required it.
+    catalogue: Option<(CatalogueProof, String)>,
 }
 
 /// One ranking attempt in progress.
@@ -422,7 +450,7 @@ impl<'a> Ranking<'a> {
                 if let Some((proof, fingerprint)) =
                     self.repairs.get(key).and_then(|r| r.catalogue.as_ref())
                     && (Some(*proof) != q.catalogue
-                        || shared::expires_at(proof.observed_at) <= now
+                        || proof.expired(now)
                         || *fingerprint != q.fingerprint)
                 {
                     self.reader_only.insert(key.clone(), None);
@@ -792,7 +820,7 @@ impl<'a> Ranking<'a> {
             && (queued.neutral.is_none() || self.reserved_pull(queued).is_some())
             && queued
                 .catalogue
-                .is_none_or(|p| shared::expires_at(p.observed_at) > self.state.dashboard.now())
+                .is_none_or(|p| !p.expired(self.state.dashboard.now()))
             && !self.withheld(key)
             && (!self.private_access.requires_reader(key)
                 || self.reader_only.contains_key(key)
@@ -1130,20 +1158,8 @@ impl<'a> Ranking<'a> {
                 )
                 .cloned()
                 .collect();
-            let catalogue = match candidate.source {
-                input::Source::Pr(pr) if item.facts.release_context.is_some() => {
-                    &pr.facts.milestone_context
-                }
-                input::Source::Issue(issue) => &issue.facts.milestone_context,
-                _ => &Default::default(),
-            };
             queue.push(Queued {
-                public_catalogue: catalogue.public_proof().filter(|_| {
-                    item.facts.release_context.is_some() || item.facts.milestone.is_some()
-                }),
-                catalogue: catalogue
-                    .reader_access
-                    .filter(|_| catalogue.public_repository_id.is_none()),
+                catalogue: CatalogueProof::for_item(candidate.source, &item),
                 scan_expires_at: self.private_access.scan_expiry(&item.key),
                 source: (
                     self.private_access.floor(&item.key),
@@ -1298,12 +1314,12 @@ impl<'a> Ranking<'a> {
         let mut expires_at = None;
         for q in items {
             let key = &q.item.key;
-            if let Some((repository, floor)) = q.public_catalogue {
+            if let Some(CatalogueProof::Public { repository, floor }) = q.catalogue {
                 markers.entry(floor).or_insert_with(Vec::new).extend(
                     db::repo::dashboard::PrivateSource::public_catalogue_markers(repository),
                 );
             }
-            if let Some(catalogue) = q.catalogue {
+            if let Some(CatalogueProof::Reader(catalogue)) = q.catalogue {
                 expires_at = expires_at
                     .into_iter()
                     .chain(Some(shared::expires_at(catalogue.observed_at)))

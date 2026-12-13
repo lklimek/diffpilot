@@ -3003,7 +3003,6 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
     );
     let candidates = candidates(&snap, LlmLanguage::En);
     let queued = Queued {
-        public_catalogue: None,
         catalogue: None,
         source: (0, vec![]),
         todos: Vec::new(),
@@ -6429,6 +6428,22 @@ fn require_catalogue(snap: &mut Snapshot) {
     target.facts.milestone_context.reader_access = Some(catalogue_observed(snap.scanned_at));
 }
 
+fn public_catalogue(snap: &mut Snapshot) {
+    for pr in &mut snap.pull_requests {
+        pr.private = false;
+        pr.confirmed_public = true;
+        pr.private_observed_at = None;
+        pr.private_watermark = None;
+        if pr.facts.milestone_context.reader_access.is_some() {
+            pr.facts.milestone_context.public_repository_id = Some(42);
+        }
+    }
+    for issue in &mut snap.issues {
+        issue.private = false;
+        issue.facts.milestone_context.public_repository_id = Some(42);
+    }
+}
+
 async fn deny_catalogue(h: &Harness) {
     h.db()
         .queue_source_denials(
@@ -6530,6 +6545,74 @@ fn catalogue_target(pull: bool) -> Snapshot {
 }
 
 #[tokio::test]
+async fn public_catalogue_denial_before_repair_reservation_keeps_only_the_sibling() {
+    let h = harness().await;
+    let mut snap = private_pair(h.state.dashboard.now());
+    require_catalogue(&mut snap);
+    public_catalogue(&mut snap);
+    let run = h.rank("u1", &snap).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    assert!(first.spec.prompt.contains("private-release"));
+    deny_catalogue(&h).await;
+    fail_paid(&h, &first).await;
+    let sent = h
+        .serve_until_ended("u1", run, |input| {
+            assert_eq!(input.items.len(), 1);
+            assert_eq!(input.items[0].key, key(202));
+            succeeded(neutral(input))
+        })
+        .await;
+    assert_eq!(sent, (1, 1));
+    assert_eq!(h.sent_since(now()).await, 3);
+    assert_eq!(
+        h.jobs(run)
+            .await
+            .iter()
+            .find(|job| job.id != first.id)
+            .unwrap()
+            .generation,
+        1
+    );
+}
+
+#[tokio::test]
+async fn public_catalogue_renewal_cannot_rebind_an_already_paid_repair() {
+    let h = harness().await;
+    let mut snap = catalogue_target(true);
+    public_catalogue(&mut snap);
+    let run = h.rank("u1", &snap).await;
+    let first = h.claim().await;
+    assert!(first.spec.prompt.contains("private-release"));
+    deny_catalogue(&h).await;
+    // The content is identical, but a new read supplied it after denial.
+    let dashboard = h.db().dashboard();
+    let floor = dashboard
+        .reader_generation(DEFAULT_TENANT, "u1")
+        .await
+        .unwrap();
+    assert!(floor > 0);
+    snap.pull_requests[0]
+        .facts
+        .milestone_context
+        .reader_access
+        .as_mut()
+        .unwrap()
+        .generation = floor;
+    dashboard
+        .replace_current_snapshot(DEFAULT_TENANT, "u1", run, &snap)
+        .await
+        .unwrap();
+    fail_paid(&h, &first).await;
+    let sent = h
+        .serve_until_ended("u1", run, |input| succeeded(neutral(input)))
+        .await;
+    assert_eq!(sent, (0, 0));
+    assert_eq!(h.sent_since(now()).await, 1);
+    assert_eq!(h.jobs(run).await.len(), 1);
+}
+
+#[tokio::test]
 async fn catalogue_denial_before_claim_rebuilds_only_an_unpaid_first_run() {
     for (pull, paid) in [(true, false), (true, true), (false, false), (false, true)] {
         let h = harness().await;
@@ -6604,10 +6687,23 @@ async fn check_cancelled_usage(h: &Harness, job: &JobRecord, expected: Usage) {
 
 #[tokio::test]
 async fn resumed_catalogue_denial_rebuilds_only_a_zero_usage_job() {
+    resumed_catalogue_denial(false).await;
+}
+
+#[tokio::test]
+async fn public_catalogue_denial_after_pause_rebuilds_only_unpaid_work() {
+    resumed_catalogue_denial(true).await;
+}
+
+async fn resumed_catalogue_denial(public: bool) {
     for pull in [true, false] {
         for input_tokens in [0, 1] {
             let h = harness().await;
-            let run = h.rank_private("u1", &catalogue_target(pull)).await;
+            let mut snap = catalogue_target(pull);
+            if public {
+                public_catalogue(&mut snap);
+            }
+            let run = h.rank_private("u1", &snap).await;
             let first = h.claim().await;
             assert!(first.spec.prompt.contains("private-release"));
             let usage = Usage {

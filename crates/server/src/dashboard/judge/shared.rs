@@ -486,6 +486,7 @@ pub(super) struct PrivateAccess {
 }
 
 struct PaidTarget {
+    catalogue: Option<super::CatalogueProof>,
     issue_generation: Option<i64>,
     family: String,
     binding: Option<i64>,
@@ -608,6 +609,7 @@ impl PrivateAccess {
                 access.targets.insert(
                     key.clone(),
                     PaidTarget {
+                        catalogue: super::CatalogueProof::for_item(c.source, &c.item),
                         issue_generation: proof.map(|p| p.generation),
                         family: c.fingerprint.clone(),
                         binding: proof.map(|p| p.repository_id),
@@ -657,6 +659,7 @@ impl PrivateAccess {
             access.targets.insert(
                 key.clone(),
                 PaidTarget {
+                    catalogue: super::CatalogueProof::for_item(c.source, &n.item),
                     issue_generation: None,
                     family: n.family.clone(),
                     binding: id,
@@ -786,7 +789,8 @@ impl PrivateAccess {
                 if self.todos.get(&id).is_some_and(|(_, fingerprint)| fingerprint == &queued.fingerprint));
         };
         let markers = self.paid_markers(key, None);
-        !queued.source.1.is_empty()
+        queued.catalogue == target.catalogue
+            && !queued.source.1.is_empty()
             && queued
                 .neutral
                 .as_ref()
