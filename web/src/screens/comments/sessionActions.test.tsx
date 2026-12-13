@@ -25,7 +25,12 @@ function twoReaders() {
   let login = "alice";
   const token = () => (login === "alice" ? me.csrf_token : "bob-session");
   server.use(
-    http.get("/api/v1/me", () => HttpResponse.json({ user: { ...me.user, login }, csrf_token: token() })),
+    http.get("/api/v1/me", () =>
+      HttpResponse.json(
+        { user: { ...me.user, login }, csrf_token: token() },
+        { headers: { "X-Stream-Reader": login + "-stream" } },
+      ),
+    ),
     http.post("/api/v1/pr/resolve", ({ request }) =>
       request.headers.get("x-csrf-token") === token() ? HttpResponse.json(resolvedPr()) : changed(),
     ),
@@ -226,7 +231,7 @@ it.each([
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   renderRoute(path, client);
   if (label === "Retry" || label === "Confirm cancel") {
-    const url = "/api/v1/analyses/" + liveAnalysis().id + "/events";
+    const url = "/api/v1/analyses/" + liveAnalysis().id + "/events?reader=alice-stream";
     await waitFor(() => expect(FakeEventSource.latest(url)).toBeDefined());
     act(() =>
       FakeEventSource.latest(url).emit({
