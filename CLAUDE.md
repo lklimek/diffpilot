@@ -20,7 +20,8 @@ walked step by step, with LLM analysis (container app-server) clearly separated 
   Agent GitHub access uses `gh` and a per-job read-only tmpfs token file; hosted web search stays disabled.
 - Workers egress via Squid, with LAN denied except MemCan. Gateway reaches fixed upstreams directly.
 - Analytic sessions belong to (PR,payer); Ask forks only its payer's analytic volume, otherwise uses a context pack.
-- Only `runner::provider` and `server::gateway` know Codex. Runner gains launcher mode and gateway admin client,
+- Codex session and upstream protocols belong to `runner::provider` and `server::gateway`.
+  `runner::launcher` owns the worker environment and fixed app-server proxy command. Runner has a gateway admin client,
   still no DB or GitHub API client. Gateway may use secrets/config/contracts, never db.
 - Full fixed thread config on start/fork/resume; existing threads attach/resume before operations; CS1 cwd `/work`.
 - Server and worker checker format v3 are rebuilt together. JobSpec stays self-contained; model selection,
@@ -46,7 +47,7 @@ walked step by step, with LLM analysis (container app-server) clearly separated 
   volume still serves one job at a time. The launcher enforces the deployment's worker limit.
 - Flow jobs write tagged `out/flow.md` and run `sr-check`; server and checker share `analysis::tagged` (ADR-014).
   Format version 3 (incidental changes): server and worker images are rebuilt together. Plan, PR context and Ask keep JSON.
-- Only `runner::provider` and `server::gateway` know Codex; only `analysis::tech` (TechPlugin) knows path/line rules and call hierarchy
+- Only `analysis::tech` (TechPlugin) knows path/line rules and call hierarchy
   (`generic` returns `None` in v1).
 - Every UI block is a self-contained component in `web/src/components/`: props in, callbacks out, no fetching,
   no router; screens only arrange.

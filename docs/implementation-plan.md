@@ -153,7 +153,7 @@ GitHub client code and the App private key only in `server::github`. Enforced by
 | A2 | All DB code in `crates/db`; its public API exposes no sqlx types (brief §6) | A1 script + review |
 | A3 | Pipeline and Ask talk only to `JobExecutor` (`submit`, `events`, `cancel`, `cancel_analysis`); `QueueExecutor` is the only v1 impl; no server code assumes a long-lived runner or a shared filesystem (brief §5 items 1–5) | review; grep server for runner paths/volumes |
 | A4 | `JobSpec` self-contained; runner core is `execute(JobSpec, EventSink) -> JobResult`; loop is a thin wrapper; a job succeeds with an empty cache and an empty session store | runner tests with empty cache and store |
-| A5 | Only `runner::provider` knows Codex flags, events, config, resume and compaction; the rest sees normalised events and typed errors | review |
+| A5 | `runner::provider` owns Codex session flags, events, config, resume and compaction (ADR-025 container and gateway boundaries below) | review |
 | A6 | Only `analysis::tech` knows path globs / line regexes; `TechPlugin` = `detect`, `classify`, `call_hierarchy -> Option<..>`; `generic` returns `None` | unit test |
 | A7 | Every UI block is a self-contained component: props in, callbacks out; no fetching, router hooks or screen imports in `web/src/components/**`; screens only arrange (brief §5 Frontend structure) | ESLint `no-restricted-imports` |
 | A8 | Contract types only from `crates/contracts`; no hand-written TS duplicates; generated files current | drift test (§5) |
@@ -275,7 +275,8 @@ succeeded | failed | cancelled | paused{resumes_at}`; expired lease → `queued`
 ### 5.4 Security design (v1.3, ADR-025)
 
 Containers are the boundary. The launcher alone holds Docker access and has no network; runner has no DB or
-GitHub API client. Only `runner::provider` and `server::gateway` know Codex; gateway may use config/secrets/
+GitHub API client. Codex protocol ownership is split between `runner::provider` and `server::gateway`;
+`runner::launcher` owns the worker environment and proxy command (container contracts). Gateway may use config/secrets/
 contracts, never db. Database access remains through `db::repo::{write_tx,read_tx}`. JobSpec, select_model,
 fake provider and configured MemCan remain the existing seams. Server and worker checker format v3 are rebuilt
 together. The [container contracts](contracts/containers.md) define CCR1–CCR13; the

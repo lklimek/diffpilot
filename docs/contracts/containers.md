@@ -2,7 +2,9 @@
 
 The Rust source in `crates/contracts/{src/runtime.rs,src/launcher.rs,src/gateway.rs}` is authoritative for the
 provider-neutral wire shapes. JSON Schemas are generated in `schemas/runtime/`, and public/common TypeScript
-in `web/src/api/generated/types.ts`. Codex JSON-RPC shapes remain local to `runner::provider`.
+in `web/src/api/generated/types.ts`. `runner::provider` owns Codex JSON-RPC and session handling.
+`runner::launcher` sets the container’s Codex directories and attaches the fixed `codex app-server proxy`
+command to the worker socket. `server::gateway` owns upstream authentication and transport.
 
 | ID | Contract | Enforcement owner |
 |---|---|---|

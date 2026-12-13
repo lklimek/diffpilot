@@ -11,6 +11,7 @@ use analysis::deps::{
     DefinitionQuery, DependencyMap, FileLine, MapLimit, MapStatus, Target,
 };
 use analysis::diff::{FileDiff, FileStatus, Hunk};
+use analysis::tech::{Rust, TechPlugin};
 use contracts::agent::plan::{PlanCrateNote, PlanOutput};
 use contracts::api::analyses::AnalysisSummary;
 use contracts::api::deps::{
@@ -159,7 +160,7 @@ async fn compute(
     let sources: Vec<(String, Vec<u32>)> = files
         .iter()
         .filter(|file| {
-            !file.binary && file.status != FileStatus::Deleted && file.path.ends_with(".rs")
+            !file.binary && file.status != FileStatus::Deleted && Rust.detect(&file.path)
         })
         .map(|file| {
             let mut added: Vec<u32> = file

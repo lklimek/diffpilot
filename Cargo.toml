@@ -32,6 +32,9 @@ ipnet = "2.12.2"
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"] }
 uuid = { version = "1.29.2", features = ["v4", "serde"] }
 base64 = "0.23.1"
+# The launcher Engine API and provider WebSocket framing are tested with these exact versions.
+bollard = "=0.21.1"
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 # Runner: process-group signals and O_NOFOLLOW opens without unsafe code.
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 

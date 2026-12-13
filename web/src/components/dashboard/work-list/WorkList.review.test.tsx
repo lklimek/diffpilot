@@ -23,6 +23,7 @@ describe("WorkList: comments of a P0 alarm pull request (owner 2026-11-23)", () 
       items={[item]}
       kinds={ALL_KINDS}
       onKindsChange={vi.fn()}
+      onNavigate={vi.fn()}
       reviewHref={reviewHref}
       commentsHref={commentsHref}
       onWatch={vi.fn()}
@@ -61,6 +62,7 @@ describe("WorkList: Watch on a private pull request (RW1 reads public repositori
         items={[hidden]}
         kinds={ALL_KINDS}
         onKindsChange={vi.fn()}
+        onNavigate={vi.fn()}
         reviewHref={reviewHref}
         commentsHref={commentsHref}
         onWatch={vi.fn()}
@@ -86,6 +88,7 @@ it("a ranked PR without comment counts always has a Comments action", () => {
       items={[pr]}
       kinds={ALL_KINDS}
       onKindsChange={vi.fn()}
+      onNavigate={vi.fn()}
       reviewHref={reviewHref}
       commentsHref={commentsHref}
       now={NOW}
