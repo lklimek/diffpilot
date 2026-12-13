@@ -238,7 +238,7 @@ impl Bindings {
                         scope
                             .checks
                             .values()
-                            .any(|targets| targets.contains_key(&key))
+                            .any(|targets| targets.pulls.contains_key(&key))
                     })
                 {
                     receipt.denied.insert(PrivateSource::Pull(id, n).marker());
@@ -408,6 +408,14 @@ impl Bindings {
                 receipt.observe(&name, denied_number, None);
             }
             if signed.is_none() {
+                if which == Boundary::Repository {
+                    // A targeted refresh can leave multiple repository IDs under the same name.
+                    for (id, (canonical, _)) in &self.identities {
+                        if Some(*id) != bound && canonical == &name {
+                            self.deny(*id, None, &mut receipt.denied);
+                        }
+                    }
+                }
                 self.denials.insert(
                     (name, denied_number),
                     NamedDenial {
@@ -450,7 +458,12 @@ struct CheckingTarget {
 }
 
 type ReaderObservers = Arc<Mutex<Observers>>;
-type CheckingTargets = BTreeMap<(String, u32), (ItemKey, CheckingTarget)>;
+#[derive(Default, Debug)]
+struct CheckingTargets {
+    pulls: BTreeMap<(String, u32), (ItemKey, CheckingTarget)>,
+    /// Retain the first canonical name even if the target has not received its Q2 identity yet.
+    names: BTreeMap<i64, String>,
+}
 
 pub(crate) struct TargetCheck {
     scope: ReaderObservers,
@@ -486,7 +499,17 @@ impl Receipt<'_> {
             });
         }
         for targets in scope.checks.values_mut() {
-            for ((repo, n), (_, target)) in targets {
+            let renamed = identity.is_some_and(|(id, _)| {
+                targets.names.entry(id).or_insert_with(|| name.to_owned()) != name
+            });
+            for ((repo, n), (_, target)) in &mut targets.pulls {
+                if let Some((id, _)) = identity
+                    && ((repo == name && renamed)
+                        || (repo != name && target.identity.is_some_and(|known| known.0 == id)))
+                {
+                    target.denied = true;
+                    self.denied.insert(PrivateSource::Repository(id).marker());
+                }
                 if repo == name && number.is_none_or(|wanted| wanted == *n) {
                     if let Some(seen) = identity {
                         target.denied |=
@@ -591,7 +614,13 @@ impl SourceObservers {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .checks
-            .insert(id, targets);
+            .insert(
+                id,
+                CheckingTargets {
+                    pulls: targets,
+                    ..Default::default()
+                },
+            );
         TargetCheck { scope, id }
     }
 }
@@ -607,7 +636,7 @@ impl TargetCheck {
             .checks
             .get(&self.id)
             .into_iter()
-            .flat_map(|targets| targets.values())
+            .flat_map(|targets| targets.pulls.values())
             .filter(|(_, t)| t.denied)
             .map(|(key, _)| key.clone())
             .collect();

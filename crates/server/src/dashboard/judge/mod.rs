@@ -1830,12 +1830,17 @@ pub(super) async fn request_rejudge(
         if matches!(candidate.source, input::Source::Pr(pr) if !(pr.bound_public() && n.confirmed_public))
         {
             let generation = snapshot.private_generation.unwrap_or(0);
-            let denied = dashboard.denial_versions(tenant, user, generation).await?;
+            let pending = record.as_ref().and_then(StoredJudgement::private_request);
+            let floor = pending
+                .as_ref()
+                .map_or(generation, |p| generation.min(p.generation));
+            let denied = dashboard.denial_versions(tenant, user, floor).await?;
             let mut check = shared::PrivateAccess::for_recheck(
                 &candidates,
                 state.dashboard.now(),
                 generation,
                 denied,
+                pending.as_ref().map(|p| (key, p)),
             )
             .open(
                 &mut hits,
@@ -1851,7 +1856,11 @@ pub(super) async fn request_rejudge(
                 .remove(key)
                 .filter(|p| p.expires_at > state.dashboard.now())
                 .ok_or(DbError::NotFound)?;
-            proof.local = invalid || check.affected.contains(key) || !localize || !n.is_private();
+            proof.local = pending.is_some_and(|p| p.local)
+                || invalid
+                || check.affected.contains(key)
+                || !localize
+                || !n.is_private();
             authorization = Some(proof);
         }
         if let Some(answers) = hits.get(key)
@@ -1886,20 +1895,7 @@ pub(super) async fn request_rejudge(
             || (record.rejudge_requested_at.is_some()
                 && targets.is_none_or(|targets| targets.contains(key)))
         {
-            if let (Some(requested), Some(mut proof)) = (record.rejudge_requested_at, authorization)
-            {
-                if let Some(previous) = record.private_request() {
-                    let local = previous.local || proof.local;
-                    if previous.repository_id == proof.repository_id
-                        && previous.visibility == proof.visibility
-                        && previous.facts == proof.facts
-                        && previous.generation == proof.generation
-                        && previous.expires_at > proof.expires_at
-                    {
-                        proof = previous;
-                    }
-                    proof.local = local;
-                }
+            if let (Some(requested), Some(proof)) = (record.rejudge_requested_at, authorization) {
                 dashboard
                     .request_rejudgements(tenant, user, keys, requested, Some(proof))
                     .await?;

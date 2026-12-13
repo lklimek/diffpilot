@@ -500,9 +500,18 @@ impl PrivateAccess {
         now: Timestamp,
         generation: i64,
         versions: BTreeMap<String, i64>,
+        pending: Option<(&ItemKey, &TargetProof)>,
     ) -> Self {
-        let current = versions.values().copied().max().unwrap_or(generation);
+        let current = versions.values().copied().fold(generation, i64::max);
         let mut access = Self::from_scan(candidates, None, generation, versions);
+        if let Some((key, proof)) = pending
+            && access.current(key, proof, now)
+            && access.previous.get(key).is_none_or(|old| {
+                (proof.expires_at, proof.generation) > (old.expires_at, old.generation)
+            })
+        {
+            access.previous.insert(key.clone(), proof.clone());
+        }
         // Old target evidence keeps its snapshot floor; a required live manifest check starts at the current floor.
         access.generation = current;
         access.sources = candidates
@@ -699,9 +708,18 @@ impl PrivateAccess {
             let live = verified.get(key).map(|((id, class), family)| {
                 target_proof(*id, class, fact_digest(family).into(), floor, started)
             });
-            let proof = live.as_ref().or_else(|| self.previous.get(key));
-            if let Some(p) = proof
-                && self.admitted(key, p, &denied)
+            let previous = self.previous.get(key).filter(|p| {
+                live.as_ref().is_none_or(|q| {
+                    p.repository_id == q.repository_id
+                        && p.visibility == q.visibility
+                        && p.facts == q.facts
+                })
+            });
+            if let Some(p) = live
+                .iter()
+                .chain(previous)
+                .filter(|p| self.admitted(key, p, &denied))
+                .max_by_key(|p| (p.expires_at, p.generation))
             {
                 invalid.grants.insert(key.clone(), p.clone());
             } else {
