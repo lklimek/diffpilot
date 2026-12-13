@@ -762,7 +762,7 @@ impl<'a> Ranking<'a> {
             generation,
             denied,
         );
-        access.public = shared::public_observations(snapshot);
+        access.public = shared::public_observations(snapshot, candidates);
         Ok(access)
     }
 
@@ -2029,7 +2029,7 @@ async fn judgements(
         .dashboard()
         .judgements(&scope.tenant_id, &scope.user_id, &keys)
         .await?;
-    let observed = shared::public_observations(snapshot);
+    let observed = shared::public_observations(snapshot, &candidates);
     let invalid =
         shared::invalid_imports(state, scope, &candidates, &stored, &observed, None).await?;
     let mut applying = HashMap::new();
@@ -2191,7 +2191,7 @@ pub(super) async fn request_rejudge(
         .await?
         .into_iter()
         .next();
-    let observed = shared::public_observations(&snapshot);
+    let observed = shared::public_observations(&snapshot, &candidates);
     let admission = shared::invalid_imports(
         state,
         scope,
@@ -2445,7 +2445,7 @@ pub(crate) async fn capped_count(
         },
         &candidates,
         &judged,
-        &shared::public_observations(&snapshot),
+        &shared::public_observations(&snapshot, &candidates),
         None,
     )
     .await?;

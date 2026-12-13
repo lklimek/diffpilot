@@ -39,7 +39,14 @@ pub(super) struct Neutral {
     pub(super) public_source: Option<PublicSource>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn digest(item: &JudgeItem, node: Option<&str>) -> Result<[u8; 32], serde_json::Error> {
+    #[cfg(test)]
+    DIGEST_CALLS.set(DIGEST_CALLS.get() + 1);
     Ok(Sha256::digest(serde_json::to_vec(&(node, item))?).into())
 }
 
@@ -256,7 +263,27 @@ impl InvalidImports {
     }
 }
 
-pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
+pub(super) fn public_observations(
+    snapshot: &Snapshot,
+    candidates: &[Candidate<'_>],
+) -> PublicObservations {
+    // Reuse only the exact snapshot row. A matching PR key alone cannot attest its contents.
+    let prepared: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let Source::Pr(pr) = candidate.source else {
+                return None;
+            };
+            let neutral = candidate.neutral.as_ref()?;
+            Some((
+                std::ptr::from_ref(pr),
+                (
+                    neutral.public_source?,
+                    neutral.item.facts.release_context.is_some(),
+                ),
+            ))
+        })
+        .collect();
     let rules = super::ScoreRules::new(&snapshot.own_login, &snapshot.settings);
     snapshot
         .pull_requests
@@ -269,15 +296,27 @@ pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
                     *id > 0 && pr.confirmed_public && !pr.private && !pr.auto_judge_blocked
                 })
                 .and_then(|repository| {
-                    let scored = crate::dashboard::score::score_pr(
-                        &rules,
-                        &pr.facts,
-                        None,
-                        snapshot.scanned_at,
-                    )
-                    .ok()?;
-                    let release = input::release_context(&scored, &pr.facts.milestone_context);
-                    let catalogue_generation = if release.is_some() {
+                    let (source, uses_catalogue) = match prepared.get(&std::ptr::from_ref(pr)) {
+                        Some(&prepared) => prepared,
+                        None => {
+                            // Waiting PRs and snapshot-only callers have no prepared item.
+                            let node = pr.node_id.as_deref().filter(|id| !id.is_empty())?;
+                            let scored = crate::dashboard::score::score_pr(
+                                &rules,
+                                &pr.facts,
+                                None,
+                                snapshot.scanned_at,
+                            )
+                            .ok()?;
+                            let release =
+                                input::release_context(&scored, &pr.facts.milestone_context);
+                            let uses_catalogue = release.is_some();
+                            let facts =
+                                digest(&input::neutral_pr(pr, &key, release), Some(node)).ok()?;
+                            (PublicSource { repository, facts }, uses_catalogue)
+                        }
+                    };
+                    let catalogue_generation = if uses_catalogue {
                         let (id, floor) = pr.facts.milestone_context.public_proof()?;
                         if id != repository {
                             return None;
@@ -286,11 +325,9 @@ pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
                     } else {
                         None
                     };
-                    let node = pr.node_id.as_deref().filter(|id| !id.is_empty())?;
-                    let facts = digest(&input::neutral_pr(pr, &key, release), Some(node)).ok()?;
                     Some(PublicProof {
                         catalogue_generation,
-                        source: PublicSource { repository, facts },
+                        source,
                         generation: snapshot.private_generation.unwrap_or(0),
                     })
                 });

@@ -4406,6 +4406,38 @@ async fn foreign_neutral_pr_points_wait_for_one_localized_click() {
 }
 
 #[test]
+fn public_proofs_digest_ranked_and_waiting_prs_once_each() {
+    use contracts::job::spec::{ModelChoice, ReasoningEffort};
+    let mut pulls = prs(2);
+    let waiting = &mut pulls[0].facts;
+    waiting.labels = vec!["ready-for-human".into()];
+    waiting.review_decision = Some(crate::dashboard::score::ReviewDecision::ReviewRequired);
+    waiting.review_requested_from_others = vec!["ana".into()];
+    waiting.others_review_requested_at = Some(now() - SignedDuration::from_hours(24));
+    let snap = snapshot(pulls, vec![], vec![]);
+    let expected = shared::public_observations(&snap, &[]);
+    assert_eq!(expected.values().flatten().count(), 2);
+    let mut items = candidates(&snap, LlmLanguage::En);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].item.key, key(2));
+    shared::DIGEST_CALLS.set(0);
+    shared::prepare(
+        &mut items,
+        &ModelChoice {
+            model: "model-a".into(),
+            reasoning_effort: ReasoningEffort::Low,
+        },
+        LlmLanguage::En,
+    )
+    .unwrap();
+    let observed = shared::public_observations(&snap, &items);
+    assert_eq!(shared::DIGEST_CALLS.get(), 2);
+    for (key, proof) in expected {
+        assert_eq!(observed[&key].unwrap().source, proof.unwrap().source);
+    }
+}
+
+#[test]
 fn shared_hash_covers_model_effort_language_and_pr_data() {
     use contracts::job::spec::{ModelChoice, ReasoningEffort};
     let snap = snapshot(prs(1), vec![], vec![]);
@@ -4424,7 +4456,7 @@ fn shared_hash_covers_model_effort_language_and_pr_data() {
     };
     let mut unbound = snap.clone();
     unbound.pull_requests[0].repository_id = None;
-    assert!(shared::public_observations(&unbound)[&key(1)].is_none());
+    assert!(shared::public_observations(&unbound, &[])[&key(1)].is_none());
     let original = hash("model-a", ReasoningEffort::Low, LlmLanguage::En, &snap);
     let translated = hash("model-a", ReasoningEffort::Low, LlmLanguage::Pl, &snap);
     assert_eq!(original.item, translated.item);
