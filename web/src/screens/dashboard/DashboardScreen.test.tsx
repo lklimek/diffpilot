@@ -178,3 +178,73 @@ it("restores a waiting PR's alarm by keyboard and keeps it waiting", async () =>
   expect(restored).toEqual([key]);
   expect(screen.getByText(waiting.title)).toBeVisible();
 });
+
+it.each([
+  ["Remove P0", "put", "p0-suppression"],
+  ["Restore P0", "delete", "p0-suppression"],
+  ["Needs assessment", "post", "rejudge"],
+] as const)(
+  "rejects an open dashboard's %s action after another tab switches accounts",
+  async (label, method, route) => {
+    const pr = items.items.find((row) => row.kind === "pr")!;
+    let login = "alice";
+    const applied: string[] = [];
+    const tokens: (string | null)[] = [];
+    server.use(
+      http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+      http.get("/api/v1/dashboard", () =>
+        HttpResponse.json({
+          ...summary,
+          snapshot: {
+            ...summary.snapshot,
+            awaiting: [
+              {
+                ...summary.snapshot.awaiting[0],
+                repo: pr.repo,
+                number: pr.number,
+                id: pr.id,
+                p0_restore_key: pr.key,
+              },
+            ],
+          },
+        }),
+      ),
+      http.get("/api/v1/dashboard/items", () =>
+        HttpResponse.json({
+          ...items,
+          items:
+            method === "post"
+              ? [
+                  {
+                    ...pr,
+                    llm: null,
+                    judgement: { state: "needs_assessment", judged_at: null, outdated_because: null },
+                  },
+                ]
+              : [{ ...pr, score: { ...pr.score, tier: "p0" } }],
+        }),
+      ),
+      http[method](`/api/v1/dashboard/items/${pr.key}/${route}`, ({ request }) => {
+        const token = request.headers.get("X-CSRF-Token");
+        tokens.push(token);
+        if (method === "post") expect(new URL(request.url).searchParams.get("localize")).toBe("true");
+        if (token !== login)
+          return HttpResponse.json({ code: "csrf_rejected", message: "Sign-in changed." }, { status: 403 });
+        applied.push(login);
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    renderRoute("/");
+    const name = method === "delete" ? `${label} ${pr.id}` : label;
+    const action = await screen.findByRole("button", { name });
+    login = "bob";
+    await userEvent.click(action);
+    await screen.findByText(/Could not (update this P0 alarm|re-judge this item)/);
+    expect(tokens).toEqual(["alice"]);
+    expect(applied).toEqual([]);
+
+    await userEvent.click(await screen.findByRole("button", { name }));
+    await waitFor(() => expect(applied).toEqual(["bob"]));
+    expect(tokens).toEqual(["alice", "bob"]);
+  },
+);

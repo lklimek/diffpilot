@@ -335,19 +335,7 @@ export function createApiClient(baseUrl = "") {
     return new ApiError(response.status, "internal", "The server gave an unexpected answer. Retry later.");
   }
 
-  function call<T>(name: RouteName, options?: CallOptions): Promise<T>;
-  function call<T>(
-    name: RouteName,
-    options: CallOptions,
-    allowAbsent: true,
-    read?: (response: Response) => T,
-  ): Promise<T | null>;
-  async function call<T>(
-    name: RouteName,
-    options: CallOptions = {},
-    allowAbsent = false,
-    read?: (response: Response) => T,
-  ): Promise<T | null> {
+  async function request(name: RouteName, options: CallOptions): Promise<Response> {
     const route = routes[name];
     const needsCsrf = route.auth === "session_csrf";
     const scoped = options.sessionScope !== undefined;
@@ -369,17 +357,37 @@ export function createApiClient(baseUrl = "") {
       await new Promise((resolve) => setTimeout(resolve, retryAfterMs(response)));
       response = await send(name, options, requestCsrf());
     }
-    if (scoped) requestCsrf();
-    if (allowAbsent && response.status === 501) return null;
-    if (!response.ok) {
-      const error = await errorOf(response);
-      if (scoped && response.status === 401 && error.code === "unauthenticated") await getMe();
-      throw error;
+    if (scoped) {
+      requestCsrf();
+      if (response.status === 401) {
+        const error = await errorOf(response);
+        if (error.code === "unauthenticated") await getMe();
+        throw error;
+      }
     }
+    return response;
+  }
+
+  function call<T>(name: RouteName, options?: CallOptions): Promise<T>;
+  function call<T>(
+    name: RouteName,
+    options: CallOptions,
+    allowAbsent: true,
+    read?: (response: Response) => T,
+  ): Promise<T | null>;
+  async function call<T>(
+    name: RouteName,
+    options: CallOptions = {},
+    allowAbsent = false,
+    read?: (response: Response) => T,
+  ): Promise<T | null> {
+    const response = await request(name, options);
+    if (allowAbsent && response.status === 501) return null;
+    if (!response.ok) throw await errorOf(response);
     if (read) return read(response);
     // 204, and the 202 of RC3 and RC6, carry no body.
     const body = await response.text();
-    if (scoped) requestCsrf();
+    if (options.sessionScope !== undefined) requireSessionScope(options.sessionScope);
     return (body ? JSON.parse(body) : undefined) as T;
   }
 
@@ -388,14 +396,16 @@ export function createApiClient(baseUrl = "") {
   /** A read with `If-None-Match: etag` (none when null): 304 is `unchanged`. */
   async function conditional<T>(
     name: RouteName,
-    options: CallOptions,
+    options: CallOptions & { sessionScope: number },
     etag: string | null,
   ): Promise<Conditional<T>> {
     const headers = etag === null ? undefined : { "If-None-Match": etag };
-    const response = await send(name, { ...options, headers }, null);
+    const response = await request(name, { ...options, headers });
     if (response.status === 304) return { unchanged: true };
     if (!response.ok) throw await errorOf(response);
-    return { unchanged: false, body: (await response.json()) as T, etag: response.headers.get("ETag") };
+    const body = (await response.json()) as T;
+    requireSessionScope(options.sessionScope);
+    return { unchanged: false, body, etag: response.headers.get("ETag") };
   }
 
   async function getBrowserSession(signal?: AbortSignal) {
@@ -608,32 +618,38 @@ export function createApiClient(baseUrl = "") {
       );
     },
     /** The summary with the excluded items listed (`?excluded=true`, B4). */
-    getDashboard: (excludedCursor?: string) =>
+    getDashboard: (sessionScope: number, excludedCursor?: string) =>
       call<DashboardSummary>("getDashboard", {
+        sessionScope,
         query: { excluded: "true", ...(excludedCursor && { excluded_cursor: excludedCursor }) },
       }),
     /** One page of ranked items; `etag` of the same request's previous answer makes a 304 `unchanged`. */
-    listDashboardItems: (query: ItemQuery, etag: string | null = null) =>
-      conditional<ItemPage>("listDashboardItems", { query: itemQueryParams(query) }, etag),
+    listDashboardItems: (query: ItemQuery, sessionScope: number, etag: string | null = null) =>
+      conditional<ItemPage>("listDashboardItems", { query: itemQueryParams(query), sessionScope }, etag),
     hideDashboardMention: (id: string) => call<void>("hideDashboardMention", { params: { id } }),
-    setP0Suppressed: (key: string, suppressed: boolean) =>
-      call<void>(suppressed ? "suppressDashboardP0" : "restoreDashboardP0", { params: { key } }),
+    setP0Suppressed: (key: string, suppressed: boolean, sessionScope: number) =>
+      call<void>(suppressed ? "suppressDashboardP0" : "restoreDashboardP0", {
+        params: { key },
+        sessionScope,
+      }),
     /** Snoozes one ranked item for `days` (1–365, R12); a later snooze replaces it. */
     snoozeDashboardItem: (key: string, days: number) =>
       call<void>("snoozeDashboardItem", { params: { key }, body: { days } satisfies SnoozeRequest }),
     /** Ends an item's snooze now ("Wake now", R13). */
     wakeDashboardItem: (key: string) => call<void>("wakeDashboardItem", { params: { key } }),
-    startDashboardRefresh: (body?: StartRefreshRequest) =>
-      call<RefreshStatus>("startDashboardRefresh", { body }),
-    rejudgeDashboardItem: (key: string, localize = false) =>
+    startDashboardRefresh: (sessionScope: number, body?: StartRefreshRequest) =>
+      call<RefreshStatus>("startDashboardRefresh", { body, sessionScope }),
+    rejudgeDashboardItem: (key: string, localize: boolean, sessionScope: number) =>
       call<void>("rejudgeDashboardItem", {
         params: { key },
+        sessionScope,
         query: localize ? { localize: "true" } : undefined,
       }),
     getDashboardRefresh: (id: RefreshId) => call<RefreshStatus>("getDashboardRefresh", { params: { id } }),
-    cancelDashboardRefresh: (id: RefreshId) =>
-      call<RefreshStatus>("cancelDashboardRefresh", { params: { id } }),
-    rankDashboardRefresh: (id: RefreshId) => call<RefreshStatus>("rankDashboardRefresh", { params: { id } }),
+    cancelDashboardRefresh: (id: RefreshId, sessionScope: number) =>
+      call<RefreshStatus>("cancelDashboardRefresh", { params: { id }, sessionScope }),
+    rankDashboardRefresh: (id: RefreshId, sessionScope: number) =>
+      call<RefreshStatus>("rankDashboardRefresh", { params: { id }, sessionScope }),
     setDashboardTimeZone: (body: SetTimeZoneRequest) => call<void>("setDashboardTimeZone", { body }),
     getPrPage: (pr: PrRef) => call<PrPage>("getPrPage", { params: prParams(pr) }),
     getComments: (pr: PrRef) => call<CommentsOverview>("getComments", { params: prParams(pr) }),

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
+import { useReviewSession } from "../../api/queries";
 import { errorText } from "../../api/client";
 import type { HistoryKind, PrRef, RepoRef } from "../../api/generated/types";
 import { AlarmRow } from "../../components/dashboard/alarm-row/AlarmRow";
@@ -37,9 +38,10 @@ function matches(pr: PrRef, item: { repo: RepoRef | null; number: number | null 
 export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
   const navigate = useNavigate();
   const go = (href: string) => void navigate(href);
-  const summary = useDashboardSummary(true);
+  const scope = useReviewSession().reader?.sessionScope;
+  const summary = useDashboardSummary(scope);
   const snapshot = summary.data?.snapshot;
-  const items = useDashboardItems(summary.data?.revision, snapshot != null);
+  const items = useDashboardItems(summary.data?.revision, snapshot != null, scope);
   const slackNames = useSlackNames(Boolean(snapshot?.awaiting.some((item) => matches(pr, item))));
   const hide = useHideMention();
   const p0Suppression = useP0Suppression();
@@ -102,7 +104,7 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
           items={awaiting}
           now={now}
           slackNames={slackNames.data}
-          onRestoreP0={(key) => p0Suppression.mutate({ key, suppressed: false })}
+          onRestoreP0={(key) => p0Suppression.mutate({ key, suppressed: false, scope })}
           p0PendingKeys={p0Suppression.pendingKeys}
         />
       )}

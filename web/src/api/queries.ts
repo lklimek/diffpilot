@@ -176,7 +176,7 @@ export function useReviewSession() {
   }, [client, current, scope]);
   const reader =
     me.data?.user && scope === current ? { login: me.data.user.login, sessionScope: current } : undefined;
-  return { reader, isPending: me.isPending || (scope !== current && me.isFetching), error: me.error };
+  return { me, reader, isPending: me.isPending || (scope !== current && me.isFetching), error: me.error };
 }
 
 const questionsKey = (id: AnalysisId, scope: number | undefined) => ["questions", id, scope] as const;

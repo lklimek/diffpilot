@@ -4,6 +4,7 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { api } from "../../api/client";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import type { DashboardSummary, ItemPage, RefreshStatus, WorkItem } from "../../api/generated/types";
 import { handlers } from "../../mocks/handlers";
@@ -17,6 +18,7 @@ import {
   REFRESH_RECONNECT_MS,
   REFRESH_SILENCE_MS,
   SUMMARY_KEY,
+  summaryKey,
   refreshKey,
   loadAllItems,
   PLUGIN_RETRY_MS,
@@ -37,7 +39,9 @@ const SCANNING = scanningJson as unknown as RefreshStatus;
 const SUMMARY_FIXTURE = summaryJson as unknown as DashboardSummary;
 const server = setupServer(...handlers);
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
-beforeEach(() => {
+let scope: number;
+beforeEach(async () => {
+  scope = (await api.getBrowserSession()).sessionScope;
   FakeEventSource.reset();
   vi.stubGlobal("EventSource", FakeEventSource);
 });
@@ -85,7 +89,7 @@ describe("loadAllItems (R1b: cursor paging, ETag)", () => {
           : HttpResponse.json(page(ITEMS.slice(0, 2), "r1", "r1:2"), { headers: { ETag: 'W/"a"' } });
       }),
     );
-    const loaded = await loadAllItems(undefined);
+    const loaded = await loadAllItems(undefined, scope);
     expect(loaded).toEqual({ revision: "r1", items: ITEMS.slice(0, 3), etag: 'W/"a"' });
     expect(queries).toEqual(["?limit=500", "?limit=500&cursor=r1%3A2"]);
   });
@@ -104,18 +108,18 @@ describe("loadAllItems (R1b: cursor paging, ETag)", () => {
           : HttpResponse.json(page(ITEMS.slice(0, 4), "r2", null));
       }),
     );
-    expect(await loadAllItems(undefined)).toMatchObject({ revision: "r2", items: ITEMS.slice(0, 4) });
+    expect(await loadAllItems(undefined, scope)).toMatchObject({ revision: "r2", items: ITEMS.slice(0, 4) });
   });
 
   it("keeps the previous list on 304 for its ETag (the mock's weak ETag)", async () => {
-    const first = await loadAllItems(undefined);
+    const first = await loadAllItems(undefined, scope);
     expect(first.items).toHaveLength(ITEMS.length);
     expect(first.etag).toMatch(/^W\//);
     let status = 0;
     server.events.on("response:mocked", ({ response }) => {
       status = response.status;
     });
-    expect(await loadAllItems(first)).toBe(first);
+    expect(await loadAllItems(first, scope)).toBe(first);
     expect(status).toBe(304);
     server.events.removeAllListeners();
   });
@@ -127,9 +131,9 @@ describe("useRefreshEvents (R5)", () => {
 
   it("opens the live refresh's stream, applies its events and closes when it ends", async () => {
     const { client, wrapper: w } = wrapper();
-    client.setQueryData(SUMMARY_KEY, summaryWith(SCANNING));
+    client.setQueryData(summaryKey(scope), summaryWith(SCANNING));
     const invalidate = vi.spyOn(client, "invalidateQueries");
-    const { rerender } = renderHook(({ refresh }) => useRefreshEvents(refresh), {
+    const { rerender } = renderHook(({ refresh }) => useRefreshEvents(refresh, scope), {
       wrapper: w,
       initialProps: { refresh: SCANNING as RefreshStatus | null },
     });
@@ -140,13 +144,13 @@ describe("useRefreshEvents (R5)", () => {
     act(() =>
       source.emit({ event: "refresh", data: JSON.stringify({ event: "refresh", status: progress }) }),
     );
-    expect(client.getQueryData<DashboardSummary>(SUMMARY_KEY)?.latest_refresh?.percent).toBe(60);
+    expect(client.getQueryData<DashboardSummary>(summaryKey(scope))?.latest_refresh?.percent).toBe(60);
     // Progress alone keeps the revision: no re-read.
     expect(invalidate).not.toHaveBeenCalled();
 
     const other = { ...progress, id: "other", percent: 99 };
     act(() => source.emit({ event: "refresh", data: JSON.stringify({ event: "refresh", status: other }) }));
-    expect(client.getQueryData<DashboardSummary>(SUMMARY_KEY)?.latest_refresh?.percent).toBe(60);
+    expect(client.getQueryData<DashboardSummary>(summaryKey(scope))?.latest_refresh?.percent).toBe(60);
 
     const ranking = { ...progress, state: "ranking" as const, scanned_at: "2026-11-18T09:24:00Z" };
     act(() => source.emit({ event: "refresh", data: JSON.stringify({ event: "refresh", status: ranking }) }));
@@ -158,7 +162,9 @@ describe("useRefreshEvents (R5)", () => {
   });
 
   it("opens nothing for an ended refresh", () => {
-    renderHook(() => useRefreshEvents({ ...SCANNING, state: "failed" }), { wrapper: wrapper().wrapper });
+    renderHook(() => useRefreshEvents({ ...SCANNING, state: "failed" }, scope), {
+      wrapper: wrapper().wrapper,
+    });
     expect(FakeEventSource.instances).toHaveLength(0);
   });
 
@@ -166,7 +172,7 @@ describe("useRefreshEvents (R5)", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { client, wrapper: w } = wrapper();
     const invalidate = vi.spyOn(client, "invalidateQueries");
-    renderHook(() => useRefreshEvents(SCANNING), { wrapper: w });
+    renderHook(() => useRefreshEvents(SCANNING, scope), { wrapper: w });
     act(() => FakeEventSource.latest().fail());
     expect(invalidate).toHaveBeenCalledWith({ queryKey: SUMMARY_KEY });
     await act(async () => {
@@ -181,7 +187,7 @@ describe("useRefreshEvents silence watchdog", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { client, wrapper: w } = wrapper();
     const invalidate = vi.spyOn(client, "invalidateQueries");
-    renderHook(() => useRefreshEvents(SCANNING), { wrapper: w });
+    renderHook(() => useRefreshEvents(SCANNING, scope), { wrapper: w });
     const first = FakeEventSource.latest();
 
     // A heartbeat before the deadline keeps the stream.
@@ -219,26 +225,26 @@ describe("useRefreshEvents silence watchdog", () => {
 describe("useStartRefresh (R2)", () => {
   it("shows the started scan at once", async () => {
     const { client, wrapper: w } = wrapper();
-    const { result } = renderHook(() => ({ summary: useDashboardSummary(true), start: useStartRefresh() }), {
+    const { result } = renderHook(() => ({ summary: useDashboardSummary(scope), start: useStartRefresh() }), {
       wrapper: w,
     });
     await waitFor(() => expect(result.current.summary.data).toBeDefined());
-    act(() => result.current.start.mutate(false));
+    act(() => result.current.start.mutate({ rejudgeOutdated: false, scope }));
     await waitFor(() => expect(result.current.start.isSuccess).toBe(true));
-    expect(client.getQueryData<DashboardSummary>(SUMMARY_KEY)?.latest_refresh?.state).toBe("scanning");
+    expect(client.getQueryData<DashboardSummary>(summaryKey(scope))?.latest_refresh?.state).toBe("scanning");
   });
 
   it("409 refresh_running: the error is kept and the summary shows the running scan", async () => {
     setDashboardScenario("refreshing");
     const { client, wrapper: w } = wrapper();
-    client.setQueryData(SUMMARY_KEY, {
+    client.setQueryData(summaryKey(scope), {
       revision: "old",
       latest_refresh: null,
     } as unknown as DashboardSummary);
-    const { result } = renderHook(() => ({ summary: useDashboardSummary(true), start: useStartRefresh() }), {
+    const { result } = renderHook(() => ({ summary: useDashboardSummary(scope), start: useStartRefresh() }), {
       wrapper: w,
     });
-    act(() => result.current.start.mutate(false));
+    act(() => result.current.start.mutate({ rejudgeOutdated: false, scope }));
     await waitFor(() => expect(result.current.start.isError).toBe(true));
     expect(result.current.start.error).toMatchObject({ status: 409, code: "refresh_running" });
     await waitFor(() => expect(result.current.summary.data?.latest_refresh?.state).toBe("scanning"));
@@ -286,7 +292,7 @@ describe("summaryRefetchInterval (ADR-022)", () => {
         });
       }),
     );
-    const { result } = renderHook(() => useDashboardSummary(true), { wrapper: wrapper().wrapper });
+    const { result } = renderHook(() => useDashboardSummary(scope), { wrapper: wrapper().wrapper });
     const waitForSummary = (revision: number) =>
       waitFor(() => expect(result.current.data?.revision).toBe(String(revision)));
     await waitForSummary(1);
@@ -312,7 +318,7 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
       }
     });
     const useHook = () => {
-      const summary = useDashboardSummary(true);
+      const summary = useDashboardSummary(scope);
       useSaveBrowserTimeZone(summary.data);
       return summary;
     };
@@ -332,7 +338,7 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
     setDashboardScenario("no-time-zone-refused");
     const { result } = renderHook(
       () => {
-        const summary = useDashboardSummary(true);
+        const summary = useDashboardSummary(scope);
         return useSaveBrowserTimeZone(summary.data);
       },
       { wrapper: wrapper().wrapper },
@@ -342,7 +348,7 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
     // A later visit in the same page load knows it failed without sending again.
     const again = renderHook(
       () => {
-        const summary = useDashboardSummary(true);
+        const summary = useDashboardSummary(scope);
         const savedZone = useSaveBrowserTimeZone(summary.data);
         return { summary: summary.data, savedZone };
       },
@@ -359,7 +365,7 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
     });
     const { result } = renderHook(
       () => {
-        const summary = useDashboardSummary(true);
+        const summary = useDashboardSummary(scope);
         useSaveBrowserTimeZone(summary.data);
         return summary;
       },
@@ -386,7 +392,8 @@ describe("refresh statuses are applied in order (never an older one over a newer
     state: "finished",
     ranking: { ...RANKING_0.ranking!, state: "failed", judged: 7, message: "The LLM stopped answering" },
   };
-  const latest = (client: QueryClient) => client.getQueryData<DashboardSummary>(SUMMARY_KEY)?.latest_refresh;
+  const latest = (client: QueryClient) =>
+    client.getQueryData<DashboardSummary>(summaryKey(scope))?.latest_refresh;
 
   /** Holds the response until the test applies the stream event. */
   function heldSummary(body: DashboardSummary) {
@@ -409,14 +416,14 @@ describe("refresh statuses are applied in order (never an older one over a newer
   it("a summary read before a stream event lands after it: the event's status stays", async () => {
     const { client, wrapper: w } = wrapper();
     const scanning = summaryWith({ ...SCANNING, percent: 40 });
-    client.setQueryData(SUMMARY_KEY, scanning);
+    client.setQueryData(summaryKey(scope), scanning);
     const held = heldSummary({ ...scanning, revision: "r2" });
-    renderHook(() => useDashboardSummary(true), { wrapper: w });
+    renderHook(() => useDashboardSummary(scope), { wrapper: w });
     await waitFor(() => expect(held.requested).toHaveBeenCalledOnce());
-    act(() => applyRefreshStatus(client, { ...SCANNING, percent: 60 }));
+    act(() => applyRefreshStatus(client, scope, { ...SCANNING, percent: 60 }));
     held.release();
     await waitFor(() =>
-      expect(client.getQueryData(SUMMARY_KEY)).toMatchObject({
+      expect(client.getQueryData(summaryKey(scope))).toMatchObject({
         revision: "r2",
         latest_refresh: { percent: 60 },
       }),
@@ -426,42 +433,44 @@ describe("refresh statuses are applied in order (never an older one over a newer
   it("the server still answering scanning after the first ranking event does not undo the ranking", async () => {
     const { client, wrapper: w } = wrapper();
     server.use(http.get("/api/v1/dashboard", () => HttpResponse.json(summaryWith(SCANNING))));
-    renderHook(() => useDashboardSummary(true), { wrapper: w });
+    renderHook(() => useDashboardSummary(scope), { wrapper: w });
     await waitFor(() => expect(latest(client)?.state).toBe("scanning"));
     // The event moves to ranking and re-reads the summary; that answer still has the scan.
     const held = heldSummary({ ...summaryWith({ ...SCANNING, percent: 100 }), revision: "r2" });
-    act(() => applyRefreshStatus(client, RANKING_0));
+    act(() => applyRefreshStatus(client, scope, RANKING_0));
     expect(latest(client)?.ranking?.judged).toBe(0);
     await waitFor(() => expect(held.requested).toHaveBeenCalledOnce());
     held.release();
-    await waitFor(() => expect(client.getQueryData(SUMMARY_KEY)).toMatchObject({ revision: "r2" }));
+    await waitFor(() => expect(client.getQueryData(summaryKey(scope))).toMatchObject({ revision: "r2" }));
     expect(latest(client)?.state).toBe("ranking");
     expect(latest(client)?.ranking?.judged).toBe(0);
     // A later event and a later answer move on.
-    act(() => applyRefreshStatus(client, { ...RANKING_0, ranking: { ...RANKING_0.ranking!, judged: 3 } }));
+    act(() =>
+      applyRefreshStatus(client, scope, { ...RANKING_0, ranking: { ...RANKING_0.ranking!, judged: 3 } }),
+    );
     expect(latest(client)?.ranking?.judged).toBe(3);
   });
 
   it("an older stream status after a newer one is ignored", () => {
     const { client } = wrapper();
-    client.setQueryData(SUMMARY_KEY, summaryWith(RANKING_0));
-    applyRefreshStatus(client, { ...SCANNING, percent: 90 });
+    client.setQueryData(summaryKey(scope), summaryWith(RANKING_0));
+    applyRefreshStatus(client, scope, { ...SCANNING, percent: 90 });
     expect(latest(client)?.state).toBe("ranking");
   });
 
   it("Rank again restarts an ended ranking of the same refresh", () => {
     const { client } = wrapper();
-    client.setQueryData(SUMMARY_KEY, summaryWith(FAILED_RANKING));
-    applyRefreshStatus(client, RANKING_0);
+    client.setQueryData(summaryKey(scope), summaryWith(FAILED_RANKING));
+    applyRefreshStatus(client, scope, RANKING_0);
     expect(latest(client)?.state).toBe("ranking");
     expect(latest(client)?.ranking?.judged).toBe(0);
   });
 
   it("a ranking restarted elsewhere (another tab) is taken from the summary", async () => {
     const { client, wrapper: w } = wrapper();
-    client.setQueryData(SUMMARY_KEY, summaryWith(FAILED_RANKING));
+    client.setQueryData(summaryKey(scope), summaryWith(FAILED_RANKING));
     server.use(http.get("/api/v1/dashboard", () => HttpResponse.json(summaryWith(RANKING_0))));
-    renderHook(() => useDashboardSummary(true), { wrapper: w });
+    renderHook(() => useDashboardSummary(scope), { wrapper: w });
     await waitFor(() => expect(latest(client)?.state).toBe("ranking"));
   });
 });
@@ -476,7 +485,7 @@ it("treats an already gone mention as a successful hide and refreshes the summar
   );
   const hook = renderHook(useHideMention, { wrapper: w });
   act(() => hook.result.current.mutate("gone"));
-  await waitFor(() => expect(hook.result.current.isPending).toBe(false));
+  await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
   expect(hook.result.current.error).toBeNull();
   expect(invalidate).toHaveBeenCalledWith({ queryKey: SUMMARY_KEY });
 });
@@ -537,8 +546,8 @@ describe("hidden My work presence", () => {
     const tab = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     const hook = renderHook(
       () => {
-        const summary = useDashboardSummary(true);
-        useRefreshEvents(summary.data?.latest_refresh);
+        const summary = useDashboardSummary(scope);
+        useRefreshEvents(summary.data?.latest_refresh, scope);
         return summary;
       },
       { wrapper: w },

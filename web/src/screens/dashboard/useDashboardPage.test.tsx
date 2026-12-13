@@ -4,6 +4,8 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import items from "../../../../fixtures/dashboard/api/items.json";
+import summary from "../../../../fixtures/dashboard/api/summary.json";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import type { RefreshStatus } from "../../api/generated/types";
 import { handlers } from "../../mocks/handlers";
@@ -54,6 +56,48 @@ describe("useDashboardPage", () => {
     expect(result.current.filter).toEqual(["pr", "issue", "todo"]);
     // A finished refresh has no stream.
     expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  it("waits for the new reader's own rows when both dashboards have the same revision", async () => {
+    let login = "alice";
+    const reads: [string, string | null, string | null][] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const row = items.items.find((item) => item.kind === "pr")!;
+    server.use(
+      http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+      http.get("/api/v1/dashboard", ({ request }) => {
+        reads.push(["summary", request.headers.get("X-CSRF-Token"), null]);
+        return HttpResponse.json(summary);
+      }),
+      http.get("/api/v1/dashboard/items", async ({ request }) => {
+        const actor = login;
+        reads.push(["items", request.headers.get("X-CSRF-Token"), request.headers.get("If-None-Match")]);
+        if (actor === "bob") await pending;
+        return HttpResponse.json(
+          { ...items, revision: summary.revision, items: [{ ...row, title: actor }] },
+          { headers: { ETag: '"shared-revision"' } },
+        );
+      }),
+    );
+    const { result } = renderPage();
+    await waitFor(() => expect(result.current.allItems?.[0]?.title).toBe("alice"));
+    login = "bob";
+    try {
+      await act(async () => {
+        await result.current.me.refetch();
+      });
+      await waitFor(() => expect(reads).toContainEqual(["items", "bob", null]));
+      expect(result.current.allItems).toBeUndefined();
+      expect(reads).toContainEqual(["summary", "alice", null]);
+      expect(reads).toContainEqual(["summary", "bob", null]);
+      expect(reads).toContainEqual(["items", "alice", null]);
+    } finally {
+      release();
+    }
+    await waitFor(() => expect(result.current.allItems?.[0]?.title).toBe("bob"));
   });
 
   it("remembers the kind filter", async () => {
@@ -160,7 +204,7 @@ describe("useDashboardPage", () => {
     const key = "acme~node-client~pr~482";
     const state = () => result.current.allItems?.find((item) => item.key === key)?.judgement?.state;
     await waitFor(() => expect(state()).toBe("outdated"));
-    act(() => result.current.rejudge.mutate({ key }));
+    act(() => result.current.rejudge.mutate({ key, localize: false, scope: result.current.scope }));
     await waitFor(() => expect(state()).toBe("judging"));
     expect(result.current.rejudge.error).toBeNull();
   });
@@ -171,7 +215,7 @@ describe("useDashboardPage", () => {
     const key = "acme~node-client~pr~482";
     const state = () => result.current.allItems?.find((item) => item.key === key)?.judgement?.state;
     await waitFor(() => expect(state()).toBe("outdated"));
-    act(() => result.current.rejudge.mutate({ key }));
+    act(() => result.current.rejudge.mutate({ key, localize: false, scope: result.current.scope }));
     await waitFor(() => expect(result.current.rejudge.error?.message).toBe("LLM ranking is unavailable."));
     expect(state()).toBe("outdated");
   });

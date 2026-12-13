@@ -2742,6 +2742,22 @@ async fn unread_event_feed_is_not_reported_as_reaching_back_to_the_window_start(
 }
 
 #[tokio::test]
+async fn dashboard_reads_validate_the_browser_session_when_supplied() {
+    let world = world().await;
+    for uri in ["/api/v1/dashboard", "/api/v1/dashboard/items"] {
+        let read = world
+            .send("GET", uri, ALICE, &[("x-csrf-token", "previous-session")])
+            .await;
+        assert_eq!(read.status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(read.body["code"], "csrf_rejected");
+        let current = world
+            .send("GET", uri, ALICE, &[("x-csrf-token", "csrf")])
+            .await;
+        assert_eq!(current.status, StatusCode::OK, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn mentions_stay_outside_ranking_and_hide_is_scoped_and_token_readable() {
     use contracts::api::access_tokens::{AccessTokenId, TokenScope};
     use db::repo::access_tokens::NewAccessToken;

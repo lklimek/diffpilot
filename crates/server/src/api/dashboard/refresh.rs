@@ -38,7 +38,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::api::events::{StreamSlot, holding};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::dashboard::refresh::rank::ItemJudgement;
 use crate::dashboard::refresh::{self, ControlError, Scope, StartError};
 use crate::dashboard::schedule::{Schedule, counted_run_date};
@@ -276,7 +276,7 @@ async fn current_view(
 
 async fn summary(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     query: Result<Query<SummaryQuery>, QueryRejection>,
 ) -> DashboardResult<Json<DashboardSummary>> {
     let Query(query) = query?;
@@ -397,7 +397,7 @@ fn schedule_status(
 
 async fn items(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     query: Result<Query<ItemQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> DashboardResult<Response> {
