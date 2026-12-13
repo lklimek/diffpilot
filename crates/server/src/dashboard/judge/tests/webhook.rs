@@ -3761,7 +3761,7 @@ async fn assert_reservation_revoked(h: &Harness, run: RefreshId, floor: i64, mar
             run,
             0,
             JudgeSend {
-                private_sources: Some((&[(floor, vec![marker.into()])].into(), &|| true)),
+                private_sources: Some((&[(floor, vec![marker.into()])].into(), None, &|| true)),
                 job_id: JobId::new_random(),
                 items: 1,
                 sent_at: now(),
