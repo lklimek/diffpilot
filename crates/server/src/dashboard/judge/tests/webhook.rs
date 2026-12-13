@@ -375,6 +375,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                         match mode {
                             "mixed_closed" => pr["state"] = json!("CLOSED"),
                             "mixed_identity" => pr["baseRepository"]["fullDatabaseId"] = json!(88),
+                            "mixed_reuse" => pr["baseRepository"]["fullDatabaseId"] = json!(99),
                             "mixed_title" | "mixed_page" => {
                                 pr["title"] = json!("A changed neutral title")
                             }
@@ -2628,6 +2629,11 @@ async fn repeated_private_click_renews_a_pending_request_without_another_charge(
             .await
             .unwrap();
         assert_eq!(h.click("u2", key(201)).await.0, StatusCode::ACCEPTED);
+        h.db()
+            .queue_source_denials(DEFAULT_TENANT, "u2", ["github:77".into()].into())
+            .await
+            .unwrap()
+            .unwrap();
         let first_proof = reader_judgement(h.db(), 201).await[0]
             .private_request()
             .unwrap();
@@ -2639,6 +2645,7 @@ async fn repeated_private_click_renews_a_pending_request_without_another_charge(
             .private_request()
             .unwrap();
         assert!(renewed.expires_at > first_proof.expires_at);
+        assert!(renewed.generation > first_proof.generation);
         *github.private_mode.lock().unwrap() = Some("omitted");
         assert_eq!(h.click("u2", key(201)).await.0, StatusCode::ACCEPTED);
         assert_eq!(
@@ -2658,6 +2665,12 @@ async fn repeated_private_click_renews_a_pending_request_without_another_charge(
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(11)).await;
         tokio::time::resume();
+        let expected = if deny_after_renewal {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::ACCEPTED
+        };
+        assert_eq!(h.click("u2", key(201)).await.0, expected);
         h.complete(&first, succeeded(neutral(&input))).await;
         if !deny_after_renewal {
             let (replacement, input) = h.claim_input("u2").await;
@@ -2884,6 +2897,120 @@ async fn reader_snapshot_takes_precedence_over_a_cached_repository_binding() {
     assert!(markers.contains(key(202).as_str()));
     h.rank_stored("u2", run, RankMode::Scan);
     assert!(paid_ranking(&h, run).await.1.is_empty());
+}
+
+#[tokio::test]
+async fn repository_denial_after_partial_name_reuse_revokes_the_current_sibling() {
+    use crate::dashboard::plugin::PrKey;
+    let (h, github, snap) = private_read_world().await;
+    h.stored_at("u2", &snap, snap.scanned_at).await;
+    let changed = |n| [PrKey::new(&snap.pull_requests[0].facts.repo, n)].into();
+    *github.private_mode.lock().unwrap() = Some("mixed_reuse");
+    refresh::reread::reread(&h.state, &scope("u2"), &changed(202))
+        .await
+        .unwrap();
+    let mixed = read(&h, "u2").await;
+    assert_eq!(
+        mixed
+            .pull_requests
+            .iter()
+            .map(StoredPr::binding)
+            .collect::<Vec<_>>(),
+        [Some(42), Some(99)]
+    );
+    let mut single = mixed.clone();
+    single.prs_reread_at = None;
+    single.pull_requests.retain(|pr| pr.facts.number == 202);
+    single.pull_requests[0].private_observed_at = Some(single.scanned_at);
+    publish_private(&h, &single).await;
+    rank_reader(&h, &single).await;
+    h.stored_at("u2", &mixed, mixed.scanned_at).await;
+    assert!(
+        reader_judgement(h.db(), 202).await[0]
+            .body
+            .get("private_import")
+            .is_some()
+    );
+    assert!(h.judgements("u2", &mixed).await.contains_key(&key(202)));
+    *github.private_mode.lock().unwrap() = Some("repo_denied");
+    assert!(
+        refresh::reread::reread(&h.state, &scope("u2"), &changed(201))
+            .await
+            .is_err()
+    );
+    let markers = denials(h.db(), "u2").await;
+    assert!(markers.contains("github:99"));
+    assert!(markers.contains(key(202).as_str()));
+    assert!(!h.judgements("u2", &mixed).await.contains_key(&key(202)));
+}
+
+#[tokio::test]
+async fn owner_rename_during_first_target_check_fences_both_response_orders() {
+    use crate::github::work::ReaderAccess;
+    for owner_first in [false, true] {
+        let (h, github, mut snap) = private_read_world().await;
+        snap.pull_requests.truncate(1);
+        snap.pull_requests[0].repository_id = None;
+        let run = h.stored_at("u2", &snap, snap.scanned_at).await;
+        let observers = &h.state.dashboard.readers().sources;
+        let target = key(201);
+        let check = observers.checking(DEFAULT_TENANT, "u2", [(&target, None)].into_iter());
+        let client = reader_client(&h).with_access(observers.track(ReaderAccess::new(
+            h.db().clone(),
+            DEFAULT_TENANT,
+            "u2",
+            std::iter::empty(),
+            std::iter::empty(),
+        )));
+        for owner in [owner_first, !owner_first] {
+            if owner {
+                *github.private_mode.lock().unwrap() = Some("owner_rename");
+                client
+                    .enumerate_owners(&["acme".into()], &["alice".into()])
+                    .await
+                    .unwrap();
+            } else {
+                *github.private_mode.lock().unwrap() = Some("granted");
+                let live = refresh::reread::assessment_sources(
+                    &h.state,
+                    &scope("u2"),
+                    &snap,
+                    &[target.clone()].into(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(live.pull_requests[0].binding(), Some(42));
+            }
+        }
+        let blocked = check.learn(
+            Instant::now() + Duration::from_secs(600),
+            [(&target, (42, "PRIVATE"))].into_iter(),
+        );
+        assert!(blocked.contains(&target));
+        let dash = h.db().dashboard();
+        assert_eq!(
+            dash.reserve_sends(
+                DEFAULT_TENANT,
+                "u2",
+                run,
+                0,
+                JudgeSend {
+                    private_sources: Some((&[(0, vec!["github:42".into()])].into(), &|| true)),
+                    job_id: JobId::new_random(),
+                    items: 1,
+                    sent_at: now(),
+                    day_start: now()
+                },
+                SendCaps {
+                    per_refresh: None,
+                    per_day: DAILY_CAP
+                }
+            )
+            .await
+            .unwrap(),
+            SendReservation::SourcesChanged
+        );
+    }
 }
 
 #[tokio::test]
