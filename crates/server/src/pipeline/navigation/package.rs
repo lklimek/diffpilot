@@ -91,25 +91,17 @@ impl Sources {
             .collect()
     }
 
-    fn resolve(&self, plan: &mut SymbolLookup) -> Option<Found> {
-        self.resolve_filtered(plan, |_| true)
-    }
-
-    pub(super) fn resolve_filtered(
-        &self,
-        plan: &mut SymbolLookup,
-        keep: impl Fn(&str) -> bool,
-    ) -> Option<Found> {
+    pub(super) fn resolve(&self, plan: &mut SymbolLookup) -> Option<Found> {
         plan.paths.clone_from(&self.paths);
         let mut complete = true;
         let mut files = self.documents()?;
         for (path, blob) in self.paths.iter().zip(&self.blobs) {
             match blob {
-                Blob::Content(bytes) if keep(path) => match std::str::from_utf8(bytes) {
+                Blob::Content(bytes) => match std::str::from_utf8(bytes) {
                     Ok(text) => files.push((path.as_str(), text)),
                     Err(_) => complete = false,
                 },
-                Blob::Content(_) | Blob::Missing => {}
+                Blob::Missing => {}
                 Blob::TooLarge { .. } | Blob::OverBudget { .. } => complete = false,
             }
         }

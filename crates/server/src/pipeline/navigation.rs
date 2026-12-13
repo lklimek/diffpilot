@@ -295,26 +295,14 @@ pub(crate) async fn finish<T: Send + 'static>(
     .map_err(MirrorError::Task)
 }
 
-pub(crate) async fn read(
-    mirror: &Path,
-    pr: &contracts::api::pr::PrSummary,
-    visibility: &Visibility,
-    query: SymbolQuery,
+fn project_response(
+    sha: &CommitSha,
     repository: Option<RepoRef>,
-    manual: bool,
-    permit: LookupPermit,
-) -> Result<SymbolResponse, LinesError> {
-    let membership = visibility.side(query.side);
-    match membership.get(&query.path) {
-        Some(false) => return Err(LinesError::NotRendered),
-        None if manual => return Err(LinesError::FileNotFound),
-        _ => {}
-    }
-    let sha = match query.side {
-        LineSide::Head => &pr.head_sha,
-        LineSide::Base => &pr.base_sha,
-    };
-    let found = resolve(mirror, sha, &query, permit).await?;
+    visibility: &Visibility,
+    side: LineSide,
+    found: Found,
+) -> SymbolResponse {
+    let membership = visibility.side(side);
     let candidates: Vec<_> = found
         .definitions
         .into_iter()
@@ -335,12 +323,37 @@ pub(crate) async fn read(
             })
         })
         .collect();
-    Ok(SymbolResponse {
+    SymbolResponse {
         commit: sha.clone(),
         repository,
         precise: found.precise && candidates.len() == 1,
         candidates,
-    })
+    }
+}
+
+pub(crate) async fn read(
+    mirror: &Path,
+    pr: &contracts::api::pr::PrSummary,
+    visibility: &Visibility,
+    query: SymbolQuery,
+    repository: Option<RepoRef>,
+    manual: bool,
+    permit: LookupPermit,
+) -> Result<SymbolResponse, LinesError> {
+    let membership = visibility.side(query.side);
+    match membership.get(&query.path) {
+        Some(false) => return Err(LinesError::NotRendered),
+        None if manual => return Err(LinesError::FileNotFound),
+        _ => {}
+    }
+    let sha = match query.side {
+        LineSide::Head => &pr.head_sha,
+        LineSide::Base => &pr.base_sha,
+    };
+    let found = resolve(mirror, sha, &query, permit).await?;
+    Ok(project_response(
+        sha, repository, visibility, query.side, found,
+    ))
 }
 
 #[cfg(test)]
