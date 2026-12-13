@@ -38,11 +38,11 @@ export function sourceView(
     return { llm: false, note: "not applicable", tip: "Does not apply to this kind of item; it adds 0." };
   }
   if (part.status === "estimated") {
-    if (isPr && part.component === "human_waiting") {
+    if (isPr && (part.component === "human_waiting" || part.component === "advancement")) {
       return {
         llm: false,
         note: "local estimate",
-        tip: "Estimated from your review requests and conversations. The LLM does not assess this part.",
+        tip: "Estimated from the scan. The LLM does not assess this part.",
       };
     }
     return {

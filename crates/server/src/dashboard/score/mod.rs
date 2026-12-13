@@ -35,8 +35,8 @@ pub use parts::{
 };
 pub use rules::{BUILTIN_BRANCH_PATTERNS, ScoreRules, is_bot, todo_display_ids};
 
-pub(crate) use parts::pull_eligibility;
 use parts::{Eligibility, Part};
+pub(crate) use parts::{LOCAL_ESTIMATE, pull_eligibility};
 
 /// P1 from this many tenths of a point.
 pub const P1_FROM_TENTHS: i32 = 650;

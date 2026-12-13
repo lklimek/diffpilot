@@ -14,8 +14,10 @@ use super::facts::{
 use super::rules::ScoreRules;
 use super::text;
 
-/// Basis prefix of every estimate (plan §C states).
+/// Basis prefix of an estimate awaiting assessment (plan §C states).
 pub const ESTIMATE: &str = "estimate until judged: ";
+
+pub(crate) const LOCAL_ESTIMATE: &str = "local estimate: ";
 
 /// One component with full-precision points; `None` while pending.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +63,16 @@ impl Part {
             PartSource::NotApplicable,
             PartStatus::Computed,
             basis.into(),
+        )
+    }
+
+    fn local_estimate(component: C, points: f64, rule: &str) -> Self {
+        Self::new(
+            component,
+            Some(points),
+            PartSource::Computed,
+            PartStatus::Estimated,
+            format!("{LOCAL_ESTIMATE}{rule} → {}", show(points)),
         )
     }
 
@@ -352,7 +364,7 @@ fn advancement(rules: &ScoreRules, pr: &PrFacts) -> Part {
     if pr.is_draft {
         Part::computed(C::Advancement, 15.0, "draft PR")
     } else if pr.labels.iter().any(|l| rules.is_ready_label(l)) {
-        Part::to_confirm(
+        Part::local_estimate(
             C::Advancement,
             30.0,
             "ready label (stale after a newer unaddressed bot review → 20)",
@@ -450,16 +462,10 @@ fn human_waiting(rules: &ScoreRules, pr: &PrFacts, now: Timestamp) -> Part {
     if hints.is_empty() {
         Part::computed(C::HumanWaiting, value, basis)
     } else {
-        Part::new(
+        Part::local_estimate(
             C::HumanWaiting,
-            Some(value),
-            PartSource::Computed,
-            PartStatus::Estimated,
-            format!(
-                "local estimate: {basis}; {} → {}",
-                hints.join("; "),
-                show(value)
-            ),
+            value,
+            &format!("{basis}; {}", hints.join("; ")),
         )
     }
 }

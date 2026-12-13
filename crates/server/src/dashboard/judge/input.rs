@@ -269,6 +269,7 @@ fn known(scored: &Scored) -> Vec<KnownPart> {
                     let rule = part
                         .basis
                         .strip_prefix(score::ESTIMATE)
+                        .or_else(|| part.basis.strip_prefix(score::LOCAL_ESTIMATE))
                         .unwrap_or(&part.basis);
                     format!("{DEFAULT_PREFIX}{rule}")
                 }

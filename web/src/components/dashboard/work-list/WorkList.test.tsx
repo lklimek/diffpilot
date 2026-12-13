@@ -326,7 +326,7 @@ describe("WorkList", () => {
     expect(severity).toHaveTextContent("estimate until judged");
   });
 
-  it("keeps a team review hint local after the PR assessment", async () => {
+  it("keeps ready labels and team review hints local after the PR assessment", async () => {
     const item = ITEMS.find((i) => i.kind === "pr" && i.score.tier !== "p0")!;
     const current: WorkItem = {
       ...item,
@@ -342,11 +342,21 @@ describe("WorkList", () => {
             points_tenths: 0,
             basis: "local estimate: team review requested",
           },
+          {
+            component: "advancement",
+            source: "computed",
+            status: "estimated",
+            points_tenths: 300,
+            basis: "local estimate: ready label",
+          },
         ],
       },
     };
     render(<List items={[current]} />);
     await userEvent.click(screen.getByRole("button", { name: /show breakdown/i }));
+    expect(document.querySelector('tr[data-part="advancement"] [data-source]')).toHaveTextContent(
+      "local estimate",
+    );
     expect(document.querySelector('tr[data-part="human_waiting"] [data-source]')).toHaveTextContent(
       "local estimate",
     );

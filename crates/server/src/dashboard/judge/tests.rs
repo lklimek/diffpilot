@@ -883,6 +883,7 @@ async fn approximate_human_waiting_keeps_its_local_estimate_after_a_neutral_asse
     p.facts.author = Some("carol".to_owned());
     p.facts.relations = vec![Relation::ReviewRequested];
     p.facts.review_pending_for_us = true;
+    p.facts.labels = vec!["ready-for-human".into()];
     p.facts.review_request_age_is_approx = true;
     p.facts.review_requested_at = Some(now() - SignedDuration::from_hours(24));
     let snap = snapshot(vec![p], vec![], vec![]);
@@ -920,6 +921,14 @@ async fn approximate_human_waiting_keeps_its_local_estimate_after_a_neutral_asse
         row.score.state,
         contracts::api::dashboard::ScoreState::Provisional
     );
+    let advancement = row
+        .score
+        .parts
+        .iter()
+        .find(|p| p.component == ScoreComponent::Advancement)
+        .unwrap();
+    assert_eq!(advancement.status, PartStatus::Estimated);
+    assert!(advancement.basis.starts_with("local estimate: ready label"));
     let local = row
         .score
         .parts
