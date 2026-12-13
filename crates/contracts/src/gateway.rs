@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// ChatGPT-plan connection state.
+/// Provider connection state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialState {
@@ -35,13 +35,44 @@ pub enum RelinkReason {
     Quarantined,
 }
 
-/// The only supported credential mode; no paid fallback.
+/// Active provider. A job never falls back to another provider.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialMode {
     /// Gateway-run ChatGPT-plan device linking.
     #[default]
     ChatgptPlan,
+    /// Personal key for the fixed Sub2API upstream.
+    Sub2api,
+}
+
+/// Device challenges are only available for the ChatGPT plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceMode {
+    /// Gateway-owned device login.
+    ChatgptPlan,
+}
+
+/// Write-only personal key. The endpoint and user are never caller-supplied.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct Sub2ApiKey {
+    /// Forwarded only to the scoped gateway, never returned.
+    #[ts(type = "string")]
+    pub api_key: Secret,
+}
+
+impl Sub2ApiKey {
+    /// Accept only a bounded bearer value without whitespace or control characters.
+    pub fn valid(&self) -> bool {
+        let value = self.api_key.expose();
+        (4..=512).contains(&value.len())
+            && value.starts_with("sk-")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
 }
 
 /// Starts device linking without accepting upstream secrets or endpoints.
@@ -49,7 +80,7 @@ pub enum CredentialMode {
 #[serde(deny_unknown_fields)]
 pub struct LinkCredential {
     /// ChatGPT-plan linking only.
-    pub mode: CredentialMode,
+    pub mode: DeviceMode,
 }
 
 /// Public device-code challenge; upstream tokens never cross this boundary.
@@ -110,7 +141,7 @@ pub struct CredentialStatus {
     /// Current device challenge on the staged-link GET only; reading never starts a flow.
     #[serde(default)]
     pub challenge: Option<DeviceLink>,
-    /// Only ChatGPT-plan linking is supported.
+    /// Provider currently selected by this payer.
     pub mode: CredentialMode,
     /// Common connection state.
     pub state: CredentialState,

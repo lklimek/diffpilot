@@ -1,12 +1,31 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "./client";
+import { api, errorText } from "./client";
 import type { AssessmentConfig, PrRef } from "./generated/types";
 
 /** Safe plan status; a read never initiates a device challenge. */
 export function useCodexAccount(now: number, scope: number) {
   const client = useQueryClient();
   const link = useMutation({ mutationFn: () => api.linkCodex(scope), retry: false });
+  const [savingKey, setSavingKey] = useState(false);
+  // Never put a personal key in mutation variables or query data.
+  const connect = async (value: string) => {
+    setSavingKey(true);
+    link.reset();
+    unlink.reset();
+    try {
+      await api.setSub2Api(scope, value);
+      return undefined;
+    } catch (reason) {
+      return errorText(reason);
+    } finally {
+      setSavingKey(false);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["codex", scope] }),
+        client.invalidateQueries({ queryKey: ["settings"] }),
+      ]);
+    }
+  };
   const unlink = useMutation({
     mutationFn: () => api.unlinkCodex(scope),
     onSuccess: async () => {
@@ -37,7 +56,7 @@ export function useCodexAccount(now: number, scope: number) {
     status.data?.state === "linked" || status.data?.state === "relink_needed"
       ? undefined
       : (status.data?.challenge ?? link.data);
-  return { status, challenge, link, unlink };
+  return { status, challenge, link, unlink, connect, savingKey };
 }
 
 /** User configuration plus the server's current UTC quota. */

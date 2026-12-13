@@ -1,4 +1,4 @@
-//! Standalone plan-only gateway; no application database or CLI credential import.
+//! Standalone per-payer gateway; no application database or CLI credential import.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::job::access::Secret;

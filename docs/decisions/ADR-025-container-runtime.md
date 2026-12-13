@@ -27,6 +27,12 @@ KL1-A selects gateway-run device linking with singleton `mode: chatgpt_plan`. Li
 API keys and base URLs; migration 0030 constrains mode and state. Linking may log Codex out elsewhere;
 Settings must disclose this risk. No paid fallback or secret export is authorized.
 
+The personal Sub2API option amends KL1-A. The separate Settings key submission passes through the server
+to the credentials-scoped gateway. Only the gateway persists it, encrypted. The upstream is fixed.
+Migration 0062 adds the provider name to the allowed modes. One payer has one active provider, selected
+explicitly. A successful provider change retires worker keys. No automatic fallback is allowed.
+See [CCR10](../contracts/containers.md#per-payer-credentials-ccr10).
+
 Assessments retain native prompt v4 beside claudius host mode. Per-user settings freeze the primary and optional
 A/B pair at admission. Both methods share immutable input, head/base and model, but have independent job/attempt
 fences; only the primary changes visible items and effects. The secondary stores comparison data only. One

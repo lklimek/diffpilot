@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use contracts::{
     gateway::{LinkCredential, MintKey, RevokeKeys, UnlinkCredential},
@@ -91,6 +91,10 @@ pub(super) fn admin_router(gateway: Arc<Gateway>) -> Router {
         .route(
             "/admin/credentials/{user}/link",
             post(link).get(link_status),
+        )
+        .route(
+            "/admin/credentials/{user}/sub2api",
+            put(super::sub2api::connect),
         )
         .route("/admin/credentials/{user}/usage", get(usage))
         .route("/admin/credentials/{user}/limits", get(limits))

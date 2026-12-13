@@ -1141,7 +1141,14 @@ including zero-point source versions. `CommentItem.point` identifies a grounded 
 `duplicate_of` preserves independent item identities. Assessments add `already_fixed`, nullable `pre_existing`,
 `evidence_text` and attributed `recorded_decision`; absent code/fix-size stay nullable.
 
-Common gateway `CredentialStatus` uses singleton `mode: chatgpt_plan`; `LinkCredential` accepts no secrets,
+`PUT /api/v1/settings/codex/sub2api` requires session and CSRF. Send only `{"api_key":"sk-…"}` over HTTPS.
+The caller cannot specify an endpoint or payer. The key must start with `sk-` and contain 4–512 ASCII
+letters, digits, hyphens or underscores. The gateway checks access to the model catalog before replacing
+the current credential. The response is 204 on success, 400 on malformed or rejected keys, or an availability
+error when the provider or gateway is unavailable. Re-read status after an ambiguous failure.
+DELETE removes a personal key locally. It does not revoke it at Sub2API.
+
+Common gateway `CredentialStatus` uses `mode: chatgpt_plan` or `sub2api`; `LinkCredential` accepts no secrets,
 API keys or base URLs. Routes for `GET`/`DELETE /api/v1/settings/codex` and
 `POST`/`GET /api/v1/settings/codex/link` use the signed-in user, never a caller-supplied payer.
 GET status and link polling synchronize canonical gateway status to the secret-free credential repository.

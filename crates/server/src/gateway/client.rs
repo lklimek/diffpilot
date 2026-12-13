@@ -1,4 +1,4 @@
-//! Credentials-scoped admin client; only common, secret-free plan DTOs cross into the server.
+//! Credentials-scoped admin client; provider keys are write-only.
 
 use contracts::{
     gateway::{CredentialStatus, DeviceLink, LinkCredential, UnlinkCredential},
@@ -115,6 +115,21 @@ impl Admin {
                 .await?,
         )
         .await
+    }
+
+    /// Pass a write-only key to the gateway. Never deserialize or expose an upstream error.
+    pub async fn sub2api(
+        &self,
+        user: &UserId,
+        command: &contracts::gateway::Sub2ApiKey,
+    ) -> Result<(), Error> {
+        let response = self
+            .request(user, Some("sub2api"), Method::PUT, Some(command))
+            .await?;
+        if response.status() != reqwest::StatusCode::NO_CONTENT {
+            return Err(Error::Status);
+        }
+        Ok(())
     }
 
     /// Explicit user unlink is the only server action that authorizes upstream revocation.

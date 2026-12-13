@@ -65,6 +65,7 @@ export const routes = {
   getCodex: { method: "GET", path: "/api/v1/settings/codex", auth: "session" },
   deleteCodex: { method: "DELETE", path: "/api/v1/settings/codex", auth: "session_csrf" },
   linkCodex: { method: "POST", path: "/api/v1/settings/codex/link", auth: "session_csrf" },
+  setSub2Api: { method: "PUT", path: "/api/v1/settings/codex/sub2api", auth: "session_csrf" },
   getCodexLink: { method: "GET", path: "/api/v1/settings/codex/link", auth: "session" },
   setLanguage: { method: "PUT", path: "/api/v1/settings/language", auth: "session_csrf" },
   setControlledOwners: { method: "PUT", path: "/api/v1/settings/controlled-owners", auth: "session_csrf" },

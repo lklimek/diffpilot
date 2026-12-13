@@ -2650,3 +2650,124 @@ async fn same_link_quota_never_shortens_an_existing_pause() {
     );
     g.shutdown().await;
 }
+
+#[tokio::test]
+async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
+    use wiremock::matchers::header;
+    let (dir, up, g, u) = fixture().await;
+    seed(&g, &u, bundle(now() + 3600)).await;
+    let container = ContainerId::Judge { payer: u.clone() };
+    let old = g.mint(&container).await.unwrap();
+    let route = "/admin/credentials/payer-1/sub2api";
+    let key = json!({"api_key":"sk-test-only"});
+    assert_eq!(
+        call(g.admin_router(), "PUT", route, &"k".repeat(32), key.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    Mock::given(path("/models"))
+        .and(method("GET"))
+        .and(header("authorization", "Bearer sk-test-only"))
+        .and(header(
+            "x-openai-actor-authorization",
+            "local-image-extension",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"gpt-6.1-sol"}]})),
+        )
+        .expect(3)
+        .mount(&up)
+        .await;
+    assert!(
+        !call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
+            json!({"api_key":"sk-invalid"})
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    assert!(g.authenticate(old.key.expose()).await.is_ok());
+    assert_eq!(
+        call(g.admin_router(), "PUT", route, &"c".repeat(32), key)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(g.authenticate(old.key.expose()).await.is_err());
+    let status = serde_json::to_value(g.status(&u).await.unwrap()).unwrap();
+    assert_eq!(status["mode"], "sub2api");
+    assert_eq!(status["state"], "linked");
+    assert!(!status.to_string().contains("sk-test-only"));
+    let sealed = std::fs::read(g.store.record_path(&u)).unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("sk-test-only"));
+    drop(g);
+    let g = Arc::new(Gateway::for_test(dir.path(), &up.uri()).unwrap());
+    assert!(
+        g.mint(&ContainerId::Judge {
+            payer: UserId("other".into())
+        })
+        .await
+        .is_err()
+    );
+    let minted = g.mint(&container).await.unwrap();
+    let token = minted.key.expose();
+    let response = call(g.model_router(), "GET", "/v1/models", token, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let generation = g.status(&u).await.unwrap().telemetry.link_generation;
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
+            json!({"api_key":"sk-test-only"})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        g.status(&u).await.unwrap().telemetry.link_generation,
+        generation
+    );
+    let body = completed("sub2api-1");
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .and(header("authorization", "Bearer sk-test-only"))
+        .and(header(
+            "x-openai-actor-authorization",
+            "local-image-extension",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        token,
+        json!({"model":"gpt-6.1-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(collect(response).await.as_ref(), body.as_bytes());
+    assert_eq!(
+        g.usage(&u, Some(&minted.id))
+            .await
+            .unwrap()
+            .usage
+            .input_tokens,
+        10
+    );
+    g.unlink(&u).await.unwrap();
+    assert!(g.authenticate(token).await.is_err());
+    for req in up.received_requests().await.unwrap() {
+        assert!(!req.headers.contains_key("chatgpt-account-id"));
+        assert!(!req.url.path().contains("oauth"));
+    }
+}

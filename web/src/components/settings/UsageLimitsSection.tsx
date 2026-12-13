@@ -204,10 +204,16 @@ export function UsageLimitsSection({
             )
           )}
         </Tile>
-        <Tile title="Codex plan">
-          <p className="text-xs text-muted">Reported by the provider.</p>
-          <CodexPlanUsage status={codex} now={now} timeZone={rankingZone} />
-        </Tile>
+        {codex?.mode === "sub2api" ? (
+          <Tile title="Sub2API">
+            <p>Check your balance at sub2api.manago.cloud.</p>
+          </Tile>
+        ) : (
+          <Tile title="Codex plan">
+            <p className="text-xs text-muted">Reported by the provider.</p>
+            <CodexPlanUsage status={codex} now={now} timeZone={rankingZone} />
+          </Tile>
+        )}
         {lastCall !== undefined && (
           <Tile title="Last LLM call">
             {lastCall ? (

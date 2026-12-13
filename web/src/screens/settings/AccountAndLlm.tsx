@@ -111,10 +111,12 @@ export function LlmPage({
         />
       </div>
       <CodexAccountCard
+        key={scope}
+        onConnect={codex.connect}
         status={codex.status.data}
         challenge={codex.challenge}
         now={now}
-        busy={codex.link.isPending || codex.unlink.isPending}
+        busy={codex.savingKey || codex.link.isPending || codex.unlink.isPending}
         error={codexError ? errorText(codexError) : undefined}
         onLink={() => {
           codex.unlink.reset();

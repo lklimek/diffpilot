@@ -274,7 +274,7 @@ impl Assessments<'_> {
                 return Err(DbError::Conflict.into());
             }
         }
-        let usable:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM llm_credentials c JOIN memberships m ON m.user_id=c.user_id WHERE c.user_id=? AND m.tenant_id=? AND c.mode='chatgpt_plan' AND c.state='linked' AND (c.paused_until IS NULL OR julianday(c.paused_until)<=julianday(?)))")
+        let usable:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM llm_credentials c JOIN memberships m ON m.user_id=c.user_id WHERE c.user_id=? AND m.tenant_id=? AND c.state='linked' AND (c.paused_until IS NULL OR julianday(c.paused_until)<=julianday(?)))")
             .bind(&user.0).bind(tenant).bind(ts(now)).fetch_one(&mut *tx).await.map_err(DbError::from)?;
         if !usable {
             return Err(AssessmentAdmissionFailure::CredentialMissing.into());

@@ -1,4 +1,4 @@
-//! Signed-in payer's plan linking and gateway-to-database status synchronization.
+//! Signed-in payer's provider linking and gateway-to-database status synchronization.
 
 use super::{error::ApiFailure, settings::SettingsApiError};
 use crate::{
@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use contracts::{
     gateway::{CredentialStatus, DeviceLink, LinkCredential},
@@ -53,6 +53,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(GET_CODEX.path, get(status).delete(unlink))
         .route(GET_CODEX_LINK.path, post(link).get(link_status))
+        .route(
+            contracts::routes::SET_SUB2API.path,
+            put(sub2api).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
 }
 
 async fn sync(state: &AppState, session: &Session) -> Result<CredentialStatus> {
@@ -127,6 +131,32 @@ async fn link(
         .map_err(failure)?;
     sync(&state, &session).await?;
     Ok(Json(challenge))
+}
+
+async fn sub2api(
+    State(state): State<AppState>,
+    SessionCsrf(session): SessionCsrf,
+    body: std::result::Result<Json<contracts::gateway::Sub2ApiKey>, JsonRejection>,
+) -> Result<StatusCode> {
+    let Json(command) = body.map_err(|_| failure(SettingsApiError::InvalidSub2ApiKey))?;
+    if !command.valid() {
+        return Err(failure(SettingsApiError::InvalidSub2ApiKey));
+    }
+    let user = UserId(session.user_id.clone());
+    let _guard = lock(&user).await;
+    admin(&state)?
+        .sub2api(&user, &command)
+        .await
+        .map_err(|err| match err {
+            crate::gateway::client::Error::Http(ref error)
+                if error.status() == Some(StatusCode::BAD_REQUEST) =>
+            {
+                failure(SettingsApiError::InvalidSub2ApiKey)
+            }
+            _ => failure(err),
+        })?;
+    sync(&state, &session).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn unlink(

@@ -21,6 +21,8 @@ pub(super) struct Record {
     #[serde(default)]
     pub link_generation: u32,
     pub bundle: Option<Bundle>,
+    #[serde(default)]
+    pub sub2api: Option<super::auth::Token>,
     pub inflight: bool,
     pub reason: Option<RelinkReason>,
     #[serde(default)]
@@ -42,8 +44,12 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub fn connected(&self) -> bool {
+        self.bundle.is_some() ^ self.sub2api.is_some()
+    }
+
     pub fn active_link(&self, link_generation: u32) -> bool {
-        self.link_generation == link_generation && self.bundle.is_some()
+        self.link_generation == link_generation && self.connected()
     }
 
     pub fn observe_reset(&mut self, reset: Option<i64>) {
@@ -55,7 +61,7 @@ impl Record {
     }
 
     pub fn active_generation(&self, generation: u64) -> bool {
-        self.generation == generation && self.bundle.is_some()
+        self.generation == generation && self.connected()
     }
 }
 
@@ -235,6 +241,14 @@ impl Store {
             &serde_json::to_string(user)?,
         )?;
         atomic(&self.root.join("keys").join(id), &bytes)
+    }
+
+    pub fn retire_active_keys(&self, record: &mut Record) -> Result<(), Error> {
+        for (id, key) in record.keys.iter_mut().filter(|(_, key)| !key.revoked) {
+            key.revoked = true;
+            self.retire_key(id)?;
+        }
+        Ok(())
     }
 
     pub fn retire_key(&self, id: &str) -> Result<(), Error> {

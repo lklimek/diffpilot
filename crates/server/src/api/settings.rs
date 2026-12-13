@@ -48,6 +48,9 @@ const OTHER_FAILURE: &str =
 /// A settings request failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsApiError {
+    /// Invalid or rejected personal key.
+    #[error("invalid Sub2API key")]
+    InvalidSub2ApiKey,
     /// The deployment has no credentials administration connection.
     #[error("the Codex gateway is not configured")]
     GatewayNotConfigured,
@@ -87,9 +90,10 @@ impl ApiErrorSource for SettingsApiError {
             Self::Auth(error) => error.code(),
             Self::Json(rejection) => rejection.code(),
             Self::Path(rejection) => rejection.code(),
-            Self::InvalidRepository | Self::InvalidModel | Self::InvalidOwners => {
-                ApiErrorCode::InvalidRequest
-            }
+            Self::InvalidSub2ApiKey
+            | Self::InvalidRepository
+            | Self::InvalidModel
+            | Self::InvalidOwners => ApiErrorCode::InvalidRequest,
             Self::NotKnownYet => ApiErrorCode::AnalysisNotFinished,
             Self::Db(error) => error.code(),
         }
@@ -104,6 +108,7 @@ impl ApiErrorSource for SettingsApiError {
             Self::Json(rejection) => rejection.public_message(),
             Self::Path(rejection) => rejection.public_message(),
             Self::Db(error) => error.public_message(),
+            Self::InvalidSub2ApiKey => Cow::Borrowed("Check your Sub2API key and try again."),
             Self::InvalidModel => Cow::Borrowed("Choose a model from the available list."),
             Self::InvalidRepository => Cow::Borrowed("The repository name is not valid."),
             Self::InvalidOwners => Cow::Borrowed(

@@ -216,3 +216,59 @@ it("keeps edits through a conflicting primary and deadline change and reapplies 
   expect(await screen.findByRole("alert")).toHaveTextContent("Settings could not be saved.");
   expect(screen.getByLabelText("Optional A/B deadline (UTC)")).toHaveValue("2026-11-29T00:00:00Z");
 });
+
+it("sends a write-only Sub2API key for this session and shows the active provider", async () => {
+  let saved = false;
+  server.use(
+    http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
+      expect(request.headers.get("X-CSRF-Token")).toBeTruthy();
+      expect(await request.json()).toEqual({ api_key: "sk-test-only" });
+      saved = true;
+      return new HttpResponse(null, { status: 204 });
+    }),
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json(
+        saved ? { ...unlinkedCodex, mode: "sub2api", state: "linked", relink_reason: null } : unlinkedCodex,
+      ),
+    ),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
+  const input = screen.getByLabelText("Sub2API key");
+  expect(input).toHaveAttribute("type", "password");
+  await userEvent.type(input, "sk-test-only");
+  await userEvent.click(screen.getByRole("button", { name: "Connect Sub2API" }));
+  expect(await screen.findByText("Connected to Sub2API.")).toBeVisible();
+  expect(screen.queryByDisplayValue("sk-test-only")).toBeNull();
+  expect(screen.queryByText("Codex plan")).toBeNull();
+});
+
+it("clears a rejected key and never replays an ambiguous provider change", async () => {
+  let writes = 0;
+  server.use(
+    http.put("/api/v1/settings/codex/sub2api", () => {
+      writes++;
+      return HttpResponse.json(
+        { code: "unavailable", message: "Check connection status." },
+        { status: 503, headers: { "Retry-After": "0" } },
+      );
+    }),
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json({
+        ...unlinkedCodex,
+        mode: "chatgpt_plan",
+        label: "existing",
+        state: "linked",
+        relink_reason: null,
+      }),
+    ),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
+  await userEvent.type(screen.getByLabelText("Sub2API key"), "sk-test-only");
+  await userEvent.click(screen.getByRole("button", { name: "Connect Sub2API" }));
+  expect(await screen.findByText("Check connection status.")).toBeVisible();
+  expect(screen.getByLabelText("Sub2API key")).toHaveValue("");
+  expect(screen.getByText(/Linked: existing/)).toBeVisible();
+  expect(writes).toBe(1);
+});

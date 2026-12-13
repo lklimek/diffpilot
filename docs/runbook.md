@@ -108,15 +108,23 @@ them, and never revokes upstream credentials. Do not run against another install
 
 ## LLM credential (Settings linking and relinking)
 
-Each payer opens Settings → Codex account → Link ChatGPT plan. Read the visible warning: linking may sign Codex
+Each payer chooses a provider under Settings → LLM & usage → Codex account. For Sub2API, use HTTPS,
+select Sub2API, enter a personal key and click Connect Sub2API. Allow gateway HTTPS access to
+`sub2api.manago.cloud`. Keep request bodies out of reverse proxy logs. Only the gateway persists the key.
+The default model is `gpt-6.1-sol`. Check that your selected model is available for this key. The catalog
+check does not verify inference or balance. Spending limits belong to Sub2API. Existing queued jobs and
+conversation history can go to the new provider. Wait for active jobs to finish before switching.
+Switching replaces the stored credential. To return, link again. To revoke a key, use Sub2API itself.
+
+For ChatGPT, select ChatGPT plan and click Link Codex account. Read the visible warning: linking may sign Codex
 out on other CLI machines; isolation from those sessions is not guaranteed. Only the owner completes the device
-flow in the browser. There is no API-key mode, credential export/import, CLI login in the runner or host-home
+flow in the browser. There is no credential export, CLI login in the runner or host-home
 mount. Automatic tests use fake auth only; operators must not run real-account auth experiments.
 
 A terminal credential failure or unknown refresh result shows relink needed; quarantine is deliberate. Relink
 through Settings rather than retrying/replaying refresh. The gateway keeps a single dedicated chain, durable
 in-flight marker and persist-before-use. Unknown outcomes stay quarantined across restart. Explicit Unlink is
-the only action that revokes upstream; worker cleanup and local key revocation do not unlink the account.
+the only action that requests upstream ChatGPT revocation; worker cleanup and local key revocation do not unlink the account.
 
 Linking and usage pauses are per user. Other users can read shared analyses, but their Ask uses their own
 payer container and a private context pack. A first same-payer Ask above 80k context waits for explicit

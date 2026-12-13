@@ -2482,12 +2482,12 @@ token: AccessTokenSecret,
 access_token: AccessToken, };
 
 /**
- * The only supported credential mode; no paid fallback.
+ * Active provider. A job never falls back to another provider.
  */
-export type CredentialMode = "chatgpt_plan";
+export type CredentialMode = "chatgpt_plan" | "sub2api";
 
 /**
- * ChatGPT-plan connection state.
+ * Provider connection state.
  */
 export type CredentialState = "linking" | "linked" | "relink_needed";
 
@@ -2504,7 +2504,7 @@ telemetry: CredentialTelemetry,
  */
 challenge: DeviceLink | null,
 /**
- * Only ChatGPT-plan linking is supported.
+ * Provider currently selected by this payer.
  */
 mode: CredentialMode,
 /**
@@ -3221,6 +3221,11 @@ verification_url: string,
  * Deadline of the staged attempt.
  */
 expires_at: string, };
+
+/**
+ * Device challenges are only available for the ChatGPT plan.
+ */
+export type DeviceMode = "chatgpt_plan";
 
 /**
  * A diff hunk.
@@ -5287,7 +5292,7 @@ export type LinkCredential = {
 /**
  * ChatGPT-plan linking only.
  */
-mode: CredentialMode, };
+mode: DeviceMode, };
 
 /**
  * Running and queued jobs of the reader's tenant.
@@ -8812,6 +8817,15 @@ impact: Array<ImpactRef>, };
  * State of a scan step.
  */
 export type StepState = "waiting" | "running" | "done" | "failed" | "skipped";
+
+/**
+ * Write-only personal key. The endpoint and user are never caller-supplied.
+ */
+export type Sub2ApiKey = {
+/**
+ * Forwarded only to the scoped gateway, never returned.
+ */
+api_key: string, };
 
 /**
  * Submit a standalone comment or a GitHub comment annotation (agent token only).

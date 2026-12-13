@@ -1,10 +1,11 @@
-//! Plan-only Codex gateway; credentials and refresh coordination never enter the application database.
+//! Per-payer Codex gateway; credentials and refresh coordination never enter the application database.
 
 mod auth;
 pub mod client;
 mod http;
 mod proxy;
 mod store;
+mod sub2api;
 
 use crate::secrets::{TokenCipher, random_token};
 use axum::{
@@ -145,6 +146,7 @@ struct Upstream {
     revoke_client: reqwest::Client,
     auth: String,
     backend: String,
+    sub2api: String,
 }
 
 impl Upstream {
@@ -163,6 +165,7 @@ impl Upstream {
             revoke_client: client(Duration::from_secs(10))?,
             auth: auth.into(),
             backend: backend.into(),
+            sub2api: "https://sub2api.manago.cloud/v1".into(),
         })
     }
 }
@@ -273,7 +276,7 @@ impl Gateway {
     async fn mint(&self, container: &ContainerId) -> Result<MintedKey, Error> {
         let user = payer(container);
         let mut tx = self.store.lock(user).await?;
-        if tx.record.bundle.is_none() || tx.record.reason.is_some() {
+        if !tx.record.connected() || tx.record.reason.is_some() {
             return Err(Error::Unlinked);
         }
         tx.key_capacity()?;
@@ -374,6 +377,7 @@ impl Gateway {
             Duration::from_secs(5400),
         )?;
         gateway.upstream = Upstream::new(url, url)?;
+        gateway.upstream.sub2api = url.into();
         Ok(gateway)
     }
 }

@@ -252,6 +252,7 @@ fn plan_credentials_reject_other_modes_and_link_secrets() {
     assert!(validator.is_valid(&json!({"mode":"chatgpt_plan"})));
     for value in [
         json!({"mode":"api_key"}),
+        json!({"mode":"sub2api"}),
         json!({"mode":"chatgpt_plan","api_key":"fake"}),
         json!({"mode":"chatgpt_plan","base_url":"https://fake.invalid"}),
         json!({"mode":"chatgpt_plan","token":"fake"}),

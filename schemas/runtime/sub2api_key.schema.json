@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sub2ApiKey",
+  "description": "Write-only personal key. The endpoint and user are never caller-supplied.",
+  "type": "object",
+  "properties": {
+    "api_key": {
+      "description": "Forwarded only to the scoped gateway, never returned.",
+      "$ref": "#/$defs/Secret"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "api_key"
+  ],
+  "$defs": {
+    "Secret": {
+      "description": "A secret string: serialised as is, never shown by `Debug`. Opaque, without length limit.",
+      "type": "string"
+    }
+  }
+}

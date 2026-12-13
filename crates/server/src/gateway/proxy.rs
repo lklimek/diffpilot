@@ -151,8 +151,13 @@ impl Gateway {
         access: &Access,
         etag: Option<&str>,
     ) -> Result<reqwest::Response, Error> {
-        let mut url = reqwest::Url::parse(&format!("{}/{}", self.upstream.backend, route))
-            .map_err(|_| Error::Configuration)?;
+        let backend = if access.account.is_some() {
+            &self.upstream.backend
+        } else {
+            &self.upstream.sub2api
+        };
+        let mut url =
+            reqwest::Url::parse(&format!("{backend}/{route}")).map_err(|_| Error::Configuration)?;
         if let Some(version) = query {
             url.query_pairs_mut().append_pair("client_version", version);
         }
@@ -169,8 +174,11 @@ impl Gateway {
         }
         request = request
             .bearer_auth(access.token.expose())
-            .header("chatgpt-account-id", &access.account)
             .header("accept-encoding", "identity");
+        request = match &access.account {
+            Some(account) => request.header("chatgpt-account-id", account),
+            None => super::sub2api::actor(request),
+        };
         if access.fedramp {
             request = request.header("X-OpenAI-Fedramp", "true");
         }
@@ -256,7 +264,11 @@ impl Gateway {
             .await?;
         let (generation, link_generation) = if response.status() == StatusCode::UNAUTHORIZED {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let previous_link = access.link_generation;
             let access = self.access(&user, Some(access.generation)).await?;
+            if previous_link != access.link_generation {
+                return Err(Error::Key);
+            }
             response = self
                 .send_model(
                     route,
@@ -551,7 +563,10 @@ impl Gateway {
     }
 }
 
-async fn bounded_bytes(response: reqwest::Response, bound: usize) -> Result<Bytes, Error> {
+pub(super) async fn bounded_bytes(
+    response: reqwest::Response,
+    bound: usize,
+) -> Result<Bytes, Error> {
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
