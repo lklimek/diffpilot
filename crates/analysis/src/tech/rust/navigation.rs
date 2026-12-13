@@ -140,6 +140,14 @@ where
 fn function(node: Node<'_>) -> bool {
     matches!(node.kind(), "function_item" | "function_signature_item")
 }
+fn block_value_item(node: Node<'_>) -> bool {
+    function(node)
+        || matches!(node.kind(), "const_item" | "static_item")
+        || (node.kind() == "struct_item"
+            && node
+                .child_by_field_name("body")
+                .is_none_or(|body| body.kind() == "ordered_field_declaration_list"))
+}
 fn bare(s: &str) -> &str {
     s.strip_prefix("r#").unwrap_or(s)
 }
@@ -475,14 +483,8 @@ fn binding(
                 continue;
             }
             let relevant = match namespace {
-                Namespace::Value => {
-                    function(child)
-                        || (scope.kind() == "block"
-                            && child.kind() == "struct_item"
-                            && child
-                                .child_by_field_name("body")
-                                .is_none_or(|b| b.kind() == "ordered_field_declaration_list"))
-                }
+                Namespace::Value if scope.kind() == "block" => block_value_item(child),
+                Namespace::Value => function(child),
                 Namespace::Type => matches!(
                     child.kind(),
                     "type_item"
@@ -594,9 +596,7 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
             "block" => {
                 let mut c = scope.walk();
                 for child in scope.named_children(&mut c).take_while(|_| work.visit()) {
-                    let shadows = ((function(child)
-                        || matches!(child.kind(), "const_item" | "static_item"))
-                        && named(child, s, name))
+                    let shadows = (block_value_item(child) && named(child, s, name))
                         || (child.kind() == "let_declaration"
                             && child.end_byte() <= node.start_byte()
                             && child
@@ -740,6 +740,30 @@ fn receiver_type<'tree>(
                 let binding = cursor.node();
                 if binding.kind() == "let_declaration" && consider(binding)? == Gate::Active {
                     return candidate;
+                }
+            }
+            // Items and imports are visible throughout the block, including before their declaration.
+            for item in scope
+                .named_children(&mut cursor)
+                .take_while(|_| work.visit())
+            {
+                let shadows = if item.kind() == "use_declaration" {
+                    let mut found = Imports::default();
+                    imports(
+                        work,
+                        item.child_by_field_name("argument")?,
+                        s,
+                        "",
+                        receiver,
+                        &mut found,
+                        0,
+                    );
+                    found.wildcard || !found.explicit.is_empty()
+                } else {
+                    block_value_item(item) && named(item, s, receiver)
+                };
+                if shadows && attached(work, item, s, false) != Gate::Inactive {
+                    return None;
                 }
             }
         }

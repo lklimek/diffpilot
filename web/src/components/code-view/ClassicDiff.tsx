@@ -13,6 +13,7 @@ import { CommentMarker, CommentPanel, commentsByLine, lineKey, lineName } from "
 import type { Highlight, Token } from "./highlight";
 import { CodeText, useTokens } from "./tokens";
 import { SymbolText, type SymbolLookup } from "./Symbols";
+import { rustSymbolRows } from "./rustSymbolCode";
 import { RUST_SYMBOL_KEYS } from "../help/shortcuts";
 import { CHANGE_LOOK, changeLineText } from "./changeLook";
 import { AskLineButton, moveLineFocus, selectedTarget } from "./CodeView";
@@ -103,6 +104,7 @@ function ending(line: DiffLine): string | null {
 function Hunk({
   hunk,
   lookup,
+  symbolRows,
   side,
   tokens,
   comments,
@@ -113,6 +115,7 @@ function Hunk({
   hunk: DiffHunk;
   side: LineSide;
   lookup?: SymbolLookup;
+  symbolRows?: ReadonlyMap<string, string>;
   tokens: Token[][] | undefined;
   comments: Comments;
   ask?: AskLines;
@@ -200,6 +203,7 @@ function Hunk({
               <code className="pr-4 whitespace-pre">
                 {lookup && symbolSide && symbolLine !== null ? (
                   <SymbolText
+                    code={symbolRows?.get(lineKey(symbolSide, symbolLine))}
                     text={l.text}
                     tokens={tokens?.[i]}
                     side={symbolSide}
@@ -274,6 +278,17 @@ export function ClassicDiff({
   // One highlight call (one budget) for all hunks.
   const fragments = useMemo(() => diff.hunks.map((h) => h.lines.map((l) => l.text)), [diff]);
   const tokens = useTokens(highlight, diff.path, fragments);
+  const symbolRows = useMemo(() => {
+    if (!symbolLookup) return;
+    return rustSymbolRows(
+      diff.hunks.flatMap((h) =>
+        h.lines.flatMap((l) => [
+          ...(l.old_line === null ? [] : [{ side: "base" as const, from: l.old_line, lines: [l.text] }]),
+          ...(l.new_line === null ? [] : [{ side: "head" as const, from: l.new_line, lines: [l.text] }]),
+        ]),
+      ),
+    );
+  }, [diff, symbolLookup]);
   const keys = diff.hunks.flatMap((h) => h.lines.flatMap((l) => askRef(l)?.key ?? []));
   const ask: AskLines | undefined =
     onAskLine || githubLine || askStatus
@@ -305,6 +320,7 @@ export function ClassicDiff({
             hunk={hunk}
             side={diff.side}
             lookup={symbolLookup}
+            symbolRows={symbolRows}
             tokens={tokens?.[i] ?? undefined}
             comments={shared}
             ask={ask}

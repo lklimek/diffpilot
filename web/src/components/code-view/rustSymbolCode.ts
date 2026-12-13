@@ -2,6 +2,17 @@ import type { LinesResponse } from "../../api/generated/types";
 
 const MAX_LINE = 4096;
 
+// A partial range may begin inside a literal. Return the start of its possible closing row.
+function partialClosingRow(text: string, quote: number) {
+  const start = text.lastIndexOf("\n", quote - 1) + 1;
+  const prefix = text.slice(start, quote);
+  const word = /(?<![\p{ID_Continue}])[\p{ID_Start}_][\p{ID_Continue}]*$/u.exec(prefix)?.[0];
+  if (word && !["b", "c", "return", "break", "yield"].includes(word)) return start;
+  if (prefix.trim() || /(?:[=(:,[!{]|=>|\b(?:return|break|yield))$/.test(text.slice(0, start).trimEnd()))
+    return;
+  if (/^(?:#+|[ \t]*(?:[,;.)}\]=]|\r?\n|$))/.test(text.slice(quote + 1))) return start;
+}
+
 // Mask trivia without moving UTF-16 indices. Strings interrupt a call suffix; comments act as whitespace.
 function maskRust(text: string, partial: boolean) {
   const tokens =
@@ -24,14 +35,10 @@ function maskRust(text: string, partial: boolean) {
       while (depth && (mark = delimiters.exec(text))) depth += mark[0] === "/*" ? 1 : -1;
       tokens.lastIndex = depth ? text.length : delimiters.lastIndex;
     } else if (token[0] === '"') {
-      // A slice starting mid-literal can end with an identifier against its closing quote.
-      const prefix =
-        partial &&
-        from === 0 &&
-        /(?<![\p{ID_Continue}])[\p{ID_Start}_][\p{ID_Continue}]*$/u.exec(text.slice(0, start))?.[0];
-      if (prefix && !["b", "c", "return", "break", "yield"].includes(prefix)) {
+      const closingRow = partial && from === 0 ? partialClosingRow(text, start) : undefined;
+      if (closingRow !== undefined) {
         while (text[tokens.lastIndex] === "#") tokens.lastIndex++;
-        start = 0;
+        start = closingRow;
       } else {
         ordinaryEnd.lastIndex = tokens.lastIndex;
         let mark;
