@@ -654,6 +654,23 @@ srl up -d --no-build --wait
 srl ps
 ```
 
+The local services `worker-image` and `fetch-image` keep the launcher's configured digests in use while
+workers are idle. Both run only `sleep infinity`. Verify both are running with
+`srl ps --status running worker-image fetch-image`. Docker preserves images referenced by running containers
+during the host's daily container and image cleanup. [Docker image prune](https://docs.docker.com/reference/cli/docker/image/prune/)
+
+If the stack was stopped during cleanup, a missing image prevents the local launcher from starting.
+With the prepared loopback registry available, use the digest references validated by the local config
+check to restore the images and start the stack.
+
+```sh
+srl pull --policy missing worker-image fetch-image
+srl up -d --no-build --wait
+srl ps --status running worker-image fetch-image
+```
+
+Retry the failed analysis on the same PR head.
+
 Register `http://localhost:3000/auth/github/callback` in the GitHub App. Open localhost (or tunnel it), confirm
 preserved GitHub sign-in/settings, relink Codex in Settings after reading its logout-risk warning, then run a new
 analysis and private Ask. SK1: re-enter a secret only if its setting was lost or deliberately reset; never export
