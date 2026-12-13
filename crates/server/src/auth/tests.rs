@@ -1511,7 +1511,11 @@ async fn busy_pending_rotation_cannot_restore_a_signed_out_credential() {
         .unwrap();
     let _busy = hold_write_lock(&h.state.db).await.unwrap();
     drop(guard);
-    assert!(user_access_token(&h.state, &user).await.is_err());
+    let result = user_access_token(&h.state, &user).await;
+    assert!(
+        matches!(result, Err(UserTokenError::SignInRequired)),
+        "{result:?}"
+    );
 }
 
 /// A pair that no longer decrypts (`SR_SECRET_KEY` replaced, ADR-001) ends the sign-in instead of failing forever.
