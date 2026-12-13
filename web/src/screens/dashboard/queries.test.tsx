@@ -596,9 +596,19 @@ it("keeps a P0 failure when a later update of another row succeeds first", async
     ),
   );
   const hook = renderHook(() => useP0Suppression(scope), { wrapper: w });
-  const first = hook.result.current.mutateAsync({ key: "first", suppressed: true, scope });
+  const first = hook.result.current.mutateAsync({
+    key: "first",
+    target: "first-target",
+    suppressed: true,
+    scope,
+  });
   await waitFor(() => expect(replies.has("first")).toBe(true));
-  const second = hook.result.current.mutateAsync({ key: "second", suppressed: true, scope });
+  const second = hook.result.current.mutateAsync({
+    key: "second",
+    target: "second-target",
+    suppressed: true,
+    scope,
+  });
   await waitFor(() => expect(replies.size).toBe(2));
   await act(async () => {
     replies.get("second")!(new HttpResponse(null, { status: 204 }));
