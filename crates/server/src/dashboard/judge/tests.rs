@@ -2975,6 +2975,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
     let candidates = candidates(&snap, LlmLanguage::En);
     let queued = Queued {
         source: (0, vec![]),
+        scan_expires_at: None,
         neutral: None,
         force: false,
         item: candidates[0].item.clone(),

@@ -187,6 +187,7 @@ type Claims = HashMap<String, AssessmentClaim>;
 struct Queued {
     /// Snapshot floor and denial markers that belong to this exact queued payload.
     source: (i64, Vec<String>),
+    scan_expires_at: Option<Timestamp>,
     neutral: Option<shared::Neutral>,
     force: bool,
     item: JudgeItem,
@@ -689,9 +690,24 @@ impl<'a> Ranking<'a> {
                 .is_none_or(|p| !self.private_access.current(key, p, now)),
             None => {
                 self.private_access.denied_targets.contains(key)
-                    || self.private_access.scan_expired(key, now)
+                    || self
+                        .private_access
+                        .scan_expiry(key)
+                        .is_some_and(|at| at <= now)
             }
         }
+    }
+
+    fn can_send(&self, queued: &Queued) -> bool {
+        let key = &queued.item.key;
+        self.private_access.matches(queued)
+            && !self.withheld(key)
+            && (queued.source.1.is_empty()
+                || self.reader_only.contains_key(key)
+                || (!self.private_access.unknown.contains(key)
+                    && queued
+                        .scan_expires_at
+                        .is_some_and(|at| self.state.dashboard.now() < at)))
     }
 
     async fn reuse_shared(&mut self, mut queue: Vec<Queued>) -> Result<Vec<Queued>, RankError> {
@@ -750,7 +766,7 @@ impl<'a> Ranking<'a> {
         } else {
             None
         };
-        queue.retain(|q| self.private_access.matches(q) && !self.withheld(&q.item.key));
+        queue.retain(|q| self.can_send(q));
         let mut cached = Vec::new();
         for q in &queue {
             if !q.force
@@ -926,6 +942,7 @@ impl<'a> Ranking<'a> {
                 .as_ref()
                 .map(|body| input::previous(body, self.language));
             queue.push(Queued {
+                scan_expires_at: self.private_access.scan_expiry(&item.key),
                 source: (
                     self.private_access.generation,
                     self.private_access.paid_markers(&item.key, None),
@@ -1053,11 +1070,7 @@ impl<'a> Ranking<'a> {
                 self.run.refresh_id,
                 self.run.attempt,
                 JudgeSend {
-                    private_sources: Some((&markers, &|| {
-                        items
-                            .iter()
-                            .all(|q| self.private_access.matches(q) && !self.withheld(&q.item.key))
-                    })),
+                    private_sources: Some((&markers, &|| items.iter().all(|q| self.can_send(q)))),
                     job_id,
                     items: count(items.len()),
                     sent_at,

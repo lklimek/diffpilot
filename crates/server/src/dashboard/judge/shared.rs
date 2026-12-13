@@ -280,14 +280,16 @@ fn source_markers(key: &ItemKey, id: i64, number: u32) -> [String; 3] {
     ]
 }
 
+fn expires_at(at: Timestamp) -> Timestamp {
+    Timestamp::from_second(at.as_second() + PRIVATE_ACCESS_SECS).unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
 fn target_proof(repository_id: i64, facts: String, generation: i64, at: Timestamp) -> TargetProof {
-    let expires_at = Timestamp::from_second(at.as_second() + PRIVATE_ACCESS_SECS)
-        .unwrap_or(Timestamp::UNIX_EPOCH);
     TargetProof {
         repository_id,
         facts,
         generation,
-        expires_at,
+        expires_at: expires_at(at),
         local: true,
     }
 }
@@ -360,11 +362,8 @@ impl PrivateAccess {
         access
     }
 
-    pub fn scan_expired(&self, key: &ItemKey, now: Timestamp) -> bool {
-        self.targets
-            .get(key)
-            .and_then(|t| t.2)
-            .is_some_and(|at| now.as_second() - at.as_second() >= PRIVATE_ACCESS_SECS)
+    pub fn scan_expiry(&self, key: &ItemKey) -> Option<Timestamp> {
+        self.targets.get(key)?.2.map(expires_at)
     }
 
     pub fn request_proof(&self, row: &StoredJudgement) -> Option<TargetProof> {
