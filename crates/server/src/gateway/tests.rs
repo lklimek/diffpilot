@@ -958,6 +958,33 @@ async fn usage_limit_response(relink: bool) {
     g.shutdown().await;
 }
 
+async fn mock_device_login(up: &MockServer) {
+    Mock::given(path("/api/accounts/deviceauth/usercode"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"device_auth_id":"fake-device","user_code":"ABC-FAKE","interval":"1"}),
+        ))
+        .expect(1)
+        .mount(up)
+        .await;
+    Mock::given(path("/api/accounts/deviceauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"authorization_code":"fake-code","code_verifier":"fake-pkce"}),
+            ),
+        )
+        .expect(1)
+        .mount(up)
+        .await;
+    Mock::given(path("/oauth/token"))
+        .and(wiremock::matchers::body_string_contains(
+            "grant_type=authorization_code",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_json("fake-refresh-1")))
+        .expect(1)
+        .mount(up)
+        .await;
+}
+
 #[tokio::test]
 async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_only() {
     let (d, up, g, u) = fixture().await;
@@ -976,30 +1003,7 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
         );
         tx.save().unwrap();
     }
-    Mock::given(path("/api/accounts/deviceauth/usercode"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!({"device_auth_id":"fake-device","user_code":"ABC-FAKE","interval":"1"}),
-        ))
-        .expect(1)
-        .mount(&up)
-        .await;
-    Mock::given(path("/api/accounts/deviceauth/token"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(
-                json!({"authorization_code":"fake-code","code_verifier":"fake-pkce"}),
-            ),
-        )
-        .expect(1)
-        .mount(&up)
-        .await;
-    Mock::given(path("/oauth/token"))
-        .and(wiremock::matchers::body_string_contains(
-            "grant_type=authorization_code",
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(token_json("fake-refresh-1")))
-        .expect(1)
-        .mount(&up)
-        .await;
+    mock_device_login(&up).await;
     let response = call(
         g.admin_router(),
         "POST",
@@ -2769,6 +2773,18 @@ async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
             "PUT",
             route,
             &"c".repeat(32),
+            json!({"api_key":"sk-stale","link_generation":0})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
             json!({"api_key":"sk-test-only","link_generation":1})
         )
         .await
@@ -2836,17 +2852,66 @@ async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
     assert!(g.authenticate(token).await.is_err());
     let replacement = g.mint(&container).await.unwrap();
     assert!(g.authenticate(replacement.key.expose()).await.is_ok());
-    g.unlink(&u, Some(2)).await.unwrap();
+    assert!(plan.received_requests().await.unwrap().is_empty());
+    mock_device_login(&plan).await;
+    g.begin_link(&u).await.unwrap();
+    assert!(g.authenticate(replacement.key.expose()).await.is_ok());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while g.status(&u).await.unwrap().mode == contracts::gateway::CredentialMode::Sub2api {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("switch to plan");
     assert!(g.authenticate(replacement.key.expose()).await.is_err());
-    seed(&g, &u, bundle(now() + 3600)).await;
+    Mock::given(path("/responses"))
+        .and(header("authorization", "Bearer fake-access-1"))
+        .and(header("chatgpt-account-id", "fake-account"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(completed("plan-after-personal")))
+        .expect(1)
+        .mount(&plan)
+        .await;
+    let plan_key = g.mint(&container).await.unwrap();
+    let result = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        plan_key.key.expose(),
+        json!({"store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let _ = collect(result).await;
     assert!(matches!(
         g.unlink(&u, generation).await,
         Err(Error::LinkChanged)
     ));
-    assert!(plan.received_requests().await.unwrap().is_empty());
+    assert!(g.authenticate(plan_key.key.expose()).await.is_ok());
     assert!(g.authenticate(token).await.is_err());
     for req in up.received_requests().await.unwrap() {
         assert!(!req.headers.contains_key("chatgpt-account-id"));
         assert!(!req.url.path().contains("oauth"));
     }
+}
+
+#[tokio::test]
+async fn sub2api_removal_is_local_and_requires_the_observed_generation() {
+    let (_dir, up, g, u) = fixture().await;
+    let mut tx = g.store.lock(&u).await.unwrap();
+    tx.record.sub2api = Some("sk-fake-only".into());
+    tx.commit_link(Some(200), None).unwrap();
+    drop(tx);
+    let key = g
+        .mint(&ContainerId::Judge { payer: u.clone() })
+        .await
+        .unwrap();
+    assert!(matches!(g.unlink(&u, None).await, Err(Error::LinkChanged)));
+    assert!(g.authenticate(key.key.expose()).await.is_ok());
+    g.unlink(&u, Some(1)).await.unwrap();
+    assert!(g.authenticate(key.key.expose()).await.is_err());
+    assert_eq!(
+        g.status(&u).await.unwrap().state,
+        CredentialState::RelinkNeeded
+    );
+    assert!(up.received_requests().await.unwrap().is_empty());
 }

@@ -5384,7 +5384,7 @@ export type LlmJobKind = "analysis" | "flow_analysis" | "ranking" | "comment_ass
  */
 export type LlmJobSlots = {
 /**
- * Maximum concurrent jobs using the authenticated payer's plan.
+ * Maximum concurrent jobs using the authenticated payer's provider.
  */
 slots: number, };
 

@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "slots": {
-      "description": "Maximum concurrent jobs using the authenticated payer's plan.",
+      "description": "Maximum concurrent jobs using the authenticated payer's provider.",
       "type": "integer",
       "format": "uint16",
       "minimum": 1,

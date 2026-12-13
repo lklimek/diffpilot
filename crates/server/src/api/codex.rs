@@ -167,8 +167,12 @@ struct UnlinkQuery {
 async fn unlink(
     State(state): State<AppState>,
     SessionCsrf(session): SessionCsrf,
-    axum::extract::Query(query): axum::extract::Query<UnlinkQuery>,
+    query: std::result::Result<
+        axum::extract::Query<UnlinkQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Result<StatusCode> {
+    let axum::extract::Query(query) = query.map_err(failure)?;
     let _guard = lock(&UserId(session.user_id.clone())).await;
     admin(&state)?
         .unlink(&UserId(session.user_id.clone()), query.link_generation)

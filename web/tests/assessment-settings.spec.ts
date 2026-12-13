@@ -152,5 +152,5 @@ test("connect and remove a personal Sub2API key on mobile", async ({ page }) => 
   await expectAccessible(page);
   await card.getByRole("button", { name: "Remove Sub2API key" }).click();
   await card.getByRole("button", { name: "Confirm removal" }).click();
-  await expect(card.getByRole("button", { name: "Link Codex account", exact: true })).toBeVisible();
+  await expect(card.getByRole("button", { name: "Link Codex account", exact: true })).toBeFocused();
 });

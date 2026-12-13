@@ -368,7 +368,7 @@ pub const GET_CODEX: Route = route(
     "/api/v1/settings/codex",
     RouteAuth::Session,
 );
-/// Explicitly unlink the signed-in payer's plan.
+/// Explicitly unlink the signed-in payer's provider.
 pub const DELETE_CODEX: Route = route(
     "deleteCodex",
     Delete,

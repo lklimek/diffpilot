@@ -377,6 +377,17 @@ async fn sub2api_is_session_scoped_and_only_provider_status_is_mirrored() {
         crate::gateway::client::Admin::new(gateway.uri().parse().unwrap(), "fake-scope".into())
             .unwrap(),
     );
+    let (status, error) = h
+        .send(
+            "DELETE",
+            "/api/v1/settings/codex?link_generation=-1",
+            Some(&h.cookie),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid_request");
     let route = "/api/v1/settings/codex/sub2api";
     let key = json!({"api_key":"sk-test-only","link_generation":0});
     for (csrf, body, expected) in [

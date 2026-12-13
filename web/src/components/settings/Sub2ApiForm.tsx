@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { buttonClass, busyTip } from "../button/button";
 import { Tooltip } from "../tooltip/Tooltip";
 
@@ -7,9 +6,8 @@ export function Sub2ApiForm({
   onConnect,
 }: {
   busy: boolean;
-  onConnect: (key: string) => Promise<string | undefined>;
+  onConnect: (key: string) => Promise<void>;
 }) {
-  const [error, setError] = useState<string>();
   return (
     <form
       className="grid gap-2"
@@ -19,8 +17,7 @@ export function Sub2ApiForm({
         const input = event.currentTarget.elements.namedItem("personalKey") as HTMLInputElement;
         const value = input.value.trim();
         input.value = "";
-        setError(undefined);
-        setError(await onConnect(value));
+        await onConnect(value);
       }}
     >
       <p>
@@ -46,7 +43,6 @@ export function Sub2ApiForm({
           </button>
         </Tooltip>
       </div>
-      {error && <p role="alert">{error}</p>}
     </form>
   );
 }

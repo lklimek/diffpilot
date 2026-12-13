@@ -299,3 +299,28 @@ it("binds removal to the confirmed provider and refreshes on conflict", async ()
   expect(screen.getByText("Your provider changed.")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Confirm removal" })).toBeNull();
 });
+
+it("reports a rejected key change after refreshing to a different personal key", async () => {
+  let generation = 9;
+  server.use(
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json({
+        ...unlinkedCodex,
+        mode: "sub2api",
+        state: "linked",
+        relink_reason: null,
+        telemetry: { ...unlinkedCodex.telemetry, link_generation: generation },
+      }),
+    ),
+    http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
+      expect(await request.json()).toEqual({ api_key: "sk-fake-only", link_generation: 9 });
+      generation++;
+      return HttpResponse.json({ code: "conflict", message: "Your provider changed." }, { status: 409 });
+    }),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.type(await screen.findByLabelText("Sub2API key"), "sk-fake-only");
+  await userEvent.click(screen.getByRole("button", { name: "Connect Sub2API" }));
+  expect(await screen.findByText("Your provider changed.")).toBeVisible();
+  expect(screen.getByLabelText("Sub2API key")).toHaveValue("");
+});

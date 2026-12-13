@@ -63,6 +63,9 @@ pub enum SettingsApiError {
     /// Malformed JSON body, or a value outside the allowed list.
     #[error("the request body is not valid")]
     Json(#[from] JsonRejection),
+    /// Malformed connection generation.
+    #[error("the request query is not valid")]
+    Query(#[from] axum::extract::rejection::QueryRejection),
     /// Malformed path.
     #[error("the path is not valid")]
     Path(#[from] PathRejection),
@@ -94,6 +97,7 @@ impl ApiErrorSource for SettingsApiError {
             Self::GatewayNotConfigured | Self::Gateway(_) => ApiErrorCode::Unavailable,
             Self::Auth(error) => error.code(),
             Self::Json(rejection) => rejection.code(),
+            Self::Query(rejection) => rejection.code(),
             Self::Path(rejection) => rejection.code(),
             Self::InvalidSub2ApiKey
             | Self::InvalidRepository
@@ -116,6 +120,7 @@ impl ApiErrorSource for SettingsApiError {
             }
             Self::Auth(error) => error.public_message(),
             Self::Json(rejection) => rejection.public_message(),
+            Self::Query(rejection) => rejection.public_message(),
             Self::Path(rejection) => rejection.public_message(),
             Self::Db(error) => error.public_message(),
             Self::InvalidSub2ApiKey => Cow::Borrowed("Check your Sub2API key and try again."),

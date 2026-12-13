@@ -39,8 +39,12 @@ export function CodexAccountCard({
   onUnlink: () => void;
   onConnect?: (key: string) => Promise<string | undefined>;
 }) {
-  const [selection, setSelection] = useState<string>();
-  const [confirm, setConfirm] = useState(false);
+  const generation = status?.telemetry.link_generation ?? 0;
+  const [choice, setChoice] = useState<{ generation: number; provider: string }>();
+  const selection = choice?.generation === generation ? choice.provider : undefined;
+  const [confirmedGeneration, setConfirmedGeneration] = useState<number>();
+  const confirm = confirmedGeneration === generation && !!status;
+  const [keyError, setKeyError] = useState<string>();
   const unlinkButton = useRef<HTMLButtonElement>(null);
   const linkButton = useRef<HTMLButtonElement>(null);
   const restoreAfterUnlink = useRef(false);
@@ -55,14 +59,14 @@ export function CodexAccountCard({
     }
   }, [status?.state, busy]);
   const closeConfirmation = () => {
-    setConfirm(false);
+    setConfirmedGeneration(undefined);
     (unlinkButton.current ?? linkButton.current)?.focus();
   };
   const expired = challenge !== undefined && Date.parse(challenge.expires_at) <= now.getTime();
   const href = challenge && !expired ? deviceUrl(challenge.verification_url) : undefined;
   const linking = challenge ? !expired : status?.state === "linking";
   const sub = status?.mode === "sub2api";
-  const selectingKey = !linking && (selection ?? status?.mode) === "sub2api";
+  const selectingKey = !linking && (selection ?? (challenge ? "chatgpt_plan" : status?.mode)) === "sub2api";
   const linkBlocked = busy || !status || (linking && !expired);
   return (
     <SettingsCard title="Codex account">
@@ -73,7 +77,10 @@ export function CodexAccountCard({
             className="ml-2 rounded border border-border bg-surface p-1"
             value={selectingKey ? "sub2api" : "chatgpt_plan"}
             disabled={busy || linking || confirm}
-            onChange={(e) => setSelection(e.currentTarget.value)}
+            onChange={(e) => {
+              setKeyError(undefined);
+              setChoice({ provider: e.currentTarget.value, generation });
+            }}
           >
             <option value="chatgpt_plan">ChatGPT plan</option>
             <option value="sub2api">Sub2API</option>
@@ -81,7 +88,14 @@ export function CodexAccountCard({
         </label>
       )}
       {selectingKey && onConnect ? (
-        <Sub2ApiForm busy={busy || confirm} onConnect={onConnect} />
+        <Sub2ApiForm
+          key={generation}
+          busy={busy || confirm}
+          onConnect={async (key) => {
+            setKeyError(undefined);
+            setKeyError(await onConnect(key));
+          }}
+        />
       ) : (
         <>
           {sub && <p>Finishing device login replaces your Sub2API key for future requests.</p>}
@@ -101,7 +115,7 @@ export function CodexAccountCard({
       )}
       {status?.state === "relink_needed" && (
         <p>
-          {sub
+          {sub && selectingKey
             ? "Enter a new Sub2API key to continue."
             : status.relink_reason === "quarantined"
               ? "Link paused because a credential exchange outcome is uncertain. Relink to continue; the exchange will not be repeated."
@@ -116,7 +130,7 @@ export function CodexAccountCard({
         </p>
       )}
       {linking && <p role="status">Waiting for you to finish linking…</p>}
-      {challenge && (
+      {challenge && !selectingKey && (
         <div className="grid gap-1" aria-label="Device linking">
           {expired ? (
             <p role="status">The device code expired. Start linking again.</p>
@@ -137,6 +151,7 @@ export function CodexAccountCard({
           )}
         </div>
       )}
+      {keyError && <p role="alert">{keyError}</p>}
       {error && <p role="alert">{error}</p>}
       <div className="flex flex-wrap gap-2">
         {!selectingKey && (
@@ -154,7 +169,12 @@ export function CodexAccountCard({
               type="button"
               aria-disabled={linkBlocked || undefined}
               className={buttonClass("plain", true)}
-              onClick={() => !linkBlocked && onLink()}
+              onClick={() => {
+                if (!linkBlocked) {
+                  setKeyError(undefined);
+                  onLink();
+                }
+              }}
             >
               {status?.state === "linked" || status?.relink_reason === "quarantined"
                 ? "Relink Codex account"
@@ -177,7 +197,7 @@ export function CodexAccountCard({
               aria-disabled={busy || undefined}
               className={buttonClass("plain", true)}
               ref={unlinkButton}
-              onClick={() => !busy && setConfirm(true)}
+              onClick={() => !busy && setConfirmedGeneration(generation)}
             >
               {sub ? "Remove Sub2API key" : "Unlink Codex account"}
             </button>
@@ -185,7 +205,11 @@ export function CodexAccountCard({
         )}
       </div>
       {confirm && (
-        <div className="grid gap-2" role="group" aria-label="Confirm account unlink">
+        <div
+          className="grid gap-2"
+          role="group"
+          aria-label={sub ? "Confirm key removal" : "Confirm account unlink"}
+        >
           <p>
             {sub ? (
               "Remove the saved key from DiffPilot? This ends worker access. The key stays valid at Sub2API."
@@ -214,7 +238,8 @@ export function CodexAccountCard({
                   if (!busy) {
                     restoreAfterUnlink.current = true;
                     closeConfirmation();
-                    setSelection(undefined);
+                    setChoice(undefined);
+                    setKeyError(undefined);
                     onUnlink();
                   }
                 }}
@@ -226,7 +251,9 @@ export function CodexAccountCard({
               tip={
                 busy
                   ? "An account operation is in progress. Wait for it to finish."
-                  : "Closes this confirmation without unlinking the account."
+                  : sub
+                    ? "Keep the saved key."
+                    : "Closes this confirmation without unlinking the account."
               }
             >
               <button

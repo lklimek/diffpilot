@@ -111,7 +111,7 @@ export function LlmPage({
         />
       </div>
       <CodexAccountCard
-        key={`provider-${scope}-${codex.status.data?.telemetry.link_generation ?? 0}`}
+        key={`provider-${scope}`}
         onConnect={(value) => codex.connect(value, codex.status.data?.telemetry.link_generation ?? 0)}
         status={codex.status.data}
         challenge={codex.challenge}
