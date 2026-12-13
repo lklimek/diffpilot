@@ -600,3 +600,56 @@ fn a_destructured_shorthand_local_shadows_a_typed_parameter() {
     assert!(!complete);
     assert_eq!(found.len(), 2);
 }
+
+#[test]
+fn configured_local_shadows_follow_rust_lexical_order() {
+    for (gate, expected) in [
+        ("#[cfg(any())]", Some("Wallet::open")),
+        ("#[cfg_attr(all(), cfg(any()))]", Some("Wallet::open")),
+        ("#[cfg_attr(any(), cfg(any()))]", Some("Envelope::open")),
+        (
+            "#[cfg_attr(feature=\"fast\", allow(unused))]",
+            Some("Envelope::open"),
+        ),
+        ("#[cfg(feature=\"fast\")]", None),
+        ("#[cfg(target_os=\"linux\")]", None),
+        ("#[cfg_attr(feature=\"fast\", cfg(any()))]", None),
+        ("", Some("Envelope::open")),
+    ] {
+        let s = format!(
+            "struct Wallet; struct Envelope; impl Wallet {{fn open(self){{}}}} impl Envelope {{fn open(self){{}}}} fn inspect(w: Wallet) {{ {gate} /* binding */ let w: Envelope = Envelope; w.open(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &s, "open();").unwrap().resolve([]);
+        assert_eq!(complete, expected.is_some(), "{gate}: {found:?}");
+        if let Some(label) = expected {
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].label, label, "{gate}");
+        } else {
+            assert_eq!(found.len(), 2, "{gate}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn conditional_bindings_must_agree_at_their_declarations() {
+    let source = "mod a {pub struct W; impl W {pub fn open(self){}}} mod b {pub struct W; impl W {pub fn open(self){}}} use crate::a::W; fn run(w: W) { { use crate::b::W; #[cfg(unix)] let w: W = W; w.open(); } }";
+    let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(!(complete && found.len() == 1), "{found:?}");
+    let alias = source.replace(
+        "use crate::b::W; #[cfg(unix)] let w: W = W;",
+        "use crate::a::W as Alias; #[cfg(unix)] let w: Alias = Alias;",
+    );
+    let (found, complete) = lookup("src/lib.rs", &alias, "open();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, "a::W::open");
+}
+
+#[test]
+fn inactive_parameter_and_inner_binding_fall_back_to_the_active_binding() {
+    let source = "struct A; struct B; impl A {fn open(self){}} impl B {fn open(self){}} fn run(#[cfg(any())] w: A, w: B) {{ #[cfg(any())] let w: A = A; w.open(); }}";
+    let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, "B::open");
+}

@@ -628,6 +628,7 @@ fn condition_binds(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
 
 fn receiver_type<'tree>(
     work: &Work,
+    path: &str,
     node: Node<'tree>,
     s: &str,
     receiver: &str,
@@ -635,34 +636,52 @@ fn receiver_type<'tree>(
     if receiver == "self" {
         let method = ancestors(work, node).find(|n| function(*n))?;
         let owner = associated_container(method)?.child_by_field_name("type")?;
-        let (form, _) = method_receiver(work, method, s)?;
-        return Some((owner, form.filter(|_| owner.kind() != "reference_type")));
+        let (form, gate) = method_receiver(work, method, s)?;
+        return (gate == Gate::Active)
+            .then(|| (owner, form.filter(|_| owner.kind() != "reference_type")));
     }
     if !ident(receiver) {
         return None;
     }
+    let mut candidate = None;
+    let mut consider = |binding: Node<'tree>| -> Option<Gate> {
+        let pattern = binding.child_by_field_name("pattern")?;
+        if !pattern_mentions(work, pattern, s, receiver) {
+            return Some(Gate::Inactive);
+        }
+        let gate = attached(work, binding, s, false);
+        if gate == Gate::Inactive {
+            return Some(gate);
+        }
+        // The annotation belongs to the whole binding, never to a destructured field.
+        if text(pattern, s) != receiver {
+            return None;
+        }
+        let ty = binding.child_by_field_name("type")?;
+        let form = Receiver::from_type(work, ty);
+        if let Some((other, other_form)) = candidate
+            && (form != other_form
+                || type_path(work, path, ty, s)? != type_path(work, path, other, s)?)
+        {
+            return None;
+        }
+        candidate = Some((ty, form));
+        Some(gate)
+    };
     for scope in ancestors(work, node) {
         if condition_binds(work, scope, s, receiver) {
             return None;
         }
         if scope.kind() == "block" {
+            // Search nearest first. A possible shadow also admits the next binding;
+            // the first unconditional binding closes that set of alternatives.
             let mut cursor = scope.walk();
-            let last = scope
-                .named_children(&mut cursor)
-                .take_while(|_| work.visit())
-                .take_while(|n| n.end_byte() <= node.start_byte())
-                .filter(|n| {
-                    n.kind() == "let_declaration"
-                        && n.child_by_field_name("pattern")
-                            .is_some_and(|p| pattern_mentions(work, p, s, receiver))
-                })
-                .last();
-            if let Some(decl) = last {
-                if field(decl, "pattern", s) != Some(receiver) {
-                    return None;
+            cursor.goto_first_child_for_byte(node.start_byte())?;
+            while cursor.goto_previous_sibling() && work.visit() {
+                let binding = cursor.node();
+                if binding.kind() == "let_declaration" && consider(binding)? == Gate::Active {
+                    return candidate;
                 }
-                let ty = decl.child_by_field_name("type")?;
-                return Some((ty, Receiver::from_type(work, ty)));
             }
         }
         if matches!(
@@ -674,14 +693,16 @@ fn receiver_type<'tree>(
         if function(scope) {
             let params = scope.child_by_field_name("parameters")?;
             let mut cursor = params.walk();
-            // The annotation describes the whole parameter. A field or tuple element
-            // can have a different type, even if it has a method with the same name.
-            let param = params
+            let mut active = false;
+            for param in params
                 .named_children(&mut cursor)
                 .take_while(|_| work.visit())
-                .find(|p| field(*p, "pattern", s) == Some(receiver))?;
-            let ty = param.child_by_field_name("type")?;
-            return Some((ty, Receiver::from_type(work, ty)));
+            {
+                if param.kind() == "parameter" {
+                    active |= consider(param)? == Gate::Active;
+                }
+            }
+            return if active { candidate } else { None };
         }
     }
     None
@@ -905,6 +926,7 @@ fn associated_container(node: Node<'_>) -> Option<Node<'_>> {
         .filter(|n| matches!(n.kind(), "impl_item" | "trait_item"))
 }
 
+#[derive(PartialEq, Eq)]
 struct DeclarationPath {
     segments: Vec<String>,
     specialized: bool,
@@ -1294,7 +1316,9 @@ fn lookup_with_work(
     let here = q.module.clone();
     if callee.kind() == "field_expression" {
         q.kind = CallKind::Method;
-        if let Some((declaration, form)) = receiver_type(work, n, s, field(callee, "value", s)?) {
+        if let Some((declaration, form)) =
+            receiver_type(work, path, n, s, field(callee, "value", s)?)
+        {
             q.receiver = form;
             let mut ty = type_path(work, path, declaration, s)?;
             q.generic_receiver = ty.specialized;

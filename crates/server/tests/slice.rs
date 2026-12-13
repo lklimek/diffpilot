@@ -2421,12 +2421,19 @@ impl Envelope { fn open(self) {} }
 impl From<Wallet> for Token {fn from(_: Wallet)->Token{Token}}
 fn converted(w: Wallet)->Token {w.into()}
 fn inspect(Envelope(w): Envelope) {w.open()}
-fn direct(w: &Wallet)->u8 {w.into()}"#;
+fn direct(w: &Wallet)->u8 {w.into()}
+fn configured(w: Wallet) {
+    #[cfg(any())] let w: Envelope = Envelope(Wallet);
+    w.open();
+}"#;
         let base = commit(repo, &[("src/lib.rs", source)], "baseline");
         let head = commit(
             repo,
-            &[("src/lib.rs", &source.replace("{0}", "{1}"))],
-            "change inherent return",
+            &[(
+                "src/lib.rs",
+                &source.replace("#[cfg(any())]", "#[cfg(feature=\"alternate\")]"),
+            )],
+            "make the local shadow conditional",
         );
         (base, head)
     });
@@ -2436,6 +2443,11 @@ fn direct(w: &Wallet)->u8 {w.into()}"#;
             (7, 34, false, vec!["Wallet::into"]),
             (8, 38, false, vec!["Wallet::open", "Envelope::open"]),
             (9, 30, true, vec!["Wallet::into"]),
+            if side == "base" {
+                (12, 6, true, vec!["Wallet::open"])
+            } else {
+                (12, 6, false, vec!["Wallet::open", "Envelope::open"])
+            },
         ] {
             let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={line}&column={column}")).await;
             assert_eq!(status, StatusCode::OK, "{found}");
