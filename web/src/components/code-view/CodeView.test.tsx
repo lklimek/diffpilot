@@ -1142,3 +1142,15 @@ it("moves between Rust symbols without adding tab stops or fetching until activa
   expect(lookup).toHaveBeenCalledOnce();
   expect(lookup).toHaveBeenCalledWith("head", 17, 9, false);
 });
+
+it.each([
+  ['let s = "; hidden()"; run();'],
+  ['let s = "hello', "hidden()", 'world" == run();'],
+  ['let s = r##"hello', 'fake"# hidden()', 'world"## == run();'],
+  ['world" == run();'],
+  ['world"# == run();'],
+])("keeps literal text plain and exposes the call in the Rust source slice %s", (...texts) => {
+  const { container } = render(<CodeView lines={plain(17, texts)} symbolLookup={vi.fn()} />);
+  expect(screen.getAllByRole("button", { name: /^Inspect / }).map((el) => el.textContent)).toEqual(["run"]);
+  expect([...container.querySelectorAll("code")].map((el) => el.textContent)).toEqual(texts);
+});

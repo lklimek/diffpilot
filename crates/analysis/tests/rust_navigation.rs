@@ -782,3 +782,49 @@ fn retained_definition_labels_fit_the_qualified_name_budget() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].label, "W::run");
 }
+
+#[test]
+fn match_guard_calls_use_only_visible_pattern_bindings() {
+    let source = r#"fn check() -> bool { true }
+enum E { Case(fn()) }
+fn f(v: E) {
+    match v {
+        E::Case(_) if check() => { check(); },
+        E::Case(_) if let Some(check) = Some(if check() { || true } else { || false })
+            && check() => { check(); },
+        E::Case(check) => { let _ = check(); },
+    }
+}"#;
+    let query = |line: u32, last: bool| {
+        let row = source.lines().nth(line as usize - 1).unwrap();
+        let column = if last {
+            row.rfind("check()")
+        } else {
+            row.find("check()")
+        }
+        .unwrap();
+        plugin_for("src/lib.rs").symbol_lookup("src/lib.rs", source, line, column as u32)
+    };
+    for (line, last) in [(5, false), (5, true), (6, true)] {
+        assert_eq!(query(line, last).unwrap().local[0].line, 1);
+    }
+    for (line, last) in [(7, false), (7, true), (8, true)] {
+        assert!(query(line, last).is_none());
+    }
+}
+
+#[test]
+fn local_tuple_constructor_shadows_for_the_whole_block_when_present() {
+    for (attribute, shadows) in [
+        ("", true),
+        ("#[cfg(feature = \"maybe\")]", true),
+        ("#[cfg(any())]", false),
+    ] {
+        let source = format!(
+            "fn Wrap(_: u8) {{}} fn f() {{ Wrap(1); {attribute} struct Wrap(u8); Wrap(2); }}"
+        );
+        for call in ["Wrap(1)", "Wrap(2)"] {
+            assert_eq!(lookup("src/lib.rs", &source, call).is_none(), shadows);
+        }
+    }
+}
