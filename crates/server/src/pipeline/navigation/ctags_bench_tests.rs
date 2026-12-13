@@ -31,6 +31,8 @@ use tokio::io::BufReader;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(target_os = "linux")]
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as AsyncCommand};
+#[cfg(target_os = "linux")]
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 
 const PINNED_VER: &str = "Universal Ctags 6.2.1";
@@ -130,14 +132,6 @@ impl CompactIndex {
             .filter(|(_, n)| n == bare)
             .filter_map(|(i, _)| self.paths.get(*i as usize).cloned())
             .collect()
-    }
-    fn extend_from(&mut self, other: &Self) {
-        let base = self.paths.len() as u32;
-        self.paths.extend(other.paths.iter().cloned());
-        self.tags
-            .extend(other.tags.iter().map(|(i, n)| (base + i, n.clone())));
-        self.input_bytes += other.input_bytes;
-        self.output_bytes += other.output_bytes;
     }
     #[cfg(target_os = "linux")]
     fn heap_bytes(&self) -> usize {
@@ -290,6 +284,7 @@ impl LiveCtags {
         deadline: tokio::time::Instant,
         max_handshake_bytes: usize,
         pids: Option<Arc<Mutex<Vec<u32>>>>,
+        on_spawn: Option<&Notify>,
     ) -> Result<Self, CtagsError> {
         if tokio::time::Instant::now() >= deadline {
             return Err(CtagsError::Budget("wall_time"));
@@ -306,6 +301,9 @@ impl LiveCtags {
             .ok_or_else(|| CtagsError::Protocol("missing child pid".into()))?;
         if let Some(p) = &pids {
             p.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+        }
+        if let Some(notify) = on_spawn {
+            notify.notify_one();
         }
         let stdin = child
             .stdin
@@ -388,6 +386,7 @@ enum Tagger {
         bin: PathBuf,
         args: Vec<String>,
         pids: Option<Arc<Mutex<Vec<u32>>>>,
+        on_spawn: Option<Arc<Notify>>,
         worker: tokio::sync::Mutex<Option<Box<LiveCtags>>>,
     },
     Fail(CtagsError),
@@ -407,6 +406,7 @@ impl Tagger {
             bin,
             args: CTAGS_ARGS.iter().map(|s| (*s).to_owned()).collect(),
             pids,
+            on_spawn: None,
             worker: tokio::sync::Mutex::new(None),
         }
     }
@@ -423,6 +423,7 @@ impl Tagger {
                 bin,
                 args,
                 pids,
+                on_spawn,
                 worker,
             } => {
                 let mut g = tokio::time::timeout_at(deadline, worker.lock())
@@ -438,6 +439,7 @@ impl Tagger {
                             deadline,
                             budget.max_output_bytes.clamp(1, 64 * 1024),
                             pids.clone(),
+                            on_spawn.as_deref(),
                         )
                         .await?,
                     ),
@@ -458,16 +460,28 @@ impl Tagger {
             Self::Fail(CtagsError::Feature(f)) => Err(CtagsError::Feature(f)),
             Self::Fail(CtagsError::Io(_)) => Err(CtagsError::Protocol("io".into())),
             Self::Gate { entered, release } => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CtagsError::Budget("wall_time"));
+                }
                 if let Some(tx) = entered.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = tx.send(());
                 }
-                let rx = release.lock().await.take();
+                let rx = tokio::time::timeout_at(deadline, release.lock())
+                    .await
+                    .map_err(|_| CtagsError::Budget("wall_time"))?
+                    .take();
                 match rx {
-                    Some(rx) => rx.await.unwrap_or(Err(CtagsError::Budget("wall_time"))),
+                    Some(rx) => tokio::time::timeout_at(deadline, rx)
+                        .await
+                        .map_err(|_| CtagsError::Budget("wall_time"))?
+                        .unwrap_or(Err(CtagsError::Budget("wall_time"))),
                     None => Err(CtagsError::Budget("wall_time")),
                 }
             }
             Self::MockTargetOnly => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CtagsError::Budget("wall_time"));
+                }
                 let mut tags = Vec::new();
                 let input_bytes = blobs.iter().map(|(_, b)| b.len()).sum();
                 for (i, (p, _)) in blobs.iter().enumerate() {
@@ -489,6 +503,9 @@ impl Tagger {
                 })
             }
             Self::Record { batches } => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CtagsError::Budget("wall_time"));
+                }
                 if blobs.len() > budget.max_files {
                     return Err(CtagsError::Budget("max_files"));
                 }
@@ -679,7 +696,6 @@ async fn hybrid_resolve(
     let deadline = tokio::time::Instant::now() + ctx.budget.wall_time;
     let mut rem_budget = ctx.budget.clone();
     let mut indexed_paths: BTreeSet<String> = BTreeSet::new();
-    let mut combined_index = CompactIndex::default();
     let mut pending_indexes: Vec<(IndexKey, Arc<CompactIndex>)> = Vec::new();
     let (mut remaining, mut follow_up) = (2 * MIB, false);
     loop {
@@ -725,13 +741,12 @@ async fn hybrid_resolve(
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&ikey)
                 .cloned();
-            let arc = if let Some(hit) = cached {
+            if let Some(hit) = cached {
                 st.ctags_cache_hits += 1;
                 st.ctags_cached_files += hit.paths.len();
                 st.ctags_cached_in += hit.input_bytes;
                 st.ctags_cached_out += hit.output_bytes;
                 st.ctags_cached_tags += hit.tags.len();
-                hit
             } else {
                 st.ctags_cache_misses += 1;
                 let idx = Arc::new(
@@ -749,13 +764,11 @@ async fn hybrid_resolve(
                 st.ctags_tx_in += idx.input_bytes;
                 st.ctags_tx_out += idx.output_bytes;
                 st.ctags_tx_tags += idx.tags.len();
-                pending_indexes.push((ikey, idx.clone()));
-                idx
-            };
+                pending_indexes.push((ikey, idx));
+            }
             for (p, _) in &new_admitted {
                 indexed_paths.insert(p.clone());
             }
-            combined_index.extend_from(&arc);
         }
         // Keep all admitted topology, target roots, aliases, macros, and nominal types intact
         // for the authoritative proof; Ctags index stays discovery-only.
@@ -772,7 +785,6 @@ async fn hybrid_resolve(
                     map.insert(k, v);
                 }
             }
-            let _ = combined_index.tags.len();
             ctx.cache.put_result(key, result.clone());
             return Ok((result, st));
         }
@@ -1337,6 +1349,65 @@ async fn real_io_deadline_bounded_read_and_followup_budgets() {
     assert!(r2.contains(&"src/deep.inc".to_owned()));
     assert_eq!(st.ctags_tx_files, recorded[0].len() + recorded[1].len());
     assert_eq!(st.ctags_cache_misses, 2);
+
+    // 4. Cross-platform Tagger::index paths enforce the shared deadline.
+    let expired = tokio::time::Instant::now();
+    let rec_expired = Tagger::Record {
+        batches: Mutex::new(Vec::new()),
+    };
+    let err = rec_expired
+        .index(&blobs, &CtagsBudget::default(), expired)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtagsError::Budget("wall_time")), "{err:?}");
+    let Tagger::Record { batches } = &rec_expired else {
+        unreachable!();
+    };
+    assert!(
+        batches.lock().unwrap().is_empty(),
+        "expired deadline must reject before recording batches"
+    );
+    let err = Tagger::MockTargetOnly
+        .index(&blobs, &CtagsBudget::default(), expired)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtagsError::Budget("wall_time")), "{err:?}");
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (_release_tx, release_rx) = oneshot::channel();
+    let gate = Tagger::Gate {
+        entered: Mutex::new(Some(entered_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    };
+    let default_budget = CtagsBudget::default();
+    let gate_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+    let gate_fut = gate.index(&blobs, &default_budget, gate_deadline);
+    let (entered, gate_res) = tokio::join!(entered_rx, gate_fut);
+    entered.unwrap();
+    let err = gate_res.unwrap_err();
+    assert!(matches!(err, CtagsError::Budget("wall_time")), "{err:?}");
+
+    let zero_cache = Arc::new(HybridCache::default());
+    let zero_rec = Arc::new(Tagger::Record {
+        batches: Mutex::new(Vec::new()),
+    });
+    let zero_ctx = HybridCtx {
+        tagger: zero_rec.clone(),
+        cache: zero_cache.clone(),
+        budget: CtagsBudget {
+            wall_time: Duration::ZERO,
+            ..Default::default()
+        },
+    };
+    assert!(matches!(
+        hybrid_resolve(dir.path(), &sha, &q, reserve().await.unwrap(), &zero_ctx).await,
+        Err(LinesError::SymbolBudget)
+    ));
+    let Tagger::Record { batches } = zero_rec.as_ref() else {
+        unreachable!();
+    };
+    assert!(batches.lock().unwrap().is_empty());
+    assert_eq!(zero_cache.counts(), (0, 0));
 }
 
 #[tokio::test]
@@ -1454,33 +1525,97 @@ async fn budget_and_cancellation_do_not_poison_cache_and_retry_succeeds() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn stalling_child_times_out_terminates_reaps_and_deregisters() {
+async fn assert_stalling_child_cleaned_up(script: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("ready.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success(), "mkfifo failed: {status}");
+    let rx = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(&fifo)
+        .unwrap();
+    let mut fifo_reader = BufReader::new(rx);
+
     let pids = Arc::new(Mutex::new(Vec::new()));
+    let on_spawn = Arc::new(Notify::new());
     let tagger = Tagger::Real {
         bin: PathBuf::from("/bin/sh"),
-        args: vec!["-c".into(), "sleep 30".into()],
+        args: vec![
+            "-c".into(),
+            script.into(),
+            "_".into(),
+            fifo.to_str().unwrap().into(),
+        ],
         pids: Some(pids.clone()),
+        on_spawn: Some(on_spawn.clone()),
         worker: tokio::sync::Mutex::new(None),
     };
     let blobs = vec![("a.rs".into(), Arc::<[u8]>::from(&b"fn a() {}"[..]))];
     let budget = CtagsBudget {
-        wall_time: Duration::from_millis(80),
+        wall_time: Duration::from_millis(250),
         ..Default::default()
     };
-    let err = tagger
-        .index(
-            &blobs,
-            &budget,
-            tokio::time::Instant::now() + budget.wall_time,
-        )
-        .await
-        .unwrap_err();
+    let deadline = tokio::time::Instant::now() + budget.wall_time;
+    let index_fut = tagger.index(&blobs, &budget, deadline);
+    tokio::pin!(index_fut);
+
+    let observed_pid: u32 = tokio::select! {
+        res = &mut index_fut => {
+            panic!("index returned before stalling child was observed: {res:?}");
+        }
+        pid = async {
+            let mut line = String::new();
+            let ((), read_res) = tokio::join!(
+                on_spawn.notified(),
+                fifo_reader.read_line(&mut line),
+            );
+            read_res.unwrap();
+            line.trim().parse::<u32>().expect("numeric child pid from fifo")
+        } => pid,
+    };
+
+    assert!(observed_pid > 0);
+    assert_eq!(
+        *pids.lock().unwrap(),
+        vec![observed_pid],
+        "stalling child pid must be registered while live"
+    );
+    let proc_dir = PathBuf::from(format!("/proc/{observed_pid}"));
+    assert!(
+        proc_dir.exists(),
+        "stalling child {proc_dir:?} must exist while live"
+    );
+
+    let err = index_fut.await.unwrap_err();
     assert!(matches!(err, CtagsError::Budget("wall_time")), "{err:?}");
     assert!(
         pids.lock().unwrap().is_empty(),
-        "stalling child pid must be deregistered"
+        "stalling child pid {observed_pid} must be deregistered"
     );
+    assert!(
+        !proc_dir.exists(),
+        "stalling child {proc_dir:?} must be terminated and reaped"
+    );
+    let Tagger::Real { worker, .. } = &tagger else {
+        unreachable!();
+    };
+    assert!(
+        worker.lock().await.is_none(),
+        "terminated worker must not remain cached"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalling_child_times_out_terminates_reaps_and_deregisters() {
+    // 1. Handshake stall before emitting the program frame (terminates inside LiveCtags::spawn).
+    assert_stalling_child_cleaned_up("printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30").await;
+
+    // 2. Mid-batch stall after a valid handshake and generate-tags request (terminates inside Tagger::Real::index).
+    assert_stalling_child_cleaned_up(
+        "printf '{\"_type\":\"program\",\"version\":\"6.2.1\"}\\n'; IFS= read -r _req; printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30",
+    )
+    .await;
 }
 
 #[cfg(target_os = "linux")]
