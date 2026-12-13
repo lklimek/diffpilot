@@ -93,6 +93,9 @@ pub struct Snapshot {
 /// A pull request of the snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredPr {
+    /// Immutable GitHub pull request node established at discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     /// Scoring facts.
     pub facts: PrFacts,
     /// GitHub-native stack membership at the latest GitHub read.
@@ -201,17 +204,6 @@ pub struct StoredLinkedIssue {
     pub title: String,
 }
 
-/// The repository and denial floor established by an authenticated issue read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssueAccess {
-    /// Immutable GitHub repository ID.
-    pub repository_id: i64,
-    /// Start of the authenticated issue read.
-    pub observed_at: Timestamp,
-    /// Denials through this generation were reconciled with this observation.
-    pub generation: i64,
-}
-
 /// An issue of the snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredIssue {
@@ -227,7 +219,7 @@ pub struct StoredIssue {
     pub private: bool,
     /// Immutable repository and start of the authenticated read admitting paid issue work.
     #[serde(default)]
-    pub access: Option<IssueAccess>,
+    pub access: Option<super::score::SourceObservation>,
     /// Comment count.
     pub comments: u32,
     /// Opened; absent in snapshots stored before it was recorded.
@@ -273,6 +265,7 @@ pub async fn load(
         return Ok(None);
     };
     restore_bindings(state, tenant_id, user_id, &mut snapshot).await?;
+    admit_catalogues(state, tenant_id, user_id, &mut snapshot).await?;
     if !settings::effective(&state.db, tenant_id, user_id)
         .await?
         .include_todos
@@ -331,6 +324,69 @@ pub(super) async fn restore_bindings(
     Ok(())
 }
 
+/// Strip unverifiable catalogue fields before computing any ranking input, including known score parts.
+async fn admit_catalogues(
+    state: &AppState,
+    tenant: &str,
+    user: &str,
+    snapshot: &mut Snapshot,
+) -> Result<(), DbError> {
+    let catalogues = snapshot
+        .pull_requests
+        .iter_mut()
+        .map(|pr| {
+            (
+                pr.binding(),
+                pr.confirmed_public && !pr.private,
+                &mut pr.facts.milestone_context,
+            )
+        })
+        .chain(snapshot.issues.iter_mut().map(|issue| {
+            (
+                issue.membership_repository_id,
+                !issue.private,
+                &mut issue.facts.milestone_context,
+            )
+        }))
+        .collect::<Vec<_>>();
+    let floor = catalogues
+        .iter()
+        .filter_map(|(id, public, ctx)| {
+            if *public && id.is_some() && ctx.public_repository_id == *id {
+                return None;
+            }
+            ctx.reader_access.map(|p| p.generation)
+        })
+        .min();
+    let versions = if let Some(floor) = floor {
+        state
+            .db
+            .dashboard()
+            .denial_versions(tenant, user, floor)
+            .await?
+    } else {
+        Default::default()
+    };
+    let now = state.dashboard.now();
+    for (repository, public, ctx) in catalogues {
+        if public && repository.is_some() && ctx.public_repository_id == repository {
+            continue;
+        }
+        ctx.public_repository_id = None;
+        if !ctx.reader_access.is_some_and(|p| {
+            Some(p.repository_id) == repository
+                && p.repository_id > 0
+                && super::judge::expires_at(p.observed_at) > now
+                && db::repo::dashboard::PrivateSource::catalogue_markers(p.repository_id)
+                    .iter()
+                    .all(|m| versions.get(m).is_none_or(|g| *g <= p.generation))
+        }) {
+            *ctx = Default::default();
+        }
+    }
+    Ok(())
+}
+
 /// Drops the TODO rows, as a scan with TODOs off stores them.
 fn hide_todos(snapshot: &mut Snapshot) {
     snapshot.todos_hidden = true;
@@ -358,6 +414,11 @@ pub(crate) fn readable(document: Value) -> Option<Snapshot> {
             tracing::warn!(%error, "stored dashboard snapshot is unreadable; shown as none until the next refresh");
         })
         .ok()?;
+    for pr in &mut snapshot.pull_requests {
+        if pr.node_id.as_deref().is_none_or(str::is_empty) {
+            pr.auto_judge_blocked = true;
+        }
+    }
     for issue in &mut snapshot.issues {
         let has_node = issue.node_id.as_deref().is_some_and(|id| !id.is_empty());
         if !has_node {

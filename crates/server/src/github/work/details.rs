@@ -21,7 +21,7 @@ const REACH_BATCH: usize = 50;
 
 /// The selection of Q2 (the skill's `PR_DETAIL_QUERY` plus the head and base commits, the repository's privacy and
 /// name).
-pub(super) const PULL_FRAGMENT: &str = " fragment Pull on PullRequest { number title url state isDraft \
+pub(super) const PULL_FRAGMENT: &str = " fragment Pull on PullRequest { number title url state isDraft id \
 isCrossRepository body additions deletions createdAt closedAt mergedAt updatedAt mergeable mergeStateStatus reviewDecision \
 baseRefName baseRefOid headRefName headRefOid milestone { title number state } \
 stackEntry { position stack { id baseRefName size entries(first: 100) { pageInfo { hasNextPage endCursor } \
@@ -130,10 +130,6 @@ impl PullRepository {
             (Some("INTERNAL"), _) => Some("INTERNAL"),
             _ => None,
         }
-    }
-
-    pub(crate) fn confirmed_public(&self, repo: &RepoRef) -> bool {
-        self.visibility_for(repo) == Some("PUBLIC")
     }
 
     /// Stable GitHub repository identity from the details read.
@@ -353,6 +349,8 @@ pub(crate) struct IssueDetail {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullDetail {
+    /// Immutable GitHub pull request node.
+    pub id: Option<String>,
     /// A selected assessment field was omitted or GitHub reported a partial result. Local reads can still show the returned facts.
     #[serde(skip)]
     pub(crate) incomplete: bool,

@@ -369,6 +369,11 @@ async fn full_scan_rejects_issue_closed_or_absent_in_discussion() {
             .iter()
             .any(|issue| issue.facts.number == 1187 && issue.access.is_some());
         assert_eq!(granted, result == "partial issue", "{result}");
+        assert_eq!(
+            snap.issues.iter().any(|issue| issue.facts.number == 1187),
+            result == "partial issue",
+            "{result}"
+        );
         let sent = sent.lock().unwrap();
         assert!(
             sent.iter()

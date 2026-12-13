@@ -143,15 +143,27 @@ pub enum PrivateSource {
     SignIn,
     /// An immutable repository ID across all PRs and spellings.
     Repository(i64),
+    /// Release and milestone access independently of an item read.
+    Catalogue(i64),
     /// A PR number in an immutable repository.
     Pull(i64, u32),
 }
 impl PrivateSource {
+    /// All permissions needed to use a reader's release and milestone catalogue.
+    pub fn catalogue_markers(repository: i64) -> [String; 3] {
+        [
+            Self::SignIn.marker(),
+            Self::Repository(repository).marker(),
+            Self::Catalogue(repository).marker(),
+        ]
+    }
+
     /// Disjoint from canonical dashboard item keys in the existing denial store.
     pub fn marker(self) -> String {
         match self {
             Self::SignIn => "github:sign-in".to_owned(),
             Self::Repository(id) => format!("github:{id}"),
+            Self::Catalogue(id) => format!("github:{id}:catalogue"),
             Self::Pull(id, n) => format!("github:{id}#{n}"),
         }
     }
@@ -701,6 +713,17 @@ impl SendSources {
         now: impl Fn() -> Timestamp,
     ) -> Result<bool, DbError> {
         if !self.todos.is_empty() {
+            let projects = read_settings(&mut **tx, tenant, user)
+                .await?
+                .map(|row| row.settings.memcan_projects())
+                .unwrap_or_default();
+            if self
+                .todos
+                .iter()
+                .any(|task| !projects.contains(&task.project))
+            {
+                return Ok(false);
+            }
             let eligible: bool = sqlx::query_scalar(concat!(
                 "SELECT COALESCE((SELECT include_todos FROM dashboard_settings WHERE tenant_id=?1 AND user_id=?2), 1)
                  AND NOT EXISTS (SELECT value->>'$.id', value->>'$.project', value->>'$.change_key' FROM json_each(?3)
@@ -712,10 +735,17 @@ impl SendSources {
                 return Ok(false);
             }
         }
-        Ok(
-            groups_current(tx, pending, tenant, user, &self.groups).await?
-                && self.expires_at.is_none_or(|at| now() < at),
-        )
+        let mut groups = std::borrow::Cow::Borrowed(&self.groups);
+        for (generation, repositories) in &self.catalogues {
+            let markers = groups.to_mut().entry(*generation).or_default();
+            markers.extend(
+                repositories
+                    .iter()
+                    .flat_map(|id| PrivateSource::catalogue_markers(*id)),
+            );
+        }
+        Ok(groups_current(tx, pending, tenant, user, &groups).await?
+            && self.expires_at.is_none_or(|at| now() < at))
     }
 }
 
@@ -747,7 +777,7 @@ pub(in crate::repo) async fn reserved_sources_current(
     if raw == "null" {
         return Ok(!require_reservation);
     }
-    // Older reservations cannot identify all tasks in the paid prompt.
+    // Older reservations cannot attest to every independent catalogue and task in the prompt.
     let Ok(sources) = serde_json::from_str::<SendSources>(&raw) else {
         return Ok(false);
     };

@@ -329,6 +329,11 @@ pub struct SendCaps {
 /// Reader-scoped denial marker for disabling MemCan tasks.
 pub const TODO_OPT_OUT: &str = "memcan:opt-out";
 
+/// Reader-scoped denial marker for removing the final source of a MemCan project.
+pub fn todo_project_marker(project: &str) -> String {
+    format!("memcan:project:{project}")
+}
+
 /// A selected MemCan task and the version of its facts read by the dashboard.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoSource {
@@ -347,6 +352,8 @@ pub struct TodoSource {
 pub struct SendSources {
     /// Denial markers grouped by the generation of their observation.
     pub groups: std::collections::BTreeMap<i64, Vec<String>>,
+    /// Immutable reader-only catalogue repositories, grouped by the floor of their catalogue reads.
+    pub catalogues: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>>,
     /// First source to expire.
     pub expires_at: Option<Timestamp>,
     /// Tasks whose facts or keys appear in the prompt.
@@ -676,6 +683,18 @@ impl Dashboard<'_> {
         settings: &DashboardSettings,
         now: Timestamp,
     ) -> Result<(), DbError> {
+        if let Some(previous) = read_settings(&mut *tx, tenant_id, user_id).await? {
+            let current = settings.memcan_projects();
+            for removed in previous
+                .settings
+                .memcan_projects()
+                .iter()
+                .filter(|name| !current.contains(name))
+            {
+                sqlx::query("INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id, user_id, item_key) VALUES (?, ?, ?)")
+                    .bind(tenant_id).bind(user_id).bind(todo_project_marker(removed)).execute(&mut *tx).await?;
+            }
+        }
         if !settings.include_todos {
             sqlx::query(
                 "INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id, user_id, item_key)

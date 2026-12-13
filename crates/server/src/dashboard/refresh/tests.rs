@@ -223,7 +223,7 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
                         "author":{"login":"mira-k"}}]}}}})
                 }
                 "closed issue" => {
-                    json!({"data":{alias:{"issue":{"state":"CLOSED","body":"","author":null,"createdAt":now(),"comments":{"nodes":[],"totalCount":0}}}}})
+                    json!({"data":{alias:{"nameWithOwner":"acme/platform","fullDatabaseId":43,"visibility":"PRIVATE","isPrivate":true,"issue":{"number":1187,"id":"I_acme_platform_1187","state":"CLOSED","body":"","author":null,"createdAt":now(),"comments":{"nodes":[],"totalCount":0}}}}})
                 }
                 "null issue" => json!({"data":{alias:{"issue":null}}}),
                 "partial issue" => json!({"data":{alias:{"issue":null}},
@@ -3301,3 +3301,44 @@ async fn unsearchable_mentions_do_not_spend_the_budget_on_unrelated_open_prs() {
 mod waiting_cases;
 
 mod live;
+
+#[tokio::test]
+async fn pr_search_membership_is_bound_to_the_node_read_in_details() {
+    let w = world().await;
+    w.gate
+        .pull_updates
+        .lock()
+        .unwrap()
+        .insert(1203, json!({"id":"PR_replacement"}));
+    w.refreshed().await;
+    let (_, snapshot) = plugin::stored(&w).await;
+    assert!(
+        !snapshot
+            .pull_requests
+            .iter()
+            .any(|pr| pr.facts.number == 1203)
+    );
+}
+
+#[tokio::test]
+async fn memcan_outage_retains_only_current_projects() {
+    let w = world().await;
+    w.refreshed().await;
+    let (_, initial) = plugin::stored(&w).await;
+    let keep = &initial.todos[0].project;
+    assert!(initial.todos.iter().any(|task| task.project != *keep));
+    let mut settings = initial.settings;
+    settings.repositories.retain(|r| r.repo.name == *keep);
+    settings.memcan_extra_projects = vec![keep.clone()];
+    w.state
+        .db
+        .dashboard()
+        .save_settings(DEFAULT_TENANT, "u1", &settings, now())
+        .await
+        .unwrap();
+    w.todos.set_down(true);
+    w.refreshed().await;
+    let (_, retained) = plugin::stored(&w).await;
+    assert!(!retained.todos.is_empty());
+    assert!(retained.todos.iter().all(|task| task.project == *keep));
+}

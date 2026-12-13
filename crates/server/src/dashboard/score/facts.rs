@@ -99,9 +99,23 @@ pub enum Milestone {
     Assigned(String),
 }
 
+/// The repository and denial floor established by an authenticated GitHub source read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceObservation {
+    /// Immutable GitHub repository ID.
+    pub repository_id: i64,
+    /// Start of the authenticated source read.
+    pub observed_at: Timestamp,
+    /// Denials through this generation were reconciled with this observation.
+    pub generation: i64,
+}
+
 /// Release catalogue of a repository; `None` = the fetch failed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MilestoneContext {
+    /// Repository, time and revocation floor of the authenticated catalogue response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_access: Option<SourceObservation>,
     /// GitHub repository ID observed PUBLIC in the same response as this complete catalogue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_repository_id: Option<i64>,

@@ -483,6 +483,7 @@ fn add_candidate(
         record(reviewer, PrRelation::ReviewRequested);
     }
     let candidate = PrCandidate {
+        node_id: detail.id.clone(),
         title: detail.title.clone(),
         url: detail.url.clone(),
         updated_at: Some(detail.updated_at),
@@ -500,7 +501,8 @@ fn add_candidate(
             .values()
             .any(|relations| relations.contains(&relation))
     };
-    if !candidate.ranked()
+    if detail.id.as_deref().is_none_or(str::is_empty)
+        || !candidate.ranked()
         || pull_eligibility(
             rules,
             author,
@@ -551,11 +553,20 @@ pub(super) fn updated_issue(
     generation: i64,
     started_at: Timestamp,
 ) -> Option<StoredIssue> {
-    let repository_id = issue.membership_repository_id?;
-    let node_id = issue.node_id.as_deref().filter(|id| !id.is_empty())?;
-    if answer.id.as_deref() != Some(node_id) || answer.repository_id != Some(repository_id) {
+    let node = issue.node_id.as_deref().filter(|id| !id.is_empty());
+    if answer.state != "OPEN"
+        || node.is_some_and(|id| answer.id.as_deref() != Some(id))
+        || issue
+            .membership_repository_id
+            .is_some_and(|id| answer.repository_id != Some(id))
+    {
         return None;
     }
+    let (Some(_), Some(repository_id)) = (node, issue.membership_repository_id) else {
+        let mut retained = issue.clone();
+        retained.access = None;
+        return Some(retained);
+    };
     let same_milestone = answer.milestone.as_ref().is_some_and(|new| {
             matches!(&issue.facts.milestone, crate::dashboard::score::Milestone::Assigned(old) if old == &new.title)
         });
@@ -593,7 +604,7 @@ pub(super) fn updated_issue(
         answer.private.unwrap_or(issue.private),
     );
     reread.membership_repository_id = Some(repository_id);
-    reread.access = Some(crate::dashboard::snapshot::IssueAccess {
+    reread.access = Some(crate::dashboard::score::SourceObservation {
         repository_id,
         generation,
         observed_at: started_at,

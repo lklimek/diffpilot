@@ -60,6 +60,8 @@ pub enum IssueRelation {
 /// An open pull request found by search or enumeration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrCandidate {
+    /// Immutable pull request node observed at discovery.
+    pub node_id: Option<String>,
     /// Title.
     pub title: String,
     /// Web URL.
@@ -134,6 +136,8 @@ impl IssueCandidate {
 /// Candidates of the scan, keyed by item, relations merged across searches and enumeration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Candidates {
+    conflicted_issues: BTreeSet<ItemRef>,
+    conflicted_pulls: BTreeSet<ItemRef>,
     /// Open pull requests.
     pub pull_requests: BTreeMap<ItemRef, PrCandidate>,
     /// Open issues.
@@ -145,14 +149,34 @@ impl Candidates {
     pub fn add_pr(
         &mut self,
         item: ItemRef,
+        node_id: Option<&str>,
         title: &str,
         url: &str,
         login: &str,
         relation: PrRelation,
     ) {
+        let node_id = node_id.filter(|id| !id.is_empty());
+        if self.conflicted_pulls.contains(&item) {
+            return;
+        }
+        if let Some(previous) = self.pull_requests.get(&item) {
+            match (previous.node_id.as_deref(), node_id) {
+                (Some(a), Some(b)) if a != b => {
+                    self.pull_requests.remove(&item);
+                    self.conflicted_pulls.insert(item);
+                    return;
+                }
+                (Some(_), None) => return,
+                (None, Some(_)) => {
+                    self.pull_requests.remove(&item);
+                }
+                _ => {}
+            }
+        }
         self.pull_requests
             .entry(item)
             .or_insert_with(|| PrCandidate {
+                node_id: node_id.map(str::to_owned),
                 updated_at: None,
                 title: title.to_owned(),
                 url: url.to_owned(),
@@ -165,11 +189,25 @@ impl Candidates {
     }
 
     /// Adds an issue, merging its relations into an already found one.
-    pub fn add_issue(&mut self, item: ItemRef, issue: IssueCandidate) {
+    pub fn add_issue(&mut self, item: ItemRef, mut issue: IssueCandidate) {
+        issue.node_id = issue.node_id.filter(|id| !id.is_empty());
+        if self.conflicted_issues.contains(&item) {
+            return;
+        }
         match self.issues.get_mut(&item) {
             Some(found) => {
-                if found.node_id != issue.node_id {
-                    found.node_id = None;
+                match (found.node_id.as_deref(), issue.node_id.as_deref()) {
+                    (Some(a), Some(b)) if a != b => {
+                        self.issues.remove(&item);
+                        self.conflicted_issues.insert(item);
+                        return;
+                    }
+                    (Some(_), None) => return,
+                    (None, Some(_)) => {
+                        *found = issue;
+                        return;
+                    }
+                    _ => {}
                 }
                 found.relations.extend(issue.relations);
                 found.mention_candidate |= issue.mention_candidate;
@@ -185,11 +223,26 @@ impl Candidates {
 
     /// Merges `other` into these candidates.
     pub fn merge(&mut self, other: Self) {
+        for item in other.conflicted_issues {
+            self.issues.remove(&item);
+            self.conflicted_issues.insert(item);
+        }
+        for item in other.conflicted_pulls {
+            self.pull_requests.remove(&item);
+            self.conflicted_pulls.insert(item);
+        }
         for (item, pr) in other.pull_requests {
             let updated_at = pr.updated_at;
             for (login, relations) in pr.relations {
                 for relation in relations {
-                    self.add_pr(item.clone(), &pr.title, &pr.url, &login, relation);
+                    self.add_pr(
+                        item.clone(),
+                        pr.node_id.as_deref(),
+                        &pr.title,
+                        &pr.url,
+                        &login,
+                        relation,
+                    );
                 }
             }
             if let Some(found) = self.pull_requests.get_mut(&item) {
@@ -410,6 +463,7 @@ impl<T: TokenSource> WorkClient<T> {
                     if let Some(key) = item.item() {
                         found.candidates.add_pr(
                             key.clone(),
+                            item.node_id.as_deref(),
                             &item.title,
                             &item.html_url,
                             login,

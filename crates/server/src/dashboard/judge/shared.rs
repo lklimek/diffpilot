@@ -165,6 +165,18 @@ pub(super) fn prepare(
 /// Per-reader imports have no job. Keep only the same proven visibility/identity boundary,
 /// rejecting pre-provenance public sibling results. A reader's own job remains available.
 pub(super) fn usable_record(candidate: &Candidate<'_>, record: &StoredJudgement) -> bool {
+    if matches!(candidate.source, Source::Issue(_)) {
+        // Pre-upgrade personal results have no independently verifiable target identity.
+        return candidate
+            .fingerprint
+            .split_once('.')
+            .is_some_and(|(identity, _)| {
+                record
+                    .input_fingerprint
+                    .split_once('.')
+                    .is_some_and(|(old, _)| old == identity)
+            });
+    }
     record.job_id.is_some()
         || !record.input_fingerprint.contains(':')
         || record.input_fingerprint.starts_with("local-")
@@ -423,7 +435,7 @@ fn source_markers(key: &ItemKey, id: i64, number: u32) -> [String; 3] {
     ]
 }
 
-pub(super) fn expires_at(at: Timestamp) -> Timestamp {
+pub(in crate::dashboard) fn expires_at(at: Timestamp) -> Timestamp {
     Timestamp::from_second(at.as_second() + PRIVATE_ACCESS_SECS).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
@@ -452,7 +464,6 @@ impl PrivateAccess {
     pub fn from_scan(
         candidates: &[Candidate<'_>],
         window: Option<(Timestamp, Timestamp)>,
-        catalogue_started_at: Option<Timestamp>,
         generation: i64,
         versions: BTreeMap<String, i64>,
     ) -> Self {
@@ -506,7 +517,10 @@ impl PrivateAccess {
             let id = pr.binding();
             // A PR-only reread can retain the catalogue without fetching its release data again.
             let at = if n.reader_catalogue() {
-                catalogue_started_at
+                pr.facts
+                    .milestone_context
+                    .reader_access
+                    .map(|p| p.observed_at)
             } else {
                 pr.private_observed_at.or(started)
             };
@@ -733,7 +747,7 @@ impl PrivateAccess {
         pending: Option<(&ItemKey, &TargetProof)>,
     ) -> Self {
         let current = versions.values().copied().fold(generation, i64::max);
-        let mut access = Self::from_scan(candidates, None, None, generation, versions);
+        let mut access = Self::from_scan(candidates, None, generation, versions);
         if let Some((key, proof)) = pending
             && access.current(key, proof, now)
             && access.previous.get(key).is_none_or(|old| {

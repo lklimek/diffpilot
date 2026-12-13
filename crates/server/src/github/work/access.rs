@@ -21,6 +21,7 @@ pub(crate) struct Field {
 enum Projection {
     Other,
     Issue(u32),
+    Catalogue,
     History,
     OwnerRepositories,
 }
@@ -49,6 +50,10 @@ impl Field {
         );
         field.target = Some((repo.clone(), Some(number)));
         field
+    }
+    pub fn catalogue(mut self) -> Self {
+        self.projection = Projection::Catalogue;
+        self
     }
     pub fn numbered_issue(mut self, number: u32) -> Self {
         self.projection = Projection::Issue(number);
@@ -816,6 +821,17 @@ impl ReaderAccess {
                     }
                     continue;
                 };
+                if field.projection == Projection::Catalogue
+                    && data.errors.iter().any(|e| {
+                        e.field() == alias
+                            && (e.denies_item(Some("releases"))
+                                || e.denies_item(Some("milestones")))
+                    })
+                    && !data.field_failed(&alias, &[], None, REPOSITORY_IDENTITY_FIELDS)
+                    && let Some((id, _, _)) = repository_identity(value)
+                {
+                    denied.insert(PrivateSource::Catalogue(id).marker());
+                }
                 if let Projection::Issue(n) = field.projection
                     && matches!(
                         data.item_evidence(&alias, Some(value), Some("issue"), true),

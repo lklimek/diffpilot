@@ -150,6 +150,7 @@ pub(crate) async fn assessment_sources(
         &PullRenames::new(),
         state.dashboard.now(),
     );
+    current.pull_requests.retain(|pr| !pr.auto_judge_blocked);
     Ok(current)
 }
 
@@ -476,6 +477,31 @@ pub(super) fn apply<T: TokenSource>(
             return false;
         }
         let item = renames.get(read).map_or(read, |rename| &rename.current);
+        let repository = detail.base_repository.as_ref().and_then(|r| r.github_id());
+        if pr
+            .node_id
+            .as_ref()
+            .zip(detail.id.as_ref())
+            .is_some_and(|(old, new)| old != new)
+            || pr
+                .binding()
+                .zip(repository)
+                .is_some_and(|(old, new)| old != new)
+        {
+            closed += 1;
+            return false;
+        }
+        // An incomplete read or pre-upgrade row cannot renew discovery membership.
+        if pr.node_id.as_deref().is_none_or(str::is_empty)
+            || detail.id.is_none()
+            || repository.is_none()
+        {
+            if !pr.auto_judge_blocked {
+                pr.auto_judge_blocked = true;
+                updated += 1;
+            }
+            return true;
+        }
         if renames.contains_key(read) && !renamed.insert(PrKey::new(&item.repo, item.number)) {
             return false;
         }
@@ -505,6 +531,7 @@ fn refreshed_pr(
     rules: &ScoreRules,
 ) -> StoredPr {
     let candidate = PrCandidate {
+        node_id: None,
         title: String::new(),
         url: String::new(),
         updated_at: None,

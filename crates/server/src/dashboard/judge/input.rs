@@ -141,7 +141,16 @@ pub(super) fn candidates(snapshot: &Snapshot, language: LlmLanguage) -> Vec<Cand
                 previous: None,
                 suggested_merges: merges.get(&scored.key).cloned().unwrap_or_default(),
             };
-            let fingerprint = fingerprint(&item, &scored, language);
+            let mut fingerprint = fingerprint(&item, &scored, language);
+            if let Source::Issue(issue) = source
+                && let (Some(node), Some(repository)) = (
+                    issue.node_id.as_deref().filter(|id| !id.is_empty()),
+                    issue.membership_repository_id.filter(|id| *id > 0),
+                )
+            {
+                let identity = hex::encode(Sha256::digest(node.as_bytes()));
+                fingerprint = format!("issue-v1-{repository}-{identity}.{fingerprint}");
+            }
             Candidate {
                 neutral: None,
                 source,

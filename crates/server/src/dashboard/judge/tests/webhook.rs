@@ -48,7 +48,7 @@ async fn search(
         }
         github.overlap.resume_search.notified().await;
         for n in [201, 202] {
-            items.push(json!({"number":n,"title":"Fixture","repository_url":"https://api.github.test/repos/acme/wallet-ui",
+            items.push(json!({"number":n,"node_id":format!("PR_{n}"),"title":"Fixture","repository_url":"https://api.github.test/repos/acme/wallet-ui",
                 "html_url":format!("https://github.test/acme/wallet-ui/pull/{n}"),"created_at":now(),"updated_at":now()}));
         }
     }
@@ -84,7 +84,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
     if document.contains("isPrivate issue(number:") && scenario == Some("issue_closed") {
         return graphql(
             json!({"data":{"a0":{"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,
-            "isPrivate":true,"visibility":"PRIVATE","issue":{"state":"CLOSED","author":null}}},
+            "isPrivate":true,"visibility":"PRIVATE","issue":{"id":"I_1","number":1,"state":"CLOSED","author":null}}},
             "errors":[{"type":"INTERNAL","path":["a0","issue","author"]}]}),
         );
     }
@@ -204,6 +204,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
         };
         if q2 {
             pr["number"] = json!(202);
+            pr["id"] = json!("PR_202");
             pr["baseRepository"] = repository.clone();
             repository = json!({});
         }
@@ -356,6 +357,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             }
             let mut pr = fixtures[0].clone();
             pr["number"] = json!(number);
+            pr["id"] = json!(format!("PR_{number}"));
             pr["baseRepository"] = json!({"nameWithOwner": "acme/wallet-ui", "isPrivate": false, "fullDatabaseId":42, "visibility":"PUBLIC",
                 "defaultBranchRef": {"name": "main"}, "viewerPermission": "WRITE"});
             pr["isDraft"] = json!(false);
@@ -613,6 +615,7 @@ async fn setup_with_db(
             "u1",
             &DashboardSettings {
                 enumerate_owners: vec!["acme".into()],
+                memcan_extra_projects: vec!["wallet-ui".into()],
                 ..DashboardSettings::default()
             },
             now(),
@@ -2505,6 +2508,7 @@ async fn concurrent_private_misses_recheck_committed_batch_before_import() {
         if mode == "overlap" {
             let mut independent = reader.pull_requests[0].clone();
             independent.facts.number = 203;
+            independent.node_id = Some("PR_203".into());
             reader.pull_requests.push(independent);
         }
         reader.scanned_at = h.state.dashboard.now();
@@ -3731,6 +3735,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
             let facts = &mut snap.pull_requests[0].facts;
             facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
             facts.milestone_context.release_tags = Some(vec!["v1.2.3".into()]);
+            facts.milestone_context.reader_access = Some(catalogue_observed(snap.scanned_at));
         }
         paid_ranking(&h, h.rank_private("u2", &snap).await).await;
         let dashboard = h.db().dashboard();
@@ -3910,7 +3915,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         assert_eq!(keys, admitted.as_slice(), "{mode}");
         if matches!(mode, "catalogue" | "public_catalogue") {
             assert_eq!(publication(&h).await, 0);
-            assert!(h.jobs(run).await[0].spec.prompt.contains("v1.2.3"));
+            assert!(!h.jobs(run).await[0].spec.prompt.contains("v1.2.3"));
         }
     }
 }
@@ -4334,10 +4339,10 @@ async fn denied_localization_cannot_reenter_an_active_scan_through_its_watermark
 }
 
 async fn todo_visibility(h: &Harness, include_todos: bool) {
-    let settings = DashboardSettings {
-        include_todos,
-        ..Default::default()
-    };
+    let mut settings = crate::dashboard::settings::effective(h.db(), DEFAULT_TENANT, "u2")
+        .await
+        .unwrap();
+    settings.include_todos = include_todos;
     h.db()
         .dashboard()
         .save_settings(DEFAULT_TENANT, "u2", &settings, now())
@@ -4366,6 +4371,7 @@ async fn check_retained_todos(h: &Harness, snap: &Snapshot) {
 fn extra_private(snap: &Snapshot, number: u32) -> StoredPr {
     let mut pr = snap.pull_requests[0].clone();
     pr.facts.number = number;
+    pr.node_id = Some(format!("PR_{number}"));
     pr.facts.title = format!("Changed pull request {number}");
     pr
 }
@@ -4579,4 +4585,32 @@ async fn source_access_revocation_hides_a_previously_imported_public_answer() {
     assert!(h.jobs(refresh).await.is_empty());
     assert!(h.judgements("u2", &stale).await.is_empty());
     assert!(h.judgements("u1", &snap).await.contains_key(&key(202)));
+}
+
+#[tokio::test]
+async fn open_issue_event_keeps_unverified_legacy_membership_display_only() {
+    for (node, repository) in [(None, Some(42)), (Some("I_1"), None), (None, None)] {
+        let (h, _) = setup("alice", 1, 4000).await;
+        let mut original = issue(1, "Discovered");
+        original.node_id = node.map(str::to_owned);
+        original.membership_repository_id = repository;
+        original.access = None;
+        let mut before = snapshot(vec![], vec![original], vec![]);
+        before.checked.issue = 1;
+        seed(&h, "u1", &before).await;
+        let mut dispatcher = Dispatcher::default();
+        let start = Instant::now();
+        enqueue(
+            &h,
+            &mut dispatcher,
+            start,
+            signal(ChangeKind::Issue, repo("wallet-ui"), Some(1)),
+        )
+        .await;
+        flush(&h, &mut dispatcher, start + WINDOW).await;
+        let snapshot = read(&h, "u1").await;
+        assert_eq!(snapshot.checked.issue, 1);
+        assert_eq!(snapshot.issues[0].facts.title, "Discovered");
+        assert!(snapshot.issues[0].access.is_none());
+    }
 }

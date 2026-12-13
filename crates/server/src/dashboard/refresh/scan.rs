@@ -20,7 +20,6 @@ use super::owned;
 use super::progress::{Ended, Progress};
 use super::{history, mentions};
 use crate::dashboard::score::{self, MilestoneContext, OwnedChange, ScoreRules, TodoFacts};
-use crate::dashboard::settings::memcan_projects;
 use crate::dashboard::snapshot::{SNAPSHOT_VERSION, Snapshot, StoredPr, StoredTodo};
 use crate::github::work::{
     Fetched, ItemRef, PR_BATCH, PullDetail, TokenSource, WorkClient, WorkError, repo_name,
@@ -217,6 +216,17 @@ pub(super) async fn scan<T: TokenSource>(
         .found
         .extract_if(.., |_, detail| detail.state != "OPEN")
         .collect();
+    candidates.pull_requests.retain(|item, candidate| {
+        details.found.get(item).is_none_or(|detail| {
+            candidate
+                .node_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && detail.id.as_deref() == Some(id))
+        })
+    });
+    details
+        .found
+        .retain(|item, _| candidates.pull_requests.contains_key(item));
     let open_read = details.found.len();
     progress.log(format!("PR details: {open_read} of {total} read"));
     progress
@@ -272,18 +282,14 @@ pub(super) async fn scan<T: TokenSource>(
                 .map(|(item, _)| item.repo.clone()),
         )
         .collect();
-    let public_ids = details
-        .found
-        .iter()
-        .filter_map(|(item, detail)| {
-            let repo = detail
-                .base_repository
-                .as_ref()
-                .filter(|r| r.confirmed_public(&item.repo))?;
-            Some((item.repo.clone(), repo.github_id()?))
-        })
-        .collect();
-    let milestones = milestone_contexts(client, &with_milestone, &public_ids, &mut notes).await?;
+    let milestones = milestone_contexts(
+        client,
+        &with_milestone,
+        issue_generation,
+        progress.now(),
+        &mut notes,
+    )
+    .await?;
     // The settings' rows and the issues' repositories (their privacy: issue search does not tell it).
     let mut looked_up: Vec<RepoRef> = Vec::new();
     for repo in settings
@@ -448,6 +454,13 @@ pub(super) async fn scan<T: TokenSource>(
         .issues
         .iter()
         .filter_map(|(item, candidate)| {
+            if item.issue_key().is_some_and(|key| {
+                versions
+                    .get(key.as_str())
+                    .is_some_and(|g| *g > issue_generation)
+            }) {
+                return None;
+            }
             let mut issue = facts::issue(
                 item,
                 candidate,
@@ -650,12 +663,13 @@ async fn owned_changes<T: TokenSource>(
 async fn milestone_contexts<T: TokenSource>(
     client: &WorkClient<T>,
     repos: &BTreeSet<RepoRef>,
-    public_ids: &BTreeMap<RepoRef, i64>,
+    generation: i64,
+    started_at: Timestamp,
     notes: &mut Vec<ScanNote>,
 ) -> Result<BTreeMap<RepoRef, MilestoneContext>, WorkError> {
     let reads = repos
         .iter()
-        .map(|repo| milestone_context(client, repo, public_ids.get(repo).copied()));
+        .map(|repo| milestone_context(client, repo, generation, started_at));
     let mut contexts = BTreeMap::new();
     for (repo, read) in repos.iter().zip(join_all(reads).await) {
         let (context, mut warnings) = read?;
@@ -668,26 +682,30 @@ async fn milestone_contexts<T: TokenSource>(
 async fn milestone_context<T: TokenSource>(
     client: &WorkClient<T>,
     repo: &RepoRef,
-    public_id: Option<i64>,
+    generation: i64,
+    started_at: Timestamp,
 ) -> Result<(MilestoneContext, Vec<ScanNote>), WorkError> {
     let mut notes = Vec::new();
-    if let Some(id) = public_id {
-        match client.public_catalogue(repo, id).await {
-            Ok(Some((tags, titles))) => {
-                let capped =
-                    |list: &[String]| Some(list.iter().map(|v| facts::capped(v, 100)).collect());
-                return Ok((
-                    MilestoneContext {
-                        public_repository_id: Some(id),
-                        release_tags: capped(&tags),
-                        milestone_titles: capped(&titles),
-                    },
-                    notes,
-                ));
-            }
-            Err(error) if error.ends_refresh() => return Err(error),
-            _ => {}
+    match client.catalogue(repo).await {
+        Ok(Some(catalogue)) => {
+            let capped =
+                |list: &[String]| Some(list.iter().map(|v| facts::capped(v, 100)).collect());
+            return Ok((
+                MilestoneContext {
+                    public_repository_id: catalogue.public.then_some(catalogue.repository_id),
+                    reader_access: Some(crate::dashboard::score::SourceObservation {
+                        repository_id: catalogue.repository_id,
+                        observed_at: started_at,
+                        generation,
+                    }),
+                    release_tags: capped(&catalogue.tags),
+                    milestone_titles: capped(&catalogue.titles),
+                },
+                notes,
+            ));
         }
+        Err(error) if error.ends_refresh() => return Err(error),
+        _ => {}
     }
     let (releases, milestones) = tokio::join!(client.releases(repo), client.milestones(repo));
     let mut unread = |what: &str, error: &WorkError| {
@@ -725,6 +743,7 @@ async fn milestone_context<T: TokenSource>(
     };
     Ok((
         MilestoneContext {
+            reader_access: None,
             public_repository_id: None,
             release_tags,
             milestone_titles,
@@ -760,7 +779,7 @@ async fn read_todos(
     progress
         .step(ScanStepKey::Todos, StepState::Running, None, None)
         .await?;
-    let projects = memcan_projects(input.settings);
+    let projects = input.settings.memcan_projects();
     let now = progress.now();
     let previous: HashMap<_, _> = input
         .previous
@@ -822,7 +841,7 @@ async fn read_todos(
             progress
                 .step(ScanStepKey::Todos, StepState::Failed, None, None)
                 .await?;
-            let (rows, read_at) = kept_todos(input.previous);
+            let (rows, read_at) = kept_todos(input.previous, &projects);
             let state = TodosState {
                 status: TodosStatus::NotRefreshed,
                 read_at,
@@ -834,8 +853,19 @@ async fn read_todos(
 }
 
 /// The previous snapshot's TODO rows and when they were read.
-fn kept_todos(previous: Option<&Snapshot>) -> (Vec<StoredTodo>, Option<Timestamp>) {
+fn kept_todos(
+    previous: Option<&Snapshot>,
+    projects: &[String],
+) -> (Vec<StoredTodo>, Option<Timestamp>) {
     previous.map_or((Vec::new(), None), |snapshot| {
-        (snapshot.todos.clone(), snapshot.todos_state.read_at)
+        (
+            snapshot
+                .todos
+                .iter()
+                .filter(|task| projects.contains(&task.project))
+                .cloned()
+                .collect(),
+            snapshot.todos_state.read_at,
+        )
     })
 }

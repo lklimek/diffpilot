@@ -57,6 +57,7 @@ fn repo(name: &str) -> RepoRef {
 
 fn pr(number: u32, title: &str) -> StoredPr {
     StoredPr {
+        node_id: Some(format!("PR_{number}")),
         stack: None,
         facts: PrFacts {
             repo: repo("wallet-ui"),
@@ -139,7 +140,7 @@ fn issue(number: u32, title: &str) -> StoredIssue {
             milestone_context: MilestoneContext::default(),
         },
         private: true,
-        access: Some(snapshot::IssueAccess {
+        access: Some(crate::dashboard::score::SourceObservation {
             repository_id: 42,
             observed_at: now(),
             generation: 0,
@@ -279,6 +280,20 @@ async fn harness_with_db(url: &str, db: Db) -> Harness {
     config.github_webhook_secret = Some("synthetic-webhook-secret-long-enough".into());
     add_user(&db, "u1", "alice", 11).await;
     add_user(&db, "u2", "bob", 22).await;
+    for user in ["u1", "u2"] {
+        db.dashboard()
+            .save_settings(
+                DEFAULT_TENANT,
+                user,
+                &DashboardSettings {
+                    memcan_extra_projects: vec!["wallet-ui".into()],
+                    ..Default::default()
+                },
+                now(),
+            )
+            .await
+            .unwrap();
+    }
     db.llm_credentials()
         .register(
             DEFAULT_TENANT,
@@ -2998,6 +3013,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
     );
     let candidates = candidates(&snap, LlmLanguage::En);
     let queued = Queued {
+        catalogue: None,
         source: (0, vec![]),
         todos: Vec::new(),
         scan_expires_at: None,
@@ -3303,13 +3319,8 @@ async fn another_users_items_never_enter_a_batch() {
 fn private_issue_paid_source_requires_reader_and_repository() {
     let snap = snapshot(vec![], vec![issue(7, "Private issue")], vec![]);
     let items = candidates(&snap, LlmLanguage::En);
-    let access = shared::PrivateAccess::from_scan(
-        &items,
-        Some((now(), now())),
-        Some(now()),
-        0,
-        Default::default(),
-    );
+    let access =
+        shared::PrivateAccess::from_scan(&items, Some((now(), now())), 0, Default::default());
     let key = &items[0].item.key;
     assert!(access.requires_reader(key));
     let markers = access.paid_markers(key, None);
@@ -3332,7 +3343,7 @@ async fn private_issue_reservation_checks_the_reader_again_at_first_claim() {
             Duration::ZERO,
         );
         let mut item = issue(7, "Private issue");
-        item.access = Some(snapshot::IssueAccess {
+        item.access = Some(crate::dashboard::score::SourceObservation {
             repository_id: 42,
             observed_at: at,
             generation: 0,
@@ -3426,6 +3437,7 @@ fn release_tag_that_keeps_the_milestone_bonus_keeps_the_fingerprint() {
         let mut p = pr(1, "fix(sync): retry");
         p.facts.milestone = crate::dashboard::score::Milestone::Assigned("v1.8.0".into());
         p.facts.milestone_context = MilestoneContext {
+            reader_access: None,
             public_repository_id: None,
             release_tags: Some(tags.iter().map(|t| (*t).to_owned()).collect()),
             milestone_titles: Some(vec!["v1.8.0".into()]),
@@ -5092,6 +5104,7 @@ async fn warm_private_import_revalidates_its_siblings_after_restart() {
         let mut one = private_pair(h.state.dashboard.now());
         one.pull_requests.truncate(1);
         one.pull_requests[0].facts.number = 203;
+        one.pull_requests[0].node_id = Some("PR_203".into());
         let run = h.rank_private("u1", &one).await;
         h.serve(|i| succeeded(neutral(i))).await;
         h.ranked("u1", run).await;
@@ -5416,6 +5429,7 @@ async fn unaudited_catalogues_are_isolated_from_public_sibling_jobs_and_readers(
         let mut target = pr(id, "Catalogue target");
         target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
         target.facts.milestone_context = MilestoneContext {
+            reader_access: Some(catalogue_observed(now())),
             public_repository_id: observed,
             release_tags: Some(vec!["private-tag".into()]),
             milestone_titles: Some(vec!["private-milestone".into()]),
@@ -5841,6 +5855,7 @@ async fn prompt_source_contract_requires_every_public_sibling_for_cold_and_warm_
 async fn prompt_source_contract_todo_setting_at_claim() {
     check_prompt_source_at_claim("opt-out").await;
     check_prompt_source_at_claim("opt-in-again").await;
+    check_prompt_source_at_claim("removed-project").await;
 }
 
 #[tokio::test]
@@ -5864,6 +5879,7 @@ async fn check_prompt_source_at_claim(case: &str) {
     let mut target = pr(1, "Release");
     target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
     target.facts.milestone_context.release_tags = Some(vec!["v1".into()]);
+    target.facts.milestone_context.reader_access = Some(catalogue_observed(now()));
     let mut snap = if matches!(case, "sign-in" | "expiry") {
         snapshot(vec![target], vec![], vec![])
     } else {
@@ -5880,9 +5896,9 @@ async fn check_prompt_source_at_claim(case: &str) {
     let db = h.db();
     let mut at = now();
     match case {
-        "opt-out" | "opt-in-again" => {
+        "opt-out" | "opt-in-again" | "removed-project" => {
             let settings = DashboardSettings {
-                include_todos: false,
+                include_todos: case == "removed-project",
                 ..Default::default()
             };
             db.dashboard()
@@ -5972,5 +5988,179 @@ async fn prompt_source_contract_only_a_verified_singleton_task_supplies_personal
         assert_eq!(input.items[0].previous.is_some(), !legacy);
         h.complete(&job, succeeded(neutral(&input))).await;
         h.ranked("u1", refresh).await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_issue_starts_without_a_personal_judgement() {
+    let h = harness().await;
+    let original = snapshot(vec![], vec![issue(1, "Template")], vec![]);
+    h.rank_all("u1", &original).await;
+    assert_eq!(h.judgements("u1", &original).await.len(), 1);
+    for (node, repository) in [
+        (Some("I_other"), Some(42)),
+        (Some("I_1"), Some(99)),
+        (None, None),
+    ] {
+        let mut current = original.clone();
+        current.issues[0].node_id = node.map(str::to_owned);
+        current.issues[0].membership_repository_id = repository;
+        assert!(h.judgements("u1", &current).await.is_empty());
+    }
+    let mut replacement = original.clone();
+    replacement.issues[0].node_id = Some("I_new".to_owned());
+    let run = h.rank("u1", &replacement).await;
+    let (job, input) = h.claim_input("u1").await;
+    assert!(input.items[0].previous.is_none());
+    h.complete(&job, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u1", run).await.reused, 0);
+}
+
+#[tokio::test]
+async fn issue_read_does_not_renew_a_private_release_catalogue() {
+    let h = harness().await;
+    let mut item = issue(1, "Release");
+    item.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+    item.facts.milestone_context.release_tags = Some(vec!["private-old-tag".into()]);
+    item.facts.milestone_context.reader_access =
+        Some(catalogue_observed(now() - SignedDuration::from_secs(601)));
+    let mut snap = snapshot(vec![], vec![item], vec![]);
+    snap.scanned_at = now() - SignedDuration::from_secs(601);
+    let id = h.stored_at("u1", &snap, snap.scanned_at).await;
+    h.rank_stored("u1", id, RankMode::Scan);
+    let (job, input) = h.claim_input("u1").await;
+    assert!(!job.spec.prompt.contains("private-old-tag"));
+    assert!(input.items[0].facts.release_context.is_none());
+}
+
+fn catalogue_observed(observed_at: Timestamp) -> crate::dashboard::score::SourceObservation {
+    crate::dashboard::score::SourceObservation {
+        repository_id: 42,
+        observed_at,
+        generation: 0,
+    }
+}
+
+#[tokio::test]
+async fn first_claim_checks_the_private_catalogue_independently_for_both_item_kinds() {
+    for pull in [false, true] {
+        for revoke in [false, true] {
+            let h = harness().await;
+            let mut snap = if pull {
+                let mut target = pr(1, "Release");
+                target.private = true;
+                target.confirmed_public = false;
+                target.private_observed_at = Some(now());
+                snapshot(vec![target], vec![], vec![])
+            } else {
+                snapshot(vec![], vec![issue(1, "Release")], vec![])
+            };
+            let (milestone, catalogue) = if pull {
+                let facts = &mut snap.pull_requests[0].facts;
+                (&mut facts.milestone, &mut facts.milestone_context)
+            } else {
+                let facts = &mut snap.issues[0].facts;
+                (&mut facts.milestone, &mut facts.milestone_context)
+            };
+            *milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+            catalogue.release_tags = Some(vec!["private-release".into()]);
+            catalogue.reader_access =
+                Some(catalogue_observed(now() - SignedDuration::from_secs(30)));
+            let id = h.rank("u1", &snap).await;
+            let job = tokio::time::timeout(WAIT, async {
+                loop {
+                    if let Some(job) = h.jobs(id).await.into_iter().next() {
+                        break job;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(job.spec.prompt.contains("private-release"));
+            let at = if revoke {
+                h.db()
+                    .queue_source_denials(
+                        DEFAULT_TENANT,
+                        "u1",
+                        [db::repo::dashboard::PrivateSource::Catalogue(42).marker()].into(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                now()
+            } else {
+                now() + SignedDuration::from_secs(570)
+            };
+            assert!(
+                h.db()
+                    .jobs()
+                    .claim(ClaimParams {
+                        payer_ids: &["u1".into()],
+                        job_token_hash: b"test",
+                        now: at,
+                        lease_until: at + SignedDuration::from_secs(60),
+                    })
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(h.sent_since(now()).await, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_todo_survives_removal_of_only_one_source_of_its_project() {
+    for keep in [false, true] {
+        let h = harness().await;
+        let row = |owner: &str| contracts::api::dashboard::RepositoryRule {
+            repo: RepoRef {
+                owner: owner.to_owned(),
+                name: "wallet-ui".into(),
+            },
+            alias: None,
+            watch_issues: false,
+            ownership_policy: None,
+            branch_patterns: vec![],
+            ignored_checks: vec![],
+        };
+        let mut settings = DashboardSettings {
+            repositories: vec![row("acme"), row("fork")],
+            ..Default::default()
+        };
+        h.db()
+            .dashboard()
+            .save_settings(DEFAULT_TENANT, "u1", &settings, now())
+            .await
+            .unwrap();
+        let snap = snapshot(vec![], vec![], vec![todo("Confirm release")]);
+        let id = h.rank("u1", &snap).await;
+        tokio::time::timeout(WAIT, async {
+            while h.jobs(id).await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        settings.repositories.truncate(usize::from(keep));
+        h.db()
+            .dashboard()
+            .save_settings(DEFAULT_TENANT, "u1", &settings, now())
+            .await
+            .unwrap();
+        let claimed = h
+            .db()
+            .jobs()
+            .claim(ClaimParams {
+                payer_ids: &["u1".into()],
+                job_token_hash: b"test",
+                now: now(),
+                lease_until: now() + SignedDuration::from_secs(60),
+            })
+            .await
+            .unwrap();
+        assert_eq!(claimed.is_some(), keep);
+        assert_eq!(h.sent_since(now()).await, u32::from(keep));
     }
 }

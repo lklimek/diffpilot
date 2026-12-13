@@ -12,6 +12,8 @@ use serde::Deserialize;
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueDiscussion {
+    /// Immutable node returned by this conversation read.
+    pub id: Option<String>,
     /// Current state.
     pub state: String,
     /// Description.
@@ -80,7 +82,7 @@ impl PullDiscussion {
     }
 }
 
-const DISCUSSION: &str = "state body createdAt author { __typename login } \
+const DISCUSSION: &str = "state body createdAt id author { __typename login } \
 comments(last: 50) { totalCount nodes { author { __typename login } body createdAt url } }";
 const REVIEWS: &str = "reviews(last: 20) { totalCount nodes { author { __typename login } state submittedAt body url } } \
 reviewThreads(last: 20) { totalCount nodes { isResolved isOutdated \
@@ -96,7 +98,7 @@ impl<T: TokenSource> WorkClient<T> {
             .batched(items, 1, "", |item| {
                 Field::repository(
                     &item.repo,
-                    format!("issue(number: {}) {{ {DISCUSSION} }}", item.number),
+                    format!("nameWithOwner fullDatabaseId visibility isPrivate issue(number: {}) {{ number {DISCUSSION} }}", item.number),
                 )
                 .numbered_issue(item.number)
             })

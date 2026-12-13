@@ -28,7 +28,7 @@ pub use contracts::api::dashboard::SIZE_MARKS;
 pub use facts::{
     CiEffective, EligibilityJudgement, Freshness, IssueFacts, JudgedPart, Judgement, MergeState,
     Mergeable, Milestone, MilestoneContext, OwnedChange, PrFacts, Relation, ReviewDecision,
-    TodoFacts, TodoStatus,
+    SourceObservation, TodoFacts, TodoStatus,
 };
 pub use parts::{
     ESTIMATE, change_size_points, recency_points, size_mark, unblocks_points, waiting_points,

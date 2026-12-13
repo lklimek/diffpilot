@@ -366,6 +366,7 @@ pub(super) fn pr(
         others_review_requested_at,
     };
     StoredPr {
+        node_id: detail.id.clone(),
         facts,
         stack: detail.stack(),
         private: detail
@@ -514,6 +515,7 @@ mod tests {
     fn stored(detail: &PullDetail) -> StoredPr {
         let rules = ScoreRules::new("alice", &DashboardSettings::default());
         let candidate = PrCandidate {
+            node_id: None,
             updated_at: None,
             title: detail.title.clone(),
             url: detail.url.clone(),

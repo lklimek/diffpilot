@@ -6,6 +6,7 @@
 mod input;
 mod prompt;
 mod shared;
+pub(super) use shared::expires_at;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -70,7 +71,8 @@ pub(super) fn same_assessed_input(
         let release = input::release_context(&score, &pr.facts.milestone_context);
         Some(input::neutral_pr(pr, key, release))
     };
-    assessed(old).is_some_and(|previous| Some(previous) == assessed(current))
+    old.node_id == current.node_id
+        && assessed(old).is_some_and(|previous| Some(previous) == assessed(current))
 }
 
 /// Version of the judge prompt and output schema; a mismatch makes a stored judgement stale.
@@ -195,6 +197,7 @@ struct Queued {
     /// Snapshot floor and denial markers that belong to this exact queued payload.
     source: (i64, Vec<String>),
     scan_expires_at: Option<Timestamp>,
+    catalogue: Option<super::score::SourceObservation>,
     todos: Vec<db::repo::dashboard::TodoSource>,
     neutral: Option<shared::Neutral>,
     force: bool,
@@ -672,9 +675,6 @@ impl<'a> Ranking<'a> {
         let mut access = shared::PrivateAccess::from_scan(
             candidates,
             fresh.then_some((holder.started_at, snapshot.scanned_at)),
-            snapshot
-                .private_generation
-                .map(|_| holder.started_at.min(snapshot.scanned_at)),
             generation,
             denied,
         );
@@ -729,6 +729,9 @@ impl<'a> Ranking<'a> {
     fn can_send(&self, queued: &Queued) -> bool {
         let key = &queued.item.key;
         self.private_access.matches(queued)
+            && queued
+                .catalogue
+                .is_none_or(|p| shared::expires_at(p.observed_at) > self.state.dashboard.now())
             && !self.withheld(key)
             && (!self.private_access.requires_reader(key)
                 || self.reader_only.contains_key(key)
@@ -1002,7 +1005,17 @@ impl<'a> Ranking<'a> {
                 )
                 .cloned()
                 .collect();
+            let catalogue = match candidate.source {
+                input::Source::Pr(pr) if item.facts.release_context.is_some() => {
+                    &pr.facts.milestone_context
+                }
+                input::Source::Issue(issue) => &issue.facts.milestone_context,
+                _ => &Default::default(),
+            };
             queue.push(Queued {
+                catalogue: catalogue
+                    .reader_access
+                    .filter(|_| catalogue.public_repository_id.is_none()),
                 scan_expires_at: self.private_access.scan_expiry(&item.key),
                 source: (
                     self.private_access.floor(&item.key),
@@ -1111,9 +1124,20 @@ impl<'a> Ranking<'a> {
         self.reload_private_access().await?;
         let sent_at = self.state.dashboard.now();
         let mut markers = std::collections::BTreeMap::new();
+        let mut catalogues = std::collections::BTreeMap::new();
         let mut expires_at = None;
         for q in items {
             let key = &q.item.key;
+            if let Some(catalogue) = q.catalogue {
+                expires_at = expires_at
+                    .into_iter()
+                    .chain(Some(shared::expires_at(catalogue.observed_at)))
+                    .min();
+                catalogues
+                    .entry(catalogue.generation)
+                    .or_insert_with(std::collections::BTreeSet::new)
+                    .insert(catalogue.repository_id);
+            }
             let grant = self
                 .reader_only
                 .get(key)
@@ -1139,18 +1163,15 @@ impl<'a> Ranking<'a> {
             .collect::<Vec<_>>();
         todos.sort_unstable_by_key(|task| task.id);
         todos.dedup();
-        for floor in todos
-            .iter()
-            .map(|task| task.generation)
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            markers
-                .entry(floor)
-                .or_default()
-                .push(db::repo::dashboard::TODO_OPT_OUT.to_owned());
+        for task in &todos {
+            markers.entry(task.generation).or_default().extend([
+                db::repo::dashboard::TODO_OPT_OUT.to_owned(),
+                db::repo::dashboard::todo_project_marker(&task.project),
+            ]);
         }
         let sources = db::repo::dashboard::SendSources {
             groups: markers,
+            catalogues,
             expires_at,
             todos,
         };

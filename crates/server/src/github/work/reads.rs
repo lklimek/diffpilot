@@ -94,23 +94,33 @@ struct Catalogue {
     milestones: CataloguePage<CatalogueMilestone>,
 }
 
+/// Release tags and milestone titles bound to the repository in their GraphQL response.
+pub(crate) struct CatalogueLists {
+    pub repository_id: i64,
+    pub public: bool,
+    pub tags: Vec<String>,
+    pub titles: Vec<String>,
+}
+
 impl Catalogue {
-    fn public_lists(self, repo: &RepoRef, id: i64) -> Option<(Vec<String>, Vec<String>)> {
-        (self.repository.confirmed_public(repo)
-            && self.repository.github_id() == Some(id)
-            && !self.releases.page_info.has_next_page
-            && !self.milestones.page_info.has_next_page)
-            .then(|| {
-                (
-                    self.releases
-                        .nodes
-                        .into_iter()
-                        .filter(|r| !r.is_draft && !r.is_prerelease)
-                        .map(|r| r.tag_name)
-                        .collect(),
-                    self.milestones.nodes.into_iter().map(|m| m.title).collect(),
-                )
-            })
+    fn verified(self, repo: &RepoRef) -> Option<CatalogueLists> {
+        let visibility = self.repository.visibility_for(repo)?;
+        let repository_id = self.repository.github_id().filter(|id| *id > 0)?;
+        if self.releases.page_info.has_next_page || self.milestones.page_info.has_next_page {
+            return None;
+        }
+        Some(CatalogueLists {
+            repository_id,
+            public: visibility == "PUBLIC",
+            tags: self
+                .releases
+                .nodes
+                .into_iter()
+                .filter(|r| !r.is_draft && !r.is_prerelease)
+                .map(|r| r.tag_name)
+                .collect(),
+            titles: self.milestones.nodes.into_iter().map(|m| m.title).collect(),
+        })
     }
 }
 
@@ -206,20 +216,26 @@ impl<T: TokenSource> WorkClient<T> {
 
     /// Q8 with visibility and identity observed in the same response. Large or unverifiable
     /// catalogues fall back to the complete per-reader REST path.
-    pub(crate) async fn public_catalogue(
+    pub(crate) async fn catalogue(
         &self,
         repo: &RepoRef,
-        id: i64,
-    ) -> Result<Option<(Vec<String>, Vec<String>)>, WorkError> {
+    ) -> Result<Option<CatalogueLists>, WorkError> {
         let lookup = "nameWithOwner fullDatabaseId isPrivate visibility releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { pageInfo {hasNextPage} nodes {tagName isDraft isPrerelease} } milestones(first: 100, states: [OPEN, CLOSED], orderBy: {field: DUE_DATE, direction: ASC}) { pageInfo {hasNextPage} nodes {title} }";
         let mut data = self
-            .fields("", &[super::access::Field::repository(repo, lookup)], 1)
-            .await?
-            .fields;
+            .fields(
+                "",
+                &[super::access::Field::repository(repo, lookup).catalogue()],
+                1,
+            )
+            .await?;
+        if !data.scoped_to(&["a0"]) || data.errors.iter().any(|e| e.field() == "a0") {
+            return Ok(None);
+        }
         Ok(data
+            .fields
             .remove("a0")
             .and_then(|row| serde_json::from_value::<Catalogue>(row).ok())
-            .and_then(|row| row.public_lists(repo, id)))
+            .and_then(|row| row.verified(repo)))
     }
 
     /// Every release (Q8).

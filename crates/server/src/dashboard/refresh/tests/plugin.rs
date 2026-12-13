@@ -250,12 +250,14 @@ async fn check_internal_milestone_score(internal_private_flag: bool) {
     let scanned = pr_mut(&mut document, "acme/platform", 1203);
     let catalogue = scanned.facts.milestone_context.clone();
     let points = score(scanned).expect("the authenticated REST catalogue maps the PR milestone");
+    let original = document.clone();
     for (old_internal, old_public, keep) in [
         (Some(43), false, true),
         (Some(123), false, false),
         (None, false, false),
         (None, true, false),
     ] {
+        document = original.clone();
         let target = pr_mut(&mut document, "acme/platform", 1203);
         assert_eq!(target.internal_repository_id, Some(43));
         assert!(
@@ -274,8 +276,17 @@ async fn check_internal_milestone_score(internal_private_flag: bool) {
             .await
             .unwrap();
         document = stored(&w).await.1;
-        let target = pr_mut(&mut document, "acme/platform", 1203);
-        assert_eq!(score(target), keep.then_some(points));
+        if old_internal == Some(123) {
+            assert!(
+                !document
+                    .pull_requests
+                    .iter()
+                    .any(|pr| pr.facts.number == 1203)
+            );
+        } else {
+            let target = pr_mut(&mut document, "acme/platform", 1203);
+            assert_eq!(score(target), keep.then_some(points));
+        }
     }
 }
 
@@ -291,6 +302,7 @@ async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
         },
         1203,
     );
+    let original = document.clone();
     for ((old_public, old_repo, source_id, keep), withheld) in [
         (true, Some(43), Some(43), true),
         (false, Some(43), None, false),
@@ -301,6 +313,7 @@ async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
     .into_iter()
     .flat_map(|case| [(case, false), (case, true)])
     {
+        document = original.clone();
         let target = pr_mut(&mut document, "acme/platform", 1203);
         assert!(target.confirmed_public);
         target.confirmed_public = old_public && !withheld;
@@ -316,6 +329,15 @@ async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
             .await
             .unwrap();
         document = stored(&w).await.1;
+        if old_repo == Some(123) {
+            assert!(
+                !document
+                    .pull_requests
+                    .iter()
+                    .any(|pr| pr.facts.number == 1203)
+            );
+            continue;
+        }
         let target = pr_mut(&mut document, "acme/platform", 1203);
         assert!(target.confirmed_public);
         assert_eq!(
@@ -694,5 +716,26 @@ async fn concurrent_targeted_rereads_keep_both_updates() {
     assert_ne!(
         pr_mut(&mut after, "acme/node-client", 476).facts.title,
         "stale B"
+    );
+}
+
+#[tokio::test]
+async fn replacement_pr_does_not_inherit_discovered_membership() {
+    let w = world().await;
+    w.refreshed().await;
+    let (id, mut document) = stored(&w).await;
+    let target = pr_mut(&mut document, "acme/platform", 1203);
+    target.repository_id = Some(999);
+    let key = PrKey::new(&target.facts.repo, 1203);
+    write(&w, id, &document).await;
+    reread(&w.state, &alice(), &HashSet::from([key]))
+        .await
+        .unwrap();
+    let document = stored(&w).await.1;
+    assert!(
+        !document
+            .pull_requests
+            .iter()
+            .any(|pr| pr.facts.number == 1203)
     );
 }
