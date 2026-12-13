@@ -292,6 +292,22 @@ fn only_an_unshadowed_primitive_impl_can_be_ruled_out_by_its_spelling() {
         ("", "u8", true),
         ("type u8 = A;", "u8", false),
         ("use self::A as u8;", "u8", false),
+        (
+            "macro_rules! alias {()=>{type u8=A;};} alias!();",
+            "u8",
+            false,
+        ),
+        (
+            "macro_rules! alias {()=>{use crate::A as u8;};} alias!();",
+            "u8",
+            false,
+        ),
+        (
+            "macro_rules! alias {()=>{type u8=A;};} #[cfg(any())] alias!();",
+            "u8",
+            true,
+        ),
+        ("#[emit_alias] struct Marker;", "u8", false),
         ("#[rewrite]", "u8", false),
         ("type Byte = u8;", "Byte", false),
         ("", "(u8,)", false),
@@ -2436,6 +2452,9 @@ fn import_origins_preserve_explicit_anchors_and_do_not_guess_missing_names() {
         ("use crate::pick::pick;", Some(1), Some(1)),
         ("use ::{r#pick::pick};", Some(1), None),
         ("use ::pick::pick;", Some(1), None),
+        ("use :: pick::pick;", Some(1), None),
+        ("use :: /* comment */ pick::pick;", Some(1), None),
+        ("use :: /* comment */ r#pick::{pick};", Some(1), None),
         ("use r#pick::{pick};", Some(1), Some(3)),
     ] {
         let source = IMPORT_COLLISION.replace("use pick::pick;", import);

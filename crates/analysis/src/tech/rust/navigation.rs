@@ -267,8 +267,15 @@ fn imports(
             format!("{prefix}::{part}")
         }
     };
-    let join_path = |path| match path_segments(work, path, s) {
-        Some(segments) => join(&segments.join("::")),
+    let join_path = |path| match parsed_path(work, path, s) {
+        Some((absolute, segments)) => {
+            let path = segments.join("::");
+            if absolute {
+                format!("::{path}")
+            } else {
+                join(&path)
+            }
+        }
         None => join(text(path, s)),
     };
     match node.kind() {
@@ -733,8 +740,9 @@ fn binding(
             .named_children(&mut cursor)
             .take_while(|_| work.visit())
         {
+            // An item macro in the impl's module can bind even a primitive spelling.
             if namespace == Namespace::Type
-                && scope.kind() == "block"
+                && (scope.kind() == "block" || node.kind() == "primitive_type")
                 && name != "Self"
                 && statement_macro(work, child, s)
             {
@@ -1264,8 +1272,13 @@ fn receiver_type<'tree>(
     None
 }
 
-// The Rust grammar keeps trivia outside the path/name fields, including multiline comments.
-fn path_segments<'a>(work: &Work, mut node: Node<'_>, s: &'a str) -> Option<Vec<&'a str>> {
+fn path_segments<'a>(work: &Work, node: Node<'_>, s: &'a str) -> Option<Vec<&'a str>> {
+    let (absolute, segments) = parsed_path(work, node, s)?;
+    (!absolute).then_some(segments)
+}
+
+// Keep the absolute anchor separate from identifiers so only imports interpret it by edition.
+fn parsed_path<'a>(work: &Work, mut node: Node<'_>, s: &'a str) -> Option<(bool, Vec<&'a str>)> {
     let mut reversed = Vec::new();
     loop {
         if !work.visit_depth(reversed.len()) {
@@ -1284,9 +1297,13 @@ fn path_segments<'a>(work: &Work, mut node: Node<'_>, s: &'a str) -> Option<Vec<
         reversed.push(name);
         if !scoped {
             reversed.reverse();
-            return Some(reversed);
+            return Some((false, reversed));
         }
-        node = node.child_by_field_name("path")?;
+        let Some(parent) = node.child_by_field_name("path") else {
+            reversed.reverse();
+            return (node.child(0)?.kind() == "::").then_some((true, reversed));
+        };
+        node = parent;
     }
 }
 
