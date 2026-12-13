@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use analysis::blob::{Blob, Limits};
-use analysis::tech::{SymbolDefinition, plugin_for};
+use analysis::tech::{SymbolDefinition, SymbolLookup, plugin_for};
 use contracts::api::navigation::{SymbolCandidate, SymbolQuery, SymbolResponse};
 use contracts::common::{LineSide, RepoRef};
 use contracts::ids::CommitSha;
@@ -83,7 +83,7 @@ async fn resolve(
     sha: &CommitSha,
     position: &SymbolQuery,
     permit: LookupPermit,
-) -> Result<Found, MirrorError> {
+) -> Result<Found, LinesError> {
     let key = Key {
         mirror: dir.to_owned(),
         sha: sha.clone(),
@@ -91,13 +91,15 @@ async fn resolve(
         line: position.line,
         column: position.column,
     };
-    if let Some((_, hit)) = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(k, _)| k == &key)
     {
-        return Ok(hit.clone());
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = cache.iter().position(|(existing, _)| existing == &key)
+            && let Some(entry) = cache.remove(at)
+        {
+            let hit = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(hit);
+        }
     }
     let first =
         mirror::read_blobs(dir, vec![(sha.clone(), position.path.clone())], limits(MIB)).await?;
@@ -109,9 +111,19 @@ async fn resolve(
         plugin_for(&path).symbol_lookup(&path, std::str::from_utf8(&bytes).ok()?, line, column)
     })
     .await?;
-    let Some(mut plan) = plan else {
+    let Some(plan) = plan else {
         return Ok(Found::default());
     };
+    confirm(dir, sha, key, plan, permit).await
+}
+
+async fn confirm(
+    dir: &Path,
+    sha: &CommitSha,
+    key: Key,
+    mut plan: SymbolLookup,
+    permit: LookupPermit,
+) -> Result<Found, LinesError> {
     let paths = std::mem::take(&mut plan.paths);
     let requests = paths.iter().map(|p| (sha.clone(), p.clone())).collect();
     let blobs = if paths.is_empty() {
@@ -134,14 +146,14 @@ async fn resolve(
                 Blob::TooLarge { .. } | Blob::OverBudget { .. } => complete = false,
             }
         }
-        let (mut definitions, parsed) = plan.resolve(files);
+        let (mut definitions, parsed) = plan.resolve_with_budget(files)?;
         complete &= parsed;
         let precise = complete && definitions.len() == 1;
         definitions.truncate(MAX_HITS);
-        Found {
+        Some(Found {
             precise,
             definitions,
-        }
+        })
     };
     let found = if needs_tree {
         parse_in_slot(permit, collect).await?
@@ -150,7 +162,11 @@ async fn resolve(
         collect()
     };
 
+    let Some(found) = found else {
+        return Err(LinesError::SymbolBudget);
+    };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(existing, _)| existing != &key);
     if cache.len() == MAX_ENTRIES {
         cache.pop_front();
     }
@@ -200,50 +216,76 @@ impl Visibility {
 
 #[derive(Debug)]
 pub(crate) struct Prepared {
+    pub(crate) base_sha: CommitSha,
     pub(crate) mirror: PathBuf,
     pub(crate) visibility: Visibility,
 }
 
-type Revision = (contracts::ids::AnalysisId, CommitSha, CommitSha);
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Revision {
+    Analysis(contracts::ids::AnalysisId, CommitSha, CommitSha),
+    Manual {
+        tenant: String,
+        pr_id: i64,
+        repo_github_id: i64,
+        base_tip: CommitSha,
+        head: CommitSha,
+    },
+}
 type PreparedCell = Arc<tokio::sync::OnceCell<Arc<Prepared>>>;
 
-/// Four immutable analysis revisions per application. Cached data excludes hunks, blobs and ASTs.
+/// Four immutable, recently used revisions per application. Cached data excludes hunks, blobs and ASTs.
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Views(Arc<Mutex<VecDeque<(Revision, PreparedCell)>>>);
 impl Views {
+    fn cell(&self, key: &Revision, insert: bool) -> Option<PreparedCell> {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = entries.iter().position(|(candidate, _)| candidate == key) {
+            let entry = entries.remove(at)?;
+            let cell = entry.1.clone();
+            entries.push_back(entry);
+            return Some(cell);
+        }
+        if !insert {
+            return None;
+        }
+        if entries.len() == 4 {
+            let idle = entries
+                .iter()
+                .position(|(_, cell)| cell.get().is_some() || Arc::strong_count(cell) == 1)?;
+            entries.remove(idle);
+        }
+        let cell = PreparedCell::default();
+        entries.push_back((key.clone(), cell.clone()));
+        Some(cell)
+    }
+
+    pub(crate) fn ready(&self, key: &Revision) -> Option<Arc<Prepared>> {
+        self.cell(key, false)?.get().cloned()
+    }
+
+    pub(crate) fn publish(&self, key: Revision, value: Arc<Prepared>) {
+        if let Some(cell) = self.cell(&key, true) {
+            let _ = cell.set(value);
+        }
+    }
+
     pub(crate) async fn get(
         &self,
         state: &crate::state::AppState,
         summary: &contracts::api::analyses::AnalysisSummary,
     ) -> Result<Arc<Prepared>, LinesError> {
-        let key = (
+        let key = Revision::Analysis(
             summary.id,
             summary.pr.base_sha.clone(),
             summary.pr.head_sha.clone(),
         );
-        let cell = {
-            let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, entry)) = entries.iter().find(|(k, _)| k == &key) {
-                entry.clone()
-            } else {
-                if entries.len() >= 4 {
-                    // There are at most two admitted requests, so an idle or completed entry exists.
-                    if let Some(at) = entries
-                        .iter()
-                        .position(|(_, e)| Arc::strong_count(e) == 1 || e.get().is_some())
-                    {
-                        entries.remove(at);
-                    }
-                }
-                let cell = PreparedCell::default();
-                entries.push_back((key, cell.clone()));
-                cell
-            }
-        };
+        let cell = self.cell(&key, true).unwrap_or_default();
         cell.get_or_try_init(|| async {
             let (mirror, files) = super::pr_diff(state, summary).await?;
             let prepass = super::prepass::ensure_for_read(state, summary, &mirror, &files).await?;
             Ok::<_, LinesError>(Arc::new(Prepared {
+                base_sha: summary.pr.base_sha.clone(),
                 mirror,
                 visibility: Visibility::from_diff(&files, &prepass),
             }))
@@ -381,6 +423,21 @@ mod tests {
         };
         let base = put("/// Previous.\npub fn target(){}");
         let head = put("\n/// Current.\npub fn target(){}");
+        let cold = Key {
+            mirror: dir.path().to_owned(),
+            sha: base.clone(),
+            path: "src/user.rs".into(),
+            line: 2,
+            column: 10,
+        };
+        // A plan with no processing time left fails in the real confirmation and cache path.
+        let mut exhausted = SymbolLookup::default();
+        exhausted.paths.push("src/api.rs".to_owned());
+        assert!(matches!(
+            confirm(dir.path(), &base, cold, exhausted, reserve().await.unwrap()).await,
+            Err(LinesError::SymbolBudget)
+        ));
+        // The identical pinned position below can still reach Git and return an exact result.
         for (sha, line, doc, side) in [
             (&base, 2, "Previous.", LineSide::Base),
             (&head, 3, "Current.", LineSide::Head),

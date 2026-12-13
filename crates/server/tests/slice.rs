@@ -3,6 +3,9 @@
 //! `JobExecutor` returning the fixture agent outputs, and the tour and lines endpoints.
 #![expect(clippy::expect_used, reason = "test helpers outside #[test] functions")]
 
+#[path = "support/diff_count.rs"]
+mod diff_count;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -794,10 +797,21 @@ impl Harness {
 
     /// Like [`Harness::seed_analysis`], at another head commit when given.
     async fn seed_analysis_at(&self, head: Option<String>) -> AnalysisId {
-        let pr: PrSummary = serde_json::from_value(
+        self.seed_numbered_analysis(head, None).await
+    }
+
+    async fn seed_numbered_analysis(
+        &self,
+        head: Option<String>,
+        number: Option<u32>,
+    ) -> AnalysisId {
+        let mut pr: PrSummary = serde_json::from_value(
             read_json(&fixtures().join("api-seed/default/pr-resolve.json"))["pr"].clone(),
         )
         .expect("PrSummary");
+        if let Some(number) = number {
+            pr.number = number;
+        }
         let repo = self
             .state
             .db
@@ -2221,23 +2235,7 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
     let id = h.seed_analysis().await;
     let url =
         format!("/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28");
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tracing_subscriber::prelude::*;
-    struct Preparations(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Preparations {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if event.metadata().target() == "diffpilot::pr_diff" {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-    let count = Arc::new(AtomicUsize::new(0));
-    let subscriber = tracing_subscriber::registry().with(Preparations(count.clone()));
-    let _capture = tracing::subscriber::set_default(subscriber);
+    let (count, _capture) = diff_count::DiffReads::capture();
     let next = url.replace("line=95&column=28", "line=113&column=7");
     let report_memory = |phase: &str| {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -2261,11 +2259,11 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
         "authenticated symbol endpoint cold_pair_us={} warm_us={} diff_reads={}",
         cold_pair.as_micros(),
         start.elapsed().as_micros(),
-        count.load(Ordering::Relaxed)
+        count.count()
     );
     report_memory("after_warm");
     assert_eq!(
-        count.load(Ordering::Relaxed),
+        count.count(),
         1,
         "two cold positions and a warm repeat share one PR diff preparation"
     );
@@ -2287,6 +2285,34 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
         url.replace("column=28", "column=2000000"),
     ] {
         assert_eq!(h.get(&invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn five_analysis_views_evict_the_least_recently_read_revision() {
+    let h = harness().await;
+    let (count, _capture) = diff_count::DiffReads::capture();
+    let mut urls = Vec::new();
+    for number in 1..=5 {
+        let id = h.seed_numbered_analysis(None, Some(number)).await;
+        urls.push(format!(
+            "/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28"
+        ));
+    }
+    for (index, expected) in [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (0, 4),
+        (4, 5),
+        (0, 5),
+        (1, 6),
+    ] {
+        let (status, found) = h.get(&urls[index]).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["candidates"][0]["line"], 113);
+        assert_eq!(count.count(), expected);
     }
 }
 

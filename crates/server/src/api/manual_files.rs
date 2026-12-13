@@ -564,26 +564,35 @@ async fn symbol(
         column: query.column,
     };
     super::lines::check_position(&q).map_err(failure)?;
+    let admitted = state
+        .manual_reviews
+        .admit(&state, &session, &pr)
+        .await
+        .map_err(failure)?;
+    if admitted.pr.head_sha != query.head_sha {
+        return Err(failure(ManualError::RevisionChanged));
+    }
+    let view = state
+        .manual_reviews
+        .symbol_view(&state, &admitted)
+        .await
+        .map_err(failure)?;
+    if view.base_sha != query.base_sha {
+        return Err(failure(ManualError::RevisionChanged));
+    }
+    let mut pr = admitted.pr.clone();
+    pr.base_sha = view.base_sha.clone();
+    let repo = super::lines::symbol_repo(&state, &session.tenant_id, admitted.pr_id, &pr, q.side)
+        .await
+        .map_err(failure)?;
     let permit = crate::pipeline::navigation::reserve()
         .await
         .map_err(|e| failure(AnalysisApiError::from(e)))?;
     crate::pipeline::navigation::finish(permit.clone(), async move {
-        let review = state
-            .manual_reviews
-            .load(&state, &session, &pr)
-            .await
-            .map_err(failure)?;
-        if review.pr.base_sha != query.base_sha || review.pr.head_sha != query.head_sha {
-            return Err(failure(ManualError::RevisionChanged));
-        }
-        let repo =
-            super::lines::symbol_repo(&state, &session.tenant_id, review.pr_id, &review.pr, q.side)
-                .await
-                .map_err(failure)?;
         crate::pipeline::navigation::read(
-            review.source().mirror,
-            &review.pr,
-            &review.visibility,
+            &view.mirror,
+            &pr,
+            &view.visibility,
             q,
             repo,
             true,

@@ -170,3 +170,32 @@ fn inspect(w: Wallet) -> u8 { use crate::b::Wallet; let _ = Wallet; w.open() }
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].documentation, "From a.");
 }
+
+#[test]
+fn block_glob_never_resolves_a_shadowed_outer_callable() {
+    let source = "pub fn target() -> u32 { 1 }\nmod nested { pub fn target() -> u32 { 2 } }\nfn actual() -> u32 { use crate::nested::*; target() }";
+    for source in [
+        source.to_owned(),
+        source.replace("nested::*", "nested::{*}"),
+    ] {
+        assert!(lookup("src/lib.rs", &source, "target()").is_none());
+    }
+    let specific = "pub fn target() {} mod nested { pub fn target() {} } fn f(){ use crate::nested::*; use crate::target as chosen; chosen() }";
+    assert_eq!(
+        lookup("src/lib.rs", specific, "chosen()").unwrap().local[0].label,
+        "target"
+    );
+}
+
+#[test]
+fn waiting_between_parser_phases_does_not_consume_semantic_work() {
+    let source = "use crate::api::call; fn run() { call() }";
+    let plan = lookup("src/user.rs", source, "call()").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (hits, complete) = plan.resolve([
+        ("src/lib.rs", "mod api; mod user;"),
+        ("src/api.rs", "pub fn call() {}"),
+    ]);
+    assert!(complete);
+    assert_eq!(hits[0].label, "api::call");
+}

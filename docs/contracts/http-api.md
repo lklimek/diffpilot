@@ -136,16 +136,21 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   concurrently. The resolver builds one Rust syntax tree at a time. An admitted operation holds its
   slot through completion if its reader disconnects.
   Concurrent requests for the same analysis revision share preparation. The application retains the
-  changed Rust paths and their visibility for four analysis revisions so further positions on a warm
-  revision can skip the full PR diff. Cold preparation uses the normal diff limits (64 MiB output and
-  120 seconds) and up to 128 MiB of blob reads when the prepass is missing. Manual Files uses its
-  existing reader-scoped review cache.
-  The resolver caches results by mirror, commit and position. Both routes omit hidden definitions,
-  including their signatures and Rustdoc. Parsing and semantic traversal share a deadline across
-  source files (two seconds), with at most 240,000 work units for parser progress and node visits
-  together and a semantic depth limit of 48.
+  changed Rust paths and their visibility for the four most recently used analysis or manual revisions.
+  After 60 seconds Manual Files verifies the PR again with the reader's GitHub credentials. A verified
+  matching tenant, PR, repository, base tip and head can reuse the same visibility without another diff.
+  Cold preparation uses the normal diff limits (64 MiB output and 120 seconds) and up to 128 MiB of
+  blob reads when the prepass is missing. Only the elected manual preparation reserves a worker.
+  It returns 503 if a worker is unavailable for 60 seconds.
+  The resolver caches completed searches by mirror, commit and position. Both routes omit hidden
+  definitions, including their signatures and Rustdoc. Parsing and semantic traversal share two
+  seconds of processing time across source files, up to 240,000 work units and a semantic depth limit
+  of 48. Time waiting for Git or parser admission between phases does not consume that processing
+  budget. If candidate verification exhausts that budget, the route returns 503 and a later request
+  can retry the same position.
   Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
-  supported. A macro, external crate, custom module path or unknown type can leave the result unresolved.
+  supported. An unresolved wildcard import, macro, external crate, custom module path or unknown type
+  can leave the result unresolved.
   Hover over a callable in Files or Flows for its signature and documentation. Ctrl/Cmd-click opens its
   definition in a new tab. From the code region or a line action, F2 focuses its first symbol. Left and
   Right move between symbols. Enter requests details, and Enter again focuses the first candidate link.

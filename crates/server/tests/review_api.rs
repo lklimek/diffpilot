@@ -3,6 +3,9 @@
 //! served from a `file://` clone base.
 #![expect(clippy::expect_used, reason = "test helpers outside #[test] functions")]
 
+#[path = "support/diff_count.rs"]
+mod diff_count;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1106,10 +1109,11 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
         .and(path("/api/repos/acme/node-client/pulls/482"))
         .and(header("authorization", "Bearer ghu_test_u-alice"))
         .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
-        .expect(1)
+        .expect(2)
         .mount(&remote)
         .await;
 
+    let (diffs, _capture) = diff_count::DiffReads::capture();
     let url = "/api/v1/prs/acme/node-client/482/files";
     let (status, result) = h.get(url).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -1225,6 +1229,40 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     let (status, manual) = h.get(url).await;
     assert_eq!(status, StatusCode::OK, "{manual}");
     assert_eq!(manual["analysis_id"], json!(ready));
+    let before = diffs.count();
+    assert!(before > 0);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let (status, again) = h.get(&symbol).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, definition);
+    assert_eq!(
+        diffs.count(),
+        before,
+        "renewed GitHub admission reuses immutable visibility"
+    );
+    assert_eq!(h.get(&symbol).await.1, definition);
+    assert_eq!(
+        h.send("GET", &symbol, Some(BOB), false, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    remote.verify().await;
+    remote.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/repos/acme/node-client/pulls/482"))
+        .and(header("authorization", "Bearer ghu_test_u-alice"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&remote)
+        .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let (status, denied) = h.get(&symbol).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    assert!(denied.get("candidates").is_none());
+    assert_eq!(diffs.count(), before);
 }
 
 #[tokio::test]

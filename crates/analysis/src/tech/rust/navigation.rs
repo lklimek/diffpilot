@@ -37,6 +37,7 @@ pub struct SymbolLookup {
     origin: String,
     children: Vec<String>,
     work: Work,
+    remaining_time: Duration,
 }
 
 /// The largest Rust source parsed for a hover. Includes the 656 KB Platform persistence module.
@@ -158,16 +159,22 @@ fn node_module(work: &Work, path: &str, node: Node<'_>, s: &str) -> Vec<String> 
     module
 }
 
+#[derive(Default)]
+struct Imports {
+    explicit: Vec<String>,
+    wildcard: bool,
+}
+
 fn imports(
     work: &Work,
     node: Node<'_>,
     s: &str,
     prefix: &str,
     name: &str,
-    out: &mut Vec<String>,
+    out: &mut Imports,
     depth: usize,
 ) {
-    if !work.visit_depth(depth) || out.len() > 1 {
+    if !work.visit_depth(depth) || out.explicit.len() > 1 {
         return;
     }
     let join = |part: &str| {
@@ -178,6 +185,7 @@ fn imports(
         }
     };
     match node.kind() {
+        "use_wildcard" => out.wildcard = true,
         "scoped_use_list" => {
             if let Some(list) = node.child_by_field_name("list") {
                 imports(
@@ -201,13 +209,13 @@ fn imports(
             if field(node, "alias", s) == Some(name)
                 && let Some(p) = field(node, "path", s)
             {
-                out.push(join(p))
+                out.explicit.push(join(p))
             }
         }
         "identifier" | "scoped_identifier" => {
             let raw = text(node, s);
             if raw.rsplit("::").next() == Some(name) {
-                out.push(join(raw));
+                out.explicit.push(join(raw));
             }
         }
         _ => {}
@@ -218,20 +226,19 @@ fn binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> Result<Option<St
     for scope in ancestors(work, node)
         .filter(|n| matches!(n.kind(), "block" | "declaration_list" | "source_file"))
     {
-        let mut found = Vec::new();
+        let mut found = Imports::default();
         let mut c = scope.walk();
-        for child in scope
-            .named_children(&mut c)
-            .take_while(|_| work.visit())
-            .filter(|n| n.kind() == "use_declaration")
-        {
-            if let Some(arg) = child.child_by_field_name("argument") {
+        for child in scope.named_children(&mut c).take_while(|_| work.visit()) {
+            if child.kind() == "use_declaration"
+                && let Some(arg) = child.child_by_field_name("argument")
+            {
                 imports(work, arg, s, "", name, &mut found, 0);
             }
         }
-        match found.len() {
+        match found.explicit.len() {
+            0 if found.wildcard => return Err(()),
             0 => {}
-            1 => return Ok(found.pop()),
+            1 => return Ok(found.explicit.pop()),
             _ => return Err(()),
         }
         if scope.parent().is_some_and(|n| n.kind() == "mod_item") {
@@ -423,7 +430,10 @@ fn destination(
 ) -> Option<Vec<String>> {
     let mut split = parts.split("::");
     let first = split.next()?;
-    let imported = binding(work, node, s, first).ok()?;
+    let imported = match first {
+        "crate" | "self" | "super" => None,
+        _ => binding(work, node, s, first).ok()?,
+    };
     let mut all = imported
         .as_deref()
         .unwrap_or(first)
@@ -729,7 +739,17 @@ impl SymbolLookup {
         &self,
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> (Vec<SymbolDefinition>, bool) {
-        let budget = self.work.clone();
+        self.resolve_with_budget(files).unwrap_or_default()
+    }
+
+    /// Returns None when the CPU-phase deadline or work budget interrupts the search.
+    /// The caller can retry that position. Incomplete source evidence is a completed search.
+    pub fn resolve_with_budget<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<(Vec<SymbolDefinition>, bool)> {
+        let mut budget = self.work.clone();
+        budget.deadline = Instant::now() + self.remaining_time;
         let work = &budget;
         let mut graph = BTreeMap::from([(self.origin.clone(), self.children.clone())]);
         let mut candidates = Vec::new();
@@ -769,11 +789,7 @@ impl SymbolLookup {
         );
         found.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
         found.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.column == b.column);
-        if work.complete() {
-            (found, complete)
-        } else {
-            (Vec::new(), false)
-        }
+        work.complete().then_some((found, complete))
     }
 }
 
@@ -829,6 +845,7 @@ fn lookup_with_work(
         if !work.complete() {
             return None;
         }
+        q.remaining_time = budget.deadline.saturating_duration_since(Instant::now());
         q.work = budget;
         return Some(q);
     }
@@ -911,6 +928,7 @@ fn lookup_with_work(
     if !work.complete() {
         return None;
     }
+    q.remaining_time = budget.deadline.saturating_duration_since(Instant::now());
     q.work = budget;
     Some(q)
 }
@@ -929,6 +947,7 @@ mod budget_tests {
         assert!(lookup_with_work("src/lib.rs", src, 1, col, work).is_none());
         let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default()).unwrap();
         q.work.remaining.set(0);
+        assert!(q.resolve_with_budget([]).is_none());
         assert_eq!(q.resolve([]).0.len(), 0);
         assert!(!q.resolve([]).1);
     }
