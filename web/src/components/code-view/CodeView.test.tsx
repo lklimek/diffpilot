@@ -1147,10 +1147,34 @@ it.each([
   ['let s = "; hidden()"; run();'],
   ['let s = "hello', "hidden()", 'world" == run();'],
   ['let s = r##"hello', 'fake"# hidden()', 'world"## == run();'],
+  ["hidden()", 'world" == run();'],
+  ['let s = r#"a " hidden()"#; run();'],
   ['world" == run();'],
   ['world"# == run();'],
 ])("keeps literal text plain and exposes the call in the Rust source slice %s", (...texts) => {
-  const { container } = render(<CodeView lines={plain(17, texts)} symbolLookup={vi.fn()} />);
+  const { container } = render(
+    <CodeView
+      lines={plain(17, texts)}
+      symbolLookup={vi.fn(async () => ({ precise: false, candidates: [] }))}
+    />,
+  );
   expect(screen.getAllByRole("button", { name: /^Inspect / }).map((el) => el.textContent)).toEqual(["run"]);
   expect([...container.querySelectorAll("code")].map((el) => el.textContent)).toEqual(texts);
+});
+
+it("carries a literal across adjacent context and resets it at a gap or change of diff side", () => {
+  const { container } = render(
+    <CodeView
+      before={[{ kind: "leading", lines: plain(16, ['let s = r##"']) }]}
+      lines={plain(17, ["hidden()"], {
+        deleted: [{ after_line: 17, base_start: 17, lines: ["base_call()"], total_lines: 1 }],
+      })}
+      after={[{ kind: "expanded", lines: plain(19, ["head_call()"]) }]}
+      symbolLookup={vi.fn(async () => ({ precise: false, candidates: [] }))}
+    />,
+  );
+  expect([...container.querySelectorAll("[data-rust-symbol]")].map((el) => el.textContent).sort()).toEqual([
+    "base_call",
+    "head_call",
+  ]);
 });

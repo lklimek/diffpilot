@@ -821,9 +821,9 @@ fn local_tuple_constructor_shadows_for_the_whole_block_when_present() {
         ("#[cfg(any())]", false),
     ] {
         let source = format!(
-            "fn Wrap(_: u8) {{}} fn f() {{ Wrap(1); {attribute} struct Wrap(u8); Wrap(2); }}"
+            "fn Wrap(_: u8) {{}} fn f() {{ Wrap(1); {attribute} struct Wrap(u8); Wrap(2); fn inner() {{ Wrap(3); }} }}"
         );
-        for call in ["Wrap(1)", "Wrap(2)"] {
+        for call in ["Wrap(1)", "Wrap(2)", "Wrap(3)"] {
             assert_eq!(lookup("src/lib.rs", &source, call).is_none(), shadows);
         }
     }
