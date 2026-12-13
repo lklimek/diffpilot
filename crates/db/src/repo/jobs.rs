@@ -1215,8 +1215,29 @@ impl Jobs<'_> {
 
     /// Cancels a queued or paused job at once, or flags a claimed or running one; returns the state after.
     pub async fn request_cancel(&self, job: JobId, now: Timestamp) -> Result<JobState, DbError> {
+        Ok(self.cancel_job(job, now, false).await?.0)
+    }
+
+    /// Relinquish a judge job only while no runner holds it. The state check and existing zero-usage
+    /// refund share the transaction with cancellation, including when a claim races the handoff.
+    pub async fn cancel_waiting_judge(&self, job: JobId, now: Timestamp) -> Result<bool, DbError> {
+        Ok(self.cancel_job(job, now, true).await?.1)
+    }
+
+    async fn cancel_job(
+        &self,
+        job: JobId,
+        now: Timestamp,
+        waiting_judge_only: bool,
+    ) -> Result<(JobState, bool), DbError> {
         let mut tx = super::write_tx(self.pool).await?;
         let (current, row) = current(&mut tx, job).await?;
+        if waiting_judge_only
+            && (!matches!(current.state, JobState::Queued | JobState::Paused)
+                || row.try_get::<&str, _>("kind")? != JobKind::JudgeWork.as_str())
+        {
+            return Ok((current.state, false));
+        }
         match current.state {
             JobState::Queued | JobState::Paused => {
                 let kind: &str = row.try_get("kind")?;
@@ -1240,7 +1261,7 @@ impl Jobs<'_> {
                 let tenant: String = row.try_get("tenant_id")?;
                 commit_job_transition(tx, job, judge, JobState::Cancelled, now).await?;
                 self.changes.publish(&tenant);
-                Ok(JobState::Cancelled)
+                Ok((JobState::Cancelled, true))
             }
             JobState::Claimed | JobState::Running => {
                 sqlx::query("UPDATE jobs SET cancel_requested = 1 WHERE id = ?")
@@ -1248,9 +1269,11 @@ impl Jobs<'_> {
                     .execute(&mut *tx)
                     .await?;
                 tx.commit().await?;
-                Ok(current.state)
+                Ok((current.state, false))
             }
-            JobState::Succeeded | JobState::Failed | JobState::Cancelled => Ok(current.state),
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled => {
+                Ok((current.state, false))
+            }
         }
     }
 

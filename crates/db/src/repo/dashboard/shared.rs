@@ -355,6 +355,22 @@ async fn admitted_sources(
         keys.insert(key.as_str().to_owned());
         keys.insert(PrivateSource::Pull(id, number).marker());
     }
+    let keys: Vec<_> = keys.into_iter().collect();
+    Ok(
+        (sources_current(tx, pending, tenant, user, proof.generation, &keys).await?
+            && now() < proof.expires_at)
+            .then_some(manifest.sources),
+    )
+}
+
+pub(super) async fn sources_current(
+    tx: &mut Transaction<'static, Sqlite>,
+    pending: &PendingDenials,
+    tenant: &str,
+    user: &str,
+    generation: i64,
+    keys: &[String],
+) -> Result<bool, DbError> {
     let latest: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(generation),0) FROM dashboard_private_pr_denials
          WHERE tenant_id=? AND user_id=? AND item_key IN (SELECT value FROM json_each(?))",
@@ -365,10 +381,7 @@ async fn admitted_sources(
     .fetch_one(&mut **tx)
     .await?;
     let waiting = pending.current(tenant, user);
-    Ok((latest <= proof.generation
-        && keys.iter().all(|key| !waiting.contains_key(key))
-        && now() < proof.expires_at)
-        .then_some(manifest.sources))
+    Ok(latest <= generation && keys.iter().all(|key| !waiting.contains_key(key)))
 }
 
 pub(super) async fn save(

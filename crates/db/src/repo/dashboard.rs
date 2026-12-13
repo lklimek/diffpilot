@@ -399,6 +399,27 @@ pub struct StoredJudgement {
     /// When the user requested a replacement, until a new judgement is saved.
     pub rejudge_requested_at: Option<Timestamp>,
 }
+/// Reader-local evidence for sending the stored target, independent of shared-answer eligibility.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TargetProof {
+    /// Immutable GitHub repository and digest of the target input in this reader's snapshot.
+    pub repository_id: i64,
+    /// Digest of the facts included in the reader’s target input.
+    pub facts: String,
+    /// Latest denial known before the authenticated read and expiry of that read.
+    pub generation: i64,
+    /// Exclusive deadline of the authenticated observation.
+    pub expires_at: Timestamp,
+    /// A local replacement cannot publish a shared judgement.
+    pub local: bool,
+}
+impl StoredJudgement {
+    /// Pending request evidence; legacy records must establish access from the current snapshot.
+    pub fn private_request(&self) -> Option<TargetProof> {
+        self.rejudge_requested_at?;
+        serde_json::from_value(self.body["reader_only_rejudge"].clone()).ok()
+    }
+}
 
 impl Dashboard<'_> {
     /// Item alarms the reader has suppressed until explicitly restored.
@@ -1543,6 +1564,37 @@ impl Dashboard<'_> {
             .fetch_all(self.pool)
             .await?;
         rows.iter().map(judgement_of).collect()
+    }
+
+    /// Immutable target identities attached to pending reader requests in a replaced snapshot.
+    pub async fn pending_target_bindings(
+        &self,
+        tenant: &str,
+        user: &str,
+        keys: &[ItemKey],
+    ) -> Result<Vec<(ItemKey, i64)>, DbError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT item_key, json_extract(body, '$.reader_only_rejudge') FROM dashboard_judgements
+             WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3))
+             AND rejudge_requested_at IS NOT NULL AND json_type(body, '$.reader_only_rejudge') = 'object'",
+        )
+        .bind(tenant)
+        .bind(user)
+        .bind(serde_json::to_string(keys)?)
+        .fetch_all(self.pool)
+        .await?;
+        let mut bindings = Vec::new();
+        for (key, stored) in rows {
+            if let Ok(proof) = serde_json::from_str::<TargetProof>(&stored) {
+                let key =
+                    ItemKey::parse(&key).map_err(|_| DbError::Corrupt { column: "item_key" })?;
+                bindings.push((key, proof.repository_id));
+            }
+        }
+        Ok(bindings)
     }
 
     /// Stores judgements, replacing the user's previous judgement of each item.
