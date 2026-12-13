@@ -554,7 +554,7 @@ async fn fresh_id_near_marked_point(
     if let Some(location) = location {
         repeated["location"] = json!(location);
     }
-    let (logs, _subscriber) = crate::test_support::logs::LogCapture::start_scoped();
+    let logs = crate::test_support::logs::LogCapture::start();
     let pass = complete_host(&f.state, vec![repeated, host_row(source, 101, second)]).await;
     let fresh = rl.item_by_no(PR, 102).await.unwrap();
     assert_eq!(
