@@ -65,14 +65,30 @@ it("reserves the tab synchronously and navigates only to a single precise destin
       expect(tab.opener).toBeNull();
       return result;
     });
-    await lookupDefinition(true, fetch);
+    await expect(
+      lookupDefinition(true, fetch, () => {
+        throw Error("Session changed");
+      }),
+    ).rejects.toThrow("Session changed");
+    expect(tab.location.replace).not.toHaveBeenCalled();
+    expect(tab.close).toHaveBeenCalledOnce();
+    tab.close.mockClear();
+    await lookupDefinition(true, fetch, () => {});
     expect(tab.location.replace).toHaveBeenCalledWith(result.candidates[0]!.href);
-    await lookupDefinition(true, async () => ({ ...result, precise: false }));
+    await lookupDefinition(
+      true,
+      async () => ({ ...result, precise: false }),
+      () => {},
+    );
     expect(tab.close).toHaveBeenCalledTimes(1);
     await expect(
-      lookupDefinition(true, async () => {
-        throw Error("offline");
-      }),
+      lookupDefinition(
+        true,
+        async () => {
+          throw Error("offline");
+        },
+        () => {},
+      ),
     ).rejects.toThrow("offline");
     expect(tab.close).toHaveBeenCalledTimes(2);
   } finally {

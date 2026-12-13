@@ -23,6 +23,7 @@ import type {
 import {
   useCommentActions,
   useFiles,
+  linesKey,
   linesQuery,
   useFlowWork,
   useReviewSession,
@@ -99,7 +100,7 @@ export function FilesScreen() {
   const { reader } = useReviewSession();
   const tour = useTour(analysisId);
   const files = useFiles(analysisId);
-  const review = useReviewStateStore(analysisId);
+  const review = useReviewStateStore(analysisId, reader?.sessionScope);
   const login = reader?.login ?? null;
   const notFinished = [tour.error, files.error].some(
     (e) => e instanceof ApiError && e.code === "analysis_not_finished",
@@ -407,7 +408,7 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
   // A changed line's displayed range in the cache (for `c` without a clicked line).
   const cachedLines = (side: LineSide, line: number): LinesResponse | undefined =>
     queryClient
-      .getQueriesData<LinesResponse>({ queryKey: ["lines", analysisId] })
+      .getQueriesData<LinesResponse>({ queryKey: linesKey(analysisId, scope) })
       .map(([, data]) => data)
       .find(
         (d) =>
@@ -534,7 +535,7 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
           });
           // The PR moved on, or the mark may have changed: read the list again (head, marks).
           if (code === "pr_head_changed" || code === "github_unavailable")
-            void queryClient.invalidateQueries({ queryKey: ["files", analysisId] });
+            void queryClient.invalidateQueries({ queryKey: ["files", analysisId, scope] });
         },
       },
     );
@@ -751,12 +752,16 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
   // Lines folded away (or of another file) are read first.
   const readLines = (path: string, side: LineSide, start_line: number, end_line: number) =>
     queryClient.fetchQuery(
-      linesQuery(analysisId, {
-        path,
-        side,
-        from: Math.max(start_line, end_line - MAX_RANGE_LINES + 1),
-        to: end_line,
-      }),
+      linesQuery(
+        analysisId,
+        {
+          path,
+          side,
+          from: Math.max(start_line, end_line - MAX_RANGE_LINES + 1),
+          to: end_line,
+        },
+        scope,
+      ),
     );
   const draftOn = (
     path: string,
@@ -769,7 +774,7 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
   ) => {
     const placed = draftAt(path, side, start_line, end_line, text);
     const draft = (data: LinesResponse) => {
-      if (chat.sessionScope !== undefined && chat.sessionScope !== api.currentSessionScope()) return;
+      if (chat.sessionScope !== api.currentSessionScope()) return;
       placed(data);
       done?.();
     };

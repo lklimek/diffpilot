@@ -14,7 +14,7 @@ use contracts::routes::GET_DEPENDENCIES;
 use db::repo::documents::DocumentKind;
 
 use crate::api::analyses::{ApiResult, failure, visible_analysis};
-use crate::auth::Session;
+use crate::auth::ScopedReadSession;
 use crate::pipeline::deps::{self, ProjectionInput};
 use crate::pipeline::pr_diff;
 use crate::state::AppState;
@@ -27,7 +27,7 @@ pub fn routes() -> Router<AppState> {
 /// The Cargo map of the analysis's head with its facts, the plan's crate notes and the controlled owners.
 async fn view(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> ApiResult<Json<DependencyView>> {
     let Path(id) = id.map_err(failure)?;

@@ -339,6 +339,10 @@ async fn me(
         user: None,
         csrf_token: None,
     };
+    let reader = session
+        .as_ref()
+        .filter(|s| !s.is_access_token())
+        .map(Session::stream_reader);
     let body = match session {
         None => signed_out,
         Some(session) => match state.db.users().get(&session.user_id).await {
@@ -355,5 +359,9 @@ async fn me(
             Err(error) => return Err(error.into()),
         },
     };
-    Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
+    let response = ([(CACHE_CONTROL, "no-store")], Json(body));
+    Ok(match reader {
+        Some(reader) => ([("x-stream-reader", reader)], response).into_response(),
+        None => response.into_response(),
+    })
 }

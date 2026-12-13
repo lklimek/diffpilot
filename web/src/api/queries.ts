@@ -78,8 +78,8 @@ export function useLineAnnotationWork(
   file: string | null = null,
 ) {
   const client = useQueryClient();
-  const me = useMe();
-  const scope = me.data?.user ? me.data.sessionScope : undefined;
+  const { me, reader } = useReviewSession();
+  const scope = reader?.sessionScope;
   const language = me.data?.user?.language;
   const prefix = [
     "line-annotations",
@@ -141,12 +141,15 @@ function refreshManualFilesOnMoved<T>(client: QueryClient, id: ManualCodeRevisio
   });
 }
 
+/** All source ranges a single rendered review can use for display or comment context. */
+export const linesKey = (id: CodeRevision, scope: number | undefined) => ["lines", id, scope] as const;
+
 /** The query of a range's lines, shared by `useLines` and one-off reads of the same cache entry. */
-export const linesQuery = (id: CodeRevision, query: RangeQuery) => ({
-  queryKey: ["lines", id, query],
+export const linesQuery = (id: CodeRevision, query: RangeQuery, scope: number | undefined) => ({
+  queryKey: [...linesKey(id, scope), query],
   queryFn: ({ client }: { client: QueryClient }) =>
     typeof id === "string"
-      ? api.getLines(id, query)
+      ? api.getLines(id, query, api.requireSessionScope(scope))
       : refreshManualFilesOnMoved(
           client,
           id,
@@ -156,24 +159,28 @@ export const linesQuery = (id: CodeRevision, query: RangeQuery) => ({
 });
 
 /** Lines of a range; disabled while `query` is undefined. */
-export const useLines = (id: CodeRevision, query: RangeQuery | undefined) =>
-  useQuery({ ...linesQuery(id, query!), enabled: query !== undefined });
+export const useLines = (id: CodeRevision, query: RangeQuery | undefined) => {
+  const scope = useRevisionScope(id);
+  return useQuery({ ...linesQuery(id, query!, scope), enabled: scope !== undefined && query !== undefined });
+};
 
 /** Classic diff of a range; disabled while `query` is undefined. */
-export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) =>
-  useQuery({
-    queryKey: ["diff", id, query],
+export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) => {
+  const scope = useRevisionScope(id);
+  return useQuery({
+    queryKey: ["diff", id, query, scope],
     queryFn: ({ client }) =>
       typeof id === "string"
-        ? api.getDiff(id, query!)
+        ? api.getDiff(id, query!, api.requireSessionScope(scope))
         : refreshManualFilesOnMoved(
             client,
             id,
             api.getPrFileDiff(id.pr, { ...query!, ...id.revision }, id.sessionScope),
           ),
-    enabled: query !== undefined,
+    enabled: scope !== undefined && query !== undefined,
     staleTime: Infinity,
   });
+};
 
 /** The private reader, including session changes learned by a CSRF retry outside the me query. */
 export function useReviewSession() {
@@ -246,8 +253,13 @@ export const useFiles = (id: AnalysisId, enabled = true) => {
 };
 
 /** The Cargo map of the head commit with conversion facts and crate notes (ADR-021). */
-export const useDependencies = (id: AnalysisId) =>
-  useQuery({ queryKey: ["dependencies", id], queryFn: () => api.getDependencies(id) });
+export const useDependencies = (id: AnalysisId) => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["dependencies", id, scope],
+    queryFn: scope === undefined ? skipToken : () => api.getDependencies(id, scope),
+  });
+};
 
 /**
  * Marks or unmarks a file as viewed on GitHub. Nothing changes before GitHub confirmed; then the cached mark is
@@ -269,7 +281,7 @@ export const useSetFileViewed = (id: AnalysisId, scope: number | undefined) => {
             ),
           },
       );
-      return client.invalidateQueries({ queryKey: ["files", id] });
+      return client.invalidateQueries({ queryKey: ["files", id, scope] });
     },
   });
 };
@@ -292,7 +304,8 @@ export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
       if (active && scope === api.currentSessionScope())
         await client.refetchQueries(filter, { cancelRefetch: false });
     };
-    const close = followAnalysisEvents(id, {
+    if (scope === undefined) return;
+    const close = followAnalysisEvents(id, scope, {
       onEvent: (event) => {
         setLost(false);
         if (
@@ -301,10 +314,10 @@ export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
           event.summary.review_ready !== undefined
         ) {
           // A flow accepted meanwhile changes who explains the lines of the Files view too.
-          void client.invalidateQueries({ queryKey: ["tour", id] });
-          void client.invalidateQueries({ queryKey: ["files", id] });
+          void client.invalidateQueries({ queryKey: ["tour", id, scope] });
+          void client.invalidateQueries({ queryKey: ["files", id, scope] });
         }
-        // Native EventSource reconnects with the current cookie and cannot carry our scope header.
+        // Re-read private history to merge a concurrent submission with the stream update.
         if (event.event === "question") void refresh();
         if (event.event === "analysis" && event.summary.id === id && event.summary.usage !== undefined) {
           client.setQueryData<Tour>(
@@ -326,7 +339,7 @@ export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
       onClosed: () => {
         setLost(true);
         return refresh()
-          .then(() => client.refetchQueries({ queryKey: ["tour", id] }))
+          .then(() => client.refetchQueries({ queryKey: ["tour", id, scope] }))
           .catch(() => {});
       },
     });
@@ -352,35 +365,36 @@ function feedbackPollInterval(entries: readonly Feedback[] | undefined): number 
 }
 
 /** Stored feedback of the analysis (user values and `missed_by_llm`). */
-export const useFeedback = (id: AnalysisId) =>
-  useQuery({
-    queryKey: ["feedback", id],
-    queryFn: () => api.listFeedback(id),
+export const useFeedback = (id: AnalysisId) => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["feedback", id, scope],
+    queryFn: scope === undefined ? skipToken : () => api.listFeedback(id, scope),
     // MemCan writes run after the response and failed ones are retried by the server: read again until written.
     refetchInterval: (query) => feedbackPollInterval(query.state.data),
     // Paused while the tab is hidden; a returning tab reads again on focus.
     refetchIntervalInBackground: false,
   });
-
-/** Stores a feedback value; the list is read again (the server merges values per target). */
-export const usePostFeedback = (id: AnalysisId) => {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: (request: FeedbackRequest) => api.postFeedback(id, request),
-    onSuccess: () => client.invalidateQueries({ queryKey: ["feedback", id] }),
-  });
 };
 
-/** Removes a stored feedback value; the list is read again. */
-export const useDeleteFeedback = (id: AnalysisId) => {
+/** Feedback writes and their invalidations use the session that rendered the Inspector. */
+export function useFeedbackActions(id: AnalysisId, scope: number | undefined) {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: (feedbackId: FeedbackId) => api.deleteFeedback(id, feedbackId),
-    onSuccess: () => client.invalidateQueries({ queryKey: ["feedback", id] }),
-  });
-};
+  const refresh = () => client.invalidateQueries({ queryKey: ["feedback", id, scope], exact: true });
+  return {
+    post: async (request: FeedbackRequest) => {
+      const entry = await api.postFeedback(id, request, api.requireSessionScope(scope));
+      await refresh();
+      return entry;
+    },
+    remove: async (feedbackId: FeedbackId) => {
+      await api.deleteFeedback(id, feedbackId, api.requireSessionScope(scope));
+      await refresh();
+    },
+  };
+}
 
-function usePendingReviewScope(id: CodeRevision) {
+export function useRevisionScope(id: CodeRevision) {
   const scope = useReviewSession().reader?.sessionScope;
   return typeof id === "string" || id.sessionScope === scope ? scope : undefined;
 }
@@ -390,7 +404,7 @@ const pendingReviewKey = (id: CodeRevision, scope: number | undefined) =>
 
 /** The user's GitHub pending review of the PR. */
 export const usePendingReview = (id: CodeRevision) => {
-  const scope = usePendingReviewScope(id);
+  const scope = useRevisionScope(id);
   return useQuery({
     queryKey: pendingReviewKey(id, scope),
     queryFn:
@@ -406,7 +420,7 @@ export const usePendingReview = (id: CodeRevision) => {
 /** Comment writes into the pending review; each refreshes the review, a new comment also the feedback. */
 export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) => void) => {
   const client = useQueryClient();
-  const scope = usePendingReviewScope(id);
+  const scope = useRevisionScope(id);
   const key = pendingReviewKey(id, scope);
   const session = () => api.requireSessionScope(scope);
   const refresh = () => client.invalidateQueries({ queryKey: key });
@@ -429,7 +443,7 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
         comments: [...r.comments.filter((c) => c.id !== response.comment.id), response.comment],
       }));
       if (response.missed_by_llm_recorded && api.currentSessionScope() === scope)
-        void client.invalidateQueries({ queryKey: ["feedback", id] });
+        void client.invalidateQueries({ queryKey: ["feedback", id, scope] });
       void refresh();
       return response;
     },
@@ -630,6 +644,7 @@ export interface FollowHandlers {
  */
 export function followAnalysisEvents(
   id: AnalysisId,
+  scope: number,
   handlers: FollowHandlers,
   silenceMs?: number,
 ): () => void {
@@ -648,8 +663,9 @@ export function followAnalysisEvents(
     }, silenceMs);
   };
   const connect = () => {
+    if (!active || scope !== api.currentSessionScope()) return;
     watch();
-    close = api.subscribeAnalysis(id, {
+    close = api.subscribeAnalysis(id, scope, {
       onEvent: (event) => {
         if (!active) return;
         watch();
@@ -687,18 +703,21 @@ export function followAnalysisEvents(
  */
 export function useAnalysisLive(id: AnalysisId, scope: number): AnalysisLive {
   // Tagged with its analysis so a changed `id` never shows the previous analysis's state.
-  const [live, setLive] = useState<AnalysisLive & { id?: AnalysisId }>({ reconnecting: false });
+  const [live, setLive] = useState<AnalysisLive & { id?: AnalysisId; scope?: number }>({
+    reconnecting: false,
+  });
   useEffect(() => {
     let active = true;
     // State kept across an error only when it is this analysis's own.
-    const own = (current: AnalysisLive & { id?: AnalysisId }): Partial<AnalysisLive> =>
-      current.id === id ? current : {};
+    const own = (current: AnalysisLive & { id?: AnalysisId; scope?: number }): Partial<AnalysisLive> =>
+      current.id === id && current.scope === scope ? current : {};
     const arrived = (summary: AnalysisSummary, reconnecting: boolean) => {
       const now = Date.now();
       setLive((current) => ({
         clockOffset: null,
         ...own(current),
         id,
+        scope,
         summary,
         reconnecting,
         lastSignalAt: now,
@@ -706,6 +725,7 @@ export function useAnalysisLive(id: AnalysisId, scope: number): AnalysisLive {
     };
     const stop = followAnalysisEvents(
       id,
+      scope,
       {
         onEvent: (event) => {
           const now = Date.now();
@@ -717,23 +737,24 @@ export function useAnalysisLive(id: AnalysisId, scope: number): AnalysisLive {
               clockOffset: null,
               ...own(current),
               id,
+              scope,
               reconnecting: false,
               lastSignalAt: now,
               ...(Number.isNaN(at) ? {} : { clockOffset: now - at }),
             }));
           } else {
             // Any other event (questions, or a type this client does not know) still shows the stream is alive.
-            setLive((current) => ({ ...own(current), id, reconnecting: false, lastSignalAt: now }));
+            setLive((current) => ({ ...own(current), id, scope, reconnecting: false, lastSignalAt: now }));
           }
         },
-        onDrop: () => setLive((current) => ({ ...own(current), id, reconnecting: true })),
+        onDrop: () => setLive((current) => ({ ...own(current), id, scope, reconnecting: true })),
         onClosed: () =>
           api.getAnalysis(id, scope).then(
             (summary) => {
               if (active) arrived(summary, true);
             },
             (error: unknown) => {
-              if (active) setLive((current) => ({ ...own(current), id, error, reconnecting: false }));
+              if (active) setLive((current) => ({ ...own(current), id, scope, error, reconnecting: false }));
               throw error;
             },
           ),
@@ -745,7 +766,7 @@ export function useAnalysisLive(id: AnalysisId, scope: number): AnalysisLive {
       stop();
     };
   }, [id, scope]);
-  return live.id === id ? live : { reconnecting: false };
+  return live.id === id && live.scope === scope ? live : { reconnecting: false };
 }
 
 function useLlmSetting<Value, Result>(
@@ -847,41 +868,49 @@ export const useSignOut = () =>
  * A flow analysed again loses its ticks (every user), questions and feedback on the server, and its new steps reuse
  * the step ids: forget its ticks here and read feedback and questions again.
  */
-function forgetFlow(client: QueryClient, id: AnalysisId, flow: FlowId): void {
-  reviewStates.forgetFlow(id, flow);
-  void client.invalidateQueries({ queryKey: ["feedback", id] });
-  void client.invalidateQueries({ queryKey: ["questions", id] });
+function forgetFlow(client: QueryClient, id: AnalysisId, flow: FlowId, scope: number | undefined): void {
+  if (scope === undefined || scope !== api.currentSessionScope()) return;
+  reviewStates.forgetFlow(id, scope, flow);
+  void client.invalidateQueries({ queryKey: ["feedback", id, scope] });
+  void client.invalidateQueries({ queryKey: questionsKey(id, scope) });
 }
 
 /** Forgets the flows of `tour` that stop being analysed (analysed again, by anyone) while it is shown. */
-export function useForgetReanalysedFlows(id: AnalysisId, tour: Tour | undefined): void {
+export function useForgetReanalysedFlows(
+  id: AnalysisId,
+  tour: Tour | undefined,
+  scope: number | undefined,
+): void {
   const client = useQueryClient();
-  const analysed = useRef<ReadonlySet<FlowId> | null>(null);
+  const analysed = useRef<{ id: AnalysisId; scope: number | undefined; flows: ReadonlySet<FlowId> } | null>(
+    null,
+  );
   useEffect(() => {
     if (!tour) return;
     const now = new Set(
       tour.flows.filter((f) => !f.analysis_status || f.analysis_status.state === "analysed").map((f) => f.id),
     );
     const before = analysed.current;
-    analysed.current = now;
-    for (const flow of before ?? []) {
-      if (!now.has(flow) && tour.flows.some((f) => f.id === flow)) forgetFlow(client, id, flow);
+    analysed.current = { id, scope, flows: now };
+    if (!before || before.id !== id || before.scope !== scope) return;
+    for (const flow of before.flows) {
+      if (!now.has(flow) && tour.flows.some((f) => f.id === flow)) forgetFlow(client, id, flow, scope);
     }
-  }, [client, id, tour]);
+  }, [client, id, tour, scope]);
 }
 
 export function useFlowWork(id: AnalysisId, scope: number | undefined) {
   const client = useQueryClient();
   const refresh = () =>
     Promise.all([
-      client.invalidateQueries({ queryKey: ["tour", id] }),
-      client.invalidateQueries({ queryKey: ["files", id] }),
+      client.invalidateQueries({ queryKey: ["tour", id, scope] }),
+      client.invalidateQueries({ queryKey: ["files", id, scope] }),
     ]);
   return {
     request: useMutation({
       mutationFn: (flow: string) => api.requestFlow(id, flow, api.requireSessionScope(scope)),
       onSuccess: (_, flow) => {
-        forgetFlow(client, id, flow);
+        forgetFlow(client, id, flow, scope);
         return refresh();
       },
     }),

@@ -15,7 +15,12 @@ const at = (state: AnalysisState): AnalysisSummary => ({ ...base, state });
 let getAnalysis: () => Response = () => HttpResponse.json(at({ state: "planning" }));
 let scope: number;
 const server = setupServer(
-  http.get("/api/v1/me", () => HttpResponse.json({ user: { login: "alice" }, csrf_token: "alice-csrf" })),
+  http.get("/api/v1/me", () =>
+    HttpResponse.json(
+      { user: { login: "alice" }, csrf_token: "alice-csrf" },
+      { headers: { "X-Stream-Reader": "alice-stream" } },
+    ),
+  ),
   http.get(`/api/v1/analyses/${ID}`, () => getAnalysis()),
 );
 beforeAll(async () => {
@@ -36,7 +41,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
   it("opens the contract's event route and applies the snapshot, then live events (last wins)", () => {
     const { result } = renderHook(() => useAnalysisLive(ID, scope));
     const source = FakeEventSource.latest();
-    expect(source.url).toBe(`/api/v1/analyses/${ID}/events`);
+    expect(source.url).toBe(`/api/v1/analyses/${ID}/events?reader=alice-stream`);
     expect(result.current.summary).toBeUndefined();
 
     act(() => {

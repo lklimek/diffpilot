@@ -39,7 +39,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::api::events::{StreamSlot, holding};
-use crate::auth::{ScopedReadSession, Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf, StreamSession};
 use crate::dashboard::refresh::rank::ItemJudgement;
 use crate::dashboard::refresh::{self, ControlError, Scope, StartError};
 use crate::dashboard::schedule::{Schedule, counted_run_date};
@@ -670,7 +670,7 @@ async fn rejudge(
 
 async fn refresh_status(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: Result<Path<RefreshId>, PathRejection>,
 ) -> DashboardResult<Json<RefreshStatus>> {
     let Path(id) = path?;
@@ -703,7 +703,7 @@ async fn rank(
 
 async fn events(
     State(state): State<AppState>,
-    session: Session,
+    StreamSession(session): StreamSession,
     path: Result<Path<RefreshId>, PathRejection>,
 ) -> Response {
     let slot = match StreamSlot::open(&session) {

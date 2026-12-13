@@ -158,7 +158,9 @@ describe("useDashboardPage", () => {
     await waitFor(() => expect(result.current.view?.scanning).toBeTruthy());
     expect(result.current.view?.stale).toBe(true);
     const id = result.current.view!.scanning!.id;
-    expect(FakeEventSource.latest().url).toBe(`/api/v1/dashboard/refreshes/${id}/events`);
+    expect(FakeEventSource.latest().url).toBe(
+      `/api/v1/dashboard/refreshes/${id}/events?reader=fixture-stream`,
+    );
     act(() => result.current.cancel.run(id));
     await waitFor(() => expect(result.current.view?.scanning).toBeNull());
     expect(FakeEventSource.latest().readyState).toBe(FakeEventSource.CLOSED);
@@ -227,7 +229,7 @@ describe("useDashboardPage", () => {
     const id = result.current.summary.data!.snapshot!.refresh_id;
     act(() => result.current.retryRanking.run(id));
     await waitFor(() => expect(result.current.summary.data?.latest_refresh?.ranking?.state).toBe("running"));
-    expect(FakeEventSource.latest().url).toContain(`/refreshes/${id}/events`);
+    expect(FakeEventSource.latest().url).toContain(`/refreshes/${id}/events?reader=fixture-stream`);
     expect(result.current.retryRanking.error).toBeNull();
   });
 

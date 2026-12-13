@@ -18,8 +18,7 @@ import type {
 } from "../../api/generated/types";
 import {
   useFeedback,
-  useDeleteFeedback,
-  usePostFeedback,
+  useFeedbackActions,
   useReviewSession,
   useQuestions,
   type useCommentActions,
@@ -121,8 +120,7 @@ export function InspectorPane(props: InspectorPaneProps) {
   const chat = useAskChat();
   const files = props.files;
   const feedback = useFeedback(analysisId);
-  const postFeedback = usePostFeedback(analysisId);
-  const deleteFeedback = useDeleteFeedback(analysisId);
+  const actions = useFeedbackActions(analysisId, scope);
   const annotation = step?.llm.annotations.find((a) => a.id === annotationId);
   // Feedback on a plain line only where the server takes it: a changed line of the diff on its side.
   const line =
@@ -265,8 +263,8 @@ export function InspectorPane(props: InspectorPaneProps) {
                         : "this block"
               }
               feedback={feedback.data ?? []}
-              onSubmit={postFeedback.mutateAsync}
-              onRemove={deleteFeedback.mutateAsync}
+              onSubmit={actions.post}
+              onRemove={actions.remove}
             />
           )}
           {feedback.isError && (

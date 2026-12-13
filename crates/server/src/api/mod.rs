@@ -172,6 +172,13 @@ mod tests {
             "/api/v1/analyses/00000000-0000-4000-8000-000000000001",
             "/api/v1/analyses/00000000-0000-4000-8000-000000000001/files",
             "/api/v1/analyses/00000000-0000-4000-8000-000000000001/tour",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/review-state",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/feedback",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/lines",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/diff",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/dependencies",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/symbol",
+            "/api/v1/dashboard/refreshes/00000000-0000-4000-8000-000000000001",
         ] {
             let request = Request::get(path)
                 .header(axum::http::header::COOKIE, &cookie)
@@ -183,6 +190,52 @@ mod tests {
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["code"], "csrf_rejected", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn personalized_streams_authenticate_the_reader_before_the_first_frame() {
+        let state = test_state().await;
+        let analysis = seed_analysis(&state.db).await.unwrap();
+        let alice = session_cookie(&state, DEFAULT_TENANT).await;
+        let bob = crate::test_support::other_user_cookie(&state).await;
+        let app = router(state);
+        let request = |path: &str, cookie: &str| {
+            Request::get(path)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let me = app
+            .clone()
+            .oneshot(request("/api/v1/me", &alice))
+            .await
+            .unwrap();
+        let reader = me.headers()["x-stream-reader"].to_str().unwrap();
+        for path in [
+            "/api/v1/events".to_owned(),
+            format!("/api/v1/analyses/{analysis}/events"),
+            format!("/api/v1/dashboard/refreshes/{analysis}/events"),
+        ] {
+            let url = format!("{path}?reader={reader}");
+            for (cookie, endpoint) in [(&bob, &url), (&alice, &path)] {
+                let response = app
+                    .clone()
+                    .oneshot(request(endpoint, cookie))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+            if !path.contains("refreshes") {
+                assert_eq!(
+                    app.clone()
+                        .oneshot(request(&url, &alice))
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::OK
+                );
+            }
         }
     }
 
@@ -469,6 +522,7 @@ mod tests {
         let analysis = seed_analysis(&state.db).await.expect("seed");
         let cookie = session_cookie(&state, DEFAULT_TENANT).await;
         let request = Request::get(ANALYSIS_EVENTS.path.replace("{id}", &analysis.to_string()))
+            .header("x-csrf-token", "csrf")
             .header("cookie", &cookie)
             .body(Body::empty())
             .expect("request");

@@ -61,7 +61,10 @@ describe("api client", () => {
         return new HttpResponse(null, { status: 204 });
       }),
     );
-    await expect(createApiClient(BASE).deleteFeedback("a1", "fb 1")).resolves.toBeUndefined();
+    const api = createApiClient(BASE);
+    await expect(
+      api.deleteFeedback("a1", "fb 1", (await api.getBrowserSession()).sessionScope),
+    ).resolves.toBeUndefined();
     expect(seen).toEqual({ method: "DELETE", path: "/api/v1/analyses/a1/feedback/fb%201", csrf: "tok-1" });
   });
 
@@ -189,6 +192,40 @@ describe("api client", () => {
       expect(seen).toEqual(["alice-session", "bob-session"]);
     },
   );
+
+  it("retires the submitting reader before retrying private feedback", async () => {
+    let actor = "first";
+    const seen: (string | null)[] = [];
+    let release!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sending = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    server.use(
+      http.get(`${BASE}/api/v1/me`, () => HttpResponse.json({ user: { login: actor }, csrf_token: actor })),
+      http.post(`${BASE}/api/v1/analyses/a1/feedback`, async ({ request }) => {
+        seen.push(request.headers.get("X-CSRF-Token"));
+        started();
+        await pending;
+        return HttpResponse.json({ code: "csrf_rejected", message: "Reload." }, { status: 403 });
+      }),
+    );
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    const writing = api.postFeedback(
+      "a1",
+      { target: { target: "step", step_id: "s1" }, value: "correct", note: "fixture" },
+      sessionScope,
+    );
+    await sending;
+    actor = "second";
+    release();
+    await expect(writing).rejects.toMatchObject({ code: "csrf_rejected" });
+    expect(seen).toEqual(["first"]);
+  });
 
   it("rejects stale dashboard and PR actions before sending when the new session is already known", async () => {
     const api = createApiClient(BASE);
@@ -367,12 +404,18 @@ describe("api client", () => {
   it("passes query parameters of range routes", async () => {
     let url = "";
     server.use(
+      me("fixture"),
       http.get(`${BASE}/api/v1/analyses/:id/lines`, ({ request }) => {
         url = request.url;
         return HttpResponse.json({});
       }),
     );
-    await createApiClient(BASE).getLines("a1", { path: "src/a b.rs", side: "head", from: 3, to: 9 });
+    const api = createApiClient(BASE);
+    await api.getLines(
+      "a1",
+      { path: "src/a b.rs", side: "head", from: 3, to: 9 },
+      (await api.getBrowserSession()).sessionScope,
+    );
     const query = new URL(url).searchParams;
     expect([query.get("path"), query.get("side"), query.get("from"), query.get("to")]).toEqual([
       "src/a b.rs",
@@ -442,8 +485,9 @@ describe("api client", () => {
 
     it("retries an idempotent GET once after the Retry-After delay", async () => {
       const busy = busyThen(1, "1", () => HttpResponse.json({ ticked_steps: [], last_viewed: null }));
-      server.use(http.get(`${BASE}/api/v1/analyses/:id/review-state`, busy.respond));
-      await expect(createApiClient(BASE).getReviewState("a1")).resolves.toEqual({
+      server.use(me("fixture"), http.get(`${BASE}/api/v1/analyses/:id/review-state`, busy.respond));
+      const api = createApiClient(BASE);
+      await expect(api.getReviewState("a1", (await api.getBrowserSession()).sessionScope)).resolves.toEqual({
         ticked_steps: [],
         last_viewed: null,
       });
@@ -461,8 +505,9 @@ describe("api client", () => {
         http.delete(`${BASE}/api/v1/analyses/:id/feedback/:feedback_id`, del.respond),
       );
       const api = createApiClient(BASE);
-      await api.putReviewState("a1", { ticked_steps: [], last_viewed: null });
-      await api.deleteFeedback("a1", "fb-1");
+      const { sessionScope } = await api.getBrowserSession();
+      await api.putReviewState("a1", { ticked_steps: [], last_viewed: null }, sessionScope);
+      await api.deleteFeedback("a1", "fb-1", sessionScope);
       expect(put.calls).toHaveLength(2);
       expect(del.calls).toHaveLength(2);
     });

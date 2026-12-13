@@ -41,8 +41,10 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 - A browser may bind a read to the session that opened its view by sending `X-CSRF-Token`.
   This covers the dashboard summary and items, account and repository settings, LLM activity, PR pages, Comments lists,
   context, GitHub threads, comparisons, logs and decision previews, the reader’s PR history and watches, analysis lists,
-  summaries, tours and files, and private Ask and pending-review reads. A mismatch returns 403 `csrf_rejected`.
-  Cookie requests without the header and personal access tokens use normal read authentication.
+  summaries, tours, files, source ranges, diffs, symbols, dependencies, feedback, review state, historical refreshes,
+  and private Ask and pending-review reads. A mismatch returns 403 `csrf_rejected`. Ordinary JSON reads retain cookie
+  and read-token authentication. Personalized browser event streams require the session discriminator from
+  `GET /api/v1/me` or the matching header (see [server-sent events](sse-events.md)).
 
 ## Routes
 | Method | Path | Auth | Request | Response |

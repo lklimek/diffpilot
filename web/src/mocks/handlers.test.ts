@@ -87,22 +87,31 @@ describe("msw handlers from fixtures/pr-482", () => {
 
   it("remove one feedback value of the analysis; an unknown id is not_found", async () => {
     const api = createApiClient(BASE);
-    const created = await api.postFeedback(ID, {
-      target: { target: "step", step_id: "f1.5" },
-      value: "wrong",
-      note: null,
-    });
-    await api.postFeedback(ID, {
-      target: { target: "step", step_id: "f1.5" },
-      value: "irrelevant",
-      note: null,
-    });
-    await api.deleteFeedback(ID, created.id);
-    const left = (await api.listFeedback(ID)).filter(
+    const { sessionScope } = await api.getBrowserSession();
+    const created = await api.postFeedback(
+      ID,
+      {
+        target: { target: "step", step_id: "f1.5" },
+        value: "wrong",
+        note: null,
+      },
+      sessionScope,
+    );
+    await api.postFeedback(
+      ID,
+      {
+        target: { target: "step", step_id: "f1.5" },
+        value: "irrelevant",
+        note: null,
+      },
+      sessionScope,
+    );
+    await api.deleteFeedback(ID, created.id, sessionScope);
+    const left = (await api.listFeedback(ID, sessionScope)).filter(
       (f) => JSON.stringify(f.target) === '{"target":"step","step_id":"f1.5"}',
     );
     expect(left.map((f) => f.value)).toEqual(["irrelevant"]);
-    await expect(api.deleteFeedback(ID, created.id)).rejects.toMatchObject({
+    await expect(api.deleteFeedback(ID, created.id, sessionScope)).rejects.toMatchObject({
       status: 404,
       code: "not_found",
     });
@@ -117,13 +126,19 @@ describe("msw handlers from fixtures/pr-482", () => {
       setScenario(name);
       vi.useFakeTimers({ toFake: ["Date"] });
       const api = createApiClient(BASE);
-      const created = await api.postFeedback(ID, {
-        target: { target: "step", step_id: "f1.5" },
-        value: "correct",
-        note: null,
-      });
+      const { sessionScope } = await api.getBrowserSession();
+      const created = await api.postFeedback(
+        ID,
+        {
+          target: { target: "step", step_id: "f1.5" },
+          value: "correct",
+          note: null,
+        },
+        sessionScope,
+      );
       expect(created.memory).toBe("pending");
-      const memoryOf = async () => (await api.listFeedback(ID)).find((f) => f.id === created.id)!.memory;
+      const memoryOf = async () =>
+        (await api.listFeedback(ID, sessionScope)).find((f) => f.id === created.id)!.memory;
       expect(await memoryOf()).toBe("pending");
       vi.setSystemTime(Date.now() + MEMCAN_SYNC_MS);
       expect(await memoryOf()).toBe(outcome);
@@ -186,7 +201,9 @@ describe("msw handlers from fixtures/pr-482", () => {
   it("serve the selected fixture state", async () => {
     setFixtureState("resume");
     const api = createApiClient(BASE);
-    expect((await api.getReviewState(ID)).ticked_steps).toEqual(["f2.1"]);
+    expect((await api.getReviewState(ID, (await api.getBrowserSession()).sessionScope)).ticked_steps).toEqual(
+      ["f2.1"],
+    );
     expect(
       (
         await api.resolvePr(
@@ -206,12 +223,17 @@ describe("msw handlers from fixtures/pr-482", () => {
   });
 
   it("slice lines to the requested range with the gutter facts inside it", async () => {
-    const lines = await createApiClient(BASE).getLines(ID, {
-      path: "src/rpc/client.rs",
-      side: "head",
-      from: 88,
-      to: 96,
-    });
+    const api = createApiClient(BASE);
+    const lines = await api.getLines(
+      ID,
+      {
+        path: "src/rpc/client.rs",
+        side: "head",
+        from: 88,
+        to: 96,
+      },
+      (await api.getBrowserSession()).sessionScope,
+    );
     expect(lines).toMatchObject({ from: 88, to: 96, total_lines: 224 });
     expect(lines.lines).toHaveLength(9);
     expect(lines.lines[0]).toContain("impl RpcClient");
@@ -220,20 +242,26 @@ describe("msw handlers from fixtures/pr-482", () => {
   });
 
   it("clamp the end of a range to the file", async () => {
-    const lines = await createApiClient(BASE).getLines(ID, {
-      path: "src/rpc/client.rs",
-      side: "head",
-      from: 220,
-      to: 400,
-    });
+    const api = createApiClient(BASE);
+    const lines = await api.getLines(
+      ID,
+      {
+        path: "src/rpc/client.rs",
+        side: "head",
+        from: 220,
+        to: 400,
+      },
+      (await api.getBrowserSession()).sessionScope,
+    );
     expect(lines.to).toBe(224);
     expect(lines.lines).toHaveLength(5);
   });
 
   it("reject ranges over 2000 lines, inverted ranges and unknown files", async () => {
     const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
     const ask = (from: number, to: number, path = "src/rpc/client.rs") =>
-      api.getLines(ID, { path, side: "head", from, to }).catch((e: unknown) => e);
+      api.getLines(ID, { path, side: "head", from, to }, sessionScope).catch((e: unknown) => e);
     expect(await ask(1, 2001)).toMatchObject({ status: 400, code: "range_too_large" });
     expect(await ask(9, 3)).toMatchObject({ status: 400, code: "invalid_request" });
     expect(await ask(1, 5, "src/nope.rs")).toMatchObject({ status: 404, code: "not_found" });

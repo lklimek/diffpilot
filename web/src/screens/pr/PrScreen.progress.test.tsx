@@ -25,7 +25,9 @@ async function showAt(state: AnalysisState) {
   const router = renderRoute(`/analyses/${ID}/progress`);
   await waitFor(() =>
     expect(
-      FakeEventSource.instances.filter(({ url }) => url === `/api/v1/analyses/${ID}/events`),
+      FakeEventSource.instances.filter(
+        ({ url }) => url === `/api/v1/analyses/${ID}/events?reader=fixture-stream`,
+      ),
     ).toHaveLength(1),
   );
   emit(state);
@@ -34,7 +36,7 @@ async function showAt(state: AnalysisState) {
 
 const emit = (state: AnalysisState) =>
   act(() =>
-    FakeEventSource.latest(`/api/v1/analyses/${ID}/events`).emit({
+    FakeEventSource.latest(`/api/v1/analyses/${ID}/events?reader=fixture-stream`).emit({
       event: "analysis",
       summary: { ...analysis, state },
     }),
@@ -50,8 +52,8 @@ describe("Analysis progress on the PR page (brief §4.2, review-workflow-plan §
     expect(router.state.location.hash).toBe("#previous");
     expect(await screen.findByText("Connecting…")).toBeVisible();
     await waitFor(() =>
-      expect(FakeEventSource.latest(`/api/v1/analyses/${ID}/events`).url).toBe(
-        `/api/v1/analyses/${ID}/events`,
+      expect(FakeEventSource.latest(`/api/v1/analyses/${ID}/events?reader=fixture-stream`).url).toBe(
+        `/api/v1/analyses/${ID}/events?reader=fixture-stream`,
       ),
     );
   });
@@ -72,7 +74,7 @@ describe("Analysis progress on the PR page (brief §4.2, review-workflow-plan §
     );
     expect(screen.queryByRole("button", { name: "Cancel analysis" })).toBeNull();
     act(() =>
-      FakeEventSource.latest(`/api/v1/analyses/${ID}/events`).emit({
+      FakeEventSource.latest(`/api/v1/analyses/${ID}/events?reader=fixture-stream`).emit({
         event: "analysis",
         summary: { ...analysis, state: { state: "finished", total: 5 }, has_my_state: true },
       }),
@@ -96,12 +98,14 @@ describe("Analysis progress on the PR page (brief §4.2, review-workflow-plan §
     renderRoute(`/analyses/${ID}/progress`);
     await waitFor(() =>
       expect(
-        FakeEventSource.instances.filter(({ url }) => url === `/api/v1/analyses/${ID}/events`),
+        FakeEventSource.instances.filter(
+          ({ url }) => url === `/api/v1/analyses/${ID}/events?reader=fixture-stream`,
+        ),
       ).toHaveLength(1),
     );
     // The snapshot's stage data says planning had not finished.
     act(() =>
-      FakeEventSource.latest(`/api/v1/analyses/${ID}/events`).emit({
+      FakeEventSource.latest(`/api/v1/analyses/${ID}/events?reader=fixture-stream`).emit({
         event: "analysis",
         summary: liveAnalysis(),
       }),
@@ -155,7 +159,9 @@ describe("Analysis progress on the PR page (brief §4.2, review-workflow-plan §
         http.get(`/api/v1/analyses/${fresh.id}`, () => HttpResponse.json(fresh)),
       );
       const router = renderRoute(path);
-      await waitFor(() => expect(FakeEventSource.latest(`/api/v1/analyses/${ID}/events`)).toBeDefined());
+      await waitFor(() =>
+        expect(FakeEventSource.latest(`/api/v1/analyses/${ID}/events?reader=fixture-stream`)).toBeDefined(),
+      );
       emit({ state: "cancelled" });
       await userEvent.click(await screen.findByRole("button", { name: "Start analysis" }));
 
@@ -164,7 +170,9 @@ describe("Analysis progress on the PR page (brief §4.2, review-workflow-plan §
       );
       expect(router.state.historyAction).toBe("REPLACE");
       await waitFor(() =>
-        expect(FakeEventSource.latest(`/api/v1/analyses/${fresh.id}/events`)).toBeDefined(),
+        expect(
+          FakeEventSource.latest(`/api/v1/analyses/${fresh.id}/events?reader=fixture-stream`),
+        ).toBeDefined(),
       );
     },
   );
@@ -187,10 +195,10 @@ describe("Analysis progress on the PR page (brief §4.2, review-workflow-plan §
 
   it("connection lost: keeps the last state and says it reconnects; the next snapshot clears it", async () => {
     await showAt({ state: "running", done: 2, total: 5 });
-    act(() => FakeEventSource.latest(`/api/v1/analyses/${ID}/events`).drop());
+    act(() => FakeEventSource.latest(`/api/v1/analyses/${ID}/events?reader=fixture-stream`).drop());
     expect(screen.getByText("Connection lost; reconnecting…")).toBeVisible();
     expect(screen.getByText("2 of 5 flows analysed")).toBeVisible();
-    act(() => FakeEventSource.latest(`/api/v1/analyses/${ID}/events`).open());
+    act(() => FakeEventSource.latest(`/api/v1/analyses/${ID}/events?reader=fixture-stream`).open());
     emit({ state: "running", done: 4, total: 5 });
     expect(screen.queryByText("Connection lost; reconnecting…")).toBeNull();
     expect(screen.getByText("4 of 5 flows analysed")).toBeVisible();

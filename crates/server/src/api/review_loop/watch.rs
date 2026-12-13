@@ -25,7 +25,7 @@ use super::{ApiResult, PrPath, handle_of};
 use crate::api::error::ApiFailure;
 use crate::api::events::{HEARTBEAT, StreamSlot, holding, session_live};
 use crate::api::llm_activity;
-use crate::auth::{ScopedReadSession, Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf, StreamSession};
 use crate::review_loop::watch;
 use crate::state::AppState;
 
@@ -78,7 +78,10 @@ async fn list(
 }
 
 /// RW3: the reader's events, activity updates, and a heartbeat every 15 s.
-async fn user_events(State(state): State<AppState>, session: Session) -> Response {
+async fn user_events(
+    State(state): State<AppState>,
+    StreamSession(session): StreamSession,
+) -> Response {
     let slot = match StreamSlot::open(&session) {
         Ok(slot) => slot,
         Err(full) => return full.into_response(),

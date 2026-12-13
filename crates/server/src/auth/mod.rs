@@ -246,6 +246,13 @@ impl Session {
         }
     }
 
+    /// Public connection discriminator. Possession grants no access to the session.
+    pub(crate) fn stream_reader(&self) -> String {
+        hex::encode(sha256(
+            &[b"diffpilot:stream-reader:v1".as_slice(), &self.token_hash].concat(),
+        ))
+    }
+
     /// Verifies the request's CSRF header against this browser session.
     pub(crate) fn check_csrf(&self, headers: &HeaderMap) -> Result<(), AuthError> {
         let presented = headers
@@ -387,6 +394,34 @@ impl FromRequestParts<AppState> for ScopedReadSession {
         let session =
             <Session as FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
         session.check_read_scope(&parts.headers)?;
+        Ok(Self(session))
+    }
+}
+
+/// A personalized stream must bind a browser's first connection and every reconnect to the same session.
+pub(crate) struct StreamSession(pub Session);
+
+impl FromRequestParts<AppState> for StreamSession {
+    type Rejection = ApiFailure<AuthError>;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let session =
+            <Session as FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
+        if !session.is_access_token() {
+            let mut query =
+                url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+                    .filter(|(key, _)| key == "reader");
+            if let Some((_, reader)) = query.next() {
+                if reader != session.stream_reader() || query.next().is_some() {
+                    return Err(AuthError::CsrfRejected.into());
+                }
+            } else {
+                session.check_csrf(&parts.headers)?;
+            }
+        }
         Ok(Self(session))
     }
 }

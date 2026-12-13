@@ -577,7 +577,8 @@ test.describe("My work (msw)", () => {
     const startedAt = await page.evaluate(() => Date.now());
     await page.clock.setFixedTime(startedAt);
     const stream = page.waitForResponse(
-      (response) => /\/dashboard\/refreshes\/[^/]+\/events$/.test(response.url()) && response.ok(),
+      (response) =>
+        /\/dashboard\/refreshes\/[^/]+\/events$/.test(new URL(response.url()).pathname) && response.ok(),
     );
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await settle(page, (quick) => quick(strip(page)).toBeVisible());

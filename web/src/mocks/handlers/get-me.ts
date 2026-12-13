@@ -16,6 +16,7 @@ export function resetSignOut(): void {
 export const getMe = route("getMe", () =>
   HttpResponse.json(
     signedOut ? { user: null, csrf_token: null } : (scenario().me?.() ?? (seedNow("me") as MeResponse)),
+    { headers: { "X-Stream-Reader": "fixture-stream" } },
   ),
 );
 

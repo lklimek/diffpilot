@@ -84,6 +84,7 @@ async fn read(state: &AppState, cookie: &str, path: &str) -> Body {
     let response = router(state.clone())
         .oneshot(
             Request::get(path)
+                .header("x-csrf-token", "csrf")
                 .header("cookie", cookie)
                 .body(Body::empty())
                 .unwrap(),

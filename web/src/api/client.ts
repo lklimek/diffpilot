@@ -190,14 +190,22 @@ const itemQueryParams = (query: ItemQuery): Record<string, string> =>
  * name; anything else is dropped and the stream stays open. Returns the function that closes it.
  */
 function openEventStream<E>(
-  path: string,
+  path: string | null,
+  current: () => boolean,
   names: readonly string[],
   onEvent: (event: E) => void,
   onError: (closed: boolean) => void,
   onReconnect?: () => void,
 ): () => void {
+  if (!path) {
+    const timer = setTimeout(() => {
+      if (current()) onError(true);
+    }, 0);
+    return () => clearTimeout(timer);
+  }
   const source = new EventSource(path);
   const onMessage = (message: MessageEvent<string>) => {
+    if (!current()) return;
     let event: unknown;
     try {
       event = JSON.parse(message.data);
@@ -218,10 +226,10 @@ function openEventStream<E>(
   let disconnected = false;
   source.onerror = () => {
     disconnected = true;
-    onError(source.readyState === EventSource.CLOSED);
+    if (current()) onError(source.readyState === EventSource.CLOSED);
   };
   source.onopen = () => {
-    if (disconnected) onReconnect?.();
+    if (disconnected && current()) onReconnect?.();
     disconnected = false;
   };
   return () => source.close();
@@ -282,6 +290,7 @@ export function createApiClient(baseUrl = "") {
   let csrfToken: string | null | undefined;
   // Private forms and cache keys use this local identifier instead of the session token.
   let sessionScope = 0;
+  let streamReader: string | null = null;
   let sessionRead = 0;
   let lastSessionRead = 0;
   const sessionListeners = new Set<() => void>();
@@ -410,13 +419,25 @@ export function createApiClient(baseUrl = "") {
 
   async function getBrowserSession(signal?: AbortSignal) {
     const read = ++sessionRead;
-    const me = await call<MeResponse>("getMe", { signal });
+    const response = await request("getMe", { signal });
+    if (!response.ok) throw await errorOf(response);
+    const me = (await response.json()) as MeResponse;
     signal?.throwIfAborted();
-    if (read < lastSessionRead && csrfToken !== me.csrf_token)
+    const reader = response.headers.get("X-Stream-Reader");
+    const changed = csrfToken !== me.csrf_token || streamReader !== reader;
+    if (read < lastSessionRead && changed)
       throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reload this page and try again.");
     lastSessionRead = Math.max(lastSessionRead, read);
-    if (csrfToken !== me.csrf_token) changeSession(me.csrf_token);
+    streamReader = reader;
+    if (changed) changeSession(me.csrf_token);
     return { ...me, sessionScope };
+  }
+
+  function streamPath(name: RouteName, scope: number, params?: Record<string, string>) {
+    requireSessionScope(scope);
+    // A server without a discriminator cannot safely serve personalized browser streams.
+    if (!streamReader) return null;
+    return baseUrl + routePath(name, params) + "?" + new URLSearchParams({ reader: streamReader });
   }
 
   async function getMe(): Promise<MeResponse> {
@@ -453,13 +474,14 @@ export function createApiClient(baseUrl = "") {
       call<AnalysisSummary>("getAnalysis", { params: { id }, sessionScope }),
     getTour: (id: AnalysisId, sessionScope?: number) =>
       call<Tour>("getTour", { params: { id }, sessionScope }),
-    getLines: (id: AnalysisId, query: RangeQuery) =>
-      call<LinesResponse>("getLines", { params: { id }, query: { ...query } }),
-    getDiff: (id: AnalysisId, query: RangeQuery) =>
-      call<DiffResponse>("getDiff", { params: { id }, query: { ...query } }),
-    getReviewState: (id: AnalysisId) => call<ReviewState>("getReviewState", { params: { id } }),
-    putReviewState: (id: AnalysisId, body: ReviewState) =>
-      call<void>("putReviewState", { params: { id }, body }),
+    getLines: (id: AnalysisId, query: RangeQuery, sessionScope: number) =>
+      call<LinesResponse>("getLines", { sessionScope, params: { id }, query: { ...query } }),
+    getDiff: (id: AnalysisId, query: RangeQuery, sessionScope: number) =>
+      call<DiffResponse>("getDiff", { sessionScope, params: { id }, query: { ...query } }),
+    getReviewState: (id: AnalysisId, sessionScope: number) =>
+      call<ReviewState>("getReviewState", { sessionScope, params: { id } }),
+    putReviewState: (id: AnalysisId, body: ReviewState, sessionScope: number) =>
+      call<void>("putReviewState", { sessionScope, params: { id }, body }),
     listQuestions: (id: AnalysisId, sessionScope: number, signal?: AbortSignal) =>
       call<AskQuestion[]>("listQuestions", { params: { id }, sessionScope, signal }),
     askQuestion: (id: AnalysisId, stepId: StepId, body: AskRequest, sessionScope: number) =>
@@ -470,8 +492,8 @@ export function createApiClient(baseUrl = "") {
       call<FilesResponse>("getFiles", { params: { id }, sessionScope }),
     getPrFiles: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
       call<ManualFilesResponse>("getPrFiles", { params: prParams(pr), sessionScope, signal }),
-    getSymbol: (id: AnalysisId, query: SymbolQuery) =>
-      call<SymbolResponse>("getSymbol", { params: { id }, query: { ...query } }),
+    getSymbol: (id: AnalysisId, query: SymbolQuery, sessionScope: number) =>
+      call<SymbolResponse>("getSymbol", { sessionScope, params: { id }, query: { ...query } }),
     getPrSymbol: (pr: PrRef, query: ManualSymbolQuery, sessionScope: number) =>
       call<SymbolResponse>("getPrSymbol", { params: prParams(pr), query: { ...query }, sessionScope }),
     getPrFileLines: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>
@@ -500,12 +522,14 @@ export function createApiClient(baseUrl = "") {
       call<PrAnalysisWork>("setPrAnalysisWork", { params: prParams(pr), body, sessionScope }),
     setFileViewed: (id: AnalysisId, body: SetViewedRequest, sessionScope: number) =>
       call<void>("setFileViewed", { params: { id }, body, sessionScope }),
-    getDependencies: (id: AnalysisId) => call<DependencyView>("getDependencies", { params: { id } }),
-    listFeedback: (id: AnalysisId) => call<Feedback[]>("listFeedback", { params: { id } }),
-    postFeedback: (id: AnalysisId, body: FeedbackRequest) =>
-      call<Feedback>("postFeedback", { params: { id }, body }),
-    deleteFeedback: (id: AnalysisId, feedbackId: FeedbackId) =>
-      call<void>("deleteFeedback", { params: { id, feedback_id: feedbackId } }),
+    getDependencies: (id: AnalysisId, sessionScope: number) =>
+      call<DependencyView>("getDependencies", { sessionScope, params: { id } }),
+    listFeedback: (id: AnalysisId, sessionScope: number) =>
+      call<Feedback[]>("listFeedback", { sessionScope, params: { id } }),
+    postFeedback: (id: AnalysisId, body: FeedbackRequest, sessionScope: number) =>
+      call<Feedback>("postFeedback", { sessionScope, params: { id }, body }),
+    deleteFeedback: (id: AnalysisId, feedbackId: FeedbackId, sessionScope: number) =>
+      call<void>("deleteFeedback", { sessionScope, params: { id, feedback_id: feedbackId } }),
     getPendingReview: (id: AnalysisId, sessionScope: number, signal?: AbortSignal) =>
       call<PendingReview>("getPendingReview", { params: { id }, sessionScope, signal }),
     translateComment: async (text: string, signal: AbortSignal, sessionScope: number) =>
@@ -632,9 +656,11 @@ export function createApiClient(baseUrl = "") {
     revokeAccessToken: (id: string, sessionScope: number) =>
       call<void>("revokeAccessToken", { sessionScope, params: { id } }),
     /** Opens the analysis event stream (docs/contracts/sse-events.md); returns a function that closes it. */
-    subscribeAnalysis(id: AnalysisId, handlers: AnalysisStreamHandlers): () => void {
+    subscribeAnalysis(id: AnalysisId, scope: number, handlers: AnalysisStreamHandlers): () => void {
+      const path = streamPath("analysisEvents", scope, { id });
       return openEventStream<AnalysisEvent>(
-        baseUrl + routePath("analysisEvents", { id }),
+        path,
+        () => scope === sessionScope,
         ["analysis", "question", "heartbeat"] satisfies AnalysisEvent["event"][],
         handlers.onEvent,
         handlers.onError,
@@ -674,7 +700,8 @@ export function createApiClient(baseUrl = "") {
         sessionScope,
         query: localize ? { localize: "true" } : undefined,
       }),
-    getDashboardRefresh: (id: RefreshId) => call<RefreshStatus>("getDashboardRefresh", { params: { id } }),
+    getDashboardRefresh: (id: RefreshId, sessionScope: number) =>
+      call<RefreshStatus>("getDashboardRefresh", { sessionScope, params: { id } }),
     cancelDashboardRefresh: (id: RefreshId, sessionScope: number) =>
       call<RefreshStatus>("cancelDashboardRefresh", { params: { id }, sessionScope }),
     rankDashboardRefresh: (id: RefreshId, sessionScope: number) =>
@@ -765,9 +792,11 @@ export function createApiClient(baseUrl = "") {
     testNotificationChannel: (kind: ChannelKind, sessionScope: number) =>
       call<ChannelTestResult>("testNotificationChannel", { sessionScope, params: { kind } }),
     /** Opens the per-user event stream (RW3); returns a function that closes it. */
-    subscribeUserEvents(handlers: UserEventHandlers): () => void {
+    subscribeUserEvents(scope: number, handlers: UserEventHandlers): () => void {
+      const path = streamPath("userEvents", scope);
       return openEventStream<UserStreamEvent>(
-        baseUrl + routePath("userEvents"),
+        path,
+        () => scope === sessionScope,
         USER_STREAM_NAMES,
         (event) => {
           if (event.event === "user_event") handlers.onEvent(event.user_event);
@@ -778,9 +807,11 @@ export function createApiClient(baseUrl = "") {
       );
     },
     /** Opens a refresh's event stream; returns a function that closes it. */
-    subscribeDashboardRefresh(id: RefreshId, handlers: DashboardStreamHandlers): () => void {
+    subscribeDashboardRefresh(id: RefreshId, scope: number, handlers: DashboardStreamHandlers): () => void {
+      const path = streamPath("dashboardRefreshEvents", scope, { id });
       return openEventStream<DashboardEvent>(
-        baseUrl + routePath("dashboardRefreshEvents", { id }),
+        path,
+        () => scope === sessionScope,
         ["refresh", "heartbeat"] satisfies DashboardEvent["event"][],
         handlers.onEvent,
         handlers.onError,

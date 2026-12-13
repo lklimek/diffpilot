@@ -18,7 +18,7 @@ use contracts::time::Timestamp;
 
 use crate::api::analyses::{AnalysisApiError, visible_analysis};
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, SessionCsrf};
 use crate::pipeline::tour;
 use crate::state::AppState;
 
@@ -64,7 +64,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn read(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> StateResult<Json<ReviewState>> {
     let Path(id) = id.map_err(failure)?;

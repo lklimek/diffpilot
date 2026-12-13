@@ -102,7 +102,7 @@ export function DependenciesScreen() {
   }
   return (
     <DependenciesView
-      key={analysisId}
+      key={JSON.stringify([analysisId, reader?.sessionScope])}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}

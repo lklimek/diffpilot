@@ -27,7 +27,11 @@ let listed: () => Promise<AskQuestion[]> = async () => [];
 let asked: () => Promise<AskQuestion> = async () => q("new", "pending");
 let lists = 0;
 const server = setupServer(
-  http.get("/api/v1/me", () => HttpResponse.json(seedFor("default", "me") as MeResponse)),
+  http.get("/api/v1/me", () =>
+    HttpResponse.json(seedFor("default", "me") as MeResponse, {
+      headers: { "X-Stream-Reader": "fixture-stream" },
+    }),
+  ),
   http.get(`/api/v1/analyses/${ID}/questions`, async () => {
     lists += 1;
     return HttpResponse.json(await listed());
@@ -161,6 +165,7 @@ describe("question stream", () => {
   it("stops reconnecting after unmount", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { unmount } = setup();
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
     act(() => FakeEventSource.latest().fail());
     unmount();
     await act(() => vi.advanceTimersByTimeAsync(ANALYSIS_RECONNECT_MS * 2));

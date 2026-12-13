@@ -13,7 +13,8 @@ import type { DashboardSummary, PrRef, RefreshId, RefreshStatus, WorkItem } from
 export const SUMMARY_KEY = ["dashboard"] as const;
 export const summaryKey = (scope: number | undefined) => [...SUMMARY_KEY, scope] as const;
 /** Query key of one refresh's status (R2b). */
-export const refreshKey = (id: RefreshId | null) => ["dashboard-refresh", id] as const;
+export const refreshKey = (id: RefreshId | null, scope: number | undefined) =>
+  ["dashboard-refresh", id, scope] as const;
 /** Query key of the items of one revision (R1b). */
 export const itemsKey = (scope: number | undefined, revision: string | null) =>
   ["dashboard-items", scope, revision] as const;
@@ -131,18 +132,18 @@ export function useExcludedPage(cursor: string | undefined) {
 /**
  * The refresh holding the shown snapshot when a newer refresh exists; provides the scan's counts.
  */
-export function useSnapshotRefresh(summary: DashboardSummary | undefined) {
+export function useSnapshotRefresh(summary: DashboardSummary | undefined, scope: number | undefined) {
   const client = useQueryClient();
   const snapshot = summary?.snapshot;
   const id = snapshot && summary.latest_refresh?.id !== snapshot.refresh_id ? snapshot.refresh_id : null;
   return useQuery({
-    queryKey: refreshKey(id),
+    queryKey: refreshKey(id, scope),
     queryFn: async () => {
-      const status = await api.getDashboardRefresh(id!);
-      const kept = client.getQueryData<RefreshStatus>(refreshKey(id));
+      const status = await api.getDashboardRefresh(id!, api.requireSessionScope(scope));
+      const kept = client.getQueryData<RefreshStatus>(refreshKey(id, scope));
       return isOlderStatus(status, kept) ? kept! : status;
     },
-    enabled: id !== null,
+    enabled: id !== null && scope !== undefined,
   });
 }
 
@@ -226,10 +227,10 @@ export function applyRefreshStatus(
     reread = revisionMayChange(summary.latest_refresh, status);
     return { ...summary, latest_refresh: status };
   });
-  const cached = client.getQueryData<RefreshStatus>(refreshKey(status.id));
+  const cached = client.getQueryData<RefreshStatus>(refreshKey(status.id, scope));
   if (cached && !isOlderStatus(status, cached)) {
     reread ||= revisionMayChange(cached, status);
-    client.setQueryData(refreshKey(status.id), status);
+    client.setQueryData(refreshKey(status.id, scope), status);
   }
   if (reread) void client.invalidateQueries({ queryKey: SUMMARY_KEY });
 }
@@ -243,7 +244,7 @@ export function useRefreshEvents(refresh: RefreshStatus | null | undefined, scop
   const client = useQueryClient();
   const id = refresh && isLive(refresh) ? refresh.id : null;
   useEffect(() => {
-    if (id === null) return;
+    if (id === null || scope === undefined) return;
     let active = true;
     let close = () => {};
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -252,7 +253,7 @@ export function useRefreshEvents(refresh: RefreshStatus | null | undefined, scop
       close();
       void Promise.all([
         client.invalidateQueries({ queryKey: SUMMARY_KEY }),
-        client.invalidateQueries({ queryKey: refreshKey(id) }),
+        client.invalidateQueries({ queryKey: refreshKey(id, scope) }),
       ]).finally(() => {
         if (active) timer = setTimeout(connect, REFRESH_RECONNECT_MS);
       });
@@ -262,8 +263,9 @@ export function useRefreshEvents(refresh: RefreshStatus | null | undefined, scop
       watchdog = setTimeout(resync, REFRESH_SILENCE_MS);
     };
     function connect() {
+      if (!active || scope === undefined || scope !== api.currentSessionScope()) return;
       watch();
-      close = api.subscribeDashboardRefresh(id!, {
+      close = api.subscribeDashboardRefresh(id!, scope, {
         onEvent: (event) => {
           watch();
           if (event.event === "refresh" && event.status.id === id)
@@ -321,12 +323,12 @@ export function useRetryRanking() {
       api.rankDashboardRefresh(id, api.requireSessionScope(scope)),
     onSuccess: (status, { scope }) => {
       applyRefreshStatus(client, scope, status);
-      client.setQueryData<RefreshStatus>(refreshKey(status.id), (kept) => kept ?? status);
+      client.setQueryData<RefreshStatus>(refreshKey(status.id, scope), (kept) => kept ?? status);
     },
-    onSettled: (_, error, { id }) =>
+    onSettled: (_, error, { id, scope }) =>
       Promise.all([
         client.invalidateQueries({ queryKey: SUMMARY_KEY }),
-        error && client.invalidateQueries({ queryKey: refreshKey(id) }),
+        error && client.invalidateQueries({ queryKey: refreshKey(id, scope) }),
       ]),
   });
 }

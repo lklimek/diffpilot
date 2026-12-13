@@ -115,7 +115,7 @@ export function TourScreen() {
   const location = useLocation();
   const { reader } = useReviewSession();
   const tour = useTour(analysisId);
-  const review = useReviewStateStore(analysisId);
+  const review = useReviewStateStore(analysisId, reader?.sessionScope);
   const login = reader?.login ?? null;
 
   if (tour.error instanceof ApiError && tour.error.code === "analysis_not_finished") {
@@ -195,7 +195,7 @@ function resumedAt(tour: Tour, block: BlockRef): string {
 function TourView({ scope, analysisId, tour, review, login, refresh }: TourViewProps) {
   const [hideContextChanges, changeContextVisibility] = useHideContextChanges(login);
   const { state, change: save, loadError, saveError } = review;
-  useForgetReanalysedFlows(analysisId, tour);
+  useForgetReanalysedFlows(analysisId, tour, scope);
   const questions = useQuestions(analysisId);
   const chat = useAskChat();
   const work = useFlowWork(analysisId, scope);
@@ -579,7 +579,7 @@ function TourView({ scope, analysisId, tour, review, login, refresh }: TourViewP
           return setFocusNext("comment");
         }
         go({ block: "step", step_id: target.id });
-        queryClient.fetchQuery(linesQuery(analysisId, stepQuery(target))).then(
+        queryClient.fetchQuery(linesQuery(analysisId, stepQuery(target), scope)).then(
           (lines) => {
             if (chat.sessionScope !== api.currentSessionScope()) return;
             draftOn(lines, lines.changed[0] ?? lines.from);

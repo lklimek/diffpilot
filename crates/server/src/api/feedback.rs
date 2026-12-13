@@ -18,7 +18,7 @@ use db::error::DbError;
 
 use crate::api::analyses::{AnalysisApiError, visible_analysis};
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::memcan::feedback::{self, FeedbackError};
 use crate::state::AppState;
 
@@ -112,7 +112,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn list(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> FeedbackResult<Json<Vec<Feedback>>> {
     let Path(id) = id.map_err(failure)?;
