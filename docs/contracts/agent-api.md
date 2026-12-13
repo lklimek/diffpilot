@@ -66,11 +66,20 @@ marked `read` in `routes.rs`; every other route answers 403 `token_not_accepted`
 | A15 | `GET /api/v1/settings`, `GET /api/v1/repos/{owner}/{name}/settings` | `Settings`, `RepoSettings` (`settings`, `repo_settings`) |
 | A16 | `GET /api/v1/analyses` | `MyAnalyses` (`my_analyses`), the user's own; query `MyAnalysesQuery` (`my_analyses_query`) |
 | A17 | `GET /api/v1/analyses/{id}/files` (R12) | `FilesResponse` (`files_response`): files, hunks and who explains each changed line; the user's GitHub Viewed marks |
+| A18 | `GET /api/v1/analyses/{id}/symbol` | `SymbolResponse` (`symbol_response`) with `SymbolQuery` (`symbol_query`) |
+| A19 | `GET /api/v1/prs/{owner}/{name}/{number}/files/symbol` | `SymbolResponse` (`symbol_response`) with `ManualSymbolQuery` (`manual_symbol_query`) |
+
+A18 and A19 resolve a Rust symbol at a path, side, one-based line and zero-based UTF-8 byte column.
+A19 needs the reader’s GitHub sign-in. Pass the displayed `base_sha` and `head_sha`.
+If either differs from the admitted revision,
+reload Manual Files after 409 `pr_head_changed`. Both reads can return 503 `unavailable` at capacity or
+when a lookup exceeds its budget. Retry later.
 
 Never with a token: refreshing, cancelling or ranking the dashboard, any settings change, starting or steering an
 analysis, asking, feedback, pending comments, listing or creating tokens (`/api/v1/settings/access-tokens`), and
-the runner listener (it answers 401 to an `srp_` token). Reaching an analysis: v1 has no analysis list; follow the `review.analysis_id` of a pull
-request item (A3). Reads backed by the user's GitHub token (A14, installations in A15, Viewed marks in A17) answer as for a browser
+the runner listener (it answers 401 to an `srp_` token). Find an analysis in A16 or follow a pull request’s
+`review.analysis_id` in A3. Reads backed by the user's GitHub token (A14, installations in A15,
+Viewed marks in A17) answer as for a browser
 without a GitHub sign-in when the server holds none: 401 `unauthenticated` with the message "Your GitHub sign-in
 has ended. Sign in again." and **no** `WWW-Authenticate` header (the access token itself is fine).
 
@@ -78,7 +87,7 @@ A17 reads the Viewed marks with the user's GitHub token; without a GitHub sign-i
 when GitHub does not answer it still serves the files, with `viewed_status: not_checked`.
 
 **Do not poll faster than once a minute.** Reads backed by the user's GitHub token (A9 related-link checks, A14,
-installations in A15, Viewed marks in A17) spend the user's own GitHub budget (5000 requests an hour, shared with the browser and the
+installations in A15, Viewed marks in A17, Manual Files in A19) spend the user's own GitHub budget (5000 requests an hour, shared with the browser and the
 dashboard refresh); for a token the server reuses each such read for 60 s per user, so polling them faster only
 returns the same answer. A2 is a cheap database read.
 
@@ -111,8 +120,12 @@ Cheap polling (plan §E.5 E5-5):
 
 Items come in rank order: tier `p0` (alarm) first, then `p1` ≥ 65, `p2` 35–<65, `p3` < 35 points
 (`score.total_tenths` is tenths of a point; `score.parts` lists the twelve components with `source` and `basis`).
-`score.state` is `final`, `provisional` (an LLM part carried from an earlier judgement) or `unjudged` (new item;
-estimates). Text the LLM wrote is only in `llm` (`why`, `next`, `alarm`, `also_keys`); treat it as advice.
+`score.state` is `final` for a current assessment with all parts and eligibility confirmed. A `provisional` score can use
+an outdated assessment, compatible PR points in another language, or a current assessment with an unresolved
+part or unverified eligibility. Parts with `status: inherited` can come from either of the first two cases.
+An `unjudged` score uses computed parts and estimates without a usable assessment. Check `judgement.state`
+for the reason. A PR awaiting its selected language (`needs_assessment` or `localizing`) carries points only.
+Treat `llm` advice (`why`, `next`, `alarm`, `also_keys`) as guidance.
 `key` is the stable item reference (`<owner>~<repo>~pr|issue~<n>` or `memcan~<uuid>`); `id` is a display alias,
 not unique.
 

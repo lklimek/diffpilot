@@ -11,7 +11,14 @@ is that merge base). An analysis whose stored base is not the merge base is not 
 409 `analysis_not_finished` (`docs/contracts/http-api.md` "Analysis base").
 
 ## Changes
-All changes are additive: a new field, variant, route or column, or a stricter rule on a value no client could send before. Existing fields keep their meaning.
+The changes below add a field, variant, route or column, or tighten a rule on a value no client could
+send before. Existing fields keep their meaning.
+
+**Exception for personalized streams (v1.10).** A cookie alone no longer opens user, analysis or dashboard
+refresh streams. Each connection must identify the session the client expects, so a change of account
+in another tab cannot silently redirect its events. Earlier cookie-only clients receive 403. Deploy the
+matching web client and reload old tabs. [SSE upgrade instructions](../contracts/sse-events.md) cover
+the `reader` parameter, CSRF header and unchanged read-token authentication.
 
 | Change | Reason | Effect |
 |---|---|---|

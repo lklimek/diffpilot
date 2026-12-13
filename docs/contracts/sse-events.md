@@ -7,6 +7,11 @@ A repeated or mismatched `reader` returns 403 `csrf_rejected` even with a valid 
 Cookie clients omitting `reader` must send a matching `X-CSRF-Token`. Read tokens authenticate through
 their usual Authorization header.
 
+**Upgrading cookie clients.** Deploy the matching web client with the server and reload existing tabs.
+Older cookie-only requests on these three streams now return 403 `csrf_rejected`. Native `EventSource`
+cannot set the CSRF header. Read `X-Stream-Reader` from the current session’s `/api/v1/me` response
+and include exactly one `reader` parameter in the stream URL. Obtain a fresh value after changing sessions.
+
 `GET /api/v1/analyses/{id}/events` (`read`). Type: `AnalysisEvent` (`crates/contracts/src/api/events.rs`).
 
 - A user holds at most 16 open event streams (this route and the dashboard's together, cookie sessions and access

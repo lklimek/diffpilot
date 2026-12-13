@@ -31,8 +31,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   addendum). `POST /auth/logout` revokes this session on the server (`everywhere`: all of the user's). The
   response leaves the browser cookie untouched so it cannot overwrite a concurrent sign-in. On its own, the
   revoked cookie grants no access while it remains in the browser. After ordinary sign-out, the stored GitHub
-  tokens end with the last live session unless a scheduled refresh or watched PR keeps them under ADR-020's
-  30-day sign-in limit. Sign out everywhere deletes the GitHub tokens and revokes personal access tokens.
+  tokens end with the last live session unless the user has an enabled schedule with a time zone or an active
+  PR watch. ADR-020 limits this retention to 30 days from the more recent of sign-in and saving the LLM
+  language. Sign out everywhere deletes the GitHub tokens and revokes personal access tokens.
 - `session_csrf`: session plus header `X-CSRF-Token` equal to `MeResponse.csrf_token`. Every non-GET public
   route with a cookie is `session_csrf` (contract test). CSRF applies to cookie-authenticated routes only; runner routes use
   bearer tokens.
@@ -76,6 +77,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | GET | `/api/v1/analyses/{id}/tour` | read | – | `Tour` (409 `analysis_not_finished` until plan and PR context are accepted) |
 | GET | `/api/v1/analyses/{id}/lines` | read | `RangeQuery` | `LinesResponse` (409 `analysis_not_finished` before the analysis is ready) |
 | GET | `/api/v1/analyses/{id}/diff` | read | `RangeQuery` | `DiffResponse` (409 `analysis_not_finished` before the analysis is ready) |
+| GET | `/api/v1/analyses/{id}/symbol` | read | `SymbolQuery` | `SymbolResponse` |
 | GET / PUT | `/api/v1/analyses/{id}/review-state` | read / session_csrf | – / `ReviewState` | `ReviewState` / 204 (PUT: 409 `analysis_not_finished` before `finished`) |
 | GET | `/api/v1/analyses/{id}/questions` | read | – | `AskQuestion[]` |
 | POST | `/api/v1/analyses/{id}/steps/{step_id}/questions` | session_csrf | `AskRequest` | 202 `AskQuestion` (anchor `step` without lines) |
@@ -84,6 +86,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | PUT | `/api/v1/analyses/{id}/files/viewed` | session_csrf | `SetViewedRequest` | 204 (R13 `setFileViewed`, v1.2) |
 | GET | `/api/v1/prs/{owner}/{name}/{number}/files` | read | – | `ManualFilesResponse` |
 | GET | `…/files/lines` or `…/files/diff` | read | `ManualRangeQuery` | `LinesResponse` or `DiffResponse` |
+| GET | `/api/v1/prs/{owner}/{name}/{number}/files/symbol` | read | `ManualSymbolQuery` | `SymbolResponse` |
 | PUT | `…/files/viewed` | session_csrf | `SetPrViewedRequest` | 204 |
 | GET | `…/files/pending-review` | read | – | `PendingReview` |
 | POST | `…/files/pending-review/comments` | session_csrf | `ReviewRevision` query, `CreateCommentRequest` body | 201 `CreateCommentResponse` |
@@ -139,6 +142,8 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 - **Rust definitions** are available on demand at `GET /api/v1/analyses/{id}/symbol` and
   `GET /api/v1/prs/{owner}/{name}/{number}/files/symbol`. Both accept `path`, `side`, a one-based `line`
   and zero-based UTF-8 byte `column`. The manual route also checks the displayed `base_sha` and `head_sha`.
+  If either differs from the admitted revision, it returns 409 `pr_head_changed`. Reload Manual Files.
+  Both routes can return retryable 503 `unavailable` at capacity or when the lookup exceeds its budget.
   The response identifies the commit and the sorted source candidates with qualified names, exact positions,
   signatures, outer Rustdoc and Files visibility. An empty set means unresolved. A single candidate permits
   direct navigation only when `precise` is true. Source Markdown is untrusted. Legacy or deleted head
@@ -693,12 +698,12 @@ does not hide an existing analysis; `POST /api/v1/analyses` still creates an ana
 (409 only when a live one exists for this head and the user's language), so analysing again in the new
 language stays an explicit action.
 
-### Installation LLM choice and user pause
+### Payer LLM choice and user pause
 
 Settings includes optional `llm_selection`: model options `{id,label}`, allowed efforts, `current`
 `{model,reasoning_effort}`, nullable `changed_by` login and `changed_at` UTC timestamp. PUT validates the
-fixed catalog; invalid choices return `invalid_request`. Any signed-in allowlisted user can change it;
-CSRF is required. The setting is read when each new job is submitted, including later jobs of a running
+fixed catalog; invalid choices return `invalid_request`. Each signed-in allowlisted user can change their own
+selection with CSRF protection. The setting is read when each new job is submitted, including later jobs of a running
 analysis. Existing job specs stay immutable. `AnalysisSummary.models_used` lists distinct choices in
 first-use order from claimed jobs of all rounds (Ask included); empty means no job has started.
 Settings `repos` is sorted by latest analysis time, then owner/name.
@@ -907,8 +912,12 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   part counts 0); `parts` lists the twelve `ScoreComponent`s in display order, each with `source` and a plain
   `basis` (an estimate's basis names its rule, "estimate until judged: …"). `tier` is computed by the server:
   `p0` = LLM alarm, else `p1` ≥ 650, `p2` 350–<650, `p3` < 350 tenths, compared at full precision before rounding to
-  tenths. `state`: `final`; `provisional` (an LLM part `inherited` after the item changed, or a computed default
-  awaiting confirmation; shown `~N`, keeps its tier group); `unjudged` (new item, group "Not judged yet").
+  tenths. A `final` score has a current assessment, all parts resolved and eligibility confirmed. A `provisional`
+  score can inherit points from an outdated assessment or a compatible PR assessment in another language
+  (part status `inherited`). A current assessment also yields `provisional` while a part remains unresolved
+  or eligibility is unverified. An `unjudged` score uses computed parts and estimates without a usable
+  assessment. The browser groups non-P0 items awaiting a language (`needs_assessment` or `localizing`)
+  with unjudged items under "Not judged yet". The score retains its tier.
 - **Refreshes.** One per user is `scanning` or `ranking` at a time. R2 and a scheduled start supersede a refresh in
   `ranking` and are refused only by one in `scanning` (R2: 409 `refresh_running`; schedule: counts as done), so a
   `paused` or `waiting_for_analysis` ranking never blocks a new scan. `trigger` is `manual` (R2), `scheduled`
@@ -917,7 +926,7 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   rate-limit reset. `ranking` is null until the snapshot is stored; its `state` follows plan §B.3
   (`waiting_for_analysis` while the payer’s active analysis jobs occupy the slots ranking needs). `log` holds at most 200 plain lines
   without tokens or query strings. The newest 10 refreshes per user are kept, plus the one holding the current
-  snapshot and every one started in the last 24 hours whose ranking judged items.
+  snapshot and every one started in the last 48 hours with judged items or a ranking send.
 - **Schedule.** `ScheduleStatus.time` is the local `HH:MM`; `next_run_at` is null when off or without a time zone;
   `last_run.at` is the scheduled instant of that local date; `needs_sign_in` and `failed` are shown until a later
   refresh succeeds.
@@ -980,7 +989,9 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   restart no refresh is live, so neither R2 nor the schedule is blocked. Each R4 starts a new ranking attempt
   (server-internal); a late result of an earlier attempt or of a superseded ranking is ignored.
 - **Tolerant readers** (plan §E.5 E5-3): clients ignore unknown fields and treat unknown values of `kind`,
-  `component`, `status`, `tier`, `TokenScope` and history `kind` as opaque. Changes stay additive (ADR-011).
+  `component`, `status`, `tier`, `TokenScope` and history `kind` as opaque. ADR-011 records one
+  exception to additive v1 changes. Older cookie-only clients receive 403 when opening user, analysis
+  or dashboard refresh streams. See the [SSE upgrade instructions](sse-events.md).
 
 ### Unanswered mentions
 `GET /api/v1/dashboard` (`DashboardSummary`) and `/api/v1/dashboard/items` (`ItemPage`) include `mentions:

@@ -1025,9 +1025,9 @@ pub struct ItemScore {
 pub enum ScoreState {
     /// Every part is final.
     Final,
-    /// Some LLM part is carried over from before a change, or a computed default awaits confirmation (`~N`).
+    /// The assessment is outdated or in another language, a part is unresolved, or eligibility is unverified.
     Provisional,
-    /// New item the LLM has not judged; computed parts plus named estimates (group "Not judged yet").
+    /// No usable assessment. The score uses computed parts and named estimates.
     Unjudged,
 }
 
@@ -1132,7 +1132,7 @@ pub enum PartStatus {
     Judged,
     /// The LLM replaced a computed default, with a stated basis.
     Overridden,
-    /// Carried over from a judgement made before the item changed; re-judged later.
+    /// Points from an outdated assessment or a compatible PR assessment in another language.
     Inherited,
     /// A named constant estimate until the LLM judges the item.
     Estimated,
