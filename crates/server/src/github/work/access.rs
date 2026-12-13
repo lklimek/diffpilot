@@ -360,7 +360,14 @@ impl Bindings {
             {
                 return;
             }
-            self.record_identity(expected, (id, canonical, class), receipt);
+            // A matching delivery authenticates the result. The current name binding
+            // independently identifies the repository displaced by that result.
+            let previous = if signed.is_some() && canonical == name {
+                self.names.get(&name).copied()
+            } else {
+                expected
+            };
+            self.record_identity(previous, (id, canonical, class), receipt);
         } else if evidence == Evidence::Complete
             && floor.is_none()
             && value.get("id").is_some_and(|id| !id.is_null())
@@ -469,6 +476,15 @@ struct Receipt<'a> {
 impl Receipt<'_> {
     fn observe(&mut self, name: &str, number: Option<u32>, identity: Option<Identity>) {
         let Some(scope) = &mut self.scope else { return };
+        if let Some((id, class)) = identity {
+            scope.targets.retain(|key, (cached, _)| {
+                let ItemTarget::PullRequest { repo, .. } = key.target() else {
+                    return false;
+                };
+                let same_name = repo_name(&repo).eq_ignore_ascii_case(name);
+                (!same_name && cached.0 != id) || (same_name && *cached == (id, class))
+            });
+        }
         for targets in scope.checks.values_mut() {
             for ((repo, n), (_, target)) in targets {
                 if repo == name && number.is_none_or(|wanted| wanted == *n) {
@@ -520,6 +536,23 @@ impl SourceObservers {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for (key, (identity, _)) in &scope.targets {
+                let ItemTarget::PullRequest { repo, .. } = key.target() else {
+                    continue;
+                };
+                let name = repo_name(&repo).to_ascii_lowercase();
+                if bindings
+                    .names
+                    .get(&name)
+                    .is_some_and(|id| *id != identity.0)
+                    || bindings
+                        .identities
+                        .get(&identity.0)
+                        .is_some_and(|(known, class)| {
+                            *known != name || class.is_some_and(|c| c != identity.1)
+                        })
+                {
+                    continue;
+                }
                 bindings.bind_target(key, *identity);
             }
             scope.readers.push(Arc::downgrade(&reader.bindings));

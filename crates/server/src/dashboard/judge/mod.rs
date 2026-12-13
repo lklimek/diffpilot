@@ -1827,7 +1827,8 @@ pub(super) async fn request_rejudge(
         } else {
             HashMap::new()
         };
-        if matches!(candidate.source, input::Source::Pr(pr) if !pr.bound_public()) {
+        if matches!(candidate.source, input::Source::Pr(pr) if !(pr.bound_public() && n.confirmed_public))
+        {
             let generation = snapshot.private_generation.unwrap_or(0);
             let denied = dashboard.denial_versions(tenant, user, generation).await?;
             let mut check = shared::PrivateAccess::for_recheck(
@@ -1885,6 +1886,24 @@ pub(super) async fn request_rejudge(
             || (record.rejudge_requested_at.is_some()
                 && targets.is_none_or(|targets| targets.contains(key)))
         {
+            if let (Some(requested), Some(mut proof)) = (record.rejudge_requested_at, authorization)
+            {
+                if let Some(previous) = record.private_request() {
+                    let local = previous.local || proof.local;
+                    if previous.repository_id == proof.repository_id
+                        && previous.visibility == proof.visibility
+                        && previous.facts == proof.facts
+                        && previous.generation == proof.generation
+                        && previous.expires_at > proof.expires_at
+                    {
+                        proof = previous;
+                    }
+                    proof.local = local;
+                }
+                dashboard
+                    .request_rejudgements(tenant, user, keys, requested, Some(proof))
+                    .await?;
+            }
             return Ok(false);
         }
     }

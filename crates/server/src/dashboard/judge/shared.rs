@@ -342,9 +342,10 @@ impl PrivateAccess {
                 .confirmed_public
                 .then_some("PUBLIC")
                 .or_else(|| pr.binding_class());
-            let evidence = if pr.bound_public() {
+            let bound_public = pr.bound_public();
+            let evidence = if bound_public && n.confirmed_public {
                 Evidence::Public
-            } else if pr.confirmed_public
+            } else if (pr.confirmed_public && !bound_public)
                 || at.is_none()
                 || id.is_none()
                 || pr.binding_class().is_none()
