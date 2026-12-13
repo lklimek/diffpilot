@@ -34,6 +34,8 @@ pub(super) struct Record {
     pub keys: BTreeMap<String, Key>,
     pub responses: BTreeMap<String, Meter>,
     pub limits: BTreeMap<String, String>,
+    #[serde(default)]
+    pub plan_windows: BTreeMap<String, contracts::gateway::PlanUsage>,
     pub resets_at: Option<i64>,
 }
 

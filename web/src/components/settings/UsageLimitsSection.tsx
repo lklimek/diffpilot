@@ -206,7 +206,7 @@ export function UsageLimitsSection({
         </Tile>
         <Tile title="Codex plan">
           <p className="text-xs text-muted">Reported by the provider.</p>
-          <CodexPlanUsage status={codex} now={now} />
+          <CodexPlanUsage status={codex} now={now} timeZone={rankingZone} />
         </Tile>
         {lastCall !== undefined && (
           <Tile title="Last LLM call">

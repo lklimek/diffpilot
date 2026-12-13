@@ -296,7 +296,10 @@ impl Gateway {
         };
         let status = response.status();
         let output_headers = response_headers(response.headers());
-        if let Err(error) = self.capture_limits(&user, response.headers()).await {
+        if let Err(error) = self
+            .capture_limits(&user, generation, response.headers())
+            .await
+        {
             if status.is_success() || status == StatusCode::NOT_MODIFIED {
                 return Err(error);
             }
@@ -524,7 +527,13 @@ impl Gateway {
         Ok(response)
     }
 
-    async fn capture_limits(&self, user: &UserId, headers: &HeaderMap) -> Result<(), Error> {
+    async fn capture_limits(
+        &self,
+        user: &UserId,
+        generation: u64,
+        headers: &HeaderMap,
+    ) -> Result<(), Error> {
+        let observed_at = contracts::time::Timestamp::now();
         let limits: BTreeMap<String, String> = headers
             .iter()
             .filter(|(n, _)| {
@@ -535,7 +544,10 @@ impl Gateway {
             .collect();
         if !limits.is_empty() {
             let mut tx = self.store.lock(user).await?;
-            tx.record.limits = limits;
+            if tx.record.generation != generation || tx.record.bundle.is_none() {
+                return Ok(());
+            }
+            tx.record.observe_limits(limits, observed_at);
             tx.save()?;
         }
         Ok(())

@@ -3,6 +3,7 @@ import { expectTrustWording } from "./support";
 import { expectAccessible } from "./screens-support";
 
 test("link, observe the fake plan, and explicitly unlink from Settings", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
   const writes: string[] = [];
   page.on("request", (request) => {
     if (request.method() !== "GET" && request.url().includes("/api/"))
@@ -17,6 +18,13 @@ test("link, observe the fake plan, and explicitly unlink from Settings", async (
   await expect(card).toContainText("FAKE-PLAN");
   await expect(card).toContainText("Linked: alice@example.invalid");
   expect(writes.filter((path) => path === "/api/v1/settings/codex/link")).toHaveLength(1);
+  const plan = page.getByRole("region", { name: "Codex plan" });
+  const meter = plan.getByRole("meter", { name: "Primary plan usage" });
+  await expect(meter).toHaveAttribute("aria-valuetext", "50% used, 50% available");
+  await expect(plan.getByText(/50% used, 50% available/)).toBeVisible();
+  await expect(plan.getByRole("img", { name: /window start to reset/i })).toBeVisible();
+  await expect(plan.getByText(/Projected exhaustion/)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   await card.getByRole("button", { name: "Unlink Codex account", exact: true }).click();
   await expect(card).toContainText("Running turns will end");
   await card.getByRole("button", { name: "Keep linked" }).click();

@@ -148,6 +148,10 @@ button.jm:hover{background:var(--med-bg)}
 .tile .big small{font:500 12px system-ui;color:var(--muted)}
 .meter14{height:8px;border-radius:4px;background:var(--surface);border:1px solid var(--border);overflow:hidden}
 .meter14>i{display:block;height:100%;background:var(--accent)}
+.meter14.plan{background:var(--add-bd)}
+.meter14.plan>i{background:var(--high-bd)}
+.plan-axis{position:relative;height:12px;border-bottom:1px solid currentColor}
+.plan-axis>i{position:absolute;height:100%;border-left:2px dashed currentColor}
 .meter14.warn>i{background:var(--med-bd)}
 .copy{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .copy code{background:var(--surface-2);border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:12.5px;overflow-wrap:anywhere}

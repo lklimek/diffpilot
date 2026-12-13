@@ -70,6 +70,14 @@ pub struct PlanUsage {
     pub used_percent: Option<f64>,
     /// Absolute reset time supplied by the backend.
     pub resets_at: Option<Timestamp>,
+    /// Duration in minutes reported for this window.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub window_minutes: Option<u32>,
+    /// Gateway receipt time of this window's response headers.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub observed_at: Option<Timestamp>,
 }
 
 /// Safe account observations; gateway fills plan data and server fills payer job data.

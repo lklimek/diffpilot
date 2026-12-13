@@ -432,7 +432,7 @@ async fn assessment_settings_stale_tab_returns_conflict_and_preserves_the_first_
 async fn codex_status_enriches_gateway_observations_without_credentials_or_auth_posts() {
     let gateway = MockServer::start().await;
     let observed = json!({"mode":"chatgpt_plan","state":"linked","relink_reason":null,"label":"payer@example.invalid","plan":"plus","paused_until":null,"last_call":null,
-        "telemetry":{"linked_at":"2026-11-24T00:00:00Z","primary":{"used_percent":12.5,"resets_at":"2026-11-25T00:00:00Z"},"secondary":null,"tokens_today":null,"tokens_month":null,"live_containers":null}});
+        "telemetry":{"linked_at":"2026-11-24T00:00:00Z","primary":{"used_percent":12.5,"resets_at":"2026-11-25T00:00:00Z"},"secondary":{"used_percent":50,"window_minutes":300,"observed_at":"2026-11-24T11:00:00Z","resets_at":"2026-11-24T14:00:00Z"},"tokens_today":null,"tokens_month":null,"live_containers":null}});
     Mock::given(method("GET"))
         .and(path("/admin/credentials/u1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(&observed))
@@ -458,6 +458,12 @@ async fn codex_status_enriches_gateway_observations_without_credentials_or_auth_
     for route in ["/api/v1/settings/codex", "/api/v1/settings/codex/link"] {
         let status = w.get(route).await;
         assert_eq!(status["telemetry"]["primary"]["used_percent"], 12.5);
+        assert!(status["telemetry"]["primary"]["observed_at"].is_null());
+        assert_eq!(status["telemetry"]["secondary"]["window_minutes"], 300);
+        assert_eq!(
+            status["telemetry"]["secondary"]["observed_at"],
+            "2026-11-24T11:00:00Z"
+        );
         assert_eq!(status["telemetry"]["live_containers"], json!([]));
         assert_eq!(status["telemetry"]["tokens_today"], Value::Null);
         assert_eq!(status["telemetry"]["tokens_month"], Value::Null);

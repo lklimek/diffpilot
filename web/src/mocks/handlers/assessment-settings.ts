@@ -41,11 +41,20 @@ export const assessmentHandlers = [
   }),
   route("getCodexLink", () => {
     if (codex.state !== "linking" || polls++ === 0) return HttpResponse.json(codex);
+    const observed = Date.now();
     codex = {
       ...codex,
       challenge: null,
       state: "linked",
-      telemetry: { ...codex.telemetry, primary: { used_percent: 12.5, resets_at: "2026-11-19T00:00:00Z" } },
+      telemetry: {
+        ...codex.telemetry,
+        primary: {
+          used_percent: 50,
+          resets_at: new Date(observed + 3 * 3_600_000).toISOString(),
+          window_minutes: 300,
+          observed_at: new Date(observed).toISOString(),
+        },
+      },
       label: "alice@example.invalid",
       plan: "fake",
       relink_reason: null,
