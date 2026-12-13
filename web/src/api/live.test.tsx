@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { FakeEventSource } from "../__tests__/fake-event-source";
 import { seedFor } from "../mocks/fixtures";
 import type { AnalysisState, AnalysisSummary } from "./generated/types";
-import { ApiError } from "./client";
+import { api, ApiError } from "./client";
 import { ANALYSIS_RECONNECT_MS, ANALYSIS_SILENCE_MS, useAnalysisLive } from "./queries";
 
 const base = seedFor("default", "analysis") as AnalysisSummary;
@@ -13,8 +13,15 @@ const ID = base.id;
 const at = (state: AnalysisState): AnalysisSummary => ({ ...base, state });
 
 let getAnalysis: () => Response = () => HttpResponse.json(at({ state: "planning" }));
-const server = setupServer(http.get(`/api/v1/analyses/${ID}`, () => getAnalysis()));
-beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
+let scope: number;
+const server = setupServer(
+  http.get("/api/v1/me", () => HttpResponse.json({ user: { login: "alice" }, csrf_token: "alice-csrf" })),
+  http.get(`/api/v1/analyses/${ID}`, () => getAnalysis()),
+);
+beforeAll(async () => {
+  server.listen({ onUnhandledFrame: "error" });
+  scope = (await api.getBrowserSession()).sessionScope;
+});
 beforeEach(() => {
   FakeEventSource.reset();
   vi.stubGlobal("EventSource", FakeEventSource);
@@ -27,7 +34,7 @@ afterAll(() => server.close());
 
 describe("useAnalysisLive (sse-events.md)", () => {
   it("opens the contract's event route and applies the snapshot, then live events (last wins)", () => {
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     const source = FakeEventSource.latest();
     expect(source.url).toBe(`/api/v1/analyses/${ID}/events`);
     expect(result.current.summary).toBeUndefined();
@@ -42,7 +49,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
   });
 
   it("ignores question events, other analyses and malformed data", () => {
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     const source = FakeEventSource.latest();
     act(() => {
       source.emit({ event: "analysis", summary: at({ state: "planning" }) });
@@ -66,7 +73,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
   });
 
   it("keeps the last summary while the browser reconnects; the next snapshot replaces it", () => {
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     const source = FakeEventSource.latest();
     act(() => source.emit({ event: "analysis", summary: at({ state: "running", done: 1, total: 5 }) }));
     act(() => source.drop());
@@ -85,7 +92,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
   it("reports the API error when the stream fails for good and the analysis cannot be read", async () => {
     getAnalysis = () =>
       HttpResponse.json({ code: "not_found", message: "This analysis does not exist." }, { status: 404 });
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     act(() => FakeEventSource.latest().fail());
     await waitFor(() => expect(result.current.error).toBeInstanceOf(ApiError));
     expect(result.current.error).toMatchObject({
@@ -98,7 +105,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
   it("reads the analysis and opens a new stream later when the stream fails but the analysis is readable", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     getAnalysis = () => HttpResponse.json(at({ state: "paused", resumes_at: null, done: 0, total: null }));
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     act(() => FakeEventSource.latest().fail());
     await waitFor(() =>
       expect(result.current.summary?.state).toEqual({
@@ -118,7 +125,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const t0 = Date.parse("2026-11-17T10:00:00Z");
     vi.setSystemTime(t0);
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     const source = FakeEventSource.latest();
     act(() => source.emit({ event: "analysis", summary: at({ state: "planning" }) }));
     expect(result.current.lastSignalAt).toBe(t0);
@@ -134,7 +141,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
   it("ignores an unknown event type and a heartbeat without a valid time", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(Date.parse("2026-11-17T10:00:00Z"));
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     const source = FakeEventSource.latest();
     act(() => {
       source.emit({ event: "analysis", summary: at({ state: "planning" }) });
@@ -148,7 +155,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
 
   it("reopens a stream that stays silent for longer than ANALYSIS_SILENCE_MS; the new snapshot restores it", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    const { result } = renderHook(() => useAnalysisLive(ID));
+    const { result } = renderHook(() => useAnalysisLive(ID, scope));
     const first = FakeEventSource.latest();
     act(() => first.emit({ event: "analysis", summary: at({ state: "planning" }) }));
     act(() => vi.advanceTimersByTime(ANALYSIS_SILENCE_MS - 1000));
@@ -170,7 +177,7 @@ describe("useAnalysisLive (sse-events.md)", () => {
   });
 
   it("closes the stream on unmount", () => {
-    const { unmount } = renderHook(() => useAnalysisLive(ID));
+    const { unmount } = renderHook(() => useAnalysisLive(ID, scope));
     const source = FakeEventSource.latest();
     unmount();
     expect(source.readyState).toBe(FakeEventSource.CLOSED);
@@ -180,7 +187,9 @@ describe("useAnalysisLive (sse-events.md)", () => {
 describe("useAnalysisLive with another id", () => {
   it("does not show the previous analysis's state", () => {
     vi.stubGlobal("EventSource", FakeEventSource);
-    const { result, rerender } = renderHook(({ id }) => useAnalysisLive(id), { initialProps: { id: ID } });
+    const { result, rerender } = renderHook(({ id }) => useAnalysisLive(id, scope), {
+      initialProps: { id: ID },
+    });
     act(() => FakeEventSource.latest().emit({ event: "analysis", summary: at({ state: "planning" }) }));
     rerender({ id: "other" });
     expect(result.current.summary).toBeUndefined();
@@ -191,7 +200,7 @@ describe("useAnalysisLive with another id", () => {
 describe("useAnalysisLive never carries one analysis's state over to another", () => {
   function snapshotAThenSwitchToB() {
     vi.stubGlobal("EventSource", FakeEventSource);
-    const hook = renderHook(({ id }) => useAnalysisLive(id), { initialProps: { id: ID } });
+    const hook = renderHook(({ id }) => useAnalysisLive(id, scope), { initialProps: { id: ID } });
     act(() =>
       FakeEventSource.latest().emit({
         event: "analysis",

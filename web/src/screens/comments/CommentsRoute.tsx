@@ -199,10 +199,10 @@ function CommentsPage({
     focusStatusOnMount.current = false;
     button.focus();
   };
-  const assessmentSettings = useAssessmentSettings();
-  const saveAssessment = useSetAssessmentSettings();
+  const assessmentSettings = useAssessmentSettings(scope);
+  const saveAssessment = useSetAssessmentSettings(scope);
   const [showComparison, setShowComparison] = useState(false);
-  const comparison = useAssessmentComparison(pr, showComparison);
+  const comparison = useAssessmentComparison(pr, showComparison, scope);
   const now = new Date(useNow());
   usePrTabSubject(pr);
   const current = PAGE_OF.find(([suffix]) => pathname.endsWith(suffix))?.[1] ?? "questions";

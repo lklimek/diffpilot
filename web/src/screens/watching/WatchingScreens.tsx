@@ -1,5 +1,6 @@
 import { useNavigate } from "react-router";
 import { errorText } from "../../api/client";
+import { useReviewSession } from "../../api/queries";
 import { useCarryOvers } from "../../api/review-loop";
 import { useNow } from "../../app/now";
 import { CarryOvers } from "../../components/comments/CarryOvers";
@@ -8,7 +9,7 @@ import { ALL_CARRY_OVERS_PATH } from "../pr/paths";
 
 /** V5 `/comments/carry-overs`: all pull requests. */
 export function AllCarryOversScreen() {
-  const page = useCarryOvers(null);
+  const page = useCarryOvers(null, useReviewSession().reader?.sessionScope);
   const navigate = useNavigate();
   const now = new Date(useNow());
   return (

@@ -31,7 +31,8 @@ describe("msw handlers from fixtures/pr-482", () => {
   it("keeps an individual's mark when the primary is marked and undone", async () => {
     setScenario("comments-v14");
     const api = createApiClient(BASE);
-    const items = await api.listCommentItems(PR);
+    const { sessionScope } = await api.getBrowserSession();
+    const items = await api.listCommentItems(PR, undefined, sessionScope);
     const request = (no: number, reason: string | null): DecideRequest => ({
       kind: "not_a_review_point",
       reason,
@@ -42,13 +43,18 @@ describe("msw handlers from fixtures/pr-482", () => {
       reply_text: null,
       comment: null,
     });
-    const individual = await api.decideComment(PR, 30, request(30, null));
-    await api.decideComment(PR, 14, request(14, "Fixture only."));
-    const marked = await api.listCommentItems(PR);
+    const individual = await api.decideComment(PR, 30, request(30, null), sessionScope);
+    await api.decideComment(PR, 14, request(14, "Fixture only."), sessionScope);
+    const marked = await api.listCommentItems(PR, undefined, sessionScope);
     expect(marked.find((item) => item.no === 31)?.not_a_review_point?.follows).toBe(14);
-    await api.undoCommentDecision(PR, 14, { item_revision: marked.find((item) => item.no === 14)!.revision });
+    await api.undoCommentDecision(
+      PR,
+      14,
+      { item_revision: marked.find((item) => item.no === 14)!.revision },
+      sessionScope,
+    );
 
-    const log = await api.getCommentLog(PR);
+    const log = await api.getCommentLog(PR, sessionScope);
     expect(log.marks?.filter((mark) => mark.item_no === 30)).toEqual([
       expect.objectContaining({ id: individual.id, undone_at: null }),
     ]);
@@ -341,11 +347,15 @@ describe("msw handlers of the screens", () => {
   it("a pinned scenario state does not run; cancel and retry change it and reach the stream", async () => {
     setScenario("failed");
     const api = createApiClient(BASE);
-    expect((await api.getAnalysis(ID)).state).toMatchObject({ state: "failed", flow: { id: "f3" } });
+    const { sessionScope } = await api.getBrowserSession();
+    expect((await api.getAnalysis(ID, sessionScope)).state).toMatchObject({
+      state: "failed",
+      flow: { id: "f3" },
+    });
     const stream = await openEvents();
     const snapshot = await stream.take(1);
-    expect((await api.retryAnalysis(ID)).state).toEqual({ state: "planning" });
-    await api.cancelAnalysis(ID);
+    expect((await api.retryAnalysis(ID, sessionScope)).state).toEqual({ state: "planning" });
+    await api.cancelAnalysis(ID, sessionScope);
     const events = [...snapshot, ...(await stream.take(2))];
     stream.close();
     expect(states(events)).toEqual([
@@ -353,7 +363,7 @@ describe("msw handlers of the screens", () => {
       { state: "planning" },
       { state: "cancelled" },
     ]);
-    expect(await api.retryAnalysis(ID).catch((e: unknown) => e)).toMatchObject({
+    expect(await api.retryAnalysis(ID, sessionScope).catch((e: unknown) => e)).toMatchObject({
       status: 409,
       code: "conflict",
     });
@@ -368,53 +378,69 @@ describe("msw handlers of the screens", () => {
     const { sessionScope } = await api.getBrowserSession();
     await api.setLanguage({ language: "pl" }, sessionScope);
     expect((await api.getSettings()).language).toBe("pl");
-    expect((await api.getRepoSettings({ owner: "acme", name: "node-client" })).rules.length).toBeGreaterThan(
-      0,
-    );
     expect(
-      await api.getRepoSettings({ owner: "acme", name: "other" }).catch((e: unknown) => e),
+      (await api.getRepoSettings({ owner: "acme", name: "node-client" }, sessionScope)).rules.length,
+    ).toBeGreaterThan(0);
+    expect(
+      await api.getRepoSettings({ owner: "acme", name: "other" }, sessionScope).catch((e: unknown) => e),
     ).toMatchObject({ status: 404, code: "not_found" });
   });
 
   it("files (R12): every PR file with hunks; Viewed (R13) is set once GitHub confirmed and kept", async () => {
     const api = createApiClient(BASE);
-    const files = await api.getFiles(ID);
+    const { sessionScope } = await api.getBrowserSession();
+    const files = await api.getFiles(ID, sessionScope);
     expect(files.viewed_status).toBe("checked");
     expect(files.files.map((f) => f.path)).toContain("src/rpc/client.rs");
     expect(files.files.find((f) => f.path === "src/rpc/client.rs")?.viewed).toBe("unviewed");
-    await api.setFileViewed(ID, { path: "src/rpc/client.rs", viewed: true });
-    expect((await api.getFiles(ID)).files.find((f) => f.path === "src/rpc/client.rs")?.viewed).toBe("viewed");
+    await api.setFileViewed(ID, { path: "src/rpc/client.rs", viewed: true }, sessionScope);
     expect(
-      await api.setFileViewed(ID, { path: "src/nope.rs", viewed: true }).catch((e: unknown) => e),
+      (await api.getFiles(ID, sessionScope)).files.find((f) => f.path === "src/rpc/client.rs")?.viewed,
+    ).toBe("viewed");
+    expect(
+      await api
+        .setFileViewed(ID, { path: "src/nope.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
     setScenario("viewed-refused");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 422, code: "github_refused" });
     setScenario("viewed-busy");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 409, code: "conflict" });
     setScenario("viewed-signed-out");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 401, code: "unauthenticated" });
     setScenario("viewed-head-unread");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({
       status: 502,
       code: "github_unavailable",
       message:
         "Could not read the pull request from GitHub, so nothing was sent. Your mark is unchanged; try again.",
     });
-    expect((await api.getFiles(ID)).files.find((f) => f.path === "src/lib.rs")?.viewed).toBe("unviewed");
+    expect((await api.getFiles(ID, sessionScope)).files.find((f) => f.path === "src/lib.rs")?.viewed).toBe(
+      "unviewed",
+    );
   });
 
   it("files of a lazy tour: lines of a flow not analysed yet belong to that flow", async () => {
     setScenario("lazy-flows");
     const api = createApiClient(BASE);
-    const config = (await api.getFiles(ID)).files.find((f) => f.path === "src/config.rs")!;
+    const { sessionScope } = await api.getBrowserSession();
+    const config = (await api.getFiles(ID, sessionScope)).files.find((f) => f.path === "src/config.rs")!;
     expect(config.hunks[0]!.parts.map((p) => p.owner)).toContainEqual({ kind: "flow", flow_id: "f2" });
   });
 

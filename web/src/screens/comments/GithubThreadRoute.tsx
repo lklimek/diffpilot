@@ -1,9 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { Link, Navigate, useLocation } from "react-router";
 import { api, ApiError, errorText } from "../../api/client";
 import type { PrRef } from "../../api/generated/types";
-import { useMe, useTour } from "../../api/queries";
+import { useReviewSession, useTour } from "../../api/queries";
 import { RelocationMarker, relocationKey } from "../../components/deps/Relocations";
 import { usePrTabSubject } from "../../app/tabStatus";
 import { CommentConversation } from "../../components/comments/CommentConversation";
@@ -15,12 +15,12 @@ import { ReviewTopBar } from "../shell/ReviewTopBar";
 
 /** An exact thread link reaches this layout before any Comments visit or assessment work. */
 export function GithubThreadRoute({ pr, id }: { pr: PrRef; id: string }) {
-  const me = useMe();
-  const login = me.data?.user?.login ?? null;
+  const { me, reader } = useReviewSession();
+  const login = reader?.login ?? null;
+  const scope = reader?.sessionScope;
   const thread = useQuery({
-    queryKey: ["github-thread", login, pr.repo.owner, pr.repo.name, pr.number, id],
-    queryFn: () => api.getGithubThread(pr, id),
-    enabled: login !== null,
+    queryKey: ["github-thread", scope, pr.repo.owner, pr.repo.name, pr.number, id],
+    queryFn: scope === undefined ? skipToken : () => api.getGithubThread(pr, id, scope),
     retry: false,
   });
   usePrTabSubject(pr);

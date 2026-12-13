@@ -1,11 +1,11 @@
 import type { PrRef } from "../../api/generated/types";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useOutletContext, Link, Navigate, useLocation, useNavigate, useParams } from "react-router";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { api, ApiError, errorText } from "../../api/client";
 import { routes } from "../../api/generated/routes";
 import type { AnalysisId, FilesResponse, RelocationState, Tour } from "../../api/generated/types";
-import { useDependencies, useFiles, useMe, useTour } from "../../api/queries";
+import { useDependencies, useFiles, useReviewSession, useTour } from "../../api/queries";
 import { buttonClass } from "../../components/button/button";
 import { DependencyNotices } from "../../components/deps/DependencyNotices";
 import { LineLinkTo } from "../../components/deps/LineLinkTo";
@@ -56,10 +56,10 @@ function loadOpen(id: AnalysisId): Record<string, boolean> {
 export function DependenciesScreen() {
   const { analysisId = "" } = useParams();
   const pr = useOutletContext<PrRef>();
-  const me = useMe();
+  const { reader } = useReviewSession();
   const tour = useTour(analysisId);
   const files = useFiles(analysisId);
-  const login = me.data?.user?.login ?? null;
+  const login = reader?.login ?? null;
   const notFinished = [tour.error, files.error].some(
     (e) => e instanceof ApiError && e.code === "analysis_not_finished",
   );
@@ -70,7 +70,15 @@ export function DependenciesScreen() {
     void refetchFiles();
   }, [refetchTour, refetchFiles]);
   if (notFinished) {
-    return <PendingDependencies analysisId={analysisId} pr={pr} login={login} onReady={fetchReady} />;
+    return (
+      <PendingDependencies
+        scope={reader?.sessionScope}
+        analysisId={analysisId}
+        pr={pr}
+        login={login}
+        onReady={fetchReady}
+      />
+    );
   }
   const failed = [tour, files].find((q) => q.isError && !q.data);
   if (failed) {
@@ -104,6 +112,7 @@ export function DependenciesScreen() {
 }
 
 function PendingDependencies({
+  scope,
   analysisId,
   pr,
   login,
@@ -112,11 +121,12 @@ function PendingDependencies({
   analysisId: AnalysisId;
   pr: PrRef;
   login: string | null;
+  scope: number | undefined;
   onReady: () => void;
 }) {
   const { data, error } = useQuery({
-    queryKey: ["dependencies-analysis", analysisId],
-    queryFn: () => api.getAnalysis(analysisId),
+    queryKey: ["dependencies-analysis", analysisId, scope],
+    queryFn: scope === undefined ? skipToken : () => api.getAnalysis(analysisId, scope),
     refetchInterval: (query) =>
       query.state.data?.review_ready || query.state.data?.finished_at ? false : 3000,
   });

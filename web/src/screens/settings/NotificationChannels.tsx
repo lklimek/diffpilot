@@ -9,13 +9,15 @@ import { StatusMessage } from "../../components/status/StatusMessage";
 /** Review loop › Notifications push channels (V7, RN1–RN3): ntfy and a generic webhook. */
 export function NotificationChannels({
   onDirtyChange,
+  scope,
 }: {
+  scope: number;
   onDirtyChange: (kind: ChannelKind, dirty: boolean) => void;
 }) {
   const ntfyDirty = useCallback((dirty: boolean) => onDirtyChange("ntfy", dirty), [onDirtyChange]);
   const webhookDirty = useCallback((dirty: boolean) => onDirtyChange("webhook", dirty), [onDirtyChange]);
-  const settings = useNotificationSettings();
-  const { save, remove, test } = useChannelActions();
+  const settings = useNotificationSettings(scope);
+  const { save, remove, test } = useChannelActions(scope);
   const [tested, setTested] = useState<{ kind: ChannelKind; result: ChannelTestResult } | null>(null);
   // The latest action: only its outcome is shown.
   const [acting, setActing] = useState<{ kind: ChannelKind; action: "save" | "remove" | "test" } | null>(

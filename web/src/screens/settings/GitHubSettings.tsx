@@ -26,14 +26,20 @@ function DashboardSettingsStatus({ error }: { error: unknown }) {
   );
 }
 
-export function GitHubSyncPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
+export function GitHubSyncPage({
+  onDirtyChange,
+  scope,
+}: {
+  scope: number;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
   const dashboard = useDashboardSettings();
-  const save = useSaveDashboardSettings("github-sync");
+  const save = useSaveDashboardSettings("github-sync", scope);
   const settings = useSettings();
-  const owners = useSetControlledOwners();
+  const owners = useSetControlledOwners(scope);
   const webhook = useQuery({
-    queryKey: ["github-webhook"],
-    queryFn: ({ signal }) => api.getGithubWebhook(signal),
+    queryKey: ["github-webhook", scope],
+    queryFn: ({ signal }) => api.getGithubWebhook(scope, signal),
   });
   const [dirty, setDirty] = useState({ dashboard: false, owners: false });
   const dashboardDirty = useCallback(
@@ -86,8 +92,8 @@ export function GitHubSyncPage({ onDirtyChange }: { onDirtyChange: (dirty: boole
 
 const repoName = ({ owner, name }: RepoRef) => `${owner}/${name}`;
 
-function RepositoryDetails({ repo }: { repo: RepoRef }) {
-  const settings = useRepoSettings(repo);
+function RepositoryDetails({ repo, scope }: { repo: RepoRef; scope: number }) {
+  const settings = useRepoSettings(repo, scope);
   if (settings.data) return <RepoSettingsCard settings={settings.data} />;
   const error = settings.error;
   if (error instanceof ApiError && error.code === "analysis_not_finished")
@@ -105,13 +111,19 @@ function RepositoryDetails({ repo }: { repo: RepoRef }) {
   );
 }
 
-export function RepositoriesPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
+export function RepositoriesPage({
+  onDirtyChange,
+  scope,
+}: {
+  scope: number;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
   const dashboard = useDashboardSettings();
-  const save = useSaveDashboardSettings("repositories");
+  const save = useSaveDashboardSettings("repositories", scope);
   const settings = useSettings();
   const catalogue = useQuery({
-    queryKey: ["repository-installations"],
-    queryFn: ({ signal }) => api.getRepositoryInstallations(signal),
+    queryKey: ["repository-installations", scope],
+    queryFn: ({ signal }) => api.getRepositoryInstallations(scope, signal),
   });
   const [params, setParams] = useSearchParams();
   const expanded = params.get("repo");
@@ -131,7 +143,7 @@ export function RepositoriesPage({ onDirtyChange }: { onDirtyChange: (dirty: boo
     [];
   const [owner, name, extra] = expanded?.split("/") ?? [];
   const details: ReactNode =
-    owner && name && extra === undefined ? <RepositoryDetails repo={{ owner, name }} /> : null;
+    owner && name && extra === undefined ? <RepositoryDetails scope={scope} repo={{ owner, name }} /> : null;
   return (
     <>
       {catalogue.isError && <StatusMessage kind="error">{errorText(catalogue.error)}</StatusMessage>}

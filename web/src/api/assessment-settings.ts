@@ -1,25 +1,25 @@
 import { useEffect } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import type { AssessmentConfig, PrRef } from "./generated/types";
 
 /** Safe plan status; a read never initiates a device challenge. */
-export function useCodexAccount(now: number) {
+export function useCodexAccount(now: number, scope: number) {
   const client = useQueryClient();
-  const link = useMutation({ mutationFn: api.linkCodex, retry: false });
+  const link = useMutation({ mutationFn: () => api.linkCodex(scope), retry: false });
   const unlink = useMutation({
-    mutationFn: api.unlinkCodex,
+    mutationFn: () => api.unlinkCodex(scope),
     onSuccess: async () => {
       link.reset();
       await Promise.all([
-        client.invalidateQueries({ queryKey: ["codex"] }),
+        client.invalidateQueries({ queryKey: ["codex", scope] }),
         client.invalidateQueries({ queryKey: ["settings"] }),
       ]);
     },
   });
   const status = useQuery({
-    queryKey: ["codex", link.submittedAt, link.isSuccess],
-    queryFn: api.getCodexLink,
+    queryKey: ["codex", scope, link.submittedAt, link.isSuccess],
+    queryFn: () => api.getCodexLink(scope),
     enabled: !link.isPending && !unlink.isPending,
     refetchInterval: (query) =>
       (!query.state.data || query.state.data.state === "linking") &&
@@ -41,29 +41,29 @@ export function useCodexAccount(now: number) {
 }
 
 /** User configuration plus the server's current UTC quota. */
-export const useAssessmentSettings = () =>
+export const useAssessmentSettings = (scope: number | undefined) =>
   useQuery({
-    queryKey: ["assessment-settings"],
-    queryFn: api.getAssessmentSettings,
+    queryKey: ["assessment-settings", scope],
+    queryFn: scope === undefined ? skipToken : () => api.getAssessmentSettings(scope),
     refetchInterval: 30_000,
   });
 
 /** Saving choices does not enqueue a pass. */
-export function useSetAssessmentSettings() {
+export function useSetAssessmentSettings(scope: number | undefined) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: ({ config, revision }: { config: AssessmentConfig; revision: string }) =>
-      api.setAssessmentSettings({ config, revision }),
-    onError: () => client.invalidateQueries({ queryKey: ["assessment-settings"] }),
-    onSuccess: (data) => client.setQueryData(["assessment-settings"], data),
+      api.setAssessmentSettings({ config, revision }, api.requireSessionScope(scope)),
+    onError: () => client.invalidateQueries({ queryKey: ["assessment-settings", scope] }),
+    onSuccess: (data) => client.setQueryData(["assessment-settings", scope], data),
   });
 }
 
 /** Lazy, read-only report; polling observes method completion while expanded. */
-export const useAssessmentComparison = (pr: PrRef, enabled: boolean) =>
+export const useAssessmentComparison = (pr: PrRef, enabled: boolean, scope: number | undefined) =>
   useQuery({
-    queryKey: ["assessment-comparison", pr.repo.owner, pr.repo.name, pr.number],
-    queryFn: () => api.getAssessmentComparison(pr),
+    queryKey: ["assessment-comparison", pr.repo.owner, pr.repo.name, pr.number, scope],
+    queryFn: scope === undefined ? skipToken : () => api.getAssessmentComparison(pr, scope),
     enabled,
     refetchInterval: (query) =>
       query.state.data?.runs.some((run) => run.status === "running" || run.status === "queued")

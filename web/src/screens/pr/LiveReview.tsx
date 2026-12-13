@@ -1,14 +1,7 @@
 import type { ReactNode } from "react";
 import { errorText } from "../../api/client";
 import type { AnalysisId } from "../../api/generated/types";
-import {
-  useAnalysisLive,
-  useCancelAnalysis,
-  useFlowWork,
-  usePauseAnalysis,
-  useResumeAnalysis,
-  useRetryAnalysis,
-} from "../../api/queries";
+import { useAnalysisLive, useFlowWork } from "../../api/queries";
 import { useNow } from "../../app/now";
 import { analysisActivity, useTabActivity } from "../../app/tabStatus";
 import { useProgressNotifications } from "../../app/workNotifications";
@@ -21,17 +14,16 @@ import { analysisPath } from "./paths";
 /** Live analysis progress and controls on the PR page. */
 export function LiveReview({
   analysisId,
+  scope,
   cancelledAction,
 }: {
   analysisId: AnalysisId;
+  scope: number;
   cancelledAction?: ReactNode;
 }) {
-  const live = useAnalysisLive(analysisId);
-  const cancel = useCancelAnalysis();
-  const retry = useRetryAnalysis();
-  const pause = usePauseAnalysis();
-  const resume = useResumeAnalysis();
-  const work = useFlowWork(analysisId);
+  const live = useAnalysisLive(analysisId, scope);
+  const work = useFlowWork(analysisId, scope);
+  const { cancel, retry, pause, resume } = work;
   const summary = live.summary;
   useTabActivity("analysis", summary ? analysisActivity(summary.state) : null);
   useProgressNotifications(summary);
@@ -71,10 +63,10 @@ export function LiveReview({
         }
         backgroundAnalysis={summary.background_analysis}
         onBackground={(enabled) => work.background.mutate(enabled)}
-        onPause={() => pause.mutate(analysisId)}
-        onResume={() => resume.mutate(analysisId)}
-        onCancel={() => cancel.mutate(analysisId)}
-        onRetry={() => retry.mutate(analysisId)}
+        onPause={() => pause.mutate()}
+        onResume={() => resume.mutate()}
+        onCancel={() => cancel.mutate()}
+        onRetry={() => retry.mutate()}
         activity={
           live.lastSignalAt !== undefined
             ? {

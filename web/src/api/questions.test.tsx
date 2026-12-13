@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { FakeEventSource } from "../__tests__/fake-event-source";
 import { seedFor } from "../mocks/fixtures";
 import type { AnalysisSummary, AskQuestion, MeResponse, Tour } from "./generated/types";
+import { api } from "./client";
 import { QUESTIONS_POLL_MS } from "./questionHistory";
 import { ANALYSIS_RECONNECT_MS, useAskInChat, useQuestionEvents, useQuestions, useTour } from "./queries";
 
@@ -173,7 +174,10 @@ it("refreshes Tour usage from the existing Ask event stream", async () => {
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
   const tour = seedFor("default", "tour");
-  client.setQueryData(["tour", ID], tour);
+  const session = await api.getBrowserSession();
+  client.setQueryData(["me"], session);
+  const key = ["tour", ID, session.sessionScope];
+  client.setQueryData(key, tour);
   renderHook(() => useQuestionEvents(ID), { wrapper });
   const usage = {
     input_tokens: 100,
@@ -188,7 +192,7 @@ it("refreshes Tour usage from the existing Ask event stream", async () => {
       summary: { ...(seedFor("default", "analysis") as AnalysisSummary), usage },
     }),
   );
-  expect(client.getQueryData<{ analysis: { usage: unknown } }>(["tour", ID])?.analysis.usage).toEqual(usage);
+  expect(client.getQueryData<{ analysis: { usage: unknown } }>(key)?.analysis.usage).toEqual(usage);
 });
 
 it("stops showing partial results when Cancel removes review availability", async () => {

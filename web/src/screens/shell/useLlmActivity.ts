@@ -1,14 +1,17 @@
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
+import { useReviewSession } from "../../api/queries";
 import { useNow } from "../../app/now";
 import { llmActivityKey } from "../../app/userEvents";
 
 /** Bootstrap job activity, then follow the signed-in user's stream. */
 export function useLlmActivity(login: string) {
   const now = new Date(useNow());
+  const { reader } = useReviewSession();
+  const scope = reader?.login === login ? reader.sessionScope : undefined;
   const jobs = useQuery({
-    queryKey: llmActivityKey(login),
-    queryFn: ({ signal }) => api.getLlmActivity(signal),
+    queryKey: llmActivityKey(scope),
+    queryFn: scope === undefined ? skipToken : ({ signal }) => api.getLlmActivity(scope, signal),
     retry: false,
     staleTime: Infinity,
     refetchOnReconnect: false,

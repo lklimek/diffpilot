@@ -36,7 +36,11 @@ const server = setupServer(
         ),
   ),
 );
-beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
+let scope: number;
+beforeAll(async () => {
+  server.listen({ onUnhandledFrame: "error" });
+  scope = (await api.getBrowserSession()).sessionScope;
+});
 afterEach(() => {
   undone.length = 0;
   marks = [];
@@ -52,7 +56,7 @@ function setup() {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return renderHook(() => ({ undo: useUndoDecision(PR), assess: useAssessAgain(PR) }), { wrapper });
+  return renderHook(() => ({ undo: useUndoDecision(PR, scope), assess: useAssessAgain(PR) }), { wrapper });
 }
 
 /** C14 after the reader's decision `id`: its revision moved on from what the page showed. */

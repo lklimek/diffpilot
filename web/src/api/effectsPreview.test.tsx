@@ -7,7 +7,7 @@ import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DecisionBatchRow, EffectsPreviewRequest, PrRef } from "./generated/types";
 import { previewRetryDelay, transientFailure, useEffectsPreview } from "./review-loop";
-import { ApiError } from "./client";
+import { api, ApiError } from "./client";
 
 const PR: PrRef = { repo: { owner: "acme", name: "node-client" }, number: 482 };
 const PREVIEW = "/api/v1/prs/acme/node-client/482/comments/effects-preview";
@@ -43,7 +43,11 @@ const server = setupServer(
     return answer();
   }),
 );
-beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
+let scope: number;
+beforeAll(async () => {
+  server.listen({ onUnhandledFrame: "error" });
+  scope = (await api.getBrowserSession()).sessionScope;
+});
 beforeEach(() => {
   calls = 0;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -58,7 +62,7 @@ function setup() {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return renderHook(() => useEffectsPreview(PR, [ROW]), { wrapper });
+  return renderHook(() => useEffectsPreview(PR, scope, [ROW]), { wrapper });
 }
 
 /** Lets every answer arrive and every timer due within `ms` run (fetch settles on real macrotasks). */

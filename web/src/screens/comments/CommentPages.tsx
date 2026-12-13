@@ -21,10 +21,10 @@ import { useComments } from "./CommentsRoute";
 
 /** V2 Table page (RQ21). */
 export function TableScreen() {
-  const { pr, overview, items, askAnswers, now } = useComments();
+  const { pr, scope, overview, items, askAnswers, now } = useComments();
   const navigate = useNavigate();
   const chat = useAskChat();
-  const batch = useDecideBatch(pr);
+  const batch = useDecideBatch(pr, scope);
   const [done, setDone] = useState("");
   // A recorded batch starts the rows afresh; a read of GitHub keeps what the reader typed.
   const [recorded, setRecorded] = useState(0);
@@ -74,9 +74,9 @@ export function TableScreen() {
 
 /** V3 Decision log and execution. */
 export function LogScreen() {
-  const { pr, login, now, items } = useComments();
-  const log = useCommentLog(pr);
-  const undo = useUndoDecision(pr);
+  const { pr, scope, login, now, items } = useComments();
+  const log = useCommentLog(pr, scope);
+  const undo = useUndoDecision(pr, scope);
   if (log.isError) return <StatusMessage kind="error">{errorText(log.error)}</StatusMessage>;
   if (!log.data) return <StatusMessage kind="loading">Loading the decision log…</StatusMessage>;
   return (
@@ -102,10 +102,10 @@ export function RoundsScreen() {
 
 /** V5 Carry-overs of this pull request; Reopen asks a carried item again (RC13) and opens it. */
 export function CarryOversScreen() {
-  const { pr, items, now } = useComments();
+  const { pr, scope, items, now } = useComments();
   const navigate = useNavigate();
-  const page = useCarryOvers(`${pr.repo.owner}/${pr.repo.name}/${pr.number}`);
-  const action = useItemAction(pr);
+  const page = useCarryOvers(`${pr.repo.owner}/${pr.repo.name}/${pr.number}`, scope);
+  const action = useItemAction(pr, scope);
   if (page.isError) return <StatusMessage kind="error">{errorText(page.error)}</StatusMessage>;
   if (!page.data) return <StatusMessage kind="loading">Loading the carry-overs…</StatusMessage>;
   return (

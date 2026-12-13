@@ -80,10 +80,11 @@ describe("api client", () => {
     );
     const api = createApiClient(BASE);
     const pr = { repo: { owner: "acme", name: "node-client" }, number: 482 };
-    await api.getCommentContext(pr, 14);
-    await api.undoCommentDecision(pr, 14, { item_revision: 3 });
-    await api.reopenCommentItem(pr, 15, { item_revision: 1 });
-    await api.markCommentGate(pr, 16, { gate: "G-FUNDS", marked: true, item_revision: 2 });
+    const { sessionScope } = await api.getBrowserSession();
+    await api.getCommentContext(pr, 14, undefined, sessionScope);
+    await api.undoCommentDecision(pr, 14, { item_revision: 3 }, sessionScope);
+    await api.reopenCommentItem(pr, 15, { item_revision: 1 }, sessionScope);
+    await api.markCommentGate(pr, 16, { gate: "G-FUNDS", marked: true, item_revision: 2 }, sessionScope);
     expect(paths.map((path) => path.replace("/api/v1/prs/acme/node-client/482/comments/items/", ""))).toEqual(
       ["C14/context", "C14/undo", "C15/reopen", "C16/gates"],
     );
@@ -212,6 +213,14 @@ describe("api client", () => {
       () => api.listCommentItems(pr, undefined, sessionScope),
       () => api.startCommentAssessment(pr, sessionScope),
       () => api.assessComment(pr, 1, sessionScope),
+      () => api.undoCommentDecision(pr, 1, { item_revision: 1 }, sessionScope),
+      () => api.reopenCommentItem(pr, 1, { item_revision: 1 }, sessionScope),
+      () => api.skipCommentItem(pr, 1, { item_revision: 1 }, sessionScope),
+      () => api.markCommentGate(pr, 1, { gate: "G-FUNDS", marked: true, item_revision: 1 }, sessionScope),
+      () => api.pauseAnalysis("analysis", sessionScope),
+      () => api.resumeAnalysis("analysis", sessionScope),
+      () => api.setBackgroundAnalysis("analysis", false, sessionScope),
+      () => api.linkCodex(sessionScope),
       () => api.snoozeDashboardItem(key, 3, sessionScope),
       () => api.wakeDashboardItem(key, sessionScope),
       () => api.watchPr(pr, sessionScope),

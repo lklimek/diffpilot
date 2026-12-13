@@ -6,6 +6,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import me from "../../../../fixtures/pr-482/api-seed/default/me.json";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
+import { assessmentSettings, assessmentComparison, unlinkedCodex } from "../../mocks/assessment";
+import { api } from "../../api/client";
 import { listItems } from "../../mocks/review-loop";
 import { resolvedPr } from "../../mocks/handlers/resolve-pr";
 import { liveAnalysis } from "../../mocks/live-analysis";
@@ -36,6 +38,7 @@ function twoReaders() {
       login = "bob";
     },
     token,
+    login: () => login,
   };
 }
 
@@ -187,4 +190,114 @@ it("keeps Retry for an unconfirmed Comments entry bound to its original reader",
   await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
   await screen.findByText(/Your sign-in changed/);
   expect(sends).toEqual([me.csrf_token]);
+});
+
+it.each([
+  ["Decide", pr + "/comments?item=C14", "post", comments + "/items/C14/decisions"],
+  ["Reject all 2", pr + "/comments?item=C18", "post", comments + "/decision-batches"],
+  ["Compare both methods on this PR", pr + "/comments", "put", "/api/v1/settings/comment-assessment"],
+  ["Retry", pr + "/analyses/" + liveAnalysis().id + "/progress", "post", "/api/v1/analyses/:id/retry"],
+  [
+    "Confirm cancel",
+    pr + "/analyses/" + liveAnalysis().id + "/progress",
+    "post",
+    "/api/v1/analyses/:id/cancel",
+  ],
+  ["Confirm unlink", "/settings/llm", "delete", "/api/v1/settings/codex"],
+  ["Link Codex account", "/settings/llm", "post", "/api/v1/settings/codex/link"],
+  ["Reset today's count", "/settings/llm", "post", "/api/v1/settings/ranking-usage/reset"],
+] as const)("keeps %s from modifying the replacement account", async (label, path, method, endpoint) => {
+  const reader = twoReaders();
+  const affectedReaders: string[] = [];
+  if (label === "Retry") setScenario("failed-early");
+  server.use(
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json(
+        label === "Link Codex account" ? unlinkedCodex : { ...unlinkedCodex, state: "linked" },
+      ),
+    ),
+    http[method](endpoint, ({ request }) => {
+      if (request.headers.get("x-csrf-token") !== reader.token()) return changed();
+      affectedReaders.push(reader.login());
+      return HttpResponse.json({});
+    }),
+  );
+  FakeEventSource.reset();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderRoute(path, client);
+  if (label === "Retry" || label === "Confirm cancel") {
+    const url = "/api/v1/analyses/" + liveAnalysis().id + "/events";
+    await waitFor(() => expect(FakeEventSource.latest(url)).toBeDefined());
+    act(() =>
+      FakeEventSource.latest(url).emit({
+        event: "analysis",
+        summary: {
+          ...liveAnalysis(),
+          state: label === "Retry" ? liveAnalysis().state : { state: "running", done: 1, total: 3 },
+        },
+      }),
+    );
+  }
+  const open =
+    label === "Confirm unlink"
+      ? "Unlink Codex account"
+      : label === "Confirm cancel"
+        ? "Cancel analysis"
+        : label === "Reset today's count"
+          ? "Reset my limits"
+          : undefined;
+  if (open) await userEvent.click(await screen.findByRole("button", { name: open }));
+  const control = await screen.findByRole(
+    label === "Compare both methods on this PR" ? "checkbox" : "button",
+    { name: new RegExp(label) },
+  );
+  await waitFor(() => expect(control).not.toHaveAttribute("aria-disabled"));
+  const scope = api.currentSessionScope();
+  reader.switchAccount();
+  await userEvent.click(control);
+  await waitFor(() => expect(api.currentSessionScope()).not.toBe(scope));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(affectedReaders).toEqual([]);
+});
+
+it("hides the previous reader's comparison and quota while the new reader waits for a missing pass", async () => {
+  const reader = twoReaders();
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.get(comments + "/assessment-comparison", async ({ request }) => {
+      if (request.headers.get("x-csrf-token") !== reader.token()) return changed();
+      if (reader.token() === me.csrf_token) return HttpResponse.json(assessmentComparison);
+      await waiting;
+      return HttpResponse.json({ code: "not_found", message: "No pass" }, { status: 404 });
+    }),
+    http.get("/api/v1/settings/comment-assessment", async ({ request }) => {
+      if (request.headers.get("x-csrf-token") !== reader.token()) return changed();
+      if (reader.token() === me.csrf_token) return HttpResponse.json(assessmentSettings);
+      await waiting;
+      return HttpResponse.json({
+        ...assessmentSettings,
+        quota: { ...assessmentSettings.quota, remaining: 12 },
+      });
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderRoute(pr + "/comments", client);
+  const title = "Assessment comparison (read-only)";
+  await userEvent.click(await screen.findByText(title));
+  await screen.findByText(/Pass pass-1/);
+  await screen.findByText(/79 of 80 daily passes/);
+  reader.switchAccount();
+  try {
+    await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+    await userEvent.click(await screen.findByText(title));
+    expect.soft(screen.queryByText(/Pass pass-1/)).toBeNull();
+    expect(screen.queryByText(/79 of 80 daily passes/)).toBeNull();
+  } finally {
+    release();
+  }
+  expect(await screen.findByText("No assessment comparison yet.")).toBeVisible();
+  expect(await screen.findByText(/12 of 80 daily passes/)).toBeVisible();
 });

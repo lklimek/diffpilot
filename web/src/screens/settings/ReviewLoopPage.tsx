@@ -12,10 +12,16 @@ import { StatusMessage } from "../../components/status/StatusMessage";
 import { NotificationChannels } from "./NotificationChannels";
 import { useReportDirty } from "./useReportDirty";
 
-export function ReviewLoopPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
-  const assessment = useAssessmentSettings();
-  const marks = useMarkedItems();
-  const save = useSetAssessmentSettings();
+export function ReviewLoopPage({
+  onDirtyChange,
+  scope,
+}: {
+  scope: number;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const assessment = useAssessmentSettings(scope);
+  const marks = useMarkedItems(scope);
+  const save = useSetAssessmentSettings(scope);
   const [saveCount, setSaveCount] = useState(0);
   const [dirty, setDirty] = useState({ assessment: false, ntfy: false, webhook: false });
   const assessmentDirty = useCallback(
@@ -69,7 +75,7 @@ export function ReviewLoopPage({ onDirtyChange }: { onDirtyChange: (dirty: boole
           Notifications
         </h2>
         <NotificationsCard {...notify} />
-        <NotificationChannels onDirtyChange={channelDirty} />
+        <NotificationChannels scope={scope} onDirtyChange={channelDirty} />
       </section>
       <MarkedItemsCard
         items={marks.data?.pages.flatMap((page) => page.items)}

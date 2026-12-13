@@ -147,6 +147,7 @@ export function TourScreen() {
   return (
     <TourView
       key={JSON.stringify([analysisId, reader?.sessionScope])}
+      scope={reader?.sessionScope}
       analysisId={analysisId}
       tour={tour.data}
       review={review}
@@ -161,6 +162,7 @@ export function TourScreen() {
 }
 
 interface TourViewProps {
+  scope: number | undefined;
   analysisId: AnalysisId;
   tour: Tour;
   /** Ticks and last viewed block of this analysis. */
@@ -190,13 +192,13 @@ function resumedAt(tour: Tour, block: BlockRef): string {
   }
 }
 
-function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
+function TourView({ scope, analysisId, tour, review, login, refresh }: TourViewProps) {
   const [hideContextChanges, changeContextVisibility] = useHideContextChanges(login);
   const { state, change: save, loadError, saveError } = review;
-  const work = useFlowWork(analysisId);
   useForgetReanalysedFlows(analysisId, tour);
   const questions = useQuestions(analysisId);
   const chat = useAskChat();
+  const work = useFlowWork(analysisId, scope);
   const askStatus = useAskLineStatuses();
   const now = useNow();
   const workAllowed = ["planning", "running", "paused"].includes(tour.analysis.state.state);
@@ -602,7 +604,11 @@ function TourView({ analysisId, tour, review, login, refresh }: TourViewProps) {
   const threadActions: NonNullable<CodeContext["threadActions"]> = {
     loadBody: async (id) => {
       try {
-        const thread = await api.getGithubThread(tour.analysis.pr, id);
+        const thread = await api.getGithubThread(
+          tour.analysis.pr,
+          id,
+          api.requireSessionScope(chat.sessionScope),
+        );
         const first = thread.comments[0];
         return first ? { body: first.body } : { error: "GitHub returned no submitted comments." };
       } catch (error) {

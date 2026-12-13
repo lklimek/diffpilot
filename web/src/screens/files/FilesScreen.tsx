@@ -141,6 +141,7 @@ export function FilesScreen() {
   return (
     <FilesView
       key={JSON.stringify([analysisId, reader?.sessionScope])}
+      scope={reader?.sessionScope}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}
@@ -163,6 +164,7 @@ function Shell({ login, children }: { login: string | null; children: ReactNode 
 }
 
 interface FilesViewProps {
+  scope: number | undefined;
   analysisId: AnalysisId;
   tour: Tour;
   files: FilesResponse;
@@ -189,7 +191,7 @@ function subjectLines(
   return { side: l.side, from: l.start_line, to: l.end_line };
 }
 
-function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: FilesViewProps) {
+function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login }: FilesViewProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -198,8 +200,8 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
   const askStatus = useAskLineStatuses();
   const pending = usePendingReview(analysisId);
   const comments = useCommentActions(analysisId);
-  const work = useFlowWork(analysisId);
-  const setViewed = useSetFileViewed(analysisId);
+  const work = useFlowWork(analysisId, scope);
+  const setViewed = useSetFileViewed(analysisId, scope);
   const [unresolved, setUnresolved] = useUnresolvedPosts(analysisId, login);
   const drafts = useCommentDrafts(analysisId, login);
   const [layout, setLayoutState] = useState(loadLayout);

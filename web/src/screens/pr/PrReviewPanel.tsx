@@ -55,7 +55,7 @@ export function PrReviewPanel({
             Try again
           </button>
         </Tooltip>
-        {liveId && <LiveReview analysisId={liveId} />}
+        {liveId && <LiveReview scope={scope} analysisId={liveId} />}
       </>
     );
   }
@@ -157,6 +157,7 @@ export function PrReviewPanel({
       )}
       {liveId && (
         <LiveReview
+          scope={scope}
           analysisId={liveId}
           cancelledAction={
             !moved ? (

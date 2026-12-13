@@ -405,13 +405,15 @@ export function useSaveBrowserTimeZone(
  * The user's Slack names (Settings › GitHub sync) for Copy for Slack (K19). A cache entry of its own: the Settings form
  * starts from its own read, never from this one.
  */
-export const useSlackNames = (enabled: boolean) =>
-  useQuery({
-    queryKey: ["dashboard-slack-names"],
-    queryFn: api.getDashboardSettings,
+export const useSlackNames = (enabled: boolean) => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["dashboard-slack-names", scope],
+    queryFn: scope === undefined ? skipToken : () => api.getDashboardSettings(scope),
     select: (view) => view.settings.slack_names,
     enabled,
   });
+};
 
 /** Hide persists server-side; invalidation also refreshes the navigation count. */
 export function useHideMention() {
