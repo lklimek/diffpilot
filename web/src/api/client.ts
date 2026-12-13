@@ -368,8 +368,8 @@ export function createApiClient(baseUrl = "") {
       await new Promise((resolve) => setTimeout(resolve, retryAfterMs(response)));
       response = await send(name, options, requestCsrf());
     }
-    // A logout confirmation belongs to the session that sent it, even after a replacement was verified.
-    if (name === "authLogout" && response.status === 204) return response;
+    // Logout interprets its own POST result, even if a replacement session arrived in the meantime.
+    if (name === "authLogout" && (response.status === 204 || response.status === 401)) return response;
     if (scoped) {
       requestCsrf();
       if (response.status === 401) {
@@ -467,7 +467,15 @@ export function createApiClient(baseUrl = "") {
     /** Retires this reader on confirmed logout, before checking who is signed in next. */
     logout: async (body: LogoutRequest, scope: number, onRevoked: () => void) => {
       const response = await request("authLogout", { body, sessionScope: scope });
-      if (response.status !== 204) throw await errorOf(response);
+      if (response.status !== 204) {
+        const error = await errorOf(response);
+        if (response.status !== 401 || error.code !== "unauthenticated") throw error;
+        // An already-ended session confirms only ordinary sign-out, never token revocation.
+        if (body.everywhere) {
+          if (sessionScope === scope) await getBrowserSession().catch(() => undefined);
+          throw error;
+        }
+      }
       onRevoked();
       if (sessionScope !== scope) return;
       lastSessionRead = ++sessionRead;

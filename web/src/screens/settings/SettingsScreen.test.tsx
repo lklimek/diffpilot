@@ -198,6 +198,8 @@ it("Sign out of a session that already ended (401) still clears the drafts and s
 });
 
 it("Sign out everywhere on an ended session (401) does not pass for success: the tokens were not revoked", async () => {
+  const draft = "diffpilot.comment-drafts.alice.ended";
+  sessionStorage.setItem(draft, '{"line":"keep"}');
   server.use(
     http.post("/auth/logout", () => {
       setScenario("signed-out");
@@ -213,6 +215,8 @@ it("Sign out everywhere on an ended session (401) does not pass for success: the
   expect(screen.getByRole("alert")).toHaveTextContent(
     "Not signed out: your session had already ended, so nothing was revoked. Other sessions and personal access tokens still work; sign in and choose Sign out everywhere again.",
   );
+  expect(sessionStorage.getItem(draft)).toContain("keep");
+  sessionStorage.removeItem(draft);
   window.sessionStorage.clear();
 });
 

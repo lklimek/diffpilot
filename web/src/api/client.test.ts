@@ -31,6 +31,33 @@ describe("routePath", () => {
 });
 
 describe("api client", () => {
+  it.each(["profile", "everywhere", "other failure"])(
+    "does not confirm ordinary logout from a %s 401",
+    async (failure) => {
+      const client = createApiClient(BASE);
+      server.use(me("current"));
+      const { sessionScope } = await client.getBrowserSession();
+      const ended = () => HttpResponse.json({ code: "unauthenticated", message: "Ended" }, { status: 401 });
+      server.use(
+        http.post(`${BASE}/auth/logout`, () => {
+          if (failure === "profile")
+            return HttpResponse.json({ code: "csrf_rejected", message: "Changed" }, { status: 403 });
+          if (failure === "other failure")
+            return HttpResponse.json({ code: "internal", message: "Unexpected" }, { status: 401 });
+          return ended();
+        }),
+        http.get(`${BASE}/api/v1/me`, ended),
+      );
+      let revoked = false;
+      await expect(
+        client.logout({ everywhere: failure === "everywhere" }, sessionScope, () => {
+          revoked = true;
+        }),
+      ).rejects.toMatchObject({ status: 401 });
+      expect(revoked).toBe(false);
+    },
+  );
+
   it("sends the CSRF token from /api/v1/me on mutating routes", async () => {
     let header: string | null = "unset";
     server.use(

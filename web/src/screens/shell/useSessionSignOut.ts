@@ -26,21 +26,15 @@ export function useSessionSignOut(login: string | null) {
     (everywhere: boolean) => {
       if (!login || scope === undefined || pending) return;
       const drafts = beginDraftLogout(login, () => api.currentSessionScope() === scope);
-      const signedOut = (alreadyEnded: boolean) => {
+      const signedOut = () => {
         if (!api.sessionEndedFrom(scope)) return;
         leavingScope.current = scope;
-        if (alreadyEnded) drafts.revoke();
         client.clear();
         void navigate(MY_WORK_PATH, { replace: true });
       };
       // Confirmed sign-out still completes when its reader-keyed review screen unmounts.
       void mutateAsync({ everywhere, scope, onRevoked: drafts.revoke })
-        .then(
-          () => signedOut(false),
-          (error: unknown) => {
-            if (!everywhere && error instanceof ApiError && error.status === 401) signedOut(true);
-          },
-        )
+        .then(signedOut, () => undefined)
         .finally(drafts.finish);
     },
     [client, pending, login, mutateAsync, navigate, scope],
@@ -49,7 +43,11 @@ export function useSessionSignOut(login: string | null) {
   const everywhere = (ownMutation || ended) && variables?.everywhere === true;
   const visibleError = ownMutation || ended ? error : null;
   const errorText =
-    ended && everywhere && visibleError instanceof ApiError && visibleError.status === 401
+    ended &&
+    everywhere &&
+    visibleError instanceof ApiError &&
+    visibleError.status === 401 &&
+    visibleError.code === "unauthenticated"
       ? "your session had already ended, so nothing was revoked. Other sessions and personal access tokens still work; sign in and choose Sign out everywhere again."
       : visibleError instanceof ApiError
         ? visibleError.message
