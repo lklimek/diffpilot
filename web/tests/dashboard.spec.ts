@@ -114,6 +114,13 @@ test.describe("My work (msw)", () => {
     await expect(snoozed).toHaveCount(0);
     await alarm.getByRole("button", { name: "Remove P0" }).click();
     await expect(wakeTime).toHaveText(original);
+    const repeated = await page.evaluate(async () =>
+      fetch("/api/v1/dashboard/items/acme~platform~issue~1187/p0-suppression", {
+        method: "PUT",
+        headers: { "X-CSRF-Token": "fixture-csrf-token-482" },
+      }).then((response) => response.status),
+    );
+    expect(repeated).toBe(204);
   });
 
   test("normal: shell, ranked list with every kind on, side panel, keyboard tooltips", async ({ page }) => {

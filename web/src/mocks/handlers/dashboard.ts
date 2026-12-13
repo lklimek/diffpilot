@@ -889,11 +889,12 @@ export const wakeDashboardItem = route("wakeDashboardItem", ({ params }) => {
 });
 
 export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) => {
-  const item = current().items.items.find((row) => row.key === params.key);
+  const key = String(params.key);
+  const item = withV14(fromScript()).items.items.find((row) => row.key === key);
   if (!item) return apiError(404, "not_found", "The requested item was not found.");
-  if (!item.p0_suppressed && item.score.tier !== "p0")
+  if (!suppressedAlarms.has(key) && !item.p0_suppressed && item.score.tier !== "p0")
     return apiError(409, "conflict", "This item no longer has a P0 alarm.");
-  suppressedAlarms.add(item.key);
+  suppressedAlarms.add(key);
   return new HttpResponse(null, { status: 204 });
 });
 
