@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { FormRow } from "../../settings/FormRow";
 import { HelpTip } from "../../settings/HelpTip";
+import { SETTINGS_HELP } from "../../settings/settingsHelp";
 import { ERROR, FIELD } from "./look";
 import type { FieldErrors } from "./validation";
 
@@ -33,10 +34,7 @@ export function ScheduleGroup({ enabled, time, timeZone, errors, onChange }: Sch
   const zones = timeZone === "" || ZONES.includes(timeZone) ? ZONES : [timeZone, ...ZONES];
   return (
     <>
-      <p className="text-xs text-muted">
-        Runs once a night; judges only items never judged. Updates in between come from GitHub events and
-        Refresh.
-      </p>
+      <p className="text-xs text-muted">{SETTINGS_HELP.schedule_enabled.what}</p>
       <FormRow label="Run nightly scan" htmlFor={`${id}-enabled`} help={<HelpTip topic="schedule_enabled" />}>
         <input
           id={`${id}-enabled`}

@@ -52,6 +52,9 @@ export const BUILT_IN_CHECK_TEXT =
 /** Name of the dashboard group for owners listed when GitHub search refuses an account. */
 export const SEARCH_REFUSED_GROUP = "When GitHub search refuses an account";
 
+const RETENTION =
+  "up to 30 days from the last time you signed in or saved your LLM language, whichever came later";
+
 const HELP = {
   sign_out: {
     section: "Account",
@@ -62,7 +65,7 @@ const HELP = {
     empty: "Your unsent comment drafts in this tab are removed. Your GitHub pending review stays on GitHub.",
     example: "Sign out on a shared computer before you leave it.",
     details: [
-      "If you have watched pull requests or the nightly scan is on with a saved time zone, the server keeps your GitHub sign-in for up to 30 days after your last sign-in. After that, sign in again to resume these checks.",
+      `If you have watched pull requests or the nightly scan is on with a saved time zone, the server keeps your GitHub sign-in after your last session ends. The limit is ${RETENTION}. After that, sign in again to resume these checks.`,
       "Personal access tokens keep working after Sign out.",
     ],
   },
@@ -151,7 +154,7 @@ const HELP = {
     section: "LLM & usage",
     title: "Language of LLM texts",
     what: "The language of explanations, questions and assessments the LLM writes for you.",
-    when: "An analysis and its Ask answers keep the language chosen when the analysis started. Changing the language makes existing My work judgements outdated. Refresh updates facts and can judge new items. To update existing ranking texts, click the item's outdated badge or use Refresh and re-judge outdated.",
+    when: "An analysis and its Ask answers keep the language chosen when the analysis started. After a language change, My work can keep provisional points for a pull request assessed in another language. Click Needs assessment on each such pull request to get the text in your language. Refresh and re-judge outdated skips these pull requests. Use it to update items marked outdated, or click an individual outdated badge.",
     empty: "English.",
     limits: "English, Polski or Русский.",
     example: "Polski, then analyse the pull request again to get its texts in Polish.",
@@ -248,7 +251,7 @@ const HELP = {
     details: [
       "Format: the JSON files of https://github.com/dashpay/stale_prs_are_bad (folder policies/). The tool reads only areas: a list of objects with paths, owners and reviewers. The paths of every area that names you or a linked login as owner or reviewer are yours; a path matches every file that starts with it.",
       "What counts: a pull request whose changes in your paths are only comments or docs, or only a few code lines (fewer than 12 distinct code lines, or fewer than 8 in any one file), is left out of Needs you, unless it is directed at you: your own (or a linked login's), assigned to you, or with your review requested directly. A review requested only from one of your teams does not count as directed. Excluded authors are left out whatever the policy says.",
-      "When the file cannot be read: pull requests directed at you stay as usual; those of others not directed at you stay in the list with ownership unverified, the LLM is asked whether they concern you and may leave them out (Excluded: judged outside your areas by the LLM), and What the scan missed names the file.",
+      "If the file cannot be read, What the scan missed names it. Pull requests directed at you stay as usual. Other qualifying pull requests stay in the list with ownership unverified. The LLM does not decide which pull requests belong in Needs you.",
       "Worked examples: dashpay/platform uses dashpay/stale_prs_are_bad with policies/platform.json; dashpay/tenderdash uses policies/tenderdash.json; dashpay/dash-evo-tool uses policies/dash-evo-tool.json. A repository without a policy file: leave both fields empty.",
     ],
   },
@@ -345,12 +348,12 @@ const HELP = {
   schedule_enabled: {
     section: "GitHub sync",
     title: "Run nightly scan",
-    what: "Runs once a night and judges only items never judged. Updates in between come from GitHub events and Refresh.",
+    what: "Runs once a night and can judge items without a usable assessment. Updates in between come from GitHub events and Refresh.",
     when: "At the local time below, with your GitHub sign-in.",
     empty: "On. It needs a time zone; without one it does not run.",
     example: "On, 06:00: My work is ready when you start.",
     details: [
-      "While it is on, the server keeps your GitHub sign-in for up to 30 days after your last sign-in. When the sign-in has ended, My work says the nightly scan needs you to sign in again.",
+      `With the nightly scan on and a time zone saved, the server keeps your GitHub sign-in after your last session ends for ${RETENTION}. My work tells you when you need to sign in again.`,
     ],
   },
   schedule_time: {
