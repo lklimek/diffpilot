@@ -42,6 +42,7 @@ import { getAnalysis } from "./get-analysis";
 import { getDiff } from "./get-diff";
 import { getDependencies } from "./get-dependencies";
 import { getFiles } from "./get-files";
+import { getSymbol } from "./get-symbol";
 import { getLines } from "./get-lines";
 import { authLogout, getMe } from "./get-me";
 import { getPendingReview } from "./get-pending-review";
@@ -85,6 +86,7 @@ export const handlers = [
   getAnalysis,
   getTour,
   getLines,
+  getSymbol,
   getDiff,
   getReviewState,
   putReviewState,

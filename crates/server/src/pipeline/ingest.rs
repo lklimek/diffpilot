@@ -83,6 +83,14 @@ pub(crate) async fn fetch_pull(
         .upsert(&session.tenant_id, repo.id, &pull.summary, Timestamp::now())
         .await?;
     let requests = state.db.pull_requests();
+    requests
+        .record_head_source(
+            &session.tenant_id,
+            pr_id,
+            &pull.summary.head_sha,
+            pull.head_source.as_ref(),
+        )
+        .await?;
     let repo_id = Some(pull.repo_github_id);
     if let Some((lifecycle, updated_at)) = pull.lifecycle
         && !requests

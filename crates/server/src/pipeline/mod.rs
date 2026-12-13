@@ -39,6 +39,7 @@ mod driver;
 pub mod files;
 pub mod ingest;
 pub mod lines;
+pub(crate) mod navigation;
 pub mod prepass;
 pub mod statistics;
 pub mod tour;

@@ -34,6 +34,7 @@ use crate::api::line_annotations::{
     LineAnnotations, LineAnnotationsQuery, SetLineAnnotationsRequest,
 };
 use crate::api::llm::LlmActivity;
+use crate::api::navigation::{ManualSymbolQuery, SymbolQuery, SymbolResponse};
 use crate::api::pr::{PrHistory, PrHistoryQuery, ResolvePrRequest, ResolvePrResponse};
 use crate::api::pr_analysis_work::{PrAnalysisWork, SetPrAnalysisWork};
 use crate::api::questions::{AnchoredAskRequest, AskQuestion, AskRequest};
@@ -140,6 +141,12 @@ pub const API_SCHEMAS: &[ApiSchema] = &[
     api_schema::<MyAnalyses>("my_analyses", &[routes::LIST_MY_ANALYSES]),
     api_schema::<AnalysisEvent>("analysis_event", &[routes::ANALYSIS_EVENTS]),
     api_schema::<Tour>("tour", &[routes::GET_TOUR]),
+    api_schema::<SymbolResponse>(
+        "symbol_response",
+        &[routes::GET_SYMBOL, routes::GET_PR_SYMBOL],
+    ),
+    api_schema::<SymbolQuery>("symbol_query", &[]),
+    api_schema::<ManualSymbolQuery>("manual_symbol_query", &[]),
     api_schema::<LinesResponse>(
         "lines_response",
         &[routes::GET_LINES, routes::GET_PR_FILE_LINES],
@@ -397,6 +404,9 @@ fn typescript_types() -> Result<String, GenerateError> {
     collector.visit::<Tour>();
     collector.visit::<RangeQuery>();
     collector.visit::<LinesResponse>();
+    collector.visit::<SymbolResponse>();
+    collector.visit::<SymbolQuery>();
+    collector.visit::<ManualSymbolQuery>();
     collector.visit::<DiffResponse>();
     collector.visit::<ReviewState>();
     collector.visit::<AskRequest>();

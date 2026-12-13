@@ -32,6 +32,7 @@ import { FLAG_LOOK, strongestFlag } from "../flag/flags";
 import { CHANGE_LOOK, changeLineText, flagBar, REMARK_LOOK } from "./changeLook";
 import { foldRuns, type Piece } from "./fold";
 import { buildSegments, type Segment, type Row } from "./rows";
+import { SymbolText, type SymbolLookup } from "./Symbols";
 import { CodeText, useTokens } from "./tokens";
 import { hiddenLines } from "./visibility";
 import { LineGithub, type LineGithubLink } from "./LineGithub";
@@ -57,6 +58,7 @@ export interface CodeViewProps {
   /** Reveal this line when this range opens, without stealing keyboard focus. */
   revealLine?: number;
   githubLine?: LineGithubLink;
+  symbolLookup?: SymbolLookup;
   /** Client-loaded context rendered in the same grid as the step's lines. */
   before?: readonly { lines: LinesResponse; kind: "expanded" | "leading" }[];
   after?: readonly { lines: LinesResponse; kind: "expanded" | "leading" }[];
@@ -178,6 +180,7 @@ interface LineContext {
   touchKey: string | null;
   onTouchLine: (key: string) => void;
   githubLine?: LineGithubLink;
+  symbolLookup?: SymbolLookup;
   onLineAction?: (target: CommentTarget, how: { extend: boolean }) => void;
   onAskLine?: (target: CommentTarget) => void;
   askStatus?: AskStatusAtLine;
@@ -417,7 +420,11 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
           )}
         </span>
         <code className="pr-4 whitespace-pre">
-          <CodeText text={text} tokens={tokens} />
+          {ctx.symbolLookup ? (
+            <SymbolText text={text} tokens={tokens} side={side} line={line} lookup={ctx.symbolLookup} />
+          ) : (
+            <CodeText text={text} tokens={tokens} />
+          )}
           {commenting && (
             <span className="ml-2.5 font-sans text-[11.5px] font-bold text-accent">
               ✎ commenting on this line
@@ -751,6 +758,7 @@ export function CodeView({
   hideContextChanges = true,
   revealLine,
   githubLine,
+  symbolLookup,
   before = NO_CONTEXT,
   after = NO_CONTEXT,
   beforeControl,
@@ -949,6 +957,7 @@ export function CodeView({
     touchKey,
     onTouchLine: setTouchKey,
     githubLine,
+    symbolLookup,
     onShowInInspector,
     onAskRemark,
     unrated: band === null,

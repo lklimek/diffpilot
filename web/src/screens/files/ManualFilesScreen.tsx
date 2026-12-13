@@ -110,7 +110,16 @@ function Admission({
   const location = useLocation();
   const [analysed] = useState(reply.analysis_id);
   const [opened, setOpened] = useState(reply);
-  if (analysed && !new URLSearchParams(location.search).has("manual")) {
+  const pin = new URLSearchParams(location.search);
+  if (
+    (pin.has("head_sha") && pin.get("head_sha") !== opened.pr.head_sha) ||
+    (pin.has("base_sha") && pin.get("base_sha") !== opened.pr.base_sha)
+  ) {
+    return (
+      <StatusMessage kind="error">This link points to an earlier revision of the pull request.</StatusMessage>
+    );
+  }
+  if (analysed && !pin.has("manual")) {
     return (
       <Navigate to={{ pathname: analysisPath(reply.pr, analysed, "files"), hash: location.hash }} replace />
     );

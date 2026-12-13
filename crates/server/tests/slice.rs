@@ -2216,6 +2216,34 @@ async fn analysing_all_remaining_flows_reruns_a_rejected_stored_flow() {
 }
 
 #[tokio::test]
+async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
+    let h = harness().await;
+    let id = h.seed_analysis().await;
+    let url =
+        format!("/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28");
+    let (status, symbol) = h.get(&url).await;
+    assert_eq!(status, StatusCode::OK, "{symbol}");
+    assert_eq!(
+        symbol["candidates"][0]["label"],
+        "rpc::client::RpcClient::build_request"
+    );
+    assert_eq!(symbol["candidates"][0]["line"], 113);
+    assert!(
+        symbol["candidates"][0]["documentation"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP request")
+    );
+    for invalid in [
+        url.replace("src/rpc/client.rs", "../escape.rs"),
+        url.replace("line=95", "line=0"),
+        url.replace("column=28", "column=2000000"),
+    ] {
+        assert_eq!(h.get(&invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
 async fn lines_caps_the_range() {
     let h = harness().await;
     let id = h.seed_analysis().await;
@@ -2332,6 +2360,8 @@ async fn unauthenticated_requests_get_401() {
     let id = h.seed_analysis().await;
     for (method, uri) in [
         ("GET", format!("/api/v1/analyses/{id}")),
+        ("GET",format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side=head&line=1&column=3")),
+        ("GET","/api/v1/prs/acme/node-client/482/files/symbol?path=src/lib.rs&side=head&line=1&column=3".to_owned()),
         ("GET", format!("/api/v1/analyses/{id}/tour")),
         (
             "GET",

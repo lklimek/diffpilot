@@ -14,6 +14,7 @@ use super::{Classified, FileSource, Generic, OtherSide, SymbolAt, TechError, Tec
 use crate::diff::Hunk;
 
 pub(super) mod conversions;
+pub(super) mod navigation;
 
 /// The built-in Rust plugin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,6 +35,16 @@ impl TechPlugin for Rust {
 
     fn call_hierarchy(&self, _symbol: &SymbolAt) -> Option<CallHierarchy> {
         None
+    }
+
+    fn symbol_lookup(
+        &self,
+        path: &str,
+        text: &str,
+        line: u32,
+        column: u32,
+    ) -> Option<navigation::SymbolLookup> {
+        navigation::lookup(path, text, line, column)
     }
 
     fn leading_context(&self, file: &FileSource<'_>, first_line: u32) -> Option<LineRange> {

@@ -73,6 +73,9 @@ import type {
   ItemPage,
   ItemQuery,
   LinesResponse,
+  SymbolQuery,
+  ManualSymbolQuery,
+  SymbolResponse,
   LineAnnotations,
   LineAnnotationsQuery,
   SetLineAnnotationsRequest,
@@ -452,6 +455,10 @@ export function createApiClient(baseUrl = "") {
     getFiles: (id: AnalysisId) => call<FilesResponse>("getFiles", { params: { id } }),
     getPrFiles: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
       call<ManualFilesResponse>("getPrFiles", { params: prParams(pr), sessionScope, signal }),
+    getSymbol: (id: AnalysisId, query: SymbolQuery) =>
+      call<SymbolResponse>("getSymbol", { params: { id }, query: { ...query } }),
+    getPrSymbol: (pr: PrRef, query: ManualSymbolQuery, sessionScope: number) =>
+      call<SymbolResponse>("getPrSymbol", { params: prParams(pr), query: { ...query }, sessionScope }),
     getPrFileLines: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>
       call<LinesResponse>("getPrFileLines", { params: prParams(pr), query: { ...query }, sessionScope }),
     getPrFileDiff: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>

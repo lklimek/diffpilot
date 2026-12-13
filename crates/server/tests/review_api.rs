@@ -1100,7 +1100,8 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
         .parse()
         .expect("fixture API URL");
     h.github_tokens(ALICE.1).await;
-    let pull = read_json(&fixtures().join("github/rest/pull.json"));
+    let mut pull = read_json(&fixtures().join("github/rest/pull.json"));
+    pull["response"]["head"]["repo"]["owner"]["login"] = serde_json::json!("fork-reader");
     Mock::given(method("GET"))
         .and(path("/api/repos/acme/node-client/pulls/482"))
         .and(header("authorization", "Bearer ghu_test_u-alice"))
@@ -1128,6 +1129,22 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     let (status, code) = h.get(&format!("{url}/lines?{query}")).await;
     assert_eq!(status, StatusCode::OK, "{code}");
     assert_eq!(code["lines"].as_array().expect("lines").len(), 8);
+    let symbol_query = format!(
+        "base_sha={}&head_sha={}&path=src%2Frpc%2Fclient.rs&side=head&line=95&column=28",
+        result.pr.base_sha.0, result.pr.head_sha.0
+    );
+    let symbol = format!("{url}/symbol?{symbol_query}");
+    let (status, definition) = h.get(&symbol).await;
+    assert_eq!(status, StatusCode::OK, "{definition}");
+    assert_eq!(definition["repository"]["owner"], "fork-reader");
+    assert_eq!(definition["commit"], result.pr.head_sha.0);
+    assert_eq!(definition["precise"], true);
+    assert_eq!(definition["candidates"][0]["line"], 113);
+    assert_eq!(definition["candidates"][0]["in_files"], true);
+    let (status, _) = h
+        .get(&symbol.replace(&result.pr.head_sha.0, &"0".repeat(40)))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     let (status, diff) = h.get(&format!("{url}/diff?{query}")).await;
     assert_eq!(status, StatusCode::OK, "{diff}");
     assert!(!diff["hunks"].as_array().expect("hunks").is_empty());

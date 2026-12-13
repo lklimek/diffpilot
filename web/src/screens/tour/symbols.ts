@@ -1,0 +1,51 @@
+import type { CodeRevision } from "../../api/queries";
+import type { LineSide, RepoRef, SymbolResponse } from "../../api/generated/types";
+import { filesHash } from "../../components/files/model";
+import { githubBlobUrl, type PrLinkBase } from "../../components/github/links";
+import type { SymbolResult } from "../../components/code-view/Symbols";
+import { analysisPath, prFilesPath } from "../pr/paths";
+
+const validRepo = (r: RepoRef) =>
+  /^[A-Za-z0-9-]{1,39}$/.test(r.owner) &&
+  /^[A-Za-z0-9_.-]{1,100}$/.test(r.name) &&
+  r.name !== "." &&
+  r.name !== "..";
+const validPath = (path: string) =>
+  path.length > 0 &&
+  path.length <= 3900 &&
+  path.split("/").every((p) => p && p !== "." && p !== "..") &&
+  !Array.from(path).some((c) => {
+    const code = c.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+
+/** Construct destinations locally from immutable source evidence, including manual revision pins. */
+export function symbolLinks(
+  pr: PrLinkBase,
+  revision: CodeRevision,
+  side: LineSide,
+  response: SymbolResponse,
+): SymbolResult {
+  const commit = side === "base" ? pr.base_sha : pr.head_sha;
+  if (response.commit !== commit || !/^[0-9a-f]{40}$/i.test(commit) || !validRepo(pr.repo))
+    throw new Error("Source revision changed");
+  const repository = response.repository ?? pr.repo;
+  const base =
+    typeof revision === "string"
+      ? analysisPath(pr, revision, "files")
+      : prFilesPath(pr) +
+        "?" +
+        new URLSearchParams({ manual: "1", base_sha: pr.base_sha, head_sha: pr.head_sha });
+  return {
+    precise: response.precise,
+    candidates: response.candidates.map((c) => {
+      let href = null;
+      if (validPath(c.path) && Number.isSafeInteger(c.line) && c.line > 0) {
+        if (c.in_files) href = base + filesHash({ file: c.path, side, line: c.line });
+        else if (validRepo(repository))
+          href = githubBlobUrl(repository, commit, c.path) + "#L" + String(c.line);
+      }
+      return { ...c, href, viaBase: !c.in_files && side === "head" && !response.repository };
+    }),
+  };
+}

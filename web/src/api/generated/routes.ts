@@ -21,6 +21,8 @@ export const routes = {
   retryAnalysis: { method: "POST", path: "/api/v1/analyses/{id}/retry", auth: "session_csrf" },
   getTour: { method: "GET", path: "/api/v1/analyses/{id}/tour", auth: "read" },
   getLines: { method: "GET", path: "/api/v1/analyses/{id}/lines", auth: "read" },
+  getSymbol: { method: "GET", path: "/api/v1/analyses/{id}/symbol", auth: "read" },
+  getPrSymbol: { method: "GET", path: "/api/v1/prs/{owner}/{name}/{number}/files/symbol", auth: "read" },
   getDiff: { method: "GET", path: "/api/v1/analyses/{id}/diff", auth: "read" },
   getReviewState: { method: "GET", path: "/api/v1/analyses/{id}/review-state", auth: "read" },
   putReviewState: { method: "PUT", path: "/api/v1/analyses/{id}/review-state", auth: "session_csrf" },

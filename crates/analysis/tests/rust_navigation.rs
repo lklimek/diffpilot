@@ -1,0 +1,145 @@
+//! Resolve only source-confirmed callable names at byte coordinates in the reviewed tree.
+use analysis::tech::plugin_for;
+
+const API: &str = r#"
+/// First paragraph.
+/** Second paragraph. */
+#[doc = "Last paragraph."]
+pub fn actual() {}
+pub struct Wallet;
+impl Wallet {
+    /// Opens a wallet.
+    pub fn open(&self) {}
+}
+pub struct Other;
+impl Other { pub fn open(&self) {} }
+"#;
+
+fn lookup(path: &str, source: &str, marker: &str) -> Option<analysis::tech::SymbolLookup> {
+    let byte = source.rfind(marker)?;
+    let before = &source[..byte];
+    let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
+    let column = before.rsplit('\n').next()?.len() as u32;
+    plugin_for(path).symbol_lookup(path, source, line, column)
+}
+
+#[test]
+fn imported_alias_resolves_at_utf8_byte_column_and_collects_all_outer_docs() {
+    let path = "packages/wallet/src/user.rs";
+    let target = "packages/wallet/src/api.rs";
+    let src = "use crate::api::actual as alias;\nfn run(){ /* Ł */ alias(); }";
+    let query = lookup(path, src, "alias()").expect("callable fixture");
+    assert!(query.paths.iter().any(|p| p == target));
+    let (found, _) = query.resolve([
+        (target, API),
+        ("packages/wallet/src/lib.rs", "mod user; mod api;"),
+    ]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].line, 5);
+    assert_eq!(found[0].signature, "pub fn actual()");
+    assert_eq!(
+        found[0].documentation,
+        "First paragraph.\nSecond paragraph.\nLast paragraph."
+    );
+}
+
+#[test]
+fn typed_receiver_excludes_another_types_method() {
+    let path = "src/user.rs";
+    let src = "use crate::api::Wallet;\nfn run(w: &Wallet) { w.open(); }";
+    let query = lookup(path, src, "open()").expect("callable fixture");
+    let (found, _) = query.resolve([("src/api.rs", API), ("src/lib.rs", "mod user; mod api;")]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].documentation, "Opens a wallet.");
+}
+
+#[test]
+fn local_definition_or_call_resolves_without_documentation() {
+    let path = "src/lib.rs";
+    let src = "fn local() {}\nfn run() { local(); }";
+    for (line, column) in [(1, 3), (2, 11)] {
+        let q = plugin_for(path)
+            .symbol_lookup(path, src, line, column)
+            .unwrap();
+        assert_eq!(q.local.len(), 1);
+        assert!(q.local[0].documentation.is_empty());
+        assert_eq!(q.local[0].line, 1);
+    }
+}
+
+#[test]
+fn macro_generated_definition_gives_no_candidate_and_fields_are_not_calls() {
+    let path = "src/lib.rs";
+    let src = "make!(generated);\nfn run() { generated(); let _ = a.balance; }";
+    let q = lookup(path, src, "generated()").expect("callable fixture");
+    assert!(q.local.is_empty());
+    assert!(plugin_for(path).symbol_lookup(path, src, 2, 34).is_none());
+}
+
+#[test]
+fn explicit_path_and_unknown_receiver_do_not_collapse_same_names() {
+    let path = "src/lib.rs";
+    let s = "mod net { pub fn retry() {} }\nstruct One; impl One {fn retry(&self){}}\nstruct Two; impl Two {fn retry(&self){}}\nfn run(){ crate::net::retry(); unknown.retry(); }";
+    let q = lookup(path, s, "retry(); unknown").expect("callable fixture");
+    assert_eq!(q.local.len(), 1);
+    assert_eq!(q.local[0].label, "net::retry");
+    let q = lookup(path, s, "retry(); }").expect("callable fixture");
+    assert!(q.uncertain);
+    let mut names = q.local.into_iter().map(|d| d.label).collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["One::retry", "Two::retry"]);
+}
+
+#[test]
+fn source_budget_prevents_parsing_and_non_rust_has_no_provider() {
+    let large = format!("fn run() {{}}{}", " ".repeat(1 << 20));
+    assert!(
+        plugin_for("src/lib.rs")
+            .symbol_lookup("src/lib.rs", &large, 1, 3)
+            .is_none()
+    );
+    assert!(
+        plugin_for("app.ts")
+            .symbol_lookup("app.ts", "fn run(){}", 1, 3)
+            .is_none()
+    );
+}
+
+#[test]
+fn an_unlinked_conventional_file_cannot_override_a_path_attribute() {
+    let path = "src/user.rs";
+    let query = lookup(
+        path,
+        "use crate::api::actual; fn check(){actual();}",
+        "actual()",
+    )
+    .expect("callable fixture");
+    let (found, _) = query.resolve([
+        ("src/lib.rs", "mod user; #[path = \"other.rs\"] mod api;"),
+        ("src/api.rs", API),
+    ]);
+    assert!(found.is_empty());
+}
+
+#[test]
+fn a_callable_local_binding_cannot_borrow_the_module_functions_docs() {
+    let path = "src/lib.rs";
+    let s = "/// Wrong.\nfn run(){}\nfn caller(run: fn()) { run(); }";
+    assert!(plugin_for(path).symbol_lookup(path, s, 3, 23).is_none());
+}
+
+#[test]
+fn rustdoc_handles_raw_and_escaped_literals_without_expanding_macros() {
+    let src = r###"#[doc = r#"**Raw**"#]
+#[doc = "\u{141}\x41"]
+#[doc = include_str!("other.md")]
+fn documented(){}"###;
+    let q = lookup("src/lib.rs", src, "documented()").expect("callable fixture");
+    assert_eq!(q.local[0].documentation, "**Raw**\nŁA");
+}
+
+#[test]
+fn a_generic_receiver_cannot_resolve_to_an_unrelated_concrete_type() {
+    let src = "struct T; impl T {fn run(&self){}}\nfn caller<T>(value:T){ value.run(); }";
+    assert!(lookup("src/lib.rs", src, "run();").is_none());
+}

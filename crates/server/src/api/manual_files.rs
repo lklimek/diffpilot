@@ -21,6 +21,7 @@ use contracts::api::files::{
 use contracts::api::line_annotations::{
     LineAnnotations, LineAnnotationsQuery, SetLineAnnotationsRequest,
 };
+use contracts::api::navigation::{ManualSymbolQuery, SymbolQuery, SymbolResponse};
 use contracts::api::tour::{GithubThread, ThreadsStatus};
 use contracts::common::{PrRef, RepoRef};
 use contracts::ids::UserId;
@@ -134,6 +135,7 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(GET_PR_FILES.path, get(list))
         .route(GET_PR_FILE_LINES.path, get(code))
+        .route(contracts::routes::GET_PR_SYMBOL.path, get(symbol))
         .route(GET_PR_FILE_DIFF.path, get(diff))
         .route(SET_PR_FILE_VIEWED.path, put(set_viewed))
         .route(GET_PR_PENDING_REVIEW.path, get(pending))
@@ -545,4 +547,40 @@ async fn diff(
         .await
         .map(Json)
         .map_err(|error| failure(DiffApiError::from(error)))
+}
+
+async fn symbol(
+    State(state): State<AppState>,
+    ScopedReadSession(session): ScopedReadSession,
+    path: PrPath,
+    query: Result<Query<ManualSymbolQuery>, QueryRejection>,
+) -> ResultApi<Json<SymbolResponse>> {
+    let pr = subject(path)?;
+    let Query(query) = query.map_err(|e| failure(AnalysisApiError::from(e)))?;
+    let q = SymbolQuery {
+        path: query.path,
+        side: query.side,
+        line: query.line,
+        column: query.column,
+    };
+    super::lines::check_position(&q).map_err(failure)?;
+    let permit = crate::pipeline::navigation::reserve()
+        .await
+        .map_err(|e| failure(AnalysisApiError::from(e)))?;
+    let review = state
+        .manual_reviews
+        .load(&state, &session, &pr)
+        .await
+        .map_err(failure)?;
+    if review.pr.base_sha != query.base_sha || review.pr.head_sha != query.head_sha {
+        return Err(failure(ManualError::RevisionChanged));
+    }
+    let repo =
+        super::lines::symbol_repo(&state, &session.tenant_id, review.pr_id, &review.pr, q.side)
+            .await
+            .map_err(failure)?;
+    crate::pipeline::navigation::read(review.source(), q, repo, true, permit)
+        .await
+        .map(Json)
+        .map_err(|e| failure(AnalysisApiError::from(e)))
 }

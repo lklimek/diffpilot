@@ -125,6 +125,19 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   can wait for Initial analysis. A per-flow selection overrides that reader's all-flows choice. Withdrawing
   a selection affects unclaimed jobs only after other readers' and Watch requests are checked. Starts and
   withdrawals use the same runner queue and admission controls as their section actions.
+- **Rust definitions** are available on demand at `GET /api/v1/analyses/{id}/symbol` and
+  `GET /api/v1/prs/{owner}/{name}/{number}/files/symbol`. Both accept `path`, `side`, a one-based `line`
+  and zero-based UTF-8 byte `column`. The manual route also checks the displayed `base_sha` and `head_sha`.
+  The response identifies the commit and the sorted source candidates with qualified names, exact positions,
+  signatures, outer Rustdoc and Files visibility. An empty set means unresolved. A single candidate permits
+  direct navigation only when `precise` is true. Source Markdown is untrusted. Legacy or deleted head
+  repositories may be absent, in which case the UI links through the base repository at the same commit.
+  An authenticated lookup reads at most 1 MiB per file plus 2 MiB of related modules. Two lookups may run
+  concurrently. A bounded in-memory cache retains results for exact mirror, commit and position.
+  Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
+  supported. A macro, external crate, custom module path or unknown type can leave the result unresolved.
+  Hover or focus a callable in Files or Flows for its signature and documentation. Ctrl/Cmd-click opens its
+  definition in a new tab. Keyboard users can focus a callable and press Enter to select a candidate link.
 - **Ranges** (`lines`, `diff`): query `path`, `side` (`head` | `base`), `from`, `to`; `1 ≤ from ≤ to`,
   `to − from + 1 ≤ RangeQuery::MAX_LINES` (2000) else `range_too_large`; `to` is clamped to the file. The API
   never serves whole files (brief §7). `side=base` serves the base commit (deleted or emptied files, removed

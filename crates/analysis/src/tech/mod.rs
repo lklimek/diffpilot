@@ -17,6 +17,7 @@ pub use rust::conversions::{
     CONVERSION_PREFIXES, Candidate, CandidateKind, MAX_CANDIDATES, TypeOrigin,
     conversion_candidates, conversion_candidates_bounded, definition_line, definition_lines,
 };
+pub use rust::navigation::{SymbolDefinition, SymbolLookup};
 
 /// A language plugin.
 pub trait TechPlugin: Send + Sync {
@@ -29,6 +30,17 @@ pub trait TechPlugin: Send + Sync {
     fn classify(&self, file: &FileSource<'_>) -> Result<Vec<Classified>, TechError>;
     /// Callers and callees of a symbol; `None` when the plugin cannot tell.
     fn call_hierarchy(&self, symbol: &SymbolAt) -> Option<CallHierarchy>;
+    /// Plan a lookup at a 1-based line and zero-based UTF-8 byte column.
+    fn symbol_lookup(
+        &self,
+        _path: &str,
+        _text: &str,
+        _line: u32,
+        _column: u32,
+    ) -> Option<SymbolLookup> {
+        None
+    }
+
     /// Lines immediately above the item starting at the 1-based `first_line`.
     fn leading_context(&self, _file: &FileSource<'_>, _first_line: u32) -> Option<LineRange> {
         None

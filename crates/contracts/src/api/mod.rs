@@ -14,6 +14,7 @@ pub mod feedback;
 pub mod files;
 pub mod line_annotations;
 pub mod llm;
+pub mod navigation;
 pub mod pr;
 pub mod pr_analysis_work;
 pub mod questions;

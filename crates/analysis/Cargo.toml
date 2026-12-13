@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 contracts.workspace = true
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
 ra-ap-rustc_lexer.workspace = true
 regex.workspace = true
 serde.workspace = true
