@@ -25,6 +25,13 @@ const snooze = `/api/v1/dashboard/items/${row.key}/snooze`;
 const watch = "/api/v1/prs/acme/node-client/482/watch";
 const hide = `/api/v1/dashboard/mentions/${mention.id}/hide`;
 
+function sessionResponse(login: string) {
+  return HttpResponse.json(
+    { user: { login, language: "en" }, csrf_token: login },
+    { headers: { "X-Stream-Reader": `public-${login}` } },
+  );
+}
+
 it.each([
   ["Snooze", "/", "put", snooze],
   ["Wake", "/", "delete", snooze],
@@ -41,7 +48,7 @@ it.each([
   const tokens: (string | null)[] = [];
   const applied: string[] = [];
   server.use(
-    http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+    http.get("/api/v1/me", () => sessionResponse(login)),
     http.post(
       "/api/v1/prs/acme/node-client/482/comments/visit",
       () => new HttpResponse(null, { status: 204 }),
@@ -116,6 +123,7 @@ it.each([
 
   await user.click(await control());
   await waitFor(() => expect(applied).toEqual(["bob"]));
+  expect(tokens).toEqual(["alice", "bob"]);
 });
 
 it("waits for the new reader's own Watch state on the same PR", async () => {
@@ -126,7 +134,7 @@ it("waits for the new reader's own Watch state on the same PR", async () => {
     release = resolve;
   });
   server.use(
-    http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+    http.get("/api/v1/me", () => sessionResponse(login)),
     http.get("/api/v1/prs/acme/node-client/482", async ({ request }) => {
       reads.push(request.headers.get("X-CSRF-Token"));
       if (login === "bob") await waiting;
