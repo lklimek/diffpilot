@@ -269,7 +269,7 @@ pub async fn load(
         return Ok(None);
     };
     restore_bindings(state, tenant_id, user_id, &mut snapshot).await?;
-    admit_catalogues(state, tenant_id, user_id, &mut snapshot).await?;
+    admit_catalogues(state, user_id, &mut snapshot).await?;
     let settings = settings::effective(&state.db, tenant_id, user_id).await?;
     if settings.include_todos {
         let projects = settings.memcan_projects();
@@ -335,7 +335,6 @@ pub(super) async fn restore_bindings(
 /// Strip unverifiable catalogue fields before computing any ranking input, including known score parts.
 async fn admit_catalogues(
     state: &AppState,
-    tenant: &str,
     user: &str,
     snapshot: &mut Snapshot,
 ) -> Result<(), DbError> {
@@ -355,40 +354,39 @@ async fn admit_catalogues(
                 !issue.private,
                 &mut issue.facts.milestone_context,
             )
-        }))
-        .collect::<Vec<_>>();
-    let floor = catalogues
-        .iter()
-        .filter_map(|(id, public, ctx)| {
-            if *public && id.is_some() && ctx.public_repository_id == *id {
-                return None;
-            }
-            ctx.reader_access.map(|p| p.generation)
-        })
-        .min();
-    let versions = if let Some(floor) = floor {
-        state
-            .db
-            .dashboard()
-            .denial_versions(tenant, user, floor)
-            .await?
-    } else {
-        Default::default()
-    };
+        }));
+    let mut proofs = db::repo::dashboard::GithubProofFloors::default();
+    let mut reader_catalogues = Vec::new();
     let now = state.dashboard.now();
     for (repository, public, ctx) in catalogues {
         if public && repository.is_some() && ctx.public_repository_id == repository {
             continue;
         }
         ctx.public_repository_id = None;
-        if !ctx.reader_access.is_some_and(|p| {
+        let Some(proof) = ctx.reader_access.filter(|p| {
             Some(p.repository_id) == repository
                 && p.repository_id > 0
                 && super::judge::expires_at(p.observed_at) > now
-                && db::repo::dashboard::PrivateSource::catalogue_markers(p.repository_id)
-                    .iter()
-                    .all(|m| versions.get(m).is_none_or(|g| *g <= p.generation))
-        }) {
+        }) else {
+            *ctx = Default::default();
+            continue;
+        };
+        let markers = db::repo::dashboard::PrivateSource::catalogue_markers(proof.repository_id);
+        proofs.require(proof.generation, markers.iter().cloned());
+        reader_catalogues.push((ctx, proof, markers));
+    }
+    let versions = state
+        .db
+        .dashboard()
+        .github_denial_versions(user, &proofs)
+        .await?;
+    let now = state.dashboard.now();
+    for (ctx, proof, markers) in reader_catalogues {
+        if super::judge::expires_at(proof.observed_at) <= now
+            || markers
+                .iter()
+                .any(|m| versions.get(m).is_some_and(|g| *g > proof.generation))
+        {
             *ctx = Default::default();
         }
     }

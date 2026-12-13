@@ -21,60 +21,39 @@ type SourceVersions = BTreeMap<String, PendingSource>;
 #[derive(Default, Debug)]
 pub(in crate::repo) struct PendingDenials {
     serial: AtomicU64,
-    sources: Mutex<BTreeMap<(String, String), SourceVersions>>,
-    sign_ins: Mutex<BTreeMap<String, u64>>,
+    sources: Mutex<BTreeMap<String, SourceVersions>>,
     flush: tokio::sync::Mutex<()>,
 }
 impl PendingDenials {
-    fn register(
-        &self,
-        tenant: &str,
-        user: &str,
-        sources: BTreeSet<String>,
-        edit: Option<&Arc<IssueEdit>>,
-    ) {
+    fn register(&self, user: &str, sources: BTreeSet<String>, edit: Option<&Arc<IssueEdit>>) {
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
         let mut pending = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
-        let local = pending.entry((tenant.into(), user.into())).or_default();
+        let local = pending.entry(user.into()).or_default();
         for key in sources {
             // A coalesced earlier denial is independent of this edit.
             let edit = edit.filter(|_| !local.contains_key(&key)).cloned();
             local.insert(key, PendingSource { serial, edit });
         }
     }
-    fn current(&self, tenant: &str, user: &str) -> BTreeSet<String> {
-        let mut sources: BTreeSet<_> = self.local(tenant, user).into_keys().collect();
-        if self.sign_in(user).is_some() {
-            sources.insert(PrivateSource::SignIn.marker());
-        }
-        sources
-    }
-    fn sign_in(&self, user: &str) -> Option<u64> {
-        self.sign_ins
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(user)
-            .copied()
-    }
-    fn local(&self, tenant: &str, user: &str) -> SourceVersions {
+    fn sources(&self, user: &str) -> SourceVersions {
         self.sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(tenant.into(), user.into()))
+            .get(user)
             .cloned()
             .unwrap_or_default()
     }
-    fn committed(&self, tenant: &str, user: &str, written: &SourceVersions) {
+
+    fn committed(&self, user: &str, written: &SourceVersions) {
         let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
-        let scope = (tenant.into(), user.into());
-        if let Some(keys) = sources.get_mut(&scope) {
+        if let Some(keys) = sources.get_mut(user) {
             keys.retain(|key, source| {
                 written
                     .get(key)
                     .is_none_or(|old| old.serial != source.serial)
             });
             if keys.is_empty() {
-                sources.remove(&scope);
+                sources.remove(user);
             }
         }
     }
@@ -87,34 +66,27 @@ impl Db {
         tenant: &str,
         user: &str,
     ) -> tokio::task::JoinHandle<Result<(), DbError>> {
-        let serial = self.pending_denials.serial.fetch_add(1, Ordering::Relaxed);
-        self.pending_denials
-            .sign_ins
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(user.into(), serial);
-        let (db, tenant, user) = (self.clone(), tenant.to_owned(), user.to_owned());
-        tokio::spawn(async move { db.dashboard().flush_denials(&tenant, &user).await })
+        self.queue_source_denials(tenant, user, [PrivateSource::SignIn.marker()].into())
     }
 
     /// Register synchronously so cancellation of a GitHub aggregate cannot let a concurrent
     /// SQLite admission pass the observation. The detached writer survives its original reader.
     pub fn queue_source_denials(
         &self,
-        tenant: &str,
+        _tenant: &str,
         user: &str,
         sources: BTreeSet<String>,
     ) -> tokio::task::JoinHandle<Result<(), DbError>> {
-        self.pending_denials.register(tenant, user, sources, None);
-        let (db, tenant, user) = (self.clone(), tenant.to_owned(), user.to_owned());
-        tokio::spawn(async move { db.dashboard().flush_denials(&tenant, &user).await })
+        self.pending_denials.register(user, sources, None);
+        let (db, user) = (self.clone(), user.to_owned());
+        tokio::spawn(async move { db.dashboard().flush_denials(&user).await })
     }
 
     /// Fence the previous issue payload immediately. Only this edit can advance the
     /// new payload's evidence, and only if its read did not overlap another denial.
     pub fn queue_issue_change(
         &self,
-        tenant: &str,
+        _tenant: &str,
         user: &str,
         key: &ItemKey,
         observation: Option<(i64, i64)>,
@@ -127,10 +99,10 @@ impl Db {
             })
         });
         self.pending_denials
-            .register(tenant, user, [key.to_string()].into(), edit.as_ref());
-        let (db, tenant, user) = (self.clone(), tenant.to_owned(), user.to_owned());
+            .register(user, [key.to_string()].into(), edit.as_ref());
+        let (db, user) = (self.clone(), user.to_owned());
         tokio::spawn(async move {
-            db.dashboard().flush_denials(&tenant, &user).await?;
+            db.dashboard().flush_denials(&user).await?;
             Ok(edit.and_then(|e| e.renewed.get().copied()))
         })
     }
@@ -165,6 +137,20 @@ impl PrivateSource {
             Self::Repository(id) => format!("github:{id}"),
             Self::Catalogue(id) => format!("github:{id}:catalogue"),
             Self::Pull(id, n) => format!("github:{id}#{n}"),
+        }
+    }
+}
+
+/// Oldest eligible GitHub proof for each source consulted by a dashboard view.
+#[derive(Default)]
+pub struct GithubProofFloors(BTreeMap<String, i64>);
+
+impl GithubProofFloors {
+    /// Include each required source at the earliest generation where its denial matters.
+    pub fn require(&mut self, generation: i64, markers: impl IntoIterator<Item = String>) {
+        for marker in markers {
+            let floor = self.0.entry(marker).or_insert(generation);
+            *floor = (*floor).min(generation);
         }
     }
 }
@@ -323,35 +309,28 @@ impl Dashboard<'_> {
         .await?)
     }
 
-    async fn flush_denials(&self, tenant: &str, user: &str) -> Result<(), DbError> {
-        if self.pending.current(tenant, user).is_empty() {
+    async fn flush_denials(&self, user: &str) -> Result<(), DbError> {
+        if !self
+            .pending
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(user)
+        {
             return Ok(());
         }
         let _writer = self.pending.flush.lock().await;
-        if let Some(serial) = self.pending.sign_in(user) {
-            let mut tx = write_tx(self.pool).await?;
-            record_sign_in_denial(&mut tx, user).await?;
-            tx.commit().await?;
-            let mut pending = self
-                .pending
-                .sign_ins
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if pending.get(user) == Some(&serial) {
-                pending.remove(user);
-            }
-        }
-        let sources = self.pending.local(tenant, user);
+        let sources = self.pending.sources(user);
         if !sources.is_empty() {
-            self.record_source_denials(tenant, user, &sources).await?;
-            self.pending.committed(tenant, user, &sources);
+            self.record_source_denials(user, &sources).await?;
+            self.pending.committed(user, &sources);
         }
         Ok(())
     }
 
     /// A physical reader starts after its already observed denials are durable.
-    pub async fn reader_generation(&self, tenant: &str, user: &str) -> Result<i64, DbError> {
-        self.flush_denials(tenant, user).await?;
+    pub async fn reader_generation(&self, _tenant: &str, user: &str) -> Result<i64, DbError> {
+        self.flush_denials(user).await?;
         self.denial_generation().await
     }
 
@@ -367,7 +346,6 @@ impl Dashboard<'_> {
     /// The caller resolved these item keys or immutable source markers under the reader's credential.
     async fn record_source_denials(
         &self,
-        tenant: &str,
         user: &str,
         sources: &SourceVersions,
     ) -> Result<(), DbError> {
@@ -378,14 +356,14 @@ impl Dashboard<'_> {
             if let Some(edit) = &source.edit
                 && !sources.contains_key(&edit.repository)
                 && !sources.contains_key(&sign_in)
-                && latest_denial(&mut tx, tenant, user, &[key, &edit.repository, &sign_in]).await?
+                && latest_denial(&mut tx, user, &[key, &edit.repository, &sign_in]).await?
                     <= edit.floor
             {
                 renewals.insert(key.as_str(), edit);
             }
         }
-        let written = sqlx::query_as::<_, (String, i64)>("INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id,user_id,item_key) SELECT ?,?,value FROM json_each(?) RETURNING item_key,generation")
-            .bind(tenant).bind(user).bind(serde_json::to_string(&sources.keys().collect::<Vec<_>>())?).fetch_all(&mut *tx).await?;
+        let written = sqlx::query_as::<_, (String, i64)>("INSERT OR REPLACE INTO dashboard_private_pr_denials (user_id,item_key) SELECT ?,value FROM json_each(?) RETURNING item_key,generation")
+            .bind(user).bind(serde_json::to_string(&sources.keys().collect::<Vec<_>>())?).fetch_all(&mut *tx).await?;
         tx.commit().await?;
         for (key, generation) in written {
             if let Some(edit) = renewals.get(key.as_str()) {
@@ -402,8 +380,8 @@ impl Dashboard<'_> {
         user: &str,
         generation: i64,
     ) -> Result<std::collections::HashSet<String>, DbError> {
-        self.flush_denials(tenant, user).await?;
-        Ok(sqlx::query_scalar("SELECT item_key FROM dashboard_private_pr_denials WHERE tenant_id=? AND user_id=? AND generation>?")
+        self.flush_denials(user).await?;
+        Ok(sqlx::query_scalar("SELECT item_key FROM dashboard_private_pr_denials WHERE (tenant_id IS NULL OR tenant_id=?) AND user_id=? AND generation>?")
             .bind(tenant).bind(user).bind(generation).fetch_all(self.pool).await?.into_iter().collect())
     }
 
@@ -414,9 +392,50 @@ impl Dashboard<'_> {
         user: &str,
         generation: i64,
     ) -> Result<std::collections::BTreeMap<String, i64>, DbError> {
-        self.flush_denials(tenant, user).await?;
-        Ok(sqlx::query_as::<_,(String,i64)>("SELECT item_key,generation FROM dashboard_private_pr_denials WHERE tenant_id=? AND user_id=? AND generation>?")
+        self.flush_denials(user).await?;
+        Ok(sqlx::query_as::<_,(String,i64)>("SELECT item_key,generation FROM dashboard_private_pr_denials WHERE (tenant_id IS NULL OR tenant_id=?) AND user_id=? AND generation>?")
             .bind(tenant).bind(user).bind(generation).fetch_all(self.pool).await?.into_iter().collect())
+    }
+
+    /// Newer credential denials for the exact GitHub sources needed by this view.
+    pub async fn github_denial_versions(
+        &self,
+        user: &str,
+        proofs: &GithubProofFloors,
+    ) -> Result<BTreeMap<String, i64>, DbError> {
+        if proofs.0.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut versions = BTreeMap::new();
+        let pending = |versions: &mut BTreeMap<String, i64>| {
+            let all = self
+                .pending
+                .sources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(waiting) = all.get(user) {
+                for key in proofs.0.keys().filter(|key| waiting.contains_key(*key)) {
+                    versions.insert(key.clone(), i64::MAX);
+                }
+            }
+        };
+        // A writer can commit and clear its pending marker while the SQL read is in flight.
+        pending(&mut versions);
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT d.item_key,d.generation FROM json_each(?1) proof
+             CROSS JOIN dashboard_private_pr_denials d
+             WHERE d.tenant_id IS NULL AND d.user_id=?2 AND d.item_key=proof.key
+               AND d.generation>proof.value",
+        )
+        .bind(serde_json::to_string(&proofs.0)?)
+        .bind(user)
+        .fetch_all(self.pool)
+        .await?;
+        for (marker, generation) in rows {
+            versions.entry(marker).or_insert(generation);
+        }
+        pending(&mut versions);
+        Ok(versions)
     }
 
     /// Imports exactly the versions whose sources the caller verified, fencing concurrent replacement,
@@ -457,7 +476,7 @@ impl Dashboard<'_> {
             if let Some(sources) = admitted_sources(
                 &mut tx,
                 self.pending,
-                (tenant, user),
+                user,
                 &family,
                 &body,
                 version.proof,
@@ -509,14 +528,12 @@ impl Dashboard<'_> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut waiting = self.pending.current(tenant, user);
-        let mut tx = crate::repo::read_tx(self.pool).await?;
         let rows = sqlx::query("SELECT a.* FROM json_each(?1) k JOIN dashboard_shared_pr_assessments a
              ON a.tenant_id=?2 AND a.item_key=json_extract(k.value, '$[0]') AND a.family=json_extract(k.value, '$[1]')
              ORDER BY a.judged_at DESC, a.variant")
-            .bind(serde_json::to_string(keys)?).bind(tenant).fetch_all(&mut *tx).await?;
+            .bind(serde_json::to_string(keys)?).bind(tenant).fetch_all(self.pool).await?;
         let mut candidates = Vec::new();
-        let mut markers = BTreeSet::new();
+        let mut required = GithubProofFloors::default();
         for row in &rows {
             let item_key = ItemKey::parse(&row.try_get::<String, _>("item_key")?)
                 .map_err(|_| DbError::Corrupt { column: "item_key" })?;
@@ -534,7 +551,9 @@ impl Dashboard<'_> {
                     continue;
                 };
                 (public, groups) = admission;
-                markers.extend(groups.values().flatten().cloned());
+                for (&generation, markers) in &groups {
+                    required.require(generation, markers.iter().cloned());
+                }
                 body = answer.answer;
             }
             candidates.push((
@@ -554,21 +573,15 @@ impl Dashboard<'_> {
                 },
             ));
         }
-        let versions: BTreeMap<String, i64> = sqlx::query_as(
-            "SELECT item_key,generation FROM dashboard_private_pr_denials WHERE tenant_id=? AND user_id=?
-             AND item_key IN (SELECT value FROM json_each(?))",
-        ).bind(tenant).bind(user).bind(serde_json::to_string(&markers)?).fetch_all(&mut *tx).await?.into_iter().collect();
-        tx.commit().await?;
-        waiting.extend(self.pending.current(tenant, user));
+        let versions = self.github_denial_versions(user, &required).await?;
         let answers = candidates
             .into_iter()
             .filter_map(|(groups, answer)| {
                 groups
                     .iter()
                     .all(|(floor, keys)| {
-                        keys.iter().all(|k| {
-                            !waiting.contains(k) && versions.get(k).is_none_or(|v| v <= floor)
-                        })
+                        keys.iter()
+                            .all(|k| versions.get(k).is_none_or(|v| v <= floor))
                     })
                     .then_some(answer)
             })
@@ -588,14 +601,19 @@ pub(in crate::repo) async fn record_sign_in_denial(
     if version.is_some_and(|version| version < 51) {
         return Ok(());
     }
-    sqlx::query(
-        "INSERT OR REPLACE INTO dashboard_private_pr_denials(tenant_id,user_id,item_key)
+    if version.is_some_and(|version| version < 58) {
+        sqlx::query(
+            "INSERT OR REPLACE INTO dashboard_private_pr_denials(tenant_id,user_id,item_key)
                  SELECT tenant_id,user_id,? FROM memberships WHERE user_id=?",
-    )
-    .bind(PrivateSource::SignIn.marker())
-    .bind(user)
-    .execute(tx)
-    .await?;
+        )
+        .bind(PrivateSource::SignIn.marker())
+        .bind(user)
+        .execute(tx)
+        .await?;
+    } else {
+        sqlx::query("INSERT OR REPLACE INTO dashboard_private_pr_denials(user_id,item_key) SELECT id,? FROM users WHERE id=?")
+            .bind(PrivateSource::SignIn.marker()).bind(user).execute(tx).await?;
+    }
     Ok(())
 }
 
@@ -603,7 +621,7 @@ pub(in crate::repo) async fn record_sign_in_denial(
 async fn admitted_sources(
     tx: &mut Transaction<'static, Sqlite>,
     pending: &PendingDenials,
-    (tenant, user): (&str, &str),
+    user: &str,
     family: &str,
     body: &str,
     proof: Option<PrivateProof>,
@@ -647,7 +665,7 @@ async fn admitted_sources(
     }
     let keys: Vec<_> = keys.into_iter().collect();
     Ok(
-        (sources_current(tx, pending, tenant, user, proof.generation, &keys).await?
+        (sources_current(tx, pending, user, proof.generation, &keys).await?
             && now() < proof.expires_at)
             .then_some(manifest.sources),
     )
@@ -655,32 +673,29 @@ async fn admitted_sources(
 
 async fn latest_denial(
     tx: &mut Transaction<'static, Sqlite>,
-    tenant: &str,
     user: &str,
     keys: &[impl Serialize],
 ) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar(
         "SELECT COALESCE(MAX(generation),0) FROM dashboard_private_pr_denials
-         WHERE tenant_id=? AND user_id=? AND item_key IN (SELECT value FROM json_each(?))",
+         WHERE tenant_id IS NULL AND user_id=? AND item_key IN (SELECT value FROM json_each(?))",
     )
-    .bind(tenant)
     .bind(user)
     .bind(serde_json::to_string(&keys)?)
     .fetch_one(&mut **tx)
     .await?)
 }
 
-pub(super) async fn sources_current(
+async fn sources_current(
     tx: &mut Transaction<'static, Sqlite>,
     pending: &PendingDenials,
-    tenant: &str,
     user: &str,
     generation: i64,
     keys: &[String],
 ) -> Result<bool, DbError> {
-    let latest = latest_denial(tx, tenant, user, keys).await?;
-    let waiting = pending.current(tenant, user);
-    Ok(latest <= generation && keys.iter().all(|key| !waiting.contains(key)))
+    let latest = latest_denial(tx, user, keys).await?;
+    let waiting = pending.sources(user);
+    Ok(latest <= generation && keys.iter().all(|key| !waiting.contains_key(key)))
 }
 
 /// Check the floors of all original inputs in one database read and one pending-denial snapshot.
@@ -696,11 +711,11 @@ pub(super) async fn groups_current(
     }
     let revoked: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM json_each(?1) floor JOIN json_each(floor.value) marker
-         JOIN dashboard_private_pr_denials d ON d.tenant_id=?2 AND d.user_id=?3 AND d.item_key=marker.value
+         JOIN dashboard_private_pr_denials d ON (d.tenant_id IS NULL OR d.tenant_id=?2) AND d.user_id=?3 AND d.item_key=marker.value
          WHERE d.generation>CAST(floor.key AS INTEGER))",
     ).bind(serde_json::to_string(groups)?).bind(tenant).bind(user).fetch_one(&mut **tx).await?;
-    let waiting = pending.current(tenant, user);
-    Ok(!revoked && groups.values().flatten().all(|k| !waiting.contains(k)))
+    let waiting = pending.sources(user);
+    Ok(!revoked && groups.values().flatten().all(|k| !waiting.contains_key(k)))
 }
 
 impl SendSources {
@@ -826,17 +841,9 @@ pub(super) async fn save(
 ) -> Result<(), DbError> {
     for a in assessments {
         let body = serde_json::to_string(&a.body)?;
-        if admitted_sources(
-            tx,
-            pending,
-            (tenant, user),
-            &a.family,
-            &body,
-            a.version.proof,
-            &now,
-        )
-        .await?
-        .is_none()
+        if admitted_sources(tx, pending, user, &a.family, &body, a.version.proof, &now)
+            .await?
+            .is_none()
         {
             continue;
         }

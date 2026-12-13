@@ -5096,6 +5096,40 @@ async fn expired_issue_rejudge_requests_a_dashboard_refresh() {
 }
 
 #[tokio::test]
+async fn expired_payer_proof_skips_the_denial_lookup() {
+    let h = harness().await;
+    let proof = db::repo::dashboard::TargetProof {
+        repository_id: 42,
+        facts: "fixture".into(),
+        generation: 0,
+        expires_at: now(),
+        local: true,
+    };
+    let rows = [StoredJudgement {
+        item_key: key(1),
+        input_fingerprint: "fixture".into(),
+        input_version: JUDGE_INPUT_VERSION,
+        prompt_version: JUDGE_PROMPT_VERSION,
+        body: json!({"pull_proof": proof}),
+        refresh_id: None,
+        job_id: Some(JobId::new_random()),
+        model: "fixture".into(),
+        judged_at: now(),
+        last_seen_at: now(),
+        rejudge_requested_at: None,
+    }];
+    let scope = scope("u1");
+    let observed = Default::default();
+    let _only_connection = db::repo::testing::hold_write_lock(h.db()).await.unwrap();
+    tokio::select! {
+        biased;
+        result = shared::invalid_private_imports(&h.state, &scope, &[], &rows, &observed, None) =>
+            assert!(result.unwrap().grants.is_empty()),
+        () = std::future::ready(()) => panic!("an expired proof requested a database connection"),
+    }
+}
+
+#[tokio::test]
 async fn warm_private_import_revalidates_its_siblings_after_restart() {
     for lang in [LlmLanguage::En, LlmLanguage::Pl] {
         let dir = tempfile::tempdir().unwrap();

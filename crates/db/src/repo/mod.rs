@@ -166,7 +166,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The schema migrations in order, as `(version, description, SQL)`: the initial schema, then additive
 /// changes that upgrade an existing database in place.
-const MIGRATIONS: [(i64, &str, &str); 53] = [
+const MIGRATIONS: [(i64, &str, &str); 54] = [
     (1, "init", include_str!("../../migrations/0001_init.sql")),
     (
         2,
@@ -427,6 +427,11 @@ const MIGRATIONS: [(i64, &str, &str); 53] = [
         57,
         "dashboard_unproven_task_sources",
         include_str!("../../migrations/0057_dashboard_unproven_task_sources.sql"),
+    ),
+    (
+        58,
+        "dashboard_credential_denials",
+        include_str!("../../migrations/0058_dashboard_credential_denials.sql"),
     ),
 ];
 

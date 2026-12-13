@@ -22,11 +22,11 @@ use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transaction};
 
-pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 pub use shared::{
-    PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof, PublicSource,
-    Publication, SharedPrAssessment,
+    GithubProofFloors, PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof,
+    PublicSource, Publication, SharedPrAssessment,
 };
+pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
 use super::{Db, write_tx};
@@ -4242,6 +4242,124 @@ mod tests {
             last_seen_at: judged_at,
             rejudge_requested_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn credential_markers_fence_sibling_memberships_before_and_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_backed(dir.path()).await.unwrap();
+        seed_users(&db).await;
+        sqlx::query("INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't'), ('other', 'u1', 't'), ('other', 'u2', 't')")
+            .bind(T).execute(&db.pool).await.unwrap();
+        let marker = PrivateSource::Repository(42).marker();
+        let sources = SendSources {
+            groups: [(0, vec![marker.clone()])].into(),
+            ..Default::default()
+        };
+        let mut proofs = GithubProofFloors::default();
+        proofs.require(0, [marker.clone()]);
+        let mut held = write_tx(&db.pool).await.unwrap();
+        let writer = db.queue_source_denials(T, "u1", [marker].into());
+        for phase in ["pending", "committed"] {
+            let versions = db
+                .dashboard()
+                .github_denial_versions("u1", &proofs)
+                .await
+                .unwrap();
+            assert!(
+                versions.contains_key(&PrivateSource::Repository(42).marker()),
+                "{phase}"
+            );
+            assert!(
+                sources
+                    .current(&mut held, &db.pending_denials, "other", "u2", || at(0))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !sources
+                    .current(&mut held, &db.pending_denials, "other", "u1", || at(0))
+                    .await
+                    .unwrap(),
+                "{phase}"
+            );
+            held.commit().await.unwrap();
+            db.dashboard()
+                .reader_generation("other", "u1")
+                .await
+                .unwrap();
+            held = write_tx(&db.pool).await.unwrap();
+        }
+        held.commit().await.unwrap();
+        writer.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_marker_lookup_returns_only_the_requested_newer_denials() {
+        let db = db().await;
+        sqlx::query(
+            "INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't')",
+        )
+        .bind(T)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let sibling = PrivateSource::Pull(42, 2).marker();
+        let markers = (1..=64)
+            .map(|n| PrivateSource::Pull(42, n).marker())
+            .collect();
+        db.queue_source_denials(T, "u1", markers)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut proofs = GithubProofFloors::default();
+        proofs.require(0, [sibling.clone()]);
+        proofs.require(i64::MAX, [PrivateSource::Pull(42, 3).marker()]);
+        let versions = db
+            .dashboard()
+            .github_denial_versions("u1", &proofs)
+            .await
+            .unwrap();
+        assert_eq!(versions.keys().collect::<Vec<_>>(), [&sibling]);
+    }
+
+    #[tokio::test]
+    async fn credential_marker_migration_preserves_floors_and_preference_scope() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::repo::migrate(&pool, crate::repo::migration_count_through(57))
+            .await
+            .unwrap();
+        let db = Db::from_pool(pool);
+        seed_users(&db).await;
+        sqlx::raw_sql(
+            "INSERT INTO memberships (tenant_id, user_id, created_at) VALUES ('default', 'u1', 't'), ('other', 'u1', 't');
+             INSERT INTO dashboard_private_pr_denials (tenant_id, user_id, item_key, generation) VALUES
+                ('default','u1','github:42',3), ('other','u1','github:42',7),
+                ('default','u1','memcan:opt-out',9), ('other','u1','github:91',42);
+             DELETE FROM dashboard_private_pr_denials WHERE generation=42;"
+        ).execute(&db.pool).await.unwrap();
+        crate::repo::migrate(&db.pool, crate::repo::MIGRATIONS.len())
+            .await
+            .unwrap();
+        let dash = db.dashboard();
+        let local = dash.denial_versions(T, "u1", 0).await.unwrap();
+        assert_eq!(local.get(TODO_OPT_OUT), Some(&9));
+        let other = dash.denial_versions("other", "u1", 0).await.unwrap();
+        assert_eq!(other, [("github:42".into(), 7)].into());
+        sqlx::query("DELETE FROM memberships WHERE tenant_id='other' AND user_id='u1'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(dash.denial_versions(T, "u1", 0).await.unwrap(), local);
+        db.queue_source_denials(T, "u1", ["github:91".into()].into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dash.reader_generation(T, "u1").await.unwrap() > 42);
     }
 
     #[tokio::test]

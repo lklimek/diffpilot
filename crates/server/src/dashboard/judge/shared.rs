@@ -18,8 +18,8 @@ use contracts::{
 use db::{
     error::DbError,
     repo::dashboard::{
-        PrivateProof, PublicObservations, PublicProof, PublicSource, Publication,
-        SharedPrAssessment, StoredJudgement, TargetProof, TodoSource,
+        GithubProofFloors, PrivateProof, PublicObservations, PublicProof, PublicSource,
+        Publication, SharedPrAssessment, StoredJudgement, TargetProof, TodoSource,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -360,42 +360,53 @@ pub(super) async fn invalid_imports(
             invalid.affected.insert(row.item_key.clone());
         }
     }
-    let payer_proofs: Vec<_> = rows
-        .iter()
-        .filter_map(|row| {
-            row.job_id?;
-            let proof = TargetProof::deserialize(row.body.get("pull_proof")?).ok()?;
-            Some((&row.item_key, proof))
-        })
-        .collect();
-    let Some(floor) = admissions
-        .iter()
-        .map(|(_, a)| a.generation)
-        .chain(payer_proofs.iter().map(|(_, p)| p.generation))
-        .chain(
-            public
-                .iter()
-                .flat_map(|(_, sources)| sources.values().map(|p| p.generation)),
-        )
-        .min()
-    else {
+    let mut required = GithubProofFloors::default();
+    for (_, admission) in &admissions {
+        for (key, family) in &admission.sources {
+            if let Some((_, markers)) = private_import_source(key, family) {
+                required.require(admission.generation, markers);
+            }
+        }
+    }
+    for (_, sources) in &public {
+        for (key, proof) in sources {
+            required.require(proof.generation, proof.markers(key));
+        }
+    }
+    let mut payer_access = None;
+    for row in rows.iter().filter(|row| row.job_id.is_some()) {
+        let Some(proof) = row
+            .body
+            .get("pull_proof")
+            .and_then(|value| TargetProof::deserialize(value).ok())
+            .filter(|proof| proof.expires_at > state.dashboard.now())
+        else {
+            continue;
+        };
+        let access = payer_access
+            .get_or_insert_with(|| PrivateAccess::from_scan(candidates, None, 0, BTreeMap::new()));
+        if !access.denied_targets.contains(&row.item_key)
+            && access.current(&row.item_key, &proof, state.dashboard.now())
+        {
+            required.require(
+                proof.generation,
+                access.paid_markers(&row.item_key, Some(&proof)),
+            );
+            invalid.grants.insert(row.item_key.clone(), proof);
+        }
+    }
+    if admissions.is_empty() && public.is_empty() && invalid.grants.is_empty() {
         return Ok(invalid);
-    };
+    }
     let versions = state
         .db
         .dashboard()
-        .denial_versions(&scope.tenant_id, &scope.user_id, floor)
+        .github_denial_versions(&scope.user_id, &required)
         .await?;
-    if !payer_proofs.is_empty() {
-        let access = PrivateAccess::from_scan(candidates, None, floor, BTreeMap::new());
-        for (key, proof) in payer_proofs {
-            if !access.denied_targets.contains(key)
-                && proof.expires_at > state.dashboard.now()
-                && access.admitted(key, &proof, &versions)
-            {
-                invalid.grants.insert(key.clone(), proof);
-            }
-        }
+    if let Some(access) = payer_access {
+        invalid.grants.retain(|key, proof| {
+            proof.expires_at > state.dashboard.now() && access.admitted(key, proof, &versions)
+        });
     }
     for (key, sources) in public {
         for (source, proof) in sources {
@@ -420,18 +431,12 @@ pub(super) async fn invalid_imports(
         .collect();
     for (target, admission) in admissions {
         for (key, family) in &admission.sources {
-            let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) = (
-                db::repo::dashboard::PrivateImport::repository_id(family),
-                key.target(),
-            ) else {
+            let Some((id, markers)) = private_import_source(key, family) else {
                 invalid.affected.insert(target.clone());
                 continue;
             };
-            let denied = source_markers(key, id, number)
+            let denied = markers
                 .iter()
-                .chain(std::iter::once(
-                    &db::repo::dashboard::PrivateSource::SignIn.marker(),
-                ))
                 .any(|k| versions.get(k).is_some_and(|g| *g > admission.generation));
             if denied && key == target {
                 invalid.denied_targets.insert(target.clone());
@@ -505,6 +510,23 @@ fn source_markers(key: &ItemKey, id: i64, number: u32) -> [String; 3] {
         PrivateSource::Repository(id).marker(),
         PrivateSource::Pull(id, number).marker(),
     ]
+}
+
+fn private_import_source(key: &ItemKey, family: &str) -> Option<(i64, [String; 4])> {
+    let id = db::repo::dashboard::PrivateImport::repository_id(family)?;
+    let contracts::api::dashboard::ItemTarget::PullRequest { number, .. } = key.target() else {
+        return None;
+    };
+    let [item, repository, pull] = source_markers(key, id, number);
+    Some((
+        id,
+        [
+            item,
+            repository,
+            pull,
+            db::repo::dashboard::PrivateSource::SignIn.marker(),
+        ],
+    ))
 }
 
 pub(in crate::dashboard) fn expires_at(at: Timestamp) -> Timestamp {
