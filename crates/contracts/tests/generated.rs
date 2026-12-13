@@ -127,6 +127,26 @@ fn every_token_readable_route_has_a_response_schema() {
 }
 
 #[test]
+fn dashboard_schemas_describe_medium_and_large_size_ranges() {
+    let files = generated_files().expect("contracts generate");
+    for path in [
+        "schemas/api/dashboard_summary.schema.json",
+        "schemas/api/item_page.schema.json",
+    ] {
+        let file = files.iter().find(|file| file.path == path).expect("schema");
+        let schema: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        let sizes = schema["$defs"]["SizeMark"]["oneOf"].as_array().unwrap();
+        for (mark, description) in [
+            ("medium", "500 to 3999 changed lines."),
+            ("large", "4000 to 9999 changed lines."),
+        ] {
+            let size = sizes.iter().find(|size| size["const"] == mark).unwrap();
+            assert_eq!(size["description"], description, "{path}: {mark}");
+        }
+    }
+}
+
+#[test]
 fn imported_github_decision_schema_excludes_internal_marks() {
     let files = generated_files().expect("contracts generate");
     let file = files

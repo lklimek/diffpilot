@@ -906,9 +906,9 @@ pub enum SizeMark {
     Tiny,
     /// 150 to 499 changed lines.
     Small,
-    /// 500 to 2999 changed lines.
+    /// 500 to 3999 changed lines.
     Medium,
-    /// 3000 to 9999 changed lines.
+    /// 4000 to 9999 changed lines.
     Large,
     /// 10 000 changed lines or more.
     Huge,
