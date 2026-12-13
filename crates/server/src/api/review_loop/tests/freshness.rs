@@ -128,6 +128,51 @@ async fn history_lifecycle_conflict() -> World {
 }
 
 #[tokio::test]
+async fn lifecycle_retry_updates_navigation_to_the_new_heads_fork() {
+    let w = history_lifecycle_conflict().await;
+    for (head, owner, updated_at) in [
+        (HEAD, "old-fork", "2026-11-12T08:00:00Z"),
+        (NEW_HEAD, "current-fork", UPDATED),
+    ] {
+        let pull = json!({
+            "number":482, "title":"Test", "html_url":"https://github.com/acme/node-client/pull/482",
+            "user":{"login":"author"}, "state":"open", "updated_at":updated_at,
+            "base":{"sha":HEAD, "repo":{"id":REPO_ID, "private":false,
+                "owner":{"login":"acme"}, "name":"node-client"}},
+            "head":{"sha":head, "repo":{"owner":{"login":owner}, "name":"node-client"}}
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/repos/acme/node-client/pulls/482"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pull))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&w.server)
+            .await;
+    }
+    let (status, body) = w
+        .post(
+            "/api/v1/pr/resolve",
+            json!({"url":"https://github.com/acme/node-client/pull/482"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = w.state.db.pull_requests();
+    let id = w.pr_id().await;
+    assert!(!requests.lifecycle_needs_read(id).await.unwrap());
+    for (head, owner) in [(HEAD, None), (NEW_HEAD, Some("current-fork"))] {
+        let source = requests
+            .head_source(DEFAULT_TENANT, id, &contracts::ids::CommitSha(head.into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            source.as_ref().map(|repo| repo.owner.as_str()),
+            owner,
+            "{head}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn conflicting_lifecycle_signals_refresh_history_without_an_active_watch_or_reader() {
     let w = history_lifecycle_conflict().await;
     let mut probe = super::watching::probe_answer(UPDATED);
