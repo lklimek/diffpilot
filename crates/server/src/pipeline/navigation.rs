@@ -3,7 +3,7 @@ mod ctags;
 #[cfg(test)]
 mod ctags_bench_tests;
 mod package;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -196,24 +196,15 @@ impl Resolver {
     }
 }
 
-/// The only revision metadata a Rust hover needs. Missing paths are outside Files, false entries are hidden.
+/// Keep each changed path once, with its Files visibility on each side.
 #[derive(Debug, Default)]
-pub(crate) struct Visibility {
-    head: std::collections::BTreeMap<String, bool>,
-    base: std::collections::BTreeMap<String, bool>,
-}
+pub(crate) struct Visibility(BTreeMap<Box<str>, [Option<bool>; 2]>);
 impl Visibility {
-    fn side(&self, side: LineSide) -> &std::collections::BTreeMap<String, bool> {
-        match side {
-            LineSide::Head => &self.head,
-            LineSide::Base => &self.base,
-        }
+    fn get(&self, side: LineSide, path: &str) -> Option<bool> {
+        self.0.get(path)?[side as usize]
     }
-    fn side_mut(&mut self, side: LineSide) -> &mut std::collections::BTreeMap<String, bool> {
-        match side {
-            LineSide::Head => &mut self.head,
-            LineSide::Base => &mut self.base,
-        }
+    fn set(&mut self, side: LineSide, path: &str, visible: bool) {
+        self.0.entry(path.into()).or_default()[side as usize] = Some(visible);
     }
     pub(crate) fn from_diff(
         files: &[analysis::diff::FileDiff],
@@ -223,12 +214,12 @@ impl Visibility {
         for file in files {
             for side in [LineSide::Head, LineSide::Base] {
                 if let Some(path) = file.path_on(side) {
-                    out.side_mut(side).insert(path.to_owned(), true);
+                    out.set(side, path, true);
                 }
             }
         }
         for item in &prepass.not_rendered {
-            out.side_mut(item.side).insert(item.file.clone(), false);
+            out.set(item.side, &item.file, false);
         }
         out
     }
@@ -339,12 +330,11 @@ fn project_response(
     side: LineSide,
     found: Found,
 ) -> SymbolResponse {
-    let membership = visibility.side(side);
     let candidates: Vec<_> = found
         .definitions
         .into_iter()
         .filter_map(|d| {
-            let in_files = match membership.get(&d.path) {
+            let in_files = match visibility.get(side, &d.path) {
                 Some(false) => return None,
                 Some(true) => true,
                 None => false,
@@ -378,8 +368,7 @@ impl Resolver {
         manual: bool,
         permit: LookupPermit,
     ) -> Result<SymbolResponse, LinesError> {
-        let membership = view.visibility.side(query.side);
-        match membership.get(&query.path) {
+        match view.visibility.get(query.side, &query.path) {
             Some(false) => return Err(LinesError::NotRendered),
             None if manual => return Err(LinesError::FileNotFound),
             _ => {}
@@ -402,13 +391,12 @@ impl Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analysis::diff::{FileDiff, FileStatus};
+    use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
     use std::{fs, process::Command};
 
     #[test]
-    fn visibility_tracks_both_sides_of_renames_and_hidden_destinations() {
-        use analysis::diff::{FileDiff, FileStatus};
-        use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
-
+    fn visibility_tracks_renames_and_hidden_paths_on_each_side() {
         let repo = RepoRef {
             owner: "test".into(),
             name: "fixture".into(),
@@ -429,19 +417,17 @@ mod tests {
             });
         }
         let visible = Visibility::from_diff(&files, &data);
-        assert_eq!(
-            visible.head.into_iter().collect::<Vec<_>>(),
-            [("new.rs".into(), true), ("new.txt".into(), true)]
-        );
-        assert_eq!(
-            visible.base.into_iter().collect::<Vec<_>>(),
-            [
-                ("hidden.rs".into(), false),
-                ("hidden.rs.txt".into(), false),
-                ("old.rs".into(), true),
-                ("old.txt".into(), true),
-            ]
-        );
+        for (path, head, base) in [
+            ("new.rs", Some(true), None),
+            ("new.txt", Some(true), None),
+            ("old.rs", None, Some(true)),
+            ("old.txt", None, Some(true)),
+            ("hidden.rs", None, Some(false)),
+            ("hidden.rs.txt", None, Some(false)),
+        ] {
+            assert_eq!(visible.get(LineSide::Head, path), head, "{path}");
+            assert_eq!(visible.get(LineSide::Base, path), base, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -465,7 +451,7 @@ mod tests {
             .unwrap();
     }
     #[tokio::test]
-    async fn pinned_git_lookups_separate_base_and_head_and_return_exact_out_of_diff_definition() {
+    async fn pinned_git_lookups_project_custom_extension_definitions_by_side() {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let out = Command::new("git")
@@ -521,7 +507,7 @@ mod tests {
         };
         // A plan with no processing time left fails in the real confirmation and cache path.
         let mut exhausted = SymbolLookup::default();
-        exhausted.paths.push("src/api.rs".to_owned());
+        exhausted.paths.push("src/api.inc".to_owned());
         assert!(matches!(
             resolver
                 .confirm(dir.path(), &base, cold, exhausted, reserve().await.unwrap())
@@ -561,8 +547,6 @@ mod tests {
             base_sha: base,
             head_sha: head,
         };
-        use analysis::diff::{FileDiff, FileStatus};
-        use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
         let files = ["src/user.rs", "src/api.inc"].map(|path| FileDiff {
             path: path.into(),
             old_path: None,
@@ -570,8 +554,8 @@ mod tests {
             binary: false,
             hunks: vec![],
         });
-        let mut prepass = prepass(&pr.repo, &files, &[], &|_, _| None).unwrap();
-        prepass.not_rendered.push(NotRendered {
+        let mut data = prepass(&pr.repo, &files, &[], &|_, _| None).unwrap();
+        data.not_rendered.push(NotRendered {
             file: "src/api.inc".into(),
             side: LineSide::Head,
             reason: NotRenderedReason::Generated,
@@ -579,7 +563,7 @@ mod tests {
         let mut view = Prepared {
             base_sha: pr.base_sha.clone(),
             mirror: dir.path().to_owned(),
-            visibility: Visibility::from_diff(&files, &prepass),
+            visibility: Visibility::from_diff(&files, &data),
         };
         let query = SymbolQuery {
             path: "src/user.rs".into(),
@@ -600,13 +584,19 @@ mod tests {
                 if side == LineSide::Head {
                     assert!(!response.precise && response.candidates.is_empty());
                 } else {
+                    assert_eq!(response.commit, pr.base_sha);
                     assert!(response.precise && response.candidates[0].in_files);
                     assert_eq!(response.candidates[0].documentation, "Previous.");
                     assert_eq!(response.candidates[0].path, "src/api.inc");
                 }
             }
         }
-        view.visibility.head.insert("src/user.rs".into(), false);
+        data.not_rendered.push(NotRendered {
+            file: query.path.clone(),
+            side: query.side,
+            reason: NotRenderedReason::Generated,
+        });
+        view.visibility = Visibility::from_diff(&files, &data);
         assert!(matches!(
             resolver
                 .read(&view, &pr, query, None, true, reserve().await.unwrap())

@@ -2,7 +2,8 @@
 //! `score_row`, `score.py` `heuristic_part`).
 
 use contracts::api::dashboard::{
-    ChangeSizeMark, ExclusionReason, PartSource, PartStatus, ScoreComponent as C, SizeMark,
+    ChangeSizeMark, ExclusionReason, PartSource, PartStatus, SIZE_MARKS, ScoreComponent as C,
+    SizeMark,
 };
 use contracts::time::Timestamp;
 
@@ -113,16 +114,6 @@ pub fn recency_points(days: f64) -> f64 {
 pub fn change_size_points(lines: u64) -> f64 {
     12.5 * 0.8_f64.powf(lines as f64 / 1000.0)
 }
-
-/// Display size marks by changed lines (additions + deletions), the lower bound of each mark (plan §C.2 K16): a
-/// fixed table. Display only: not a score part, not the judge's size class.
-pub const SIZE_MARKS: [(u64, SizeMark); 5] = [
-    (0, SizeMark::Tiny),
-    (150, SizeMark::Small),
-    (500, SizeMark::Medium),
-    (4000, SizeMark::Large),
-    (10_000, SizeMark::Huge),
-];
 
 /// The size mark of a pull request with its evidence; `None` when the diff totals are unknown.
 pub fn size_mark(pr: &PrFacts) -> Option<ChangeSizeMark> {

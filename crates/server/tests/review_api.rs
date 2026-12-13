@@ -1443,7 +1443,7 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     assert!(before > 0);
     remote.verify().await;
     remote.reset().await;
-    pull["response"]["head"]["repo"] = Value::Null;
+    let fork = pull["response"]["head"]["repo"].take();
     Mock::given(method("GET"))
         .and(path("/api/repos/acme/node-client/pulls/482"))
         .and(header("authorization", "Bearer ghu_test_u-alice"))
@@ -1456,7 +1456,7 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     tokio::time::resume();
     let (status, again) = h.get(&symbol).await;
     assert_eq!(status, StatusCode::OK, "{again}");
-    let mut deleted_fork = definition;
+    let mut deleted_fork = definition.clone();
     deleted_fork["repository"] = Value::Null;
     assert_eq!(again, deleted_fork);
     let (status, analysis_definition) = h.get(&analysis_symbol).await;
@@ -1472,6 +1472,36 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
         h.send("GET", &symbol, Some(BOB), false, None).await.0,
         StatusCode::UNAUTHORIZED
     );
+    for (head, repo, expected) in [
+        (result.pr.head_sha.0.clone(), fork, &definition),
+        ("2".repeat(40), Value::Null, &deleted_fork),
+        (result.pr.head_sha.0.clone(), Value::Null, &deleted_fork),
+    ] {
+        remote.verify().await;
+        remote.reset().await;
+        pull["response"]["head"]["sha"] = json!(head);
+        pull["response"]["head"]["repo"] = repo;
+        Mock::given(method("GET"))
+            .and(path("/api/repos/acme/node-client/pulls/482"))
+            .and(header("authorization", "Bearer ghu_test_u-alice"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
+            .expect(1)
+            .mount(&remote)
+            .await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        let (manual_status, manual) = h.get(&symbol).await;
+        let (status, pinned) = h.get(&analysis_symbol).await;
+        assert_eq!(status, StatusCode::OK, "{pinned}");
+        assert_eq!(&pinned, expected);
+        if head == result.pr.head_sha.0 {
+            assert_eq!(manual_status, StatusCode::OK);
+            assert_eq!(manual, pinned);
+        } else {
+            assert_eq!(manual_status, StatusCode::CONFLICT);
+        }
+    }
     remote.verify().await;
     remote.reset().await;
     Mock::given(method("GET"))

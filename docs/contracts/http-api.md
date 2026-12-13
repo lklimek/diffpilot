@@ -137,7 +137,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   admitted revision preparation, blocking Git reads and parsing retain their slots until completion.
   The disconnected lookup drops its helper and cannot publish a position.
   Concurrent requests for the same analysis revision share preparation. The application retains the
-  changed paths and their visibility for the four most recently inspected analysis or manual revisions.
+  changed paths and their per-side Files visibility for the four most recently inspected analysis or manual revisions.
   Opening the manual file list alone does not occupy a navigation entry.
   After 60 seconds Manual Files verifies the PR again with the reader's GitHub credentials. A verified
   matching tenant, PR, repository, base tip and head can join an in-flight preparation or reuse cached

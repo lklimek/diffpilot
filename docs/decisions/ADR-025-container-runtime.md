@@ -61,7 +61,9 @@ can serve multiple eligible jobs, and the launcher retains its independent `SR_W
 limit on worker containers.
 
 This supersedes ADR-013 and the unmerged ADR-024 design. It amends ADR-002/003/004/005/017/023 and plan §5.4.
-`runner::provider` and `server::gateway` alone know Codex; gateway may use secrets/config/contracts but not db.
+`runner::provider` owns Codex JSON-RPC and session policy. `runner::launcher` sets the container’s Codex
+directories and attaches the fixed `codex app-server proxy` command to the worker socket. `server::gateway`
+owns upstream authentication and transport and may use secrets/config/contracts but not db.
 Runner gains launcher mode and gateway admin access, with no DB or GitHub API client. JobSpec remains
 self-contained, model selection and fake provider remain, and server/worker checker format v3 is rebuilt together.
 

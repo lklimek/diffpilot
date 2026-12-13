@@ -83,18 +83,7 @@ pub(crate) async fn fetch_pull(
         .upsert(&session.tenant_id, repo.id, &pull.summary, Timestamp::now())
         .await?;
     let requests = state.db.pull_requests();
-    let record_source = async |observed: &GithubPull, started_at| {
-        requests
-            .record_head_source(
-                &session.tenant_id,
-                pr_id,
-                &observed.summary.head_sha,
-                observed.head_source.as_ref(),
-                started_at,
-            )
-            .await
-    };
-    record_source(&pull, read_at).await?;
+    record_head_source(&requests, &session.tenant_id, pr_id, &pull, read_at).await?;
     let repo_id = Some(pull.repo_github_id);
     if let Some((lifecycle, updated_at)) = pull.lifecycle
         && !requests
@@ -108,7 +97,7 @@ pub(crate) async fn fetch_pull(
             && !current.private
             && current.repo_github_id == pull.repo_github_id
         {
-            record_source(&current, retry_at).await?;
+            record_head_source(&requests, &session.tenant_id, pr_id, &current, retry_at).await?;
             if let Some((lifecycle, updated_at)) = current.lifecycle {
                 requests
                     .record_lifecycle(pr_id, lifecycle, updated_at, retry_at, repo_id)
@@ -117,6 +106,23 @@ pub(crate) async fn fetch_pull(
         }
     }
     Ok((pull, pr_id))
+}
+
+async fn record_head_source(
+    requests: &db::repo::pull_requests::PullRequests<'_>,
+    tenant: &str,
+    pr_id: i64,
+    pull: &GithubPull,
+    read_at: Timestamp,
+) -> Result<(), DbError> {
+    let source = match &pull.head_source {
+        rest::HeadSource::Available(repo) => Some(repo),
+        rest::HeadSource::Unavailable => None,
+        rest::HeadSource::Unknown => return Ok(()),
+    };
+    requests
+        .record_head_source(tenant, pr_id, &pull.summary.head_sha, source, read_at)
+        .await
 }
 
 /// The pull request with the tenant's latest analysis of it ([`db::repo::analyses::Analyses::latest_for_pr`]):

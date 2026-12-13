@@ -2431,6 +2431,15 @@ fn run(w: &Wallet<u8>) {
     }
 }
 
+fn symbol_labels(found: &Value) -> Vec<&str> {
+    found["candidates"]
+        .as_array()
+        .expect("symbol candidates")
+        .iter()
+        .map(|d| d["label"].as_str().expect("symbol label"))
+        .collect()
+}
+
 #[tokio::test]
 async fn symbol_route_withholds_unproven_dot_targets_on_both_revisions() {
     let h = harness().await;
@@ -2476,13 +2485,7 @@ fn configured(w: Wallet) {
                 .pinned_symbol(id, "src/lib.rs", side, line, column, &commit)
                 .await;
             assert_eq!(found["precise"], precise, "{found}");
-            let candidates: Vec<_> = found["candidates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| d["label"].as_str().unwrap())
-                .collect();
-            assert_eq!(candidates, labels, "{found}");
+            assert_eq!(symbol_labels(&found), labels, "{found}");
         }
     }
 }
@@ -2592,13 +2595,7 @@ fn expanded(café:Wallet) {
                 .pinned_symbol(id, "src/lib.rs", side, row, column, &commit)
                 .await;
             assert_eq!(found["precise"], precise, "{found}");
-            let candidates: Vec<_> = found["candidates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| d["label"].as_str().unwrap())
-                .collect();
-            assert_eq!(candidates, labels, "{found}");
+            assert_eq!(symbol_labels(&found), labels, "{found}");
         }
     }
 }

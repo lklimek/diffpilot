@@ -259,11 +259,17 @@ fn imports(
         return;
     }
     let join = |part: &str| {
-        if prefix.is_empty() {
+        if prefix == "::" {
+            format!("::{part}")
+        } else if prefix.is_empty() {
             part.to_owned()
         } else {
             format!("{prefix}::{part}")
         }
+    };
+    let join_path = |path| match path_segments(work, path, s) {
+        Some(segments) => join(&segments.join("::")),
+        None => join(text(path, s)),
     };
     match node.kind() {
         "use_wildcard" => out.wildcard = true,
@@ -273,7 +279,10 @@ fn imports(
                     work,
                     list,
                     s,
-                    &join(field(node, "path", s).unwrap_or("")),
+                    &node
+                        .child_by_field_name("path")
+                        .map(join_path)
+                        .unwrap_or_else(|| "::".into()),
                     name,
                     out,
                     depth + 1,
@@ -288,13 +297,13 @@ fn imports(
         }
         "use_as_clause" => {
             if named(work, node, "alias", s, name)
-                && let Some(p) = field(node, "path", s)
+                && let Some(path) = node.child_by_field_name("path")
             {
-                if p != "self" {
-                    out.explicit.push(join(p));
+                if path.kind() != "self" {
+                    out.explicit.push(join_path(path));
                 } else if out.namespace == Namespace::Type {
                     out.explicit.push(if prefix.is_empty() {
-                        p.to_owned()
+                        "self".to_owned()
                     } else {
                         prefix.to_owned()
                     });
@@ -314,15 +323,45 @@ fn imports(
             }
         }
         "identifier" | "scoped_identifier" => {
-            let raw = text(node, s);
-            if raw.rsplit("::").next().map(|n| work.identifier_name(n))
-                == Some(work.identifier_name(name))
-            {
-                out.explicit.push(join(raw));
+            let leaf = node.child_by_field_name("name").unwrap_or(node);
+            if work.identifier_name(text(leaf, s)) == work.identifier_name(name) {
+                out.explicit.push(join_path(node));
             }
         }
         _ => {}
     }
+}
+
+fn import_path(
+    work: &Work,
+    scope: Node<'_>,
+    source: &str,
+    path: String,
+    reference: usize,
+) -> Result<String, ()> {
+    let head = path.split("::").next().ok_or(())?;
+    if matches!(head, "self" | "super" | "crate") {
+        return Ok(path);
+    }
+    // The first pass plans reads. Only a pinned target can confirm a bare use.
+    work.rooted.set(true);
+    if !work.layout.modern_imports {
+        return Ok(format!("crate::{}", path.trim_start_matches("::")));
+    }
+    // A modern import needs a proven module in its declaration scope. An absolute
+    // path names an external crate, and block items may shadow a module.
+    let mut cursor = scope.walk();
+    let local_module = scope.kind() != "block"
+        && !head.is_empty()
+        && scope
+            .named_children(&mut cursor)
+            .take_while(|_| work.visit())
+            .any(|item| {
+                item.kind() == "mod_item"
+                    && named(work, item, "name", source, head)
+                    && conditional(work, item, source, Some(reference)) == Gate::Active
+            });
+    local_module.then(|| format!("self::{path}")).ok_or(())
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -333,54 +372,114 @@ enum Gate {
     Inactive,
 }
 
-// Use the grammar's token-tree boundaries. Strings, comments and nested derive arguments
-// cannot introduce a sibling cfg or path attribute. Unknown configurations stay possible.
-fn attribute_gate(
+// The standard derive appends items, but a macro import can shadow its name.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Expansion {
+    #[default]
+    None,
+    Derive,
+    Replace,
+}
+
+#[derive(Default)]
+struct Attributes {
+    membership: Gate,
+    expansion: Expansion,
+}
+
+impl Attributes {
+    fn combine(self, other: Self) -> Self {
+        Self {
+            membership: self.membership.max(other.membership),
+            expansion: self.expansion.max(other.expansion),
+        }
+    }
+}
+
+// Use token-tree boundaries so a nested argument cannot introduce a sibling attribute.
+fn attribute_effects(
     work: &Work,
     name: &str,
     args: Option<Node<'_>>,
     s: &str,
-    module_path: bool,
     depth: usize,
-) -> Gate {
+) -> Attributes {
     let name = name.strip_prefix("r#").unwrap_or(name);
     if name != "cfg" && name != "cfg_attr" {
-        return if module_path && name == "path" {
-            Gate::Possible
-        } else {
-            Gate::Active
+        return Attributes {
+            membership: if name == "test" {
+                Gate::Possible
+            } else {
+                Gate::Active
+            },
+            expansion: match name {
+                "derive" => Expansion::Derive,
+                "allow"
+                | "expect"
+                | "warn"
+                | "deny"
+                | "forbid"
+                | "doc"
+                | "deprecated"
+                | "must_use"
+                | "repr"
+                | "non_exhaustive"
+                | "inline"
+                | "cold"
+                | "track_caller"
+                | "ignore"
+                | "should_panic"
+                | "path"
+                | "automatically_derived"
+                | "target_feature"
+                | "link_name"
+                | "link_section"
+                | "no_mangle"
+                | "used" => Expansion::None,
+                _ => Expansion::Replace,
+            },
         };
     }
     let Some(tokens) = attribute_tokens(work, args, depth) else {
-        return Gate::Possible;
+        return Attributes {
+            membership: Gate::Possible,
+            expansion: if name == "cfg_attr" {
+                Expansion::Replace
+            } else {
+                Expansion::None
+            },
+        };
     };
     let mut groups = tokens.split(|n| text(*n, s) == ",");
     let condition = config_condition(work, groups.next().unwrap_or_default(), s, depth + 1);
     if name == "cfg" {
-        return condition;
+        return Attributes {
+            membership: condition,
+            expansion: Expansion::None,
+        };
     }
     if condition == Gate::Inactive {
-        return Gate::Active;
+        return Attributes::default();
     }
-    let applied = groups
+    let mut applied = groups
         .filter_map(|nodes| nodes.split_first())
         .map(|(name, rest)| {
-            attribute_gate(
-                work,
-                text(*name, s),
-                rest.first().copied(),
-                s,
-                module_path,
-                depth + 1,
-            )
+            if rest.first().is_some_and(|token| token.kind() == "::") {
+                return Attributes {
+                    expansion: Expansion::Replace,
+                    ..Default::default()
+                };
+            }
+            attribute_effects(work, text(*name, s), rest.first().copied(), s, depth + 1)
         })
-        .max()
-        .unwrap_or_default();
+        .fold(Attributes::default(), Attributes::combine);
     if condition == Gate::Possible {
-        applied.min(Gate::Possible)
-    } else {
-        applied
+        if applied.membership == Gate::Inactive {
+            applied.expansion = Expansion::None;
+        }
+        applied.membership = applied.membership.min(Gate::Possible);
     }
+    applied
 }
 
 fn attribute_tokens<'tree>(
@@ -433,25 +532,30 @@ fn config_condition(work: &Work, nodes: &[Node<'_>], s: &str, depth: usize) -> G
         _ => Gate::Possible,
     }
 }
-fn gate(work: &Work, node: Node<'_>, s: &str, module_path: bool) -> Gate {
-    let Some(attr) = node.named_child(0) else {
-        return Gate::Possible;
-    };
-    let Some(name) = attr.named_child(0) else {
-        return Gate::Possible;
-    };
-    attribute_gate(
-        work,
-        text(name, s),
-        attr.child_by_field_name("arguments"),
-        s,
-        module_path,
-        0,
-    )
+fn attribute(work: &Work, node: Node<'_>, s: &str) -> Attributes {
+    if let Some(attr) = node.named_child(0)
+        && let Some(name) = attr.named_child(0)
+    {
+        attribute_effects(
+            work,
+            text(name, s),
+            attr.child_by_field_name("arguments"),
+            s,
+            0,
+        )
+    } else {
+        Attributes {
+            membership: Gate::Possible,
+            expansion: Expansion::Replace,
+        }
+    }
 }
 
 // Outer attributes are siblings of their item. Comments and other attributes can intervene.
-fn attached(work: &Work, item: Node<'_>, s: &str, module_path: bool) -> Gate {
+fn outer_attribute_nodes<'a, 'tree: 'a>(
+    work: &'a Work,
+    item: Node<'tree>,
+) -> impl Iterator<Item = Node<'tree>> + 'a {
     std::iter::successors(item.prev_named_sibling(), |n| n.prev_named_sibling())
         .take_while(|n| {
             work.visit()
@@ -461,15 +565,79 @@ fn attached(work: &Work, item: Node<'_>, s: &str, module_path: bool) -> Gate {
                 )
         })
         .filter(|n| n.kind() == "attribute_item")
-        .map(|n| gate(work, n, s, module_path))
-        .max()
-        .unwrap_or_default()
 }
 
-fn inner_gate(work: &Work, container: Node<'_>, s: &str) -> Gate {
-    let mut cursor = container.walk();
-    container
-        .named_children(&mut cursor)
+fn item_attributes(work: &Work, item: Node<'_>, s: &str) -> Attributes {
+    let outer = outer_attribute_nodes(work, item)
+        .map(|n| attribute(work, n, s))
+        .fold(Attributes::default(), Attributes::combine);
+    // Inner attributes at the start of these bodies apply to the enclosing item.
+    if matches!(
+        item.kind(),
+        "function_item" | "impl_item" | "trait_item" | "mod_item" | "foreign_mod_item"
+    ) && let Some(body) = item.child_by_field_name("body")
+    {
+        outer.combine(inner_attributes(work, body, s))
+    } else {
+        outer
+    }
+}
+
+fn may_be_rewritten(work: &Work, path: &str, item: Node<'_>, s: &str) -> bool {
+    ancestors(work, item).any(|n| match item_attributes(work, n, s).expansion {
+        Expansion::None => false,
+        Expansion::Replace => true,
+        Expansion::Derive => {
+            !matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
+                || derive_may_be_imported(work, path, n, s)
+        }
+    })
+}
+
+// A non-root file cannot exclude a crate-level macro-use import from this source alone.
+fn derive_may_be_imported(work: &Work, path: &str, item: Node<'_>, s: &str) -> bool {
+    work.rooted.set(true);
+    if !work.layout.roots.iter().any(|root| root == path) {
+        return true;
+    }
+    ancestors(work, item)
+        .filter(|n| matches!(n.kind(), "source_file" | "declaration_list" | "block"))
+        .any(|scope| {
+            let mut cursor = scope.walk();
+            scope
+                .named_children(&mut cursor)
+                .take_while(|_| work.visit())
+                .any(|child| {
+                    if child == item {
+                        return false;
+                    }
+                    if statement_macro(work, child, s) {
+                        return true;
+                    }
+                    if child.kind() != "use_declaration"
+                        || attached(work, child, s) == Gate::Inactive
+                    {
+                        return false;
+                    }
+                    let Some(arg) = child.child_by_field_name("argument") else {
+                        return true;
+                    };
+                    let mut found = Imports::default();
+                    imports(work, arg, s, "", "derive", &mut found, 0);
+                    found.wildcard || !found.explicit.is_empty()
+                })
+        })
+}
+
+fn attached(work: &Work, item: Node<'_>, s: &str) -> Gate {
+    item_attributes(work, item, s).membership
+}
+
+fn inner_attribute_nodes<'a, 'tree: 'a>(
+    work: &'a Work,
+    container: Node<'tree>,
+) -> impl Iterator<Item = Node<'tree>> + 'a {
+    std::iter::successors(container.named_child(0), |n| n.next_named_sibling())
         .take_while(|n| {
             work.visit()
                 && matches!(
@@ -478,9 +646,12 @@ fn inner_gate(work: &Work, container: Node<'_>, s: &str) -> Gate {
                 )
         })
         .filter(|n| n.kind() == "inner_attribute_item")
-        .map(|n| gate(work, n, s, false))
-        .max()
-        .unwrap_or_default()
+}
+
+fn inner_attributes(work: &Work, container: Node<'_>, s: &str) -> Attributes {
+    inner_attribute_nodes(work, container)
+        .map(|n| attribute(work, n, s))
+        .fold(Attributes::default(), Attributes::combine)
 }
 
 // A possible condition on a shared enclosing module applies equally to reference and target.
@@ -488,19 +659,26 @@ fn conditional(work: &Work, item: Node<'_>, s: &str, origin: Option<usize>) -> G
     ancestors(work, item)
         .map(|n| {
             let condition = match n.kind() {
-                "source_file" | "declaration_list" => inner_gate(work, n, s),
+                "source_file" => inner_attributes(work, n, s).membership,
                 "function_item"
                 | "function_signature_item"
-                | "mod_item"
-                | "impl_item"
+                | "foreign_mod_item"
                 | "trait_item"
-                | "type_item"
+                | "impl_item"
+                | "mod_item"
                 | "use_declaration"
-                | "const_item"
-                | "static_item"
-                | "struct_item"
-                | "enum_item"
-                | "union_item" => attached(work, n, s, false),
+                | "extern_crate_declaration"
+                | "type_item" => {
+                    let attrs = item_attributes(work, n, s);
+                    // A procedural attribute can preserve a caller while replacing a sibling item.
+                    if attrs.expansion != Expansion::None {
+                        return attrs.membership.max(Gate::Possible);
+                    }
+                    attrs.membership
+                }
+                "struct_item" | "enum_item" | "union_item" | "const_item" | "static_item" => {
+                    attached(work, n, s)
+                }
                 _ => Gate::Active,
             };
             if condition == Gate::Possible && origin.is_some_and(|at| n.byte_range().contains(&at))
@@ -533,8 +711,8 @@ fn binding(
         return Err(());
     }
     for scope in ancestors(work, node) {
-        if namespace == Namespace::Type && generic_parameter(work, scope, s, name) {
-            // A projection through this parameter cannot be resolved as a concrete module.
+        if generic_parameter(work, scope, s, name, namespace).is_some() {
+            // A parameter cannot establish a concrete module path or free function.
             return Err(());
         }
         let item_scope = matches!(scope.kind(), "block" | "source_file")
@@ -548,6 +726,7 @@ fn binding(
             ..Default::default()
         };
         let mut local = false;
+        let mut glob_may_win = false;
         let mut alias = None;
         let mut cursor = scope.walk();
         for child in scope
@@ -557,14 +736,14 @@ fn binding(
             if namespace == Namespace::Type
                 && scope.kind() == "block"
                 && name != "Self"
-                && statement_macro(work, child, s).is_some()
+                && statement_macro(work, child, s)
             {
                 return Err(());
             }
             if namespace == Namespace::Type && child.kind() == "extern_crate_declaration" {
                 let bound = field(child, "alias", s).or_else(|| field(child, "name", s));
                 if bound.is_some_and(|n| work.identifier_name(n) == work.identifier_name(name)) {
-                    match attached(work, child, s, false) {
+                    match conditional(work, child, s, Some(node.start_byte())) {
                         Gate::Inactive => {}
                         Gate::Active if field(child, "name", s) == Some("self") => {
                             found.explicit.push("crate".to_owned());
@@ -576,7 +755,7 @@ fn binding(
             }
             if child.kind() == "use_declaration" {
                 if let Some(arg) = child.child_by_field_name("argument") {
-                    let gate = attached(work, child, s, false);
+                    let gate = conditional(work, child, s, Some(node.start_byte()));
                     if gate == Gate::Inactive {
                         continue;
                     }
@@ -610,6 +789,8 @@ fn binding(
             }
             // The candidates themselves retain the gates on alternative free-function declarations.
             if namespace == Namespace::Value && scope.kind() != "block" {
+                // A qualified or renamed test attribute can remove the named function.
+                glob_may_win |= item_attributes(work, child, s).expansion != Expansion::None;
                 local = true;
                 continue;
             }
@@ -628,7 +809,7 @@ fn binding(
             }
         }
         if local || alias.is_some() {
-            if !found.explicit.is_empty() {
+            if !found.explicit.is_empty() || (found.wildcard && glob_may_win) {
                 return Err(());
             }
             let Some(alias) = alias else { return Ok(None) };
@@ -636,23 +817,32 @@ fn binding(
             if !matches!(ty.kind(), "type_identifier" | "scoped_type_identifier") {
                 return Err(());
             }
-            let target = text(ty, s);
-            let (first, rest) = target.split_once("::").unwrap_or((target, ""));
+            let segments = path_segments(work, ty, s).ok_or(())?;
+            let (&first, rest) = segments.split_first().ok_or(())?;
             if matches!(first, "crate" | "self" | "super") {
-                return Ok(Some(target.to_owned()));
+                return Ok(Some(segments.join("::")));
             }
             let mut path = binding(work, alias, s, first, Namespace::Type, depth + 1)?
                 .unwrap_or_else(|| format!("self::{first}"));
             if !rest.is_empty() {
                 path.push_str("::");
-                path.push_str(rest);
+                path.push_str(&rest.join("::"));
             }
             return Ok(Some(path));
         }
         match found.explicit.len() {
             0 if found.wildcard => return Err(()),
             0 => {}
-            1 => return Ok(found.explicit.pop()),
+            1 => {
+                return import_path(
+                    work,
+                    scope,
+                    s,
+                    found.explicit.pop().ok_or(())?,
+                    node.start_byte(),
+                )
+                .map(Some);
+            }
             _ => return Err(()),
         }
         if scope.parent().is_some_and(|n| n.kind() == "mod_item") {
@@ -662,11 +852,15 @@ fn binding(
     Ok(None)
 }
 
-fn pattern_mentions(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool {
+fn pattern_may_bind(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool {
     let mut stack = vec![(pattern, 0)];
     while let Some((n, depth)) = stack.pop() {
         if !work.visit_depth(depth) {
             break;
+        }
+        // A procedural pattern macro can introduce a call-site binding absent from its input.
+        if n.is_error() || n.kind() == "macro_invocation" {
+            return true;
         }
         if matches!(n.kind(), "identifier" | "shorthand_field_identifier")
             && work.identifier_name(text(n, s)) == work.identifier_name(name)
@@ -681,62 +875,32 @@ fn pattern_mentions(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool
         }
         let constructor = n.child_by_field_name("type");
         let guard = n.child_by_field_name("condition");
-        let macro_name = n.child_by_field_name("macro");
         let mut c = n.walk();
         stack.extend(
             n.named_children(&mut c)
                 .take_while(|_| work.visit())
-                .filter(|child| {
-                    Some(*child) != constructor
-                        && Some(*child) != macro_name
-                        && Some(*child) != guard
-                })
+                .filter(|child| Some(*child) != constructor && Some(*child) != guard)
                 .map(|child| (child, depth + 1)),
         );
     }
     false
 }
 
-// A statement macro can emit a block-wide item, including one named only in its expansion.
-fn statement_macro<'tree>(work: &Work, statement: Node<'tree>, s: &str) -> Option<Node<'tree>> {
-    let invocation = match statement.kind() {
-        "macro_invocation" => statement,
-        "expression_statement" => statement
-            .named_child(0)
-            .filter(|n| n.kind() == "macro_invocation")?,
-        _ => return None,
-    };
-    (attached(work, statement, s, false) != Gate::Inactive).then_some(invocation)
-}
-
-fn macro_may_bind(work: &Work, statement: Node<'_>, s: &str, name: &str) -> bool {
-    let Some(invocation) = statement_macro(work, statement, s) else {
+// A statement macro can emit block-wide items or call-site bindings absent from its input.
+fn statement_macro(work: &Work, statement: Node<'_>, s: &str) -> bool {
+    let invocation = statement.kind() == "macro_invocation"
+        || (statement.kind() == "expression_statement"
+            && statement
+                .named_child(0)
+                .is_some_and(|n| n.kind() == "macro_invocation"));
+    if matches!(
+        statement.kind(),
+        "line_comment" | "block_comment" | "attribute_item" | "inner_attribute_item"
+    ) {
         return false;
-    };
-    let mut cursor = invocation.walk();
-    invocation
-        .named_children(&mut cursor)
-        .take_while(|_| work.visit())
-        .any(|n| n.kind() == "token_tree" && macro_tokens_mention(work, n, s, name, 0))
-}
-
-fn macro_tokens_mention(work: &Work, tree: Node<'_>, s: &str, name: &str, depth: usize) -> bool {
-    if !work.visit_depth(depth) {
-        return true;
     }
-    let mut cursor = tree.walk();
-    tree.children(&mut cursor)
-        .take_while(|_| work.visit())
-        .any(|token| {
-            if token.kind() == "token_tree" {
-                return macro_tokens_mention(work, token, s, name, depth + 1);
-            }
-            let spelling = text(token, s);
-            !token.is_extra()
-                && token.child_count() == 0
-                && ra_ap_rustc_lexer::is_ident(spelling.strip_prefix("r#").unwrap_or(spelling))
-                && work.identifier_name(spelling) == work.identifier_name(name)
-        })
+    let attrs = item_attributes(work, statement, s);
+    attrs.membership != Gate::Inactive && (invocation || attrs.expansion != Expansion::None)
 }
 
 // These items introduce names throughout their block. A braced struct only names a type.
@@ -752,16 +916,16 @@ fn block_value_gate(work: &Work, item: Node<'_>, s: &str, name: &str) -> Gate {
             .any(|child| {
                 (function(child) || child.kind() == "static_item")
                     && named(work, child, "name", s, name)
-                    && attached(work, child, s, false) != Gate::Inactive
+                    && attached(work, child, s) != Gate::Inactive
             });
         return if matches {
-            attached(work, item, s, false)
+            attached(work, item, s)
         } else {
             Gate::Inactive
         };
     }
     if block_value_item(item) && named(work, item, "name", s, name) {
-        attached(work, item, s, false)
+        attached(work, item, s)
     } else {
         Gate::Inactive
     }
@@ -781,13 +945,12 @@ fn block_receiver_item<'tree>(
         .named_children(&mut cursor)
         .take_while(|_| work.visit())
     {
-        // A macro can introduce a block-wide const, static or import with a fixed name.
-        if statement_macro(work, item, s).is_some() {
+        if statement_macro(work, item, s) {
             return Err(());
         }
         if item.kind() == "use_declaration" {
             if let Some(arg) = item.child_by_field_name("argument")
-                && attached(work, item, s, false) != Gate::Inactive
+                && attached(work, item, s) != Gate::Inactive
             {
                 imports(work, arg, s, "", name, &mut imported, 0);
             }
@@ -810,8 +973,8 @@ fn block_receiver_item<'tree>(
     Ok(declaration)
 }
 
-// A function can refer to items in its enclosing blocks. Its parameters and local
-// variables are visible only until the next nested function. Modules start a fresh scope.
+// Nested items see enclosing block items but cannot capture locals or generic parameters.
+// Associated items share the generic parameters of the enclosing trait or impl.
 fn value_scopes<'a, 'tree: 'a>(
     work: &'a Work,
     node: Node<'tree>,
@@ -821,7 +984,9 @@ fn value_scopes<'a, 'tree: 'a>(
         .take_while(|n| n.kind() != "mod_item")
         .map(move |scope| {
             let visible = locals_visible;
-            if function(scope) {
+            if (scope.kind().ends_with("_item") || scope.kind() == "associated_type")
+                && associated_container(scope).is_none()
+            {
                 locals_visible = false;
             }
             (scope, visible)
@@ -838,15 +1003,18 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
             "block" => {
                 let mut c = scope.walk();
                 for child in scope.named_children(&mut c).take_while(|_| work.visit()) {
-                    let shadows = statement_macro(work, child, s).is_some()
+                    let shadows = statement_macro(work, child, s)
                         || block_value_gate(work, child, s, name) != Gate::Inactive
+                        || (locals_visible
+                            && child.is_error()
+                            && child.end_byte() <= node.start_byte())
                         || (locals_visible
                             && child.kind() == "let_declaration"
                             && child.end_byte() <= node.start_byte()
                             && child
                                 .child_by_field_name("pattern")
-                                .is_some_and(|p| pattern_mentions(work, p, s, name))
-                            && attached(work, child, s, false) != Gate::Inactive);
+                                .is_some_and(|p| pattern_may_bind(work, p, s, name))
+                            && attached(work, child, s) != Gate::Inactive);
                     if shadows {
                         return true;
                     }
@@ -862,8 +1030,8 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
                     .take_while(|_| work.visit())
                     .any(|p| {
                         p.child_by_field_name("pattern")
-                            .is_some_and(|n| pattern_mentions(work, n, s, name))
-                            && attached(work, p, s, false) != Gate::Inactive
+                            .is_some_and(|n| pattern_may_bind(work, n, s, name))
+                            && attached(work, p, s) != Gate::Inactive
                     })
                 {
                     return true;
@@ -875,19 +1043,26 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
     false
 }
 
-fn generic_parameter(work: &Work, scope: Node<'_>, s: &str, name: &str) -> bool {
-    scope
-        .child_by_field_name("type_parameters")
-        .is_some_and(|params| {
-            let mut cursor = params.walk();
-            params
-                .named_children(&mut cursor)
-                .take_while(|_| work.visit())
-                .any(|p| {
-                    p.kind() == "type_parameter"
-                        && named(work, p, "name", s, name)
-                        && attached(work, p, s, false) != Gate::Inactive
-                })
+fn generic_parameter<'tree>(
+    work: &Work,
+    scope: Node<'tree>,
+    s: &str,
+    name: &str,
+    namespace: Namespace,
+) -> Option<Node<'tree>> {
+    let kind = match namespace {
+        Namespace::Value => "const_parameter",
+        Namespace::Type => "type_parameter",
+    };
+    let params = scope.child_by_field_name("type_parameters")?;
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .take_while(|_| work.visit())
+        .find(|&p| {
+            p.kind() == kind
+                && named(work, p, "name", s, name)
+                && attached(work, p, s) != Gate::Inactive
         })
 }
 
@@ -915,7 +1090,7 @@ fn disabled_parameter(work: &Work, param: Node<'_>, s: &str) -> Option<bool> {
     Some(
         !root.has_error()
             && item.kind() == "function_item"
-            && attached(work, item, &wrapped, false) == Gate::Inactive,
+            && attached(work, item, &wrapped) == Gate::Inactive,
     )
 }
 
@@ -927,7 +1102,8 @@ fn pattern_in_scope(work: &Work, scope: Node<'_>, at: usize, s: &str, name: &str
     };
     let binds = |n: Node<'_>| {
         let pattern = n.child_by_field_name("pattern").unwrap_or(n);
-        attached(work, n, s, false) != Gate::Inactive && pattern_mentions(work, pattern, s, name)
+        attached(work, n, s) != Gate::Inactive
+            && (n.has_error() || pattern_may_bind(work, pattern, s, name))
     };
     let condition_binds = |owner: Node<'_>| {
         let Some(cond) = owner.child_by_field_name("condition") else {
@@ -943,11 +1119,19 @@ fn pattern_in_scope(work: &Work, scope: Node<'_>, at: usize, s: &str, name: &str
                     .any(visible))
     };
     match scope.kind() {
+        "ERROR" => true,
+        _ if function(scope) => scope
+            .child_by_field_name("parameters")
+            .is_some_and(|p| p.has_error()),
         "for_expression" if inside("body") => {
             scope.child_by_field_name("pattern").is_some_and(binds)
         }
         "match_arm" => scope.child_by_field_name("pattern").is_some_and(|p| {
             let condition = p.child_by_field_name("condition");
+            if !inside("value") && !condition.is_some_and(|guard| guard.byte_range().contains(&at))
+            {
+                return false;
+            }
             let mut cursor = p.walk();
             p.named_children(&mut cursor)
                 .take_while(|_| work.visit())
@@ -994,13 +1178,16 @@ fn receiver_type<'tree>(
     let mut consider = |binding: Node<'tree>| -> Option<Gate> {
         let pattern = binding.child_by_field_name("pattern");
         if let Some(pattern) = pattern {
-            if !pattern_mentions(work, pattern, s, receiver) {
+            if !pattern_may_bind(work, pattern, s, receiver) {
                 return Some(Gate::Inactive);
             }
-        } else if !matches!(binding.kind(), "const_item" | "static_item") {
+        } else if !matches!(
+            binding.kind(),
+            "const_item" | "static_item" | "const_parameter"
+        ) {
             return None;
         }
-        let gate = attached(work, binding, s, false);
+        let gate = attached(work, binding, s);
         if gate == Gate::Inactive {
             return Some(gate);
         }
@@ -1033,7 +1220,8 @@ fn receiver_type<'tree>(
             cursor.goto_first_child_for_byte(node.start_byte())?;
             while cursor.goto_previous_sibling() && work.visit() {
                 let binding = cursor.node();
-                if macro_may_bind(work, binding, s, receiver) {
+                // Recovery can split a destructuring let into several apparent statements.
+                if locals_visible && (binding.is_error() || statement_macro(work, binding, s)) {
                     return None;
                 }
                 if locals_visible
@@ -1064,19 +1252,53 @@ fn receiver_type<'tree>(
                 return candidate;
             }
         }
+        if let Some(param) = generic_parameter(work, scope, s, receiver, Namespace::Value) {
+            // An inaccessible or conditional parameter still prevents an exact outer target.
+            return if locals_visible && consider(param)? == Gate::Active {
+                candidate
+            } else {
+                None
+            };
+        }
     }
     None
 }
 
+// The Rust grammar keeps trivia outside the path/name fields, including multiline comments.
+fn path_segments<'a>(work: &Work, mut node: Node<'_>, s: &'a str) -> Option<Vec<&'a str>> {
+    let mut reversed = Vec::new();
+    loop {
+        if !work.visit_depth(reversed.len()) {
+            return None;
+        }
+        let scoped = matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier");
+        let leaf = if scoped {
+            node.child_by_field_name("name")?
+        } else {
+            node
+        };
+        let name = text(leaf, s);
+        if !ident(work, name) {
+            return None;
+        }
+        reversed.push(name);
+        if !scoped {
+            reversed.reverse();
+            return Some(reversed);
+        }
+        node = node.child_by_field_name("path")?;
+    }
+}
+
 fn destination(
     work: &Work,
-    parts: &str,
+    parts: Node<'_>,
     namespace: Namespace,
     here: &ModuleScope,
     node: Node<'_>,
     s: &str,
 ) -> Option<(Vec<String>, bool)> {
-    let mut split = parts.split("::");
+    let mut split = path_segments(work, parts, s)?.into_iter();
     let first = split.next()?;
     let imported = match first {
         "crate" | "self" | "super" => None,
@@ -1103,10 +1325,6 @@ fn destination(
                 all.next();
                 base.pop()?;
             }
-        }
-        // Without an explicit local root, external crates and prelude symbols cannot be inferred.
-        name if imported.is_some() && work.identifier_name(name) != work.identifier_name(first) => {
-            return None;
         }
         _ => {}
     }
@@ -1336,10 +1554,9 @@ fn type_path(work: &Work, path: &str, ty: Node<'_>, s: &str) -> Option<Declarati
                 nominal = nominal.child_by_field_name("type")?;
             }
             "type_identifier" | "scoped_type_identifier" => {
-                let name = text(nominal, s);
                 let here = node_module(work, path, ty, s)?;
                 let (segments, needs_attachment) =
-                    destination(work, name, Namespace::Type, &here, ty, s)?;
+                    destination(work, nominal, Namespace::Type, &here, ty, s)?;
                 return Some(DeclarationPath {
                     segments,
                     needs_attachment,
@@ -1389,7 +1606,7 @@ fn has_value_constructor(work: &Work, item: Node<'_>, s: &str, name: &str) -> bo
                 && variant
                     .child_by_field_name("body")
                     .is_none_or(|b| b.kind() == "ordered_field_declaration_list")
-                && attached(work, variant, s, false) != Gate::Inactive
+                && attached(work, variant, s) != Gate::Inactive
         })
 }
 
@@ -1458,14 +1675,18 @@ fn matches_in(
                 .is_some_and(|m| same_path(work, &m.segments, &q.module))
         {
             let gate = conditional(work, n, s, origin);
+            let mut declaration = Nominal::declaration(work, n, s, gate);
             if matches!(q.kind, CallKind::Qualified | CallKind::Associated)
                 && gate != Gate::Inactive
-                && has_value_constructor(work, n, s, &q.name)
             {
-                nominal.include(Nominal::ValueConstructor);
-            } else {
-                nominal.include(Nominal::declaration(work, n, s, gate));
+                if may_be_rewritten(work, path, n, s) {
+                    // A macro can introduce a tuple variant that shadows the associated function.
+                    incomplete = true;
+                } else if has_value_constructor(work, n, s, &q.name) {
+                    declaration = Nominal::ValueConstructor;
+                }
             }
+            nominal.include(declaration);
         }
         if function(n) {
             if !named(work, n, "name", s, &q.name) {
@@ -1784,6 +2005,8 @@ fn lookup_in(
     {
         return None;
     }
+    // An attribute macro can preserve the call text while rewriting its lexical bindings.
+    q.uncertain = may_be_rewritten(work, path, n, s);
     if callee == n && local_binding(work, n, s, &q.name) {
         return None;
     }
@@ -1809,7 +2032,7 @@ fn lookup_in(
     } else {
         let (mut qualified, needs_attachment) = destination(
             work,
-            text(callee, s),
+            callee,
             if callee == n {
                 Namespace::Value
             } else {
@@ -1827,6 +2050,12 @@ fn lookup_in(
             if q.owner.as_deref() == Some("Self") {
                 q.kind = CallKind::Associated;
                 let ty = ancestors(work, n)
+                    .take_while(|p| {
+                        !matches!(
+                            p.kind(),
+                            "trait_item" | "struct_item" | "enum_item" | "union_item"
+                        )
+                    })
                     .find(|p| p.kind() == "impl_item")?
                     .child_by_field_name("type")?;
                 let owner = type_path(work, path, ty, s)?;

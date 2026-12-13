@@ -239,7 +239,7 @@ fn check_repositories(rows: &[RepositoryRule]) -> Result<(), InvalidSettings> {
     for (i, row) in rows.iter().enumerate() {
         let label = format!("Repository {}", i + 1);
         let text = repo_text(&row.repo);
-        if !valid_repo(&row.repo) {
+        if !row.repo.has_valid_names() {
             return invalid(format!("{label}: use owner/name."));
         }
         if rows[..i]
@@ -288,7 +288,7 @@ fn check_repositories(rows: &[RepositoryRule]) -> Result<(), InvalidSettings> {
                     "{label}: the policy {missing} is missing. Give the repository and the path of the policy file, or leave both empty."
                 ));
             }
-            if !valid_repo(&policy.repo) {
+            if !policy.repo.has_valid_names() {
                 return invalid(format!("{label}: the policy repository uses owner/name."));
             }
             if !valid_policy_path(&policy.path) {
@@ -381,17 +381,12 @@ fn valid_bot_login(value: &str) -> bool {
     valid_login(value.strip_suffix("[bot]").unwrap_or(value))
 }
 
-/// `^[A-Za-z0-9._-]{1,100}$` (repository and MemCan project names).
+/// `^[A-Za-z0-9._-]{1,100}$` (MemCan project names).
 fn valid_project(value: &str) -> bool {
     (1..=100).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// Owner a login, name a repository name other than `.` and `..`.
-fn valid_repo(repo: &RepoRef) -> bool {
-    valid_login(&repo.owner) && valid_project(&repo.name) && repo.name != "." && repo.name != ".."
 }
 
 /// `^[A-Z0-9][A-Z0-9-]{0,11}$`.
