@@ -172,8 +172,19 @@ export function SymbolText({
       if (id === seq.current) setActive({ ...position, failed: true });
     }
   };
-  const navigationFailed = () =>
-    setActive((current) => (current && current === active ? { ...current, failed: true } : current));
+  const openCandidate = async (button: HTMLButtonElement, candidate: SymbolResult["candidates"][number]) => {
+    const id = seq.current;
+    try {
+      await candidate.open?.();
+    } catch {
+      if (!active || id !== seq.current) return;
+      if (document.activeElement === button) {
+        active.anchor.focus();
+        clear(); // Moving focus out of the panel schedules dismissal on blur.
+      }
+      setActive((current) => (current === active ? { ...active, result: undefined, failed: true } : current));
+    }
+  };
   const rendered: ReactNode[] = [];
   let from = 0;
   const exact = tokens?.map((t) => t.content).join("") === text ? tokens : undefined;
@@ -269,14 +280,14 @@ export function SymbolText({
                       <button
                         type="button"
                         role="link"
-                        onClick={() => void c.open?.().catch(navigationFailed)}
+                        onClick={(event) => void openCandidate(event.currentTarget, c)}
                         onAuxClick={(event) => {
                           if (event.button === 1) {
                             event.preventDefault();
                             event.currentTarget.click();
                           }
                         }}
-                        className="text-accent underline"
+                        className="cursor-pointer text-left text-accent underline"
                       >
                         Open {c.label} · {c.path}:{c.line}
                         {c.viaBase ? " · via base repository" : ""}

@@ -126,3 +126,24 @@ for (const view of ["Files", "Flows"] as const) {
     }
   }
 }
+
+test("returns to the Rust symbol for keyboard retry when the browser blocks a tab", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.open = () => null;
+  });
+  await page.goto(`/analyses/${ANALYSIS_ID}/files#lines?file=src%2Frpc%2Fclient.rs&side=head&line=95`);
+  const row = page.getByRole("main").locator('[data-side="head"][data-line="95"]').first();
+  const word = row.getByRole("button", { name: "Inspect build_request" });
+  const panel = page.getByRole("dialog", { name: "Rust definition" });
+  const link = panel.getByRole("link");
+  await word.press("Enter");
+  await expect(link).toHaveCSS("cursor", "pointer");
+  await expect(link).toHaveCSS("text-align", "left");
+  await page.keyboard.press("Enter");
+  await expect(link).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(panel).toContainText("Source lookup unavailable.");
+  await expect(word).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(link).toBeVisible();
+});

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
 import { rustSymbolCode, rustSymbolRows } from "./rustSymbolCode";
@@ -166,6 +167,24 @@ it("shows individual ambiguous candidates and explains an unavailable lookup", a
   expect(await screen.findByText(/lookup unavailable/i)).toBeVisible();
 });
 
+it.each(["{Enter}", "[Space]"])("returns focus and retries with %s after a failed open", async (retry) => {
+  const user = userEvent.setup();
+  const open = vi.fn().mockRejectedValue(Error("offline"));
+  const lookup = vi.fn(async () => ({ precise: true, candidates: [{ ...target, open }] }));
+  render(<SingleLine text="run()" tokens={undefined} side="head" line={1} lookup={lookup} />);
+  const word = screen.getByRole("button", { name: "Inspect run" });
+  word.focus();
+  await user.keyboard("{Enter}{Enter}");
+  expect(screen.getByRole("link")).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText("Source lookup unavailable.")).toBeVisible();
+  expect(word).toHaveFocus();
+  await user.keyboard(retry);
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("link")).toBeVisible();
+  expect(open).toHaveBeenCalledOnce();
+});
+
 it.each([false, true])(
   "reports an open failure only for the current result (changed: %s)",
   async (changed) => {
@@ -179,12 +198,17 @@ it.each([false, true])(
       .mockResolvedValueOnce({ precise: true, candidates: [{ ...target, label: "api::next" }] });
     render(<SingleLine text="run(); next()" tokens={undefined} side="head" line={1} lookup={lookup} />);
     fireEvent.click(screen.getByRole("button", { name: "Inspect run" }));
-    fireEvent.click(await screen.findByRole("link", { name: /Open api::run/ }));
+    const link = await screen.findByRole("link", { name: /Open api::run/ });
+    link.focus();
+    fireEvent.click(link);
+    const next = screen.getByRole("button", { name: "Inspect next" });
+    next.focus();
     if (changed) {
-      fireEvent.click(screen.getByRole("button", { name: "Inspect next" }));
+      fireEvent.click(next);
       await screen.findByRole("link", { name: /Open api::next/ });
     }
     await act(async () => fail(Error("offline")));
+    expect(next).toHaveFocus();
     if (changed) expect(screen.getByRole("link", { name: /Open api::next/ })).toBeVisible();
     else expect(screen.getByText("Source lookup unavailable.")).toBeVisible();
   },
