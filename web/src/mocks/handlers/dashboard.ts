@@ -649,8 +649,10 @@ export const getDashboard = route("getDashboard", ({ request }) => {
   let snapshot = summary.snapshot;
   if (snapshot?.exclusions) {
     const exclusions = snapshot.exclusions;
-    const listed = exclusions.items ?? [];
-    const restoresAlarm = (row: ExcludedItem) => Number(row.reason === "snoozed" && !!row.p0_suppressed);
+    const listed = (exclusions.items ?? []).map((row) =>
+      suppressedAlarms.has(row.key) ? { ...row, p0_suppressed: true } : row,
+    );
+    const restoresAlarm = (row: ExcludedItem) => Number(!!row.p0_suppressed);
     const priority = listed.toSorted((a, b) => restoresAlarm(b) - restoresAlarm(a));
     const preview = new Set(priority.slice(0, limit));
     const rows = listed.filter((row) => preview.has(row) === (offset === 0));
@@ -937,21 +939,25 @@ function p0SnapshotRows(key: string) {
   };
 }
 
-export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) => {
-  const key = String(params.key);
+function setP0Suppressed(key: string, suppressed: boolean) {
   const { ranked, excluded } = p0SnapshotRows(key);
   if (!ranked && !excluded) return apiError(404, "not_found", "The requested item was not found.");
-  const suppressed = suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
-  if (!suppressed && ranked?.score.tier !== "p0")
-    return apiError(409, "conflict", "This item no longer has a P0 alarm.");
-  suppressedAlarms.add(key);
+  if (suppressed) {
+    const alreadySuppressed =
+      suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
+    if (!alreadySuppressed && ranked?.score.tier !== "p0")
+      return apiError(409, "conflict", "This item no longer has a P0 alarm.");
+    suppressedAlarms.add(key);
+  } else {
+    suppressedAlarms.delete(key);
+  }
   return new HttpResponse(null, { status: 204 });
-});
+}
 
-export const restoreDashboardP0 = route("restoreDashboardP0", ({ params }) => {
-  const key = String(params.key);
-  const { ranked, excluded } = p0SnapshotRows(key);
-  if (!ranked && !excluded) return apiError(404, "not_found", "The requested item was not found.");
-  suppressedAlarms.delete(key);
-  return new HttpResponse(null, { status: 204 });
-});
+export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) =>
+  setP0Suppressed(String(params.key), true),
+);
+
+export const restoreDashboardP0 = route("restoreDashboardP0", ({ params }) =>
+  setP0Suppressed(String(params.key), false),
+);

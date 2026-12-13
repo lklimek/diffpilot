@@ -192,11 +192,15 @@ function Group({
                   onClick={() => onWake(item.key)}
                 />
               )}
-              {item.reason === "snoozed" && item.p0_suppressed && onRestoreP0 && (
+              {item.p0_suppressed && onRestoreP0 && (
                 <ActionButton
                   item={item}
                   label="Restore P0"
-                  tip="Show the alarm if the current assessment still raises it. Keep the snooze."
+                  tip={
+                    item.reason === "snoozed"
+                      ? "Show the alarm if the current assessment still raises it. Keep the snooze."
+                      : "Allow P0 alarms when this item is eligible again."
+                  }
                   busy={p0PendingKeys.includes(item.key)}
                   onClick={() => onRestoreP0(item.key)}
                 />

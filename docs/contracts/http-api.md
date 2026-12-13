@@ -850,7 +850,7 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   `merged_into_another`, `snoozed`; clients treat an unknown value as "another rule"). `?excluded=true` adds `items`: at most
   200 (`EXCLUDED_ITEMS_LIMIT`) `ExcludedItem`s by reason, then display id (key, kind, display id, repository,
   number, URL, plain title, author, reason, `merged_into`, `snoozed_until` for `snoozed`). When the list exceeds the limit,
-  the first page reserves places for snoozed items with a suppressed P0. If more exclusions remain,
+  the first page reserves places for items with a suppressed P0, regardless of exclusion reason. If more exclusions remain,
   pass `exclusions.next_cursor` as `?excluded_cursor=…` on R1 to read the next 200. The cursor is
   opaque and implies `excluded=true`. Each page keeps the full counts. An older revision answers
   409 `cursor_expired`; restart from the first page.
@@ -1230,8 +1230,9 @@ Cards show only the frozen primary; secondary results are comparison-only.
   allowance. Automatic ranking and bulk rejudgement do not request localization.
 - `WorkItem.p0_suppressed` is true while this reader's alarm override is active. The item uses its usual
   full-precision points, tier, ordering and eligibility. Restore exposes the alarm only if the current judgement
-  raises one. A snoozed exclusion reports the same optional `p0_suppressed` flag. Restoring the alarm
-  keeps the original snooze, which applies again when the alarm clears. Both operations preserve the stored
+  raises one and the item is eligible. Every excluded item reports the same optional `p0_suppressed`
+  flag. Restoring a P0 preserves the exclusion rule. An active alarm takes precedence over a snooze.
+  The original snooze applies again when the alarm clears. Both operations preserve the stored
   judgement and consume no ranking sends.
 - `WorkItem.live` and the summary's repository counts and `last_event_at` describe live webhook coverage.
   The counts deduplicate repositories of visible ranked items. `SnapshotMeta` omits `facts_checked_at`.

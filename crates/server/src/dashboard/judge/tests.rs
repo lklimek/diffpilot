@@ -4593,6 +4593,91 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
 }
 
 #[tokio::test]
+async fn suppressed_alarm_can_be_restored_after_the_pr_becomes_an_excluded_draft() {
+    use axum::http::Method;
+    let h = harness().await;
+    let mut target = pr(501, "Investigate the incident");
+    target.facts.author = Some("mira".into());
+    target.facts.relations = vec![Relation::Assigned];
+    let mut snap = snapshot(vec![target], vec![], vec![]);
+    let first = h.rank("u1", &snap).await;
+    h.serve(|i| {
+        let mut answer = neutral(i);
+        answer["items"][0]["alarm"] = json!("Active incident.");
+        succeeded(answer)
+    })
+    .await;
+    h.ranked("u1", first).await;
+    let second = h.rank("u2", &snap).await;
+    h.ranked("u2", second).await;
+    let key = key(501);
+    let path = format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    for reader in ["u1", "u2"] {
+        assert_eq!(
+            h.request(reader, Method::PUT, &path, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    let snooze = format!("/api/v1/dashboard/items/{key}/snooze");
+    assert_eq!(
+        h.request("u1", Method::PUT, &snooze, Some(r#"{"days":3}"#))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+
+    snap.pull_requests[0].facts.is_draft = true;
+    snap.issues = (1..=200).map(|n| issue(n, "Skipped issue")).collect();
+    snap.settings.skip_authors.push("bob".into());
+    let latest = h.stored("u1", &snap).await;
+    let summary = async |url: &str| h.request("u1", Method::GET, url, None).await.1;
+    let first_page = "/api/v1/dashboard?excluded=true";
+    let before = summary(first_page).await;
+    let exclusions = &before["snapshot"]["exclusions"];
+    assert_eq!(exclusions["total"], 201);
+    let rows = exclusions["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 200);
+    let draft = rows
+        .iter()
+        .find(|row| row["key"] == key.as_str())
+        .expect("restorable draft on first page");
+    assert_eq!(draft["reason"], "draft");
+    assert!(draft["snoozed_until"].is_null());
+    assert_eq!(draft["p0_suppressed"], true);
+    assert_eq!(
+        h.request("u1", Method::DELETE, &path, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let after = summary(first_page).await;
+    assert_ne!(before["revision"], after["revision"]);
+    let after = &after["snapshot"]["exclusions"];
+    assert_eq!(after["counts"], exclusions["counts"]);
+    let rest = summary(&format!(
+        "/api/v1/dashboard?excluded_cursor={}",
+        after["next_cursor"].as_str().unwrap()
+    ))
+    .await;
+    let draft = &rest["snapshot"]["exclusions"]["items"][0];
+    assert_eq!(draft["key"], key.as_str());
+    assert_eq!(draft["reason"], "draft");
+    assert!(draft["p0_suppressed"].is_null());
+    let dashboard = h.db().dashboard();
+    assert_eq!(
+        dashboard.snoozes(DEFAULT_TENANT, "u1").await.unwrap()[0].key,
+        key
+    );
+    assert!(
+        dashboard
+            .p0_suppressions(DEFAULT_TENANT, "u2")
+            .await
+            .unwrap()
+            .contains(&key)
+    );
+    assert!(h.jobs(latest).await.is_empty());
+}
+
+#[tokio::test]
 async fn remove_and_restore_p0_follow_the_current_judgement_with_no_send() {
     use axum::http::Method;
     let h = harness().await;

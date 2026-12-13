@@ -530,7 +530,7 @@ pub struct ExcludedItem {
     pub reason: ExclusionReason,
     /// Display id of the item it was merged into (`merged_into_another` only).
     pub merged_into: Option<String>,
-    /// The reader suppressed this snoozed item's P0 alarm.
+    /// The reader suppressed this item's P0 alarm, independently of its exclusion reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub p0_suppressed: bool,

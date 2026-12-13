@@ -400,9 +400,7 @@ fn exclusions(
     offset: usize,
 ) -> Exclusions {
     left_out.sort_by_key(|e| e.rule);
-    let restorable = |item: &score::Excluded| {
-        item.rule == ExclusionReason::Snoozed && snapshot.p0_suppressions.contains(&item.key)
-    };
+    let restorable = |item: &score::Excluded| snapshot.p0_suppressions.contains(&item.key);
     let mut counts: Vec<ExclusionCount> = Vec::new();
     let mut restore_count = 0;
     for item in &left_out {
@@ -482,18 +480,16 @@ fn excluded_item(
             None,
         ),
     };
-    let (snoozed_until, p0_suppressed) = if e.rule == ExclusionReason::Snoozed {
-        (
-            snapshot
-                .snoozes
-                .iter()
-                .find(|s| s.key == e.key)
-                .map(|s| s.until),
-            snapshot.p0_suppressions.contains(&e.key),
-        )
+    let snoozed_until = if e.rule == ExclusionReason::Snoozed {
+        snapshot
+            .snoozes
+            .iter()
+            .find(|s| s.key == e.key)
+            .map(|s| s.until)
     } else {
-        (None, false)
+        None
     };
+    let p0_suppressed = snapshot.p0_suppressions.contains(&e.key);
     ExcludedItem {
         key: e.key,
         kind,

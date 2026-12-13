@@ -1512,7 +1512,7 @@
           ]
         },
         "p0_suppressed": {
-          "description": "The reader suppressed this snoozed item's P0 alarm.",
+          "description": "The reader suppressed this item's P0 alarm, independently of its exclusion reason.",
           "type": "boolean"
         },
         "snoozed_until": {

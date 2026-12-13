@@ -3526,7 +3526,7 @@ reason: ExclusionReason,
  */
 merged_into: string | null,
 /**
- * The reader suppressed this snoozed item's P0 alarm.
+ * The reader suppressed this item's P0 alarm, independently of its exclusion reason.
  */
 p0_suppressed?: boolean,
 /**
