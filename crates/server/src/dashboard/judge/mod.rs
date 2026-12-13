@@ -688,6 +688,8 @@ impl<'a> Ranking<'a> {
                 .is_none_or(|p| !self.private_access.current(key, p, now)),
             None => {
                 self.private_access.denied_targets.contains(key)
+                    // Only PRs can renew missing evidence during this ranking.
+                    || (self.private_access.unverified(key) && matches!(key.target(), ItemTarget::Issue { .. }))
                     || self
                         .private_access
                         .scan_expiry(key)
