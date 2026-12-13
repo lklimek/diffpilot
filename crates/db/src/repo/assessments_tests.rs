@@ -49,7 +49,14 @@ async fn annotation_migration_preserves_existing_assessment_jobs() {
         .unwrap();
     migrate(&pool, migration_count_through(44)).await.unwrap();
     let db = Db::from_pool(pool.clone());
-    seed(&db).await;
+    analyses::testing::seed_analysis(&db).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO memberships (tenant_id,user_id,created_at) VALUES ('default','u1','t');
+         INSERT INTO llm_credentials (tenant_id,user_id,state) VALUES ('default','u1','linked');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let now = at("2026-11-23T00:00:00Z");
     db.review_loop()
         .ensure_pr(DEFAULT_TENANT, 1, now)
