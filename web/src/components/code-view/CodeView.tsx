@@ -33,6 +33,7 @@ import { CHANGE_LOOK, changeLineText, flagBar, REMARK_LOOK } from "./changeLook"
 import { foldRuns, type Piece } from "./fold";
 import { buildSegments, type Segment, type Row } from "./rows";
 import { RUST_SYMBOL_KEYS } from "../help/shortcuts";
+import { rustSymbolRows } from "./rustSymbolCode";
 import { SymbolText, type SymbolLookup } from "./Symbols";
 import { CodeText, useTokens } from "./tokens";
 import { hiddenLines } from "./visibility";
@@ -182,6 +183,7 @@ interface LineContext {
   onTouchLine: (key: string) => void;
   githubLine?: LineGithubLink;
   symbolLookup?: SymbolLookup;
+  symbolRows?: ReadonlyMap<string, string>;
   onLineAction?: (target: CommentTarget, how: { extend: boolean }) => void;
   onAskLine?: (target: CommentTarget) => void;
   askStatus?: AskStatusAtLine;
@@ -422,7 +424,14 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
         </span>
         <code className="pr-4 whitespace-pre">
           {ctx.symbolLookup ? (
-            <SymbolText text={text} tokens={tokens} side={side} line={line} lookup={ctx.symbolLookup} />
+            <SymbolText
+              code={ctx.symbolRows?.get(key)}
+              text={text}
+              tokens={tokens}
+              side={side}
+              line={line}
+              lookup={ctx.symbolLookup}
+            />
           ) : (
             <CodeText text={text} tokens={tokens} />
           )}
@@ -861,6 +870,19 @@ export function CodeView({
     ],
     [lines, before, after],
   );
+  const symbolRows = useMemo(
+    () =>
+      symbolLookup &&
+      rustSymbolRows(
+        [
+          lines,
+          ...before.map((r) => r.lines),
+          ...after.map((r) => r.lines),
+          ...lines.deleted.map((b) => ({ side: "base" as const, from: b.base_start, lines: b.lines })),
+        ].filter((r) => symbolLookup.supports?.(r.side) !== false),
+      ),
+    [symbolLookup, lines, before, after],
+  );
   const fragmentTokens = useTokens(highlight, lines.path, fragments);
   const tokens = fragmentTokens?.[0];
   const [focusKey, setFocusKey] = useState<string | null>(null);
@@ -980,6 +1002,7 @@ export function CodeView({
     onTouchLine: setTouchKey,
     githubLine,
     symbolLookup,
+    symbolRows,
     onShowInInspector,
     onAskRemark,
     unrated: band === null,

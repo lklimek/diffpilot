@@ -475,7 +475,14 @@ fn binding(
                 continue;
             }
             let relevant = match namespace {
-                Namespace::Value => function(child),
+                Namespace::Value => {
+                    function(child)
+                        || (scope.kind() == "block"
+                            && child.kind() == "struct_item"
+                            && child
+                                .child_by_field_name("body")
+                                .is_none_or(|b| b.kind() == "ordered_field_declaration_list"))
+                }
                 Namespace::Type => matches!(
                     child.kind(),
                     "type_item"
@@ -558,10 +565,19 @@ fn pattern_mentions(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool
         {
             return true;
         }
+        if matches!(
+            n.kind(),
+            "scoped_identifier" | "const_block" | "range_pattern" | "generic_pattern"
+        ) {
+            continue;
+        }
+        let ty = n.child_by_field_name("type");
+        let guard = n.child_by_field_name("condition");
         let mut c = n.walk();
         stack.extend(
             n.named_children(&mut c)
                 .take_while(|_| work.visit())
+                .filter(|child| Some(*child) != ty && Some(*child) != guard)
                 .map(|child| (child, depth + 1)),
         );
     }
@@ -648,7 +664,14 @@ fn scope_binds(work: &Work, scope: Node<'_>, at: usize, s: &str, name: &str) -> 
     {
         return false;
     }
-    let Some(cond) = scope.child_by_field_name("condition") else {
+    // A match guard is stored on the pattern, but its let bindings extend into the arm body.
+    let condition_owner = match scope.kind() {
+        "match_arm" => scope.child_by_field_name("pattern"),
+        "if_expression" | "while_expression" => Some(scope),
+        _ => None,
+    };
+    let Some(cond) = condition_owner.and_then(|owner| owner.child_by_field_name("condition"))
+    else {
         return false;
     };
     let visible = |n: Node<'_>| n.kind() == "let_condition" && n.end_byte() <= at && binds(n);

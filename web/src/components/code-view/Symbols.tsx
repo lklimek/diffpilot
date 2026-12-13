@@ -2,6 +2,7 @@ import { useAnchoredPanel } from "../popover/useAnchoredPanel";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LineSide, SymbolCandidate } from "../../api/generated/types";
+import { rustSymbolCode } from "./rustSymbolCode";
 import { CodeText } from "./tokens";
 import type { Token } from "./highlight";
 
@@ -88,35 +89,7 @@ function colored(text: string, tokens: Token[] | undefined, from: number, to: nu
   return <CodeText text={piece} tokens={clipped} />;
 }
 
-// Mask trivia without moving UTF-16 indices. Strings interrupt a call suffix; comments act as whitespace.
-function* callableWords(text: string) {
-  if (text.length > 4096) return;
-  // A quote followed by expression punctuation can close a literal begun on an earlier row.
-  const tokens =
-    /(?<![\p{ID_Continue}])(?:br|cr|r)(#{0,255})"|"#*(?=\s*[,;.?)\]}])|"(?:\\.|[^"\\])*"?|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\])'|\/\/.*|\/\*/gu;
-  const delimiters = /\/\*|\*\//g;
-  let from = 0,
-    code = "";
-  for (let token; (token = tokens.exec(text));) {
-    const comment = token[0].startsWith("/");
-    if (token[1] !== undefined) {
-      const close = '"' + token[1];
-      const at = text.indexOf(close, tokens.lastIndex);
-      tokens.lastIndex = at < 0 ? text.length : at + close.length;
-    } else if (token[0] === "/*") {
-      let depth = 1;
-      delimiters.lastIndex = tokens.lastIndex;
-      while (depth) {
-        const mark = delimiters.exec(text);
-        if (!mark) break;
-        depth += mark[0] === "/*" ? 1 : -1;
-      }
-      tokens.lastIndex = depth ? text.length : delimiters.lastIndex;
-    }
-    code += text.slice(from, token.index) + (comment ? " " : "~").repeat(tokens.lastIndex - token.index);
-    from = tokens.lastIndex;
-  }
-  code += text.slice(from);
+function* callableWords(code: string) {
   const suffix = /\s*(?:\(|::<|<|$)/y;
   for (const word of code.matchAll(/(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*/gu)) {
     suffix.lastIndex = word.index + word[0].length;
@@ -126,12 +99,14 @@ function* callableWords(text: string) {
 
 export function SymbolText({
   text,
+  code,
   tokens,
   side,
   line,
   lookup,
 }: {
   text: string;
+  code?: string;
   tokens: Token[] | undefined;
   side: LineSide;
   line: number;
@@ -180,7 +155,7 @@ export function SymbolText({
   const rendered: ReactNode[] = [];
   let from = 0;
   const exact = tokens?.map((t) => t.content).join("") === text ? tokens : undefined;
-  for (const word of callableWords(text)) {
+  for (const word of callableWords(code ?? rustSymbolCode(text, line))) {
     if (rendered.length >= 96) break;
     const at = word.index!;
     const name = word[0];
