@@ -5401,3 +5401,139 @@ async fn source_access_ended_github_signin_fences_paid_localization() {
         assert!(!h.judgements("u2", &pair).await.contains_key(&key(202)));
     }
 }
+
+async fn logout_everywhere(h: &Harness, user: &str) {
+    assert!(h.db().user_tokens().get(user).await.unwrap().is_some());
+    let (status, _) = h
+        .post(user, "/auth/logout", Some(r#"{"everywhere":true}"#))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(h.db().user_tokens().get(user).await.unwrap().is_none());
+    assert!(
+        h.db()
+            .llm_credentials()
+            .linked_payers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|id| id == user)
+    );
+}
+
+#[tokio::test]
+async fn source_access_logout_hides_private_import_but_keeps_payer_answer() {
+    let h = harness().await;
+    webhook::sign_in(&h, "u2").await;
+    produce_private_batch(&h).await;
+    let pair = private_pair(h.state.dashboard.now());
+    let refresh = h.rank_private("u2", &pair).await;
+    h.ranked("u2", refresh).await;
+    assert!(h.jobs(refresh).await.is_empty());
+    assert_eq!(h.judgements("u2", &pair).await.len(), 2);
+
+    logout_everywhere(&h, "u2").await;
+    assert!(h.judgements("u2", &pair).await.is_empty());
+    assert_eq!(h.judgements("u1", &pair).await.len(), 2);
+}
+
+#[tokio::test]
+async fn source_access_logout_fences_private_pr_before_first_claim_but_rotation_keeps_it() {
+    use crate::github::work::{ReaderAccess, UserTokens, WorkClient};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, path},
+    };
+
+    for logout in [false, true] {
+        let github = MockServer::start().await;
+        let mut h = harness_with_url(&github.uri()).await;
+        // Linked claims check source expiry against wall time.
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(Timestamp::now()),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        webhook::sign_in(&h, "u1").await;
+        let pair = private_pair(h.state.dashboard.now());
+        let refresh = h.rank_private("u1", &pair).await;
+        let queued = tokio::time::timeout(WAIT, async {
+            loop {
+                if let [job] = h.jobs(refresh).await.as_slice() {
+                    assert_eq!(job.state, JobState::Queued);
+                    return job.id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("private batch queued");
+        assert_eq!(h.sent_since(pair.scanned_at).await, 2);
+
+        if logout {
+            logout_everywhere(&h, "u1").await;
+        } else {
+            for (token, status) in [("fake-u1", 401), ("refreshed", 200)] {
+                Mock::given(path("/repos/acme/wallet-ui/releases"))
+                    .and(header("authorization", format!("Bearer {token}")))
+                    .respond_with(ResponseTemplate::new(status).set_body_json(json!([])))
+                    .expect(1)
+                    .mount(&github)
+                    .await;
+            }
+            Mock::given(path("/login/oauth/access_token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"access_token":"refreshed", "refresh_token":"refresh2",
+                    "expires_in":3600,"refresh_token_expires_in":86400}),
+                ))
+                .expect(1)
+                .mount(&github)
+                .await;
+            WorkClient::new(
+                h.state.config.github.api_url.clone(),
+                UserTokens {
+                    state: h.state.clone(),
+                    user_id: "u1".into(),
+                },
+            )
+            .unwrap()
+            .with_access(ReaderAccess::new(
+                h.db().clone(),
+                DEFAULT_TENANT,
+                "u1",
+                [].into_iter(),
+                [].into_iter(),
+            ))
+            .releases(&repo("wallet-ui"))
+            .await
+            .unwrap();
+        }
+
+        let now = h.state.dashboard.now();
+        let claimed = h
+            .db()
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u1".into()],
+                job_token_hash: b"test",
+                now,
+                lease_until: now + SignedDuration::from_secs(60),
+            })
+            .await
+            .unwrap();
+        if logout {
+            assert!(
+                claimed.is_none(),
+                "signed-out reader's private prompt escaped"
+            );
+            assert_eq!(
+                h.db().jobs().get(queued).await.unwrap().state,
+                JobState::Cancelled
+            );
+            assert_eq!(h.sent_since(pair.scanned_at).await, 0);
+        } else {
+            assert_eq!(claimed.unwrap().id, queued);
+            assert_eq!(h.sent_since(pair.scanned_at).await, 2);
+        }
+    }
+}

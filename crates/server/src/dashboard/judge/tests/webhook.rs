@@ -513,7 +513,12 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             }
             json!({"pullRequest": pr})
         } else {
-            json!({"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,"isPrivate":true,"visibility":"PRIVATE",
+            let visibility = if scenario == Some("internal") {
+                "INTERNAL"
+            } else {
+                "PRIVATE"
+            };
+            json!({"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,"isPrivate":true,"visibility":visibility,
                 "issue": {"number": number, "state": "OPEN", "title": "Changed issue", "body": "new body",
                 "author": {"login":"bob"}, "createdAt": "2026-11-01T00:00:00Z",
                 "updatedAt": "2026-11-18T08:55:00Z", "labels": {"nodes": [{"name":"bug"}]},
