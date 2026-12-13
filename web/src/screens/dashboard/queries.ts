@@ -498,7 +498,9 @@ export function useWatchItem(scope: number | undefined) {
 export function useP0Suppression(scope: number | undefined) {
   const mutationKey = ["p0-suppression", scope];
   const client = useQueryClient();
-  const [failure, setFailure] = useState<{ key: string; error: Error; suppressed: boolean } | null>(null);
+  const [failures, setFailures] = useState<{ key: string; error: Error; scope: number | undefined }[]>([]);
+  const dismissError = (key: string) =>
+    setFailures((rows) => rows.filter((row) => row.key !== key || row.scope !== scope));
   const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
     mutationKey,
@@ -510,9 +512,10 @@ export function useP0Suppression(scope: number | undefined) {
     }: ScopedItem & { target: string; suppressed: boolean }) => {
       try {
         await api.setP0Suppressed(key, target, suppressed, api.requireSessionScope(scope));
-        setFailure((current) => (current?.key === key ? null : current));
+        dismissError(key);
       } catch (error) {
-        setFailure({ key, error: error instanceof Error ? error : new Error(String(error)), suppressed });
+        const failure = { key, scope, error: error instanceof Error ? error : new Error(String(error)) };
+        setFailures((rows) => [...rows.filter((row) => row.key !== key || row.scope !== scope), failure]);
         throw error;
       }
     },
@@ -522,7 +525,7 @@ export function useP0Suppression(scope: number | undefined) {
         client.invalidateQueries({ queryKey: ["dashboard-items", scope] }),
       ]),
   });
-  return { ...mutation, pendingKeys, failure, dismissError: () => setFailure(null) };
+  return { ...mutation, pendingKeys, failures: failures.filter((row) => row.scope === scope), dismissError };
 }
 
 /** Snooze of a ranked item (R12, owner SN1): persists server-side; the summary is read again. */

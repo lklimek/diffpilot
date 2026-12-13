@@ -622,8 +622,29 @@ it("keeps a P0 failure when a later update of another row succeeds first", async
     replies.get("first")!(HttpResponse.json({ code: "internal", message: "Try again" }, { status: 500 }));
     await expect(first).rejects.toMatchObject({ status: 500 });
   });
-  await waitFor(() => expect(hook.result.current.failure?.key).toBe("first"));
-  expect(hook.result.current.failure?.suppressed).toBe(true);
+  const failed = () => hook.result.current.failures.map((row) => row.key);
+  await waitFor(() => expect(failed()).toEqual(["first"]));
+  const updateSecond = async (response: Response) => {
+    replies.delete("second");
+    const request = hook.result.current.mutateAsync({
+      key: "second",
+      target: "second-target",
+      suppressed: true,
+      scope,
+    });
+    await waitFor(() => expect(replies.has("second")).toBe(true));
+    await act(async () => {
+      replies.get("second")!(response);
+      if (response.ok) await request;
+      else await expect(request).rejects.toMatchObject({ status: 500 });
+    });
+  };
+  await updateSecond(new HttpResponse(null, { status: 500 }));
+  await waitFor(() => expect(failed()).toEqual(["first", "second"]));
+  await updateSecond(new HttpResponse(null, { status: 204 }));
+  await waitFor(() => expect(failed()).toEqual(["first"]));
+  act(() => hook.result.current.dismissError("first"));
+  expect(failed()).toEqual([]);
 });
 
 describe("hidden My work presence", () => {

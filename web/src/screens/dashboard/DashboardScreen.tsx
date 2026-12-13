@@ -245,16 +245,28 @@ function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSess
           </Tooltip>
         </StatusMessage>
       )}
-      {page.p0Suppression.failure && (
-        <StatusMessage kind="error">
-          Could not update this P0 alarm. {errorText(page.p0Suppression.failure.error)}{" "}
-          <Tooltip tip="Dismiss this P0 alarm error message">
-            <button type="button" className="underline" onClick={page.p0Suppression.dismissError}>
-              Dismiss
-            </button>
-          </Tooltip>
-        </StatusMessage>
-      )}
+      {page.p0Suppression.failures.map(({ key, error }) => {
+        const label =
+          allItems?.find((item) => item.key === key)?.id ??
+          snapshot?.awaiting.find((item) => item.p0_restore_key === key)?.id ??
+          snapshot?.exclusions?.items?.find((item) => item.key === key)?.id ??
+          key;
+        return (
+          <StatusMessage key={key} kind="error">
+            {label} — Could not update this P0 alarm. {errorText(error)}{" "}
+            <Tooltip tip="Dismiss this P0 alarm error message">
+              <button
+                type="button"
+                className="underline"
+                aria-label={`Dismiss P0 error for ${label}`}
+                onClick={() => page.p0Suppression.dismissError(key)}
+              >
+                Dismiss
+              </button>
+            </Tooltip>
+          </StatusMessage>
+        );
+      })}
       {page.snooze.isError && (
         <StatusMessage kind="error">
           {snoozeErrorText(page.snooze.error)}{" "}
