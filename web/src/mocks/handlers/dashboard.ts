@@ -957,8 +957,7 @@ function setP0Suppressed(key: string, suppressed: boolean) {
   if (!ranked && !excluded && !awaiting)
     return apiError(404, "not_found", "The requested item was not found.");
   if (suppressed) {
-    const alreadySuppressed =
-      suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
+    const alreadySuppressed = suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
     if (!alreadySuppressed && ranked?.score.tier !== "p0")
       return apiError(409, "conflict", "This item no longer has a P0 alarm.");
     suppressedAlarms.add(key);
