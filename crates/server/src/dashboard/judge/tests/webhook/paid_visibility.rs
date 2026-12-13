@@ -293,3 +293,58 @@ async fn unchanged_internal_visibility_with_nullable_database_id_preserves_acces
         .unwrap();
     assert!(denials(h.db(), "u2").await.is_empty());
 }
+
+#[tokio::test]
+async fn paid_repair_handoff_preserves_catalogue_and_reuses_the_sibling() {
+    use super::{
+        JobState, RankingState, SignedDuration, Timestamp, deny_catalogue, fail_paid, neutral, now,
+        queued_job, require_catalogue, scope, succeeded,
+    };
+    let (h, _github, mut snap) = private_read_world().await;
+    require_catalogue(&mut snap);
+    let run = h.rank_private("u1", &snap).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    fail_paid(&h, &first).await;
+    let repair = queued_job(&h, run).await;
+    assert_eq!(repair.generation, 1);
+    h.db()
+        .llm_credentials()
+        .pause("u1", Timestamp::now() + SignedDuration::from_hours(1))
+        .await
+        .unwrap();
+    h.wait_until("u1", run, |s| {
+        s.ranking
+            .as_ref()
+            .is_some_and(|r| r.state == RankingState::Paused)
+    })
+    .await;
+
+    // Hold the next reservation until the paused payer has handed off its shared claim.
+    let writer = h.state.dashboard.readers().writer(&scope("u1")).await;
+    snap.pull_requests.retain(|p| p.facts.number == 202);
+    let other = h.rank_private("u2", &snap).await;
+    let (job, input) = h.claim_input("u2").await;
+    assert_eq!(
+        h.db().jobs().get(repair.id).await.unwrap().state,
+        JobState::Cancelled
+    );
+    deny_catalogue(&h).await;
+    h.complete(&job, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u2", other).await.judged, 1);
+    h.db()
+        .llm_credentials()
+        .pause("u1", Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
+    drop(writer);
+
+    assert_eq!(
+        h.serve_until_ended("u1", run, |i| succeeded(neutral(i)))
+            .await,
+        (0, 0)
+    );
+    assert_eq!(h.ranked("u1", run).await.reused, 1);
+    assert_eq!(h.jobs(run).await.len(), 2);
+    assert_eq!(h.sent_since(now()).await, 2);
+}

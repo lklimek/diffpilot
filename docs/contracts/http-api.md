@@ -1217,7 +1217,8 @@ Cards show only the frozen primary; secondary results are comparison-only.
   When only a sibling is denied or the live check is inconclusive, a reader-local assessment can use
   the target's independently verified access until its ten-minute deadline. Paid admission checks the
   persisted target identity, input fingerprint, observation generation and expiry before reserving quota.
-  A successful authenticated PR read can renew the reader's access to local milestone or release context.
+  Reader-scoped milestone and release catalogues retain their own scan deadline and denial generation.
+  An authenticated PR or issue read cannot renew them, even when identity and visibility stay the same.
   A repository binding on partial details can enforce a denial. Unknown visibility or a missing repository
   binding requires a successful live target check. Queued nonpublic inputs keep their original source
   markers. Private GitHub issues carry a read deadline and repository and sign-in markers through first

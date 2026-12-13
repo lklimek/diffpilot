@@ -2557,6 +2557,7 @@ async fn unclaimed_judge_job_ends_the_ranking() {
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
         reader_only: HashMap::new(),
+        repairs: HashMap::new(),
         private_access: Default::default(),
         unclaimed_since: Some(long_ago),
         provisional: None,
@@ -2710,6 +2711,7 @@ async fn unclaimed_judge_timeout_starts_when_the_payer_has_a_slot() {
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
         reader_only: HashMap::new(),
+        repairs: HashMap::new(),
         private_access: Default::default(),
         unclaimed_since: Some(long_ago),
         provisional: None,
@@ -2835,6 +2837,7 @@ async fn unclaimed_judge_timeout_counts_while_analysis_leaves_its_payer_a_slot()
             left_provisional_keys: Vec::new(),
             bulk_rejudge_keys: Vec::new(),
             reader_only: HashMap::new(),
+            repairs: HashMap::new(),
             private_access: Default::default(),
             unclaimed_since: Some(long_ago),
             provisional: None,
@@ -2979,6 +2982,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
         reader_only: HashMap::new(),
+        repairs: HashMap::new(),
         private_access: Default::default(),
         unclaimed_since: None,
         provisional: None,
@@ -3748,6 +3752,7 @@ async fn failed_submit_releases_its_reservation() {
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
         reader_only: HashMap::new(),
+        repairs: HashMap::new(),
         private_access: Default::default(),
         unclaimed_since: None,
         provisional: None,
@@ -6094,6 +6099,59 @@ fn catalogue_observed(observed_at: Timestamp) -> crate::dashboard::score::Source
     }
 }
 
+fn require_catalogue(snap: &mut Snapshot) {
+    let target = &mut snap.pull_requests[0];
+    target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+    target.facts.milestone_context.release_tags = Some(vec!["private-release".into()]);
+    target.facts.milestone_context.reader_access = Some(catalogue_observed(snap.scanned_at));
+}
+
+async fn deny_catalogue(h: &Harness) {
+    h.db()
+        .queue_source_denials(
+            DEFAULT_TENANT,
+            "u1",
+            [db::repo::dashboard::PrivateSource::Catalogue(42).marker()].into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn fail_paid(h: &Harness, job: &JobRecord) {
+    h.complete_with_usage(
+        job,
+        JobOutcome::Failed {
+            kind: JobFailureKind::ProviderFailed,
+            message: "provider failed".into(),
+        },
+        Some(Usage {
+            input_tokens: 1,
+            ..Usage::default()
+        }),
+        None,
+    )
+    .await;
+}
+
+async fn queued_job(h: &Harness, run: RefreshId) -> JobRecord {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(job) = h
+                .jobs(run)
+                .await
+                .into_iter()
+                .find(|j| !j.state.is_terminal())
+            {
+                return job;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("queued judge job")
+}
+
 #[tokio::test]
 async fn denied_catalogue_cannot_restart_a_paid_repair_from_a_pending_rejudge() {
     let h = harness().await;
@@ -6109,35 +6167,13 @@ async fn denied_catalogue_cannot_restart_a_paid_repair_from_a_pending_rejudge() 
     target.private = true;
     target.confirmed_public = false;
     target.private_observed_at = Some(snap.scanned_at);
-    target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
-    target.facts.milestone_context.release_tags = Some(vec!["private-release".into()]);
-    target.facts.milestone_context.reader_access = Some(catalogue_observed(snap.scanned_at));
+    require_catalogue(&mut snap);
     let run = h.rank_private("u1", &snap).await;
     let (job, _) = h.claim_input("u1").await;
     assert!(job.spec.prompt.contains("private-release"));
     let charged = h.sent_since(now()).await;
-    h.db()
-        .queue_source_denials(
-            DEFAULT_TENANT,
-            "u1",
-            [db::repo::dashboard::PrivateSource::Catalogue(42).marker()].into(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    h.complete_with_usage(
-        &job,
-        JobOutcome::Failed {
-            kind: JobFailureKind::ProviderFailed,
-            message: "provider failed".into(),
-        },
-        Some(Usage {
-            input_tokens: 1,
-            ..Usage::default()
-        }),
-        None,
-    )
-    .await;
+    deny_catalogue(&h).await;
+    fail_paid(&h, &job).await;
     assert_eq!(
         h.serve_until_ended("u1", run, |i| succeeded(neutral(i)))
             .await,
@@ -6147,53 +6183,149 @@ async fn denied_catalogue_cannot_restart_a_paid_repair_from_a_pending_rejudge() 
     assert_eq!(h.jobs(run).await.len(), 1);
 }
 
+fn catalogue_target(pull: bool) -> Snapshot {
+    let mut snap = if pull {
+        let mut target = pr(1, "Release");
+        target.private = true;
+        target.confirmed_public = false;
+        target.private_observed_at = Some(now());
+        snapshot(vec![target], vec![], vec![])
+    } else {
+        snapshot(vec![], vec![issue(1, "Release")], vec![])
+    };
+    let (milestone, catalogue) = if pull {
+        let facts = &mut snap.pull_requests[0].facts;
+        (&mut facts.milestone, &mut facts.milestone_context)
+    } else {
+        let facts = &mut snap.issues[0].facts;
+        (&mut facts.milestone, &mut facts.milestone_context)
+    };
+    *milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+    catalogue.release_tags = Some(vec!["private-release".into()]);
+    catalogue.reader_access = Some(catalogue_observed(now() - SignedDuration::from_secs(30)));
+    snap
+}
+
+#[tokio::test]
+async fn catalogue_denial_before_claim_rebuilds_only_an_unpaid_first_run() {
+    for (pull, paid) in [(true, false), (true, true), (false, false), (false, true)] {
+        let h = harness().await;
+        let snap = catalogue_target(pull);
+        let run = h.rank_private("u1", &snap).await;
+        if paid {
+            let first = h.claim().await;
+            fail_paid(&h, &first).await;
+        }
+        let queued = queued_job(&h, run).await;
+        assert_eq!(queued.generation, u32::from(paid));
+        assert!(queued.spec.prompt.contains("private-release"));
+        deny_catalogue(&h).await;
+        let sent = h
+            .serve_until_ended("u1", run, |i| succeeded(neutral(i)))
+            .await;
+        let expected = u32::from(!paid);
+        assert_eq!(sent, (expected, expected));
+        assert_eq!(h.sent_since(now()).await, 1);
+        assert_eq!(
+            h.db().jobs().get(queued.id).await.unwrap().state,
+            JobState::Cancelled
+        );
+        let jobs = h.jobs(run).await;
+        assert_eq!(jobs.len(), 2);
+        if !paid {
+            let rebuilt = jobs.iter().find(|j| j.id != queued.id).unwrap();
+            assert_eq!(rebuilt.generation, 0);
+            assert!(!rebuilt.spec.prompt.contains("private-release"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_repair_keeps_the_remaining_budget_for_its_sibling() {
+    let h = harness().await;
+    let mut snap = private_pair(h.state.dashboard.now());
+    require_catalogue(&mut snap);
+    let run = h.rank_private("u1", &snap).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    fail_paid(&h, &first).await;
+    let repair = queued_job(&h, run).await;
+    assert_eq!(repair.generation, 1);
+    deny_catalogue(&h).await;
+    let sent = h
+        .serve_until_ended("u1", run, |input| {
+            assert_eq!(input.items.len(), 1);
+            assert_eq!(input.items[0].key, key(202));
+            succeeded(json!({"items": []}))
+        })
+        .await;
+    assert_eq!(sent, (RETRIES, RETRIES));
+    assert_eq!(h.sent_since(now()).await, 2 + RETRIES);
+    assert_eq!(
+        h.db().jobs().get(repair.id).await.unwrap().state,
+        JobState::Cancelled
+    );
+    let mut generations: Vec<_> = h
+        .jobs(run)
+        .await
+        .into_iter()
+        .filter(|j| j.id != repair.id)
+        .map(|j| j.generation)
+        .collect();
+    generations.sort_unstable();
+    assert_eq!(generations, [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn yielded_repairs_batch_separately_from_new_work() {
+    let h = harness().await;
+    let run = h.rank("u1", &snapshot(prs(10), vec![], vec![])).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 8);
+    let ItemTarget::PullRequest { number, .. } = input.items[0].key.target() else {
+        panic!("expected a PR")
+    };
+    h.db()
+        .queue_source_denials(
+            DEFAULT_TENANT,
+            "u1",
+            [db::repo::dashboard::PrivateSource::Pull(42, number).marker()].into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    fail_paid(&h, &first).await;
+
+    let (fresh, new) = h.serve(|i| succeeded(neutral(i))).await;
+    assert_eq!((fresh.generation, new.items.len()), (0, 2));
+    assert!(
+        new.items
+            .iter()
+            .all(|i| input.items.iter().all(|old| old.key != i.key))
+    );
+    let (repair, remaining) = h.serve(|i| succeeded(neutral(i))).await;
+    assert_eq!((repair.generation, remaining.items.len()), (1, 7));
+    assert!(
+        remaining
+            .items
+            .iter()
+            .all(|i| input.items[1..].iter().any(|old| old.key == i.key))
+    );
+    assert_eq!(h.ranked("u1", run).await.judged, 9);
+    assert_eq!(h.jobs(run).await.len(), 3);
+}
+
 #[tokio::test]
 async fn first_claim_checks_the_private_catalogue_independently_for_both_item_kinds() {
     for pull in [false, true] {
         for revoke in [false, true] {
             let h = harness().await;
-            let mut snap = if pull {
-                let mut target = pr(1, "Release");
-                target.private = true;
-                target.confirmed_public = false;
-                target.private_observed_at = Some(now());
-                snapshot(vec![target], vec![], vec![])
-            } else {
-                snapshot(vec![], vec![issue(1, "Release")], vec![])
-            };
-            let (milestone, catalogue) = if pull {
-                let facts = &mut snap.pull_requests[0].facts;
-                (&mut facts.milestone, &mut facts.milestone_context)
-            } else {
-                let facts = &mut snap.issues[0].facts;
-                (&mut facts.milestone, &mut facts.milestone_context)
-            };
-            *milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
-            catalogue.release_tags = Some(vec!["private-release".into()]);
-            catalogue.reader_access =
-                Some(catalogue_observed(now() - SignedDuration::from_secs(30)));
+            let snap = catalogue_target(pull);
             let id = h.rank("u1", &snap).await;
-            let job = tokio::time::timeout(WAIT, async {
-                loop {
-                    if let Some(job) = h.jobs(id).await.into_iter().next() {
-                        break job;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            let job = queued_job(&h, id).await;
             assert!(job.spec.prompt.contains("private-release"));
             let at = if revoke {
-                h.db()
-                    .queue_source_denials(
-                        DEFAULT_TENANT,
-                        "u1",
-                        [db::repo::dashboard::PrivateSource::Catalogue(42).marker()].into(),
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
+                deny_catalogue(&h).await;
                 now()
             } else {
                 now() + SignedDuration::from_secs(570)

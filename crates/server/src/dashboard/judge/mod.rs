@@ -252,6 +252,7 @@ async fn rank(state: AppState, run: RankRun) {
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
         reader_only: HashMap::new(),
+        repairs: HashMap::new(),
         private_access: Default::default(),
         unclaimed_since: None,
         provisional: None,
@@ -284,6 +285,13 @@ async fn rank(state: AppState, run: RankRun) {
     refresh::continue_rejudges(&state, &run.scope, run.refresh_id, run.attempt, true).await;
 }
 
+/// A repair can move to a new batch or a rebuilt queue while the payer waits.
+struct Repair {
+    generation: u32,
+    /// Keep a reader's catalogue bound to the exact input that required it.
+    catalogue: Option<(super::score::SourceObservation, String)>,
+}
+
 /// One ranking attempt in progress.
 struct Ranking<'a> {
     state: &'a AppState,
@@ -298,6 +306,7 @@ struct Ranking<'a> {
     bulk_rejudge_keys: Vec<ItemKey>,
     /// Fallback results for private answers rejected in this attempt stay with the payer.
     reader_only: HashMap<ItemKey, Option<TargetProof>>,
+    repairs: HashMap<ItemKey, Repair>,
     private_access: shared::PrivateAccess,
     /// Since when the followed job waits for a runner (queued, credential usable, no analysis job running).
     unclaimed_since: Option<tokio::time::Instant>,
@@ -392,6 +401,28 @@ impl<'a> Ranking<'a> {
                 .filter(|r| r.rejudge_requested_at.is_some())
                 .map(|r| r.item_key.clone())
                 .collect();
+            let stored: HashMap<_, _> = rows
+                .into_iter()
+                .filter(|r| !invalid.affected.contains(&r.item_key))
+                .map(|r| (r.item_key.clone(), r))
+                .collect();
+            let now = self.state.dashboard.now();
+            dashboard.mark_seen(tenant, user, &keys, now).await?;
+            let bulk = first && self.run.mode == RankMode::ScanWithRejudge;
+            let (mut queue, reused) = self.queue(&snapshot, &candidates, &stored, &requested, bulk);
+            // A yield can drop the old payload before we learn of a denial. Check every
+            // reconstructed repair before accepting another paid prompt or a pending click.
+            for q in &queue {
+                let key = &q.item.key;
+                if let Some((proof, fingerprint)) =
+                    self.repairs.get(key).and_then(|r| r.catalogue.as_ref())
+                    && (Some(*proof) != q.catalogue
+                        || shared::expires_at(proof.observed_at) <= now
+                        || *fingerprint != q.fingerprint)
+                {
+                    self.reader_only.insert(key.clone(), None);
+                }
+            }
             let blocked: Vec<_> = requested
                 .iter()
                 .filter(|key| self.withheld(key))
@@ -408,15 +439,6 @@ impl<'a> Ranking<'a> {
                     blocked.iter(),
                 );
             }
-            let stored: HashMap<_, _> = rows
-                .into_iter()
-                .filter(|r| !invalid.affected.contains(&r.item_key))
-                .map(|r| (r.item_key.clone(), r))
-                .collect();
-            let now = self.state.dashboard.now();
-            dashboard.mark_seen(tenant, user, &keys, now).await?;
-            let bulk = first && self.run.mode == RankMode::ScanWithRejudge;
-            let (mut queue, reused) = self.queue(&snapshot, &candidates, &stored, &requested, bulk);
             // A stale scan can still list a directly denied target. Its sibling may need a
             // personal replacement, but the denied target itself needs new evidence.
             queue.retain(|q| {
@@ -882,6 +904,9 @@ impl<'a> Ranking<'a> {
             .await?
             .into_iter()
             .collect();
+        for key in &imported {
+            self.repairs.remove(key);
+        }
         self.counts.reused += count(imported.len());
         Ok(queue
             .into_iter()
@@ -891,7 +916,7 @@ impl<'a> Ranking<'a> {
 
     /// Reconsider payer rows missed before the authenticated read supplied a partial PR's repository ID.
     async fn reuse_verified_payers(
-        &self,
+        &mut self,
         queue: &mut Vec<Queued>,
         grants: &HashMap<ItemKey, TargetProof>,
     ) -> Result<u32, DbError> {
@@ -926,6 +951,7 @@ impl<'a> Ranking<'a> {
             if self.run.mode == RankMode::ScanWithRejudge && !fresh(&row, &neutral.fingerprint()) {
                 outdated.insert(row.item_key);
             } else {
+                self.repairs.remove(&row.item_key);
                 reused.insert(row.item_key);
             }
         }
@@ -939,6 +965,10 @@ impl<'a> Ranking<'a> {
         Ok(count(reused.len()))
     }
 
+    fn generation(&self, q: &Queued) -> u32 {
+        self.repairs.get(&q.item.key).map_or(0, |r| r.generation)
+    }
+
     /// Take immediately available work first. Only if every remaining key is held do we wait
     /// for the first available claim, holding no other family's lock.
     async fn next_batch(
@@ -949,12 +979,13 @@ impl<'a> Ranking<'a> {
         let readers = self.state.dashboard.readers();
         let mut acquired: Option<(String, AssessmentClaim)> = None;
         loop {
-            let mut first: Option<BatchScope> = None;
+            let mut first = None;
             let mut claims = Claims::new();
             let mut waiting = Vec::new();
             let selected: Vec<_> = queue
                 .extract_if(.., |q| {
-                    let scope = q.batch_scope();
+                    // The job has one generation, even when a handoff mixed repairs with fresh work.
+                    let scope = (q.batch_scope(), self.generation(q));
                     if first.as_ref().is_some_and(|group| *group != scope) {
                         return false;
                     }
@@ -1143,7 +1174,7 @@ impl<'a> Ranking<'a> {
     ) -> Result<BatchEnd, RankError> {
         let ids = |pending: &[&Queued]| pending.iter().map(|q| q.item.id.clone()).collect();
         let mut pending: Vec<&Queued> = items.iter().collect();
-        for generation in 0..=RETRIES {
+        for generation in self.generation(&items[0])..=RETRIES {
             claims.retain(|family, _| {
                 pending
                     .iter()
@@ -1154,18 +1185,6 @@ impl<'a> Ranking<'a> {
                 SendReservation::Reserved => None,
                 SendReservation::Stale => return Err(RankError::Stale),
                 SendReservation::SourcesChanged => {
-                    if generation > 0 {
-                        // A paid repair cannot become a fresh charge for a prompt stripped of its catalogue.
-                        let now = self.state.dashboard.now();
-                        for q in &pending {
-                            if q.catalogue.is_some_and(|p| {
-                                shared::expires_at(p.observed_at) <= now
-                                    || !self.private_access.matches(q)
-                            }) {
-                                self.reader_only.insert(q.item.key.clone(), None);
-                            }
-                        }
-                    }
                     return Ok(BatchEnd::Yielded(pending.into_iter().cloned().collect()));
                 }
                 SendReservation::OverRefreshCap => Some(RankingLimit::PerRefresh),
@@ -1201,6 +1220,17 @@ impl<'a> Ranking<'a> {
             pending = self.apply(handle.job_id, &input, pending, result).await?;
             if pending.is_empty() {
                 break;
+            }
+            // A failed answer advances only its own items. Yielding an unused reservation
+            // consumes no run and must not reset a previous failure's repair budget.
+            for q in &pending {
+                self.repairs.insert(
+                    q.item.key.clone(),
+                    Repair {
+                        generation: generation + 1,
+                        catalogue: q.catalogue.map(|proof| (proof, q.fingerprint.clone())),
+                    },
+                );
             }
             tracing::info!(refresh = %self.run.refresh_id, batch, generation, items = pending.len(),
                 "dashboard judge batch left items unjudged; judging them again while runs are left");
@@ -1703,6 +1733,9 @@ impl<'a> Ranking<'a> {
         )
         .await?;
         drop(writer);
+        for row in &judgements {
+            self.repairs.remove(&row.item_key);
+        }
         self.counts = counts;
         self.live = RankingState::Running;
         self.publish().await;
