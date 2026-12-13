@@ -386,7 +386,9 @@ async fn tenant_id_on_every_table() {
         .fetch_optional(&db.pool)
         .await
         .expect("table info");
-        assert_eq!(not_null, Some(1), "{table} lacks a NOT NULL tenant_id");
+        // GitHub denials apply across a user's tenants and MemCan denials apply to one membership.
+        let required = table != "dashboard_private_pr_denials";
+        assert_eq!(not_null, Some(i64::from(required)), "{table}.tenant_id");
     }
 
     let owner_columns: Vec<(String, i64, i64)> = sqlx::query_as(

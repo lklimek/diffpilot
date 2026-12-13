@@ -5125,7 +5125,7 @@ async fn expired_payer_proof_skips_the_denial_lookup() {
     let _only_connection = db::repo::testing::hold_write_lock(h.db()).await.unwrap();
     tokio::select! {
         biased;
-        result = shared::invalid_private_imports(&h.state, &scope, &[], &rows, &observed, None) =>
+        result = shared::invalid_imports(&h.state, &scope, &[], &rows, &observed, None) =>
             assert!(result.unwrap().grants.is_empty()),
         () = std::future::ready(()) => panic!("an expired proof requested a database connection"),
     }
