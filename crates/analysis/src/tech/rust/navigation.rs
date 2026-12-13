@@ -1412,7 +1412,7 @@ fn indexed_children<'tree>(
             return;
         }
         loop {
-            if !work.visit() {
+            if !work.complete() {
                 return;
             }
             let child = cursor.node();
@@ -1421,6 +1421,9 @@ fn indexed_children<'tree>(
                 break;
             }
             if child.is_named() {
+                if !work.visit() {
+                    return;
+                }
                 stack.push((child, depth));
             }
             if !cursor.goto_next_sibling() {
