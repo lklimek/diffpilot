@@ -830,7 +830,7 @@ impl ReaderAccess {
                     && !data.field_failed(&alias, &[], None, REPOSITORY_IDENTITY_FIELDS)
                     && let Some((id, _, _)) = repository_identity(value)
                 {
-                    denied.insert(PrivateSource::Catalogue(id).marker());
+                    receipt.denied.insert(PrivateSource::Catalogue(id).marker());
                 }
                 if let Projection::Issue(n) = field.projection
                     && matches!(
@@ -1033,7 +1033,7 @@ mod tests {
             db.clone(),
             tenant,
             "u1",
-            [(pr.clone(), 42, Some("PUBLIC"))].into_iter(),
+            [(pr.clone(), Some(42), Some("PUBLIC"))].into_iter(),
             std::iter::empty(),
         );
         for state in ["CLOSED", "MERGED"] {

@@ -5099,6 +5099,7 @@ async fn expired_issue_rejudge_requests_a_dashboard_refresh() {
 async fn expired_payer_proof_skips_the_denial_lookup() {
     let h = harness().await;
     let proof = db::repo::dashboard::TargetProof {
+        visibility: Some("PRIVATE".into()),
         repository_id: 42,
         facts: "fixture".into(),
         generation: 0,
