@@ -364,11 +364,7 @@ fn advancement(rules: &ScoreRules, pr: &PrFacts) -> Part {
     if pr.is_draft {
         Part::computed(C::Advancement, 15.0, "draft PR")
     } else if pr.labels.iter().any(|l| rules.is_ready_label(l)) {
-        Part::local_estimate(
-            C::Advancement,
-            30.0,
-            "ready label (stale after a newer unaddressed bot review → 20)",
-        )
+        Part::local_estimate(C::Advancement, 30.0, "ready label")
     } else {
         Part::computed(C::Advancement, 20.0, "open non-draft PR")
     }
@@ -455,7 +451,7 @@ fn human_waiting(rules: &ScoreRules, pr: &PrFacts, now: Timestamp) -> Part {
     {
         let who = pr.last_comment_author.as_deref().unwrap_or("?");
         hints.push(format!(
-            "last comment by @{who} {days:.1} d ago unanswered: if it asks us something → {}",
+            "last comment by @{who} {days:.1} d ago unanswered (a direct question would score {})",
             show(waiting_points(days))
         ));
     }

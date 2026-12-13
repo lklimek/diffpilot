@@ -660,6 +660,7 @@ fn human_waiting_change_requests_and_unanswered_comments() {
         (Some(50), PartStatus::Estimated)
     );
     assert!(p.basis.contains("@bob"));
+    assert!(p.basis.ends_with("would score 15) → 5"));
     let old = scored(&PrFacts {
         review_requested_at: Some(ago(1.0)),
         ..comment(9.0)
