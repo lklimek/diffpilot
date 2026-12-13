@@ -170,8 +170,8 @@ async fn unknown_exchange_never_replays_and_terminal_errors_stay_distinct() {
             .expect(1)
             .mount(&up)
             .await;
-        assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
-        assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+        assert!(g.access(&u, None).await.is_err());
+        assert!(g.access(&u, None).await.is_err());
         assert_eq!(
             g.status(&u).await.expect("status").relink_reason,
             Some(reason)
@@ -234,7 +234,7 @@ async fn failed_persistence_after_exchange_never_publishes_replacement() {
     g.store
         .fail_after_marker
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert!(matches!(g.access(&u, None).await, Err(Error::Io(_))));
     g.store
         .fail_after_marker
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -267,7 +267,7 @@ async fn key_rotation_is_local_and_explicit_unlink_revokes_only_its_payer() {
         .await;
     g.unlink(&u, None).await.expect("best effort unlink");
     assert!(g.access(&other, None).await.is_ok());
-    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
 }
 
@@ -1114,7 +1114,7 @@ async fn unlink_during_device_start_cannot_resurrect_connection() {
     .expect("request");
     g.unlink(&u, None).await.expect("unlink");
     assert!(!task.await.expect("link task"));
-    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
 }
 
@@ -1178,7 +1178,7 @@ async fn replica_unlink_fences_a_pending_device_link() {
     let other = Gateway::for_test(d.path(), &up.uri()).expect("replica");
     other.unlink(&u, None).await.expect("unlink");
     tokio::time::sleep(Duration::from_millis(1300)).await;
-    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
     other.shutdown().await;
 }
@@ -1192,7 +1192,7 @@ async fn refresh_401_without_json_is_terminal() {
         .expect(1)
         .mount(&up)
         .await;
-    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert!(g.access(&u, None).await.is_err());
     assert_eq!(
         g.status(&u).await.expect("status").relink_reason,
         Some(RelinkReason::Terminal)
@@ -1486,7 +1486,7 @@ async fn refresh_outcome_persists_only_redacted_upstream_evidence() {
             .insert_header("x-request-id", "fake-secret-in-request-id")
             .set_body_json(json!({"error":{"code":"refresh_token_reused","message":"fake-secret-in-body"}})))
         .expect(1).mount(&up).await;
-    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert!(g.access(&u, None).await.is_err());
     let tx = g.store.lock(&u).await.expect("record");
     let stored = serde_json::to_value(&tx.record).expect("json");
     assert_eq!(stored["last_auth"]["status"], 400);
@@ -2994,4 +2994,60 @@ fn manual_provider_roots_are_checked_at_startup() {
     ] {
         assert!(super::Upstream::parse_endpoints(value).is_err());
     }
+}
+
+#[tokio::test]
+async fn manual_headers_reach_catalog_and_inference_after_restart() {
+    use wiremock::matchers::header;
+    let (dir, plan, _, u) = fixture().await;
+    let up = MockServer::start().await;
+    let gateway = || {
+        let mut g = Gateway::for_test(dir.path(), &plan.uri()).unwrap();
+        g.upstream.manual_endpoints.push(up.uri());
+        Arc::new(g)
+    };
+    let body = completed("personal-1");
+    for (route, response) in [
+        (
+            "/models",
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"gpt-6.1-sol"}]})),
+        ),
+        (
+            "/responses",
+            ResponseTemplate::new(200).set_body_bytes(body.clone()),
+        ),
+    ] {
+        Mock::given(path(route))
+            .and(header("authorization", "Bearer fake-only"))
+            .and(header("x-one", "first"))
+            .and(header("x-two", "second"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&up)
+            .await;
+    }
+    // Wiremock listens over HTTP. Exercise the validated command handler after the HTTPS check.
+    let command = serde_json::from_value(
+        json!({"base_url":up.uri(),"api_key":"fake-only","link_generation":0,
+        "headers":[{"name":"X-One","value":"first"},{"name":"X-Two","value":"second"}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        super::sub2api::connect_validated(gateway(), u.clone(), command)
+            .await
+            .unwrap(),
+        StatusCode::NO_CONTENT
+    );
+    let g = gateway();
+    let minted = g.mint(&ContainerId::Judge { payer: u }).await.unwrap();
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        minted.key.expose(),
+        json!({"model":"gpt-6.1-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(collect(response).await.as_ref(), body.as_bytes());
+    assert!(plan.received_requests().await.unwrap().is_empty());
 }

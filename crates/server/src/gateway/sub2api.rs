@@ -51,7 +51,14 @@ pub(super) async fn connect(
     if !command.valid() {
         return Err(Error::Body);
     }
-    let user = UserId(user);
+    connect_validated(g, UserId(user), command).await
+}
+
+pub(super) async fn connect_validated(
+    g: Arc<Gateway>,
+    user: UserId,
+    command: Sub2ApiKey,
+) -> Result<StatusCode, Error> {
     if g.store.lock(&user).await?.record.link_generation != command.link_generation {
         return Err(Error::LinkChanged);
     }
