@@ -9,6 +9,26 @@ for (const view of ["Files", "Flows"] as const) {
       }) => {
         const base = side === "base";
         const line = base ? 54 : 95;
+        // Annotate the synthetic line in both public read responses without changing its byte column.
+        await page.addInitScript((withComment) => {
+          const fetch = window.fetch.bind(window);
+          window.fetch = async (...args) => {
+            const response = await fetch(...args);
+            const path = new URL(response.url, location.href).pathname;
+            if (path.endsWith("/symbol")) {
+              const data = await response.json();
+              for (const candidate of data.candidates) candidate.signature += " ".padEnd(72, "x");
+              return Response.json(data);
+            }
+            if (!/\/(?:lines|diff)$/.test(path)) return response;
+            const source = (await response.text())
+              .replaceAll("self.build_request(&req)", "self.build_request /* call */ (&req)")
+              .replaceAll(/(?: {8}| {12})let http = self\.build_request/g, (prefix) =>
+                withComment ? "/*note // */".padEnd(prefix.indexOf("self")) + "self.build_request" : prefix,
+              );
+            return new Response(source, { headers: response.headers, status: response.status });
+          };
+        }, !classic);
         await page.goto(
           view === "Files"
             ? `/analyses/${ANALYSIS_ID}/files#lines?file=src%2Frpc%2Fclient.rs&side=${side}&line=${line}`
@@ -22,8 +42,13 @@ for (const view of ["Files", "Flows"] as const) {
               .locator(`[data-ask-side="${side}"][data-ask-number="${line}"]`)
               .first()
           : main.locator(`[data-side="${side}"][data-line="${line}"]`).first();
+        await expect(row).toContainText("build_request /* call */ (&req)");
         const word = row.getByRole("button", { name: "Inspect build_request" });
         await expect(word).toHaveAttribute("tabindex", "-1");
+        await word.evaluate((el) => {
+          el.style.position = "relative";
+          el.style.left = `${innerWidth - el.getBoundingClientRect().right - 20}px`;
+        });
         await row.locator("[data-line-action]").first().focus();
         await page.keyboard.press("F2");
         await expect(word).toBeFocused();
@@ -31,6 +56,44 @@ for (const view of ["Files", "Flows"] as const) {
         await page.keyboard.press("Enter");
         await expect(page.getByRole("dialog", { name: "Rust definition" })).toContainText(
           "Builds the HTTP request for",
+        );
+        const panel = page.getByRole("dialog", { name: "Rust definition" });
+        const inside = () => panel.evaluate((el) => el.getBoundingClientRect().right <= innerWidth - 7);
+        await expect.poll(inside).toBe(true);
+        await page.keyboard.press("Enter");
+        await expect(panel.getByRole("link")).toBeFocused();
+        await page.setViewportSize({ width: 1100, height: 800 });
+        await expect.poll(inside).toBe(true);
+        const scroll = await word.evaluate((el) => {
+          let scroller = el.parentElement;
+          while (
+            scroller &&
+            !(
+              scroller.scrollHeight > scroller.clientHeight + 20 &&
+              /auto|scroll/.test(getComputedStyle(scroller).overflowY)
+            )
+          )
+            scroller = scroller.parentElement;
+          scroller ??= document.scrollingElement as HTMLElement;
+          const before = scroller.scrollTop;
+          scroller.scrollTop += before > 12 ? -12 : 12;
+          return scroller.scrollTop - before;
+        });
+        expect(scroll).not.toBe(0);
+        await expect
+          .poll(async () => {
+            const anchor = (await word.boundingBox())!;
+            const box = (await panel.boundingBox())!;
+            return Math.min(
+              Math.abs(box.y - anchor.y - anchor.height),
+              Math.abs(anchor.y - box.y - box.height),
+            );
+          })
+          .toBeLessThan(9);
+        await page.keyboard.press("Escape");
+        await word.hover();
+        await expect(page.getByRole("dialog", { name: "Rust definition" })).toContainText(
+          "Builds the HTTP request",
         );
         const original = page.url();
         const [opened] = await Promise.all([
