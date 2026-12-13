@@ -41,6 +41,7 @@
     "id": "R_acme_node_client",
     "name": "node-client",
     "nameWithOwner": "acme/node-client",
+    "fullDatabaseId": "46",
     "owner": {
       "__typename": "Organization",
       "login": "acme"
@@ -59,6 +60,7 @@
     "id": "R_acme_docs_site",
     "name": "docs-site",
     "nameWithOwner": "acme/docs-site",
+    "fullDatabaseId": "47",
     "owner": {
       "__typename": "Organization",
       "login": "acme"

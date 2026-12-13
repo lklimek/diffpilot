@@ -285,18 +285,24 @@ async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
         },
         1203,
     );
-    for (old_public, old_repo, source_id, keep) in [
+    for ((old_public, old_repo, source_id, keep), withheld) in [
         (true, Some(43), Some(43), true),
         (false, Some(43), None, false),
         (true, Some(43), None, true),
         (true, Some(123), Some(123), false),
         (true, None, None, false),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| [(case, false), (case, true)])
+    {
         let target = pr_mut(&mut document, "acme/platform", 1203);
         assert!(target.confirmed_public);
-        target.confirmed_public = old_public;
+        target.confirmed_public = old_public && !withheld;
         target.private = !old_public;
-        target.repository_id = old_repo;
+        target.auto_judge_blocked = withheld;
+        target.withheld_catalogue_repository_id = old_repo.filter(|_| withheld);
+        target.repository_id = old_repo.filter(|_| !withheld);
+        assert_eq!(target.binding(), target.repository_id);
         target.facts.milestone_context.public_repository_id = source_id;
         target.facts.milestone_context.milestone_titles = Some(vec!["old catalogue".into()]);
         write(&w, id, &document).await;

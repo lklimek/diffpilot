@@ -319,6 +319,9 @@ async fn full_scan_charges_only_for_prs_still_authorized_after_reach() {
                 "denied" | "replacement" | "MERGED" | "CLOSED" | "PUBLIC CLOSED" | "PUBLIC MERGED"
             ))
         );
+        // Every platform Q2, including the live recheck, lacks an immutable ID in this case.
+        let has_identity = partial != Some("identity");
+        let target_paid = has_identity && !deny;
         let replacement = matches!(followup, Some((_, "replacement")));
         let public = matches!(followup, Some((HISTORY, s)) if s.starts_with("PUBLIC "));
         let mut w = if public {
@@ -365,9 +368,8 @@ async fn full_scan_charges_only_for_prs_still_authorized_after_reach() {
         if partial == Some("identity") || replacement {
             let markers = w.reader_denials().await;
             assert_eq!(markers.contains("github:43"), replacement);
-            assert!(
-                !markers.contains("acme~platform~pr~1203") && !markers.contains("github:43#1203")
-            );
+            assert!(!markers.contains("acme~platform~pr~1203"));
+            assert_eq!(markers.contains("github:43#1203"), history && deny);
         }
         let paid = w
             .state
@@ -383,23 +385,27 @@ async fn full_scan_charges_only_for_prs_still_authorized_after_reach() {
         assert_eq!(
             jobs.iter()
                 .any(|i| i.key.as_str() == "acme~platform~pr~1203"),
-            !deny,
+            target_paid,
             "partial={partial:?} followup={followup:?}"
         );
         assert_eq!(retained.auto_judge_blocked, deny);
         if history {
             let excerpt = retained.facts.body.lines().next().unwrap();
-            assert_eq!(jobs.iter().any(|i| i.facts.text.contains(excerpt)), !deny);
+            assert_eq!(
+                jobs.iter().any(|i| i.facts.text.contains(excerpt)),
+                target_paid
+            );
             assert_eq!(
                 jobs.iter().any(|i| i.facts.title == retained.facts.title),
-                !deny
+                target_paid
             );
-            assert!(
+            assert_eq!(
                 jobs.iter()
-                    .any(|i| i.key.as_str() == "acme~platform~pr~1199")
+                    .any(|i| i.key.as_str() == "acme~platform~pr~1199"),
+                has_identity
             );
         }
-        assert_eq!(contains("platform"), !deny || history);
+        assert_eq!(contains("platform"), has_identity && (!deny || history));
         assert!(contains("wallet-ui"));
         assert_eq!(usize::try_from(paid).unwrap(), jobs.len());
         assert_eq!(usize::try_from(done.judged).unwrap(), jobs.len());
