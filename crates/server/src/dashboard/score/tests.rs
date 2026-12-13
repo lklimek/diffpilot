@@ -1017,7 +1017,7 @@ fn ignored_checks_follow_the_repository_row() {
     );
 }
 
-/// F39: the display size mark of a pull request from the fixed table (tiny < 150, small < 500, medium < 3000,
+/// F39: the display size mark of a pull request from the fixed table (tiny < 150, small < 500, medium < 4000,
 /// large < 10 000, huge from 10 000 changed lines); unknown totals have none.
 #[test]
 fn size_mark_follows_the_fixed_table() {
@@ -1035,8 +1035,8 @@ fn size_mark_follows_the_fixed_table() {
     assert_eq!(mark(Some(100), Some(50)), Some(SizeMark::Small));
     assert_eq!(mark(Some(400), Some(99)), Some(SizeMark::Small));
     assert_eq!(mark(Some(400), Some(100)), Some(SizeMark::Medium));
-    assert_eq!(mark(Some(2000), Some(999)), Some(SizeMark::Medium));
-    assert_eq!(mark(Some(2000), Some(1000)), Some(SizeMark::Large));
+    assert_eq!(mark(Some(3000), Some(999)), Some(SizeMark::Medium));
+    assert_eq!(mark(Some(3000), Some(1000)), Some(SizeMark::Large));
     assert_eq!(mark(Some(9000), Some(999)), Some(SizeMark::Large));
     assert_eq!(mark(Some(9000), Some(1000)), Some(SizeMark::Huge));
     assert_eq!(mark(None, Some(5)), None);

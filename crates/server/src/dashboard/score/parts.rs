@@ -115,12 +115,12 @@ pub fn change_size_points(lines: u64) -> f64 {
 }
 
 /// Display size marks by changed lines (additions + deletions), the lower bound of each mark (plan §C.2 K16): a
-/// fixed table set by the owner, 2026-11-18. Display only: not a score part, not the judge's size class.
+/// fixed table. Display only: not a score part, not the judge's size class.
 pub const SIZE_MARKS: [(u64, SizeMark); 5] = [
     (0, SizeMark::Tiny),
     (150, SizeMark::Small),
     (500, SizeMark::Medium),
-    (3000, SizeMark::Large),
+    (4000, SizeMark::Large),
     (10_000, SizeMark::Huge),
 ];
 
