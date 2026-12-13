@@ -13,8 +13,28 @@ function closesPartialLiteral(text: string, quote: number) {
   return /^(?:#+|[ \t]*(?:[,;.)}\]=]|\r?\n|$))/.test(text.slice(quote + 1));
 }
 
+// A leading line comment may instead finish a block opened before the range.
+// Both readings start in known lexical states, so neither needs further recovery.
+function ambiguousCommentTail(text: string, lineEnd: number): string {
+  const carried = maskRust(text, false);
+  if (lineEnd === text.length) return carried;
+  const later = text.slice(lineEnd);
+  const ordinary = maskRust(later, false);
+  if (carried.endsWith(ordinary)) return carried;
+  let code = carried.slice(0, lineEnd);
+  for (let i = 0; i < later.length; i++) {
+    const ordinaryChar = ordinary.charAt(i);
+    const carriedChar = carried.charAt(lineEnd + i);
+    const sourceChar = later.charAt(i);
+    // Either reading can expose code or separate a name from its call parentheses.
+    if (ordinaryChar === sourceChar || carriedChar === sourceChar) code += sourceChar;
+    else code += ordinaryChar === " " || carriedChar === " " ? " " : "~";
+  }
+  return code;
+}
+
 // Mask trivia without moving UTF-16 indices. Strings interrupt a call suffix; comments act as whitespace.
-function maskRust(text: string, partial: boolean) {
+function maskRust(text: string, partial: boolean): string {
   const tokens =
     /(?<![\p{ID_Continue}])(?:br|cr|r)(#{0,255})"|"|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\])'|\/\/[^\n]*|\/\*/gu;
   const ordinaryEnd = /\\[\s\S]|"/g;
@@ -37,9 +57,13 @@ function maskRust(text: string, partial: boolean) {
       while (depth && (mark = delimiters.exec(text))) depth += mark[0] === "/*" ? 1 : -1;
       tokens.lastIndex = depth ? text.length : delimiters.lastIndex;
     } else if (partial && token[0].startsWith("//") && !hasCode && !gap.trim()) {
-      // The visible prefix can finish a block comment opened before this range.
       const close = token[0].indexOf("*/");
-      if (close >= 0) tokens.lastIndex = start + close + 2;
+      if (close >= 0) {
+        const tail = start + close + 2;
+        return (
+          code + gap + " ".repeat(close + 2) + ambiguousCommentTail(text.slice(tail), tokens.lastIndex - tail)
+        );
+      }
     } else if (token[0] === '"') {
       if (partial && !hasCode && closesPartialLiteral(text, start)) {
         while (text[tokens.lastIndex] === "#") tokens.lastIndex++;
