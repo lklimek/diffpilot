@@ -183,7 +183,7 @@ pub(super) struct InvalidImports {
 }
 
 /// Recheck the sources from the original assessment before using a stored reader copy.
-pub(super) async fn invalid_private_imports(
+pub(super) async fn invalid_imports(
     state: &AppState,
     scope: &Scope,
     candidates: &[Candidate<'_>],
@@ -212,7 +212,36 @@ pub(super) async fn invalid_private_imports(
             invalid.affected.insert(row.item_key.clone());
         }
     }
-    let Some(floor) = admissions.iter().map(|(_, a)| a.generation).min() else {
+    let current: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|c| Some((&c.item.key, c.neutral.as_ref()?)))
+        .collect();
+    let mut public = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.job_id.is_none() && r.input_fingerprint.starts_with("public-v3-"))
+    {
+        let proof = row
+            .body
+            .get("public_import")
+            .and_then(|v| PublicProof::deserialize(v).ok());
+        if let Some(proof) = proof.filter(|p| {
+            p.generation >= 0
+                && current
+                    .get(&row.item_key)
+                    .is_some_and(|n| n.confirmed_public && n.public_repository == p.repository)
+        }) {
+            public.push((&row.item_key, proof));
+        } else {
+            invalid.affected.insert(row.item_key.clone());
+        }
+    }
+    let Some(floor) = admissions
+        .iter()
+        .map(|(_, a)| a.generation)
+        .chain(public.iter().map(|(_, p)| p.generation))
+        .min()
+    else {
         return Ok(invalid);
     };
     let versions = state
@@ -220,13 +249,16 @@ pub(super) async fn invalid_private_imports(
         .dashboard()
         .denial_versions(&scope.tenant_id, &scope.user_id, floor)
         .await?;
-    let current: HashMap<_, _> = candidates
-        .iter()
-        .filter_map(|c| {
-            let n = c.neutral.as_ref()?;
-            Some((&c.item.key, (n.private_repository?, n.family.as_str())))
-        })
-        .collect();
+    for (key, proof) in public {
+        if proof
+            .markers(key)
+            .iter()
+            .any(|k| versions.get(k).is_some_and(|g| *g > proof.generation))
+        {
+            invalid.affected.insert(key.clone());
+            invalid.denied_targets.insert(key.clone());
+        }
+    }
     for (target, admission) in admissions {
         for (key, family) in &admission.sources {
             let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) = (
@@ -245,7 +277,10 @@ pub(super) async fn invalid_private_imports(
             if denied && key == target {
                 invalid.denied_targets.insert(target.clone());
             }
-            let Some(&(current_id, actual)) = current.get(key) else {
+            let Some((current_id, actual)) = current
+                .get(key)
+                .and_then(|n| Some((n.private_repository?, n.family.as_str())))
+            else {
                 invalid.affected.insert(target.clone());
                 continue;
             };

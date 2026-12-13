@@ -107,7 +107,8 @@ pub struct PublicProof {
 }
 
 impl PublicProof {
-    fn markers(self, key: &ItemKey) -> Vec<String> {
+    /// Canonical item and any bound repository/pull markers covered by the reader's proof.
+    pub fn markers(self, key: &ItemKey) -> Vec<String> {
         let mut keys = vec![key.as_str().to_owned()];
         if let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) =
             (self.repository, key.target())
@@ -282,6 +283,12 @@ impl Dashboard<'_> {
                 .await?
             {
                 let mut row = row.clone();
+                if let Some(proof) = version.public {
+                    let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
+                        column: "dashboard_judgements.body",
+                    })?;
+                    body.insert("public_import".into(), serde_json::to_value(proof)?);
+                }
                 if let Some(proof) = version.proof {
                     let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
                         column: "dashboard_judgements.body",

@@ -343,14 +343,9 @@ impl<'a> Ranking<'a> {
             let rows = dashboard.judgements(tenant, user, &keys).await?;
             let scan = matches!(self.run.mode, RankMode::Scan | RankMode::ScanWithRejudge)
                 .then_some(&self.private_access);
-            let invalid = shared::invalid_private_imports(
-                self.state,
-                &self.run.scope,
-                &candidates,
-                &rows,
-                scan,
-            )
-            .await?;
+            let invalid =
+                shared::invalid_imports(self.state, &self.run.scope, &candidates, &rows, scan)
+                    .await?;
             self.reader_only.extend(rows.iter().filter_map(|r| {
                 self.private_access
                     .request_proof(r)
@@ -1679,7 +1674,7 @@ async fn judgements(
         .dashboard()
         .judgements(&scope.tenant_id, &scope.user_id, &keys)
         .await?;
-    let invalid = shared::invalid_private_imports(state, scope, &candidates, &stored, None).await?;
+    let invalid = shared::invalid_imports(state, scope, &candidates, &stored, None).await?;
     let mut applying = HashMap::new();
     let family_keys: Vec<_> = asked
         .values()
@@ -1830,11 +1825,19 @@ pub(super) async fn request_rejudge(
         .into_iter()
         .next()
         .filter(|r| shared::usable_record(candidate, r));
-    let invalid =
-        shared::invalid_private_imports(state, scope, &candidates, record.as_slice(), None)
-            .await?
-            .affected
-            .contains(key);
+    let invalid = shared::invalid_imports(state, scope, &candidates, record.as_slice(), None)
+        .await?
+        .affected
+        .contains(key);
+    if localize
+        && invalid
+        && candidate
+            .neutral
+            .as_ref()
+            .is_some_and(|n| n.confirmed_public)
+    {
+        record = None;
+    }
     if localize && let Some(r) = &record {
         if !invalid && candidate_fresh(r, candidate) && body_of(r).is_some() {
             return Ok(false);
@@ -2023,7 +2026,7 @@ pub(crate) async fn capped_count(
         .map(|candidate| candidate.item.key.clone())
         .collect();
     let judged = state.db.dashboard().judgements(tenant, user, &keys).await?;
-    let invalid = shared::invalid_private_imports(
+    let invalid = shared::invalid_imports(
         state,
         &Scope {
             tenant_id: tenant.into(),

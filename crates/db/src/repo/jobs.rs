@@ -912,8 +912,9 @@ impl Jobs<'_> {
         if params.payer_ids.is_empty() {
             return Ok(None);
         }
-        let mut tx = super::write_tx(self.pool).await?;
-        let mut query = QueryBuilder::<Sqlite>::new(
+        loop {
+            let mut tx = super::write_tx(self.pool).await?;
+            let mut query = QueryBuilder::<Sqlite>::new(
             "SELECT j.id, j.tenant_id, j.kind FROM jobs j WHERE j.state = 'queued'
                  AND NOT EXISTS (SELECT 1 FROM analyses a WHERE a.id = j.analysis_id AND (a.state = 'cancelled' OR (a.user_paused_at IS NOT NULL AND j.kind <> 'ask')))
                  AND NOT EXISTS (SELECT 1 FROM analytic_threads t WHERE t.pull_request_id=j.pull_request_id AND t.user_id=j.payer_id AND t.state='drop_requested')
@@ -921,11 +922,11 @@ impl Jobs<'_> {
                  AND NOT EXISTS (SELECT 1 FROM comment_passes p WHERE p.id = j.pass_id AND p.state NOT IN ('queued', 'running'))
                  AND j.payer_id IN (",
         );
-        let mut ids = query.separated(", ");
-        for id in params.payer_ids {
-            ids.push_bind(id.as_str());
-        }
-        query.push(
+            let mut ids = query.separated(", ");
+            for id in params.payer_ids {
+                ids.push_bind(id.as_str());
+            }
+            query.push(
             ") AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.state IN ('claimed', 'running')
                    AND r.payer_id = j.payer_id AND (r.pull_request_id = j.pull_request_id
                        OR (r.kind IN ('judge_work','explain_lines','translate_comment') AND j.kind IN ('judge_work','explain_lines','translate_comment'))))
@@ -934,19 +935,22 @@ impl Jobs<'_> {
                AND NOT EXISTS (SELECT 1 FROM llm_credentials c WHERE c.user_id = j.payer_id
                    AND (c.state <> 'linked' OR c.paused_until > ",
         );
-        query.push_bind(ts(params.now));
-        query.push("))");
-        if require_linked {
-            query.push(" AND EXISTS(SELECT 1 FROM llm_credentials c WHERE c.user_id=j.payer_id AND c.state='linked')");
-        }
-        query.push(
+            query.push_bind(ts(params.now));
+            query.push("))");
+            if require_linked {
+                query.push(" AND EXISTS(SELECT 1 FROM llm_credentials c WHERE c.user_id=j.payer_id AND c.state='linked')");
+            }
+            query.push(
             " ORDER BY j.priority, j.kind <> 'ask', j.kind <> 'verify_comments', j.created_at, j.rowid LIMIT 1",
         );
-        let claimed: Option<(String, String, String)> =
-            query.build_query_as().fetch_optional(&mut *tx).await?;
-        if let Some((id, tenant, kind)) = &claimed {
+            let claimed: Option<(String, String, String)> =
+                query.build_query_as().fetch_optional(&mut *tx).await?;
+            let Some((id, tenant, kind)) = claimed else {
+                tx.commit().await?;
+                return Ok(None);
+            };
             if kind == JobKind::JudgeWork.as_str() {
-                let job = parse_wire(id, "jobs.id")?;
+                let job = parse_wire(&id, "jobs.id")?;
                 if !super::dashboard::reserved_sources_current(
                     &mut tx,
                     self.pending,
@@ -960,25 +964,20 @@ impl Jobs<'_> {
                     let now = proof_now();
                     cancel_waiting(&mut tx, job, &current, &row, now).await?;
                     commit_job_transition(tx, job, true, JobState::Cancelled, now).await?;
-                    self.changes.publish(tenant);
-                    return Ok(None);
+                    self.changes.publish(&tenant);
+                    continue;
                 }
             }
             sqlx::query(
                 "UPDATE jobs SET state='claimed', attempt=attempt+1, spec=json_set(spec,'$.attempt',attempt+1),
                     ready_output=NULL, ready_output_attempt=NULL, result=CASE WHEN kind='judge_work' THEN result END,
                     lease_expires_at=?, job_token_hash=?, claimed_at=? WHERE id=?",
-            ).bind(ts(params.lease_until)).bind(params.job_token_hash).bind(ts(params.now)).bind(id).execute(&mut *tx).await?;
+            ).bind(ts(params.lease_until)).bind(params.job_token_hash).bind(ts(params.now)).bind(&id).execute(&mut *tx).await?;
             sqlx::query("UPDATE assessment_method_runs SET attempt=(SELECT attempt FROM jobs WHERE id=?),status='running',failure=NULL WHERE job_id=? AND accepted_attempt IS NULL")
-                .bind(id).bind(id).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        match claimed {
-            Some((id, tenant, _)) => {
-                self.changes.publish(&tenant);
-                self.get(parse_wire(&id, "jobs.id")?).await.map(Some)
-            }
-            None => Ok(None),
+                .bind(&id).bind(&id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            self.changes.publish(&tenant);
+            return self.get(parse_wire(&id, "jobs.id")?).await.map(Some);
         }
     }
 
@@ -3721,6 +3720,63 @@ mod tests {
         assert_eq!(
             order,
             [older_ask, newer_ask, older_ranking, newer_ranking, pipeline]
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_skips_a_revoked_reservation_and_takes_the_next_job() {
+        use crate::repo::{
+            DEFAULT_TENANT,
+            dashboard::{JudgeSend, SendCaps, SendReservation},
+        };
+        let db = db().await;
+        let refresh = seed_ranking_refresh(&db).await.unwrap();
+        let stale = enqueue_new(&db, judge_job(refresh, 1), 0).await;
+        sqlx::query("INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, ?, 't')")
+            .bind(DEFAULT_TENANT)
+            .bind(CREDENTIAL)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let eligible = enqueue_new(&db, judge_job(refresh, 2), 1).await;
+        let sources = [(0, vec!["github:42".into()])].into();
+        let dash = db.dashboard();
+        assert_eq!(
+            dash.reserve_sends(
+                DEFAULT_TENANT,
+                CREDENTIAL,
+                refresh,
+                0,
+                JudgeSend {
+                    private_sources: Some((&sources, None, &|| true)),
+                    job_id: stale,
+                    items: 1,
+                    sent_at: at(0),
+                    day_start: at(0)
+                },
+                SendCaps {
+                    per_refresh: None,
+                    per_day: 120
+                }
+            )
+            .await
+            .unwrap(),
+            SendReservation::Reserved
+        );
+        db.queue_source_denials(DEFAULT_TENANT, CREDENTIAL, ["github:42".into()].into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim(&db, 2).await.map(|row| row.id), Some(eligible));
+        assert_eq!(
+            db.jobs().get(stale).await.unwrap().state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            dash.sent_today(DEFAULT_TENANT, CREDENTIAL, at(0))
+                .await
+                .unwrap(),
+            0
         );
     }
 
