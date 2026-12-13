@@ -573,7 +573,7 @@ fn left_out(item: &ItemRef, what: &str, issue: bool) -> ScanNote {
 pub(crate) struct PullRead {
     pub(crate) fetched: Fetched<PullDetail>,
     pub(crate) absent: Vec<ItemRef>,
-    error: Option<WorkError>,
+    pub(crate) error: Option<WorkError>,
 }
 
 impl PullRead {
@@ -608,21 +608,6 @@ impl<T: TokenSource> WorkClient<T> {
         self.reread_pulls(pulls).await.into_result()
     }
 
-    /// Judge proofs use Q2 facts only; stack membership and its extra pages never enter the assessment.
-    pub(crate) async fn assessment_details(
-        &self,
-        pulls: &[ItemRef],
-    ) -> Result<Fetched<PullDetail>, WorkError> {
-        let mut read = self.pull_details(pulls).await;
-        read.fetched.found.retain(|pr, detail| {
-            if detail.incomplete {
-                read.fetched.notes.push(left_out(pr, "Details", false));
-            }
-            !detail.incomplete
-        });
-        read.into_result()
-    }
-
     /// Retains parsed first-page evidence across sibling or stack pagination failure.
     pub(crate) async fn reread_pulls(&self, pulls: &[ItemRef]) -> PullRead {
         let mut read = self.pull_details(pulls).await;
@@ -644,7 +629,8 @@ impl<T: TokenSource> WorkClient<T> {
         read
     }
 
-    async fn pull_details(&self, pulls: &[ItemRef]) -> PullRead {
+    /// Q2 observations, including explicit absences and completed siblings of a failed read.
+    pub(crate) async fn pull_details(&self, pulls: &[ItemRef]) -> PullRead {
         use std::sync::{Mutex, PoisonError};
         let read = Mutex::new(PullRead::default());
         let answers = self

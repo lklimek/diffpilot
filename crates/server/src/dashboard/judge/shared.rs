@@ -179,7 +179,10 @@ struct PrivateAnswer {
 
 #[derive(Default)]
 pub(super) struct Denials {
+    /// Every source that failed this attempt's checks.
     sources: BTreeSet<ItemKey>,
+    /// Authenticated evidence that can also invalidate earlier observations.
+    observed: BTreeSet<ItemKey>,
     pub targets: HashSet<ItemKey>,
 }
 
@@ -190,14 +193,14 @@ impl Denials {
         scope: &Scope,
         click: Option<&ItemKey>,
     ) -> Result<(), DbError> {
-        if self.sources.is_empty() {
+        if self.observed.is_empty() {
             return Ok(());
         }
-        self.sources.extend(click.cloned());
+        self.observed.extend(click.cloned());
         state
             .db
             .dashboard()
-            .deny_sources(&scope.tenant_id, &scope.user_id, &self.sources)
+            .deny_sources(&scope.tenant_id, &scope.user_id, &self.observed)
             .await
     }
 }
@@ -348,13 +351,13 @@ impl PrivateAccess {
             return Ok(Denials::default());
         }
         let mut verified = Sources::new();
-        if let Ok(Ok(current)) = tokio::time::timeout(
-            crate::github::work::HTTP_TIMEOUT,
-            refresh::reread::assessment_sources(state, scope, snapshot, &needed),
-        )
-        .await
+        let mut denied = Denials::default();
+        if let Ok(read) = refresh::reread::assessment_sources(state, scope, snapshot, &needed).await
         {
-            for c in super::runtime_candidates(state, &scope.user_id, &current, language).await? {
+            denied.observed = read.denied;
+            for c in
+                super::runtime_candidates(state, &scope.user_id, &read.current, language).await?
+            {
                 if let Some(n) = c.neutral
                     && n.is_private()
                 {
@@ -363,10 +366,10 @@ impl PrivateAccess {
             }
         }
         let now = state.dashboard.now();
-        let mut denied = Denials::default();
         for sources in manifests.values() {
             for (key, family) in sources {
-                if self.observed(key, family, now).is_none()
+                if denied.observed.contains(key)
+                    || self.observed(key, family, now).is_none()
                     || (needed.contains(key) && verified.get(key) != Some(family))
                 {
                     denied.sources.insert(key.clone());

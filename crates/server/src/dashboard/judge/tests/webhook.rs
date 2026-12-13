@@ -66,6 +66,12 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
         "../../../../../../fixtures/dashboard/github/pull-requests.json"
     ))
     .unwrap();
+    if *github.private_mode.lock().unwrap() == Some("timeout") {
+        tokio::time::pause();
+        tokio::time::advance(crate::github::work::HTTP_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        std::future::pending::<()>().await;
+    }
     if *github.private_mode.lock().unwrap() == Some("expire") {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(12)).await;
@@ -1660,7 +1666,8 @@ async fn private_read_world() -> (Harness, Github, Snapshot) {
         &[key(201), key(202)].into_iter().collect(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .current;
     assert_eq!(snap.pull_requests.len(), 2);
     snap.scanned_at = h.state.dashboard.now();
     for p in &mut snap.pull_requests {
@@ -1762,7 +1769,8 @@ async fn concurrent_private_misses_recheck_committed_batch_before_import() {
 
 #[tokio::test]
 async fn private_localization_click_imports_a_new_exact_answer_only_with_current_access() {
-    for granted in [true, false] {
+    for mode in ["granted", "denied", "timeout", "rate", "partial_field"] {
+        let granted = mode == "granted";
         let (h, github, snap) = private_read_world().await;
         publish_private(&h, &snap).await;
         h.language("u2", LlmLanguage::Pl).await;
@@ -1773,11 +1781,20 @@ async fn private_localization_click_imports_a_new_exact_answer_only_with_current
         }
         let b = h.rank_private("u2", &reader).await;
         h.ranked("u2", b).await;
-        assert!(h.judgements("u2", &snap).await[&key(201)].missing_language);
-        polish_single(&h, &snap, 201).await;
-        *github.private_mode.lock().unwrap() = Some(if granted { "granted" } else { "denied" });
+        assert!(h.judgements("u2", &snap).await[&key(202)].missing_language);
+        polish_single(&h, &snap, 202).await;
+        *github.private_mode.lock().unwrap() = Some(mode);
+        if mode == "rate" {
+            *github.throttle_once.lock().unwrap() = Some(now() + SignedDuration::from_secs(60));
+        }
+        let generation = h.db().dashboard().denial_generation().await.unwrap();
         let before = github.queries.lock().unwrap().len();
-        h.localize("u2", key(201)).await;
+        h.localize("u2", key(202)).await;
+        assert_eq!(
+            h.db().dashboard().denial_generation().await.unwrap() > generation,
+            mode == "denied",
+            "{mode}"
+        );
         if !granted {
             let (mine, input) = h.claim_input("u2").await;
             h.complete(&mine, succeeded(neutral(&input))).await;
@@ -1785,7 +1802,7 @@ async fn private_localization_click_imports_a_new_exact_answer_only_with_current
         h.ranked("u2", b).await;
         assert_eq!(h.jobs(b).await.len(), usize::from(!granted));
         assert_eq!(github.queries.lock().unwrap().len() - before, 1);
-        assert!(h.judgements("u2", &snap).await[&key(201)].text.is_some());
+        assert!(h.judgements("u2", &snap).await[&key(202)].text.is_some());
     }
 }
 

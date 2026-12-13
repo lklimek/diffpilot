@@ -37,6 +37,14 @@ pub(crate) enum RereadError {
     Incomplete { missing: usize },
 }
 
+/// Current authenticated PR facts and source changes established by the same Q2 read.
+pub(crate) struct AssessmentRead {
+    /// Only complete observations can authorize private reuse.
+    pub current: Snapshot,
+    /// Source keys explicitly absent or invalidated by complete observations.
+    pub denied: BTreeSet<ItemKey>,
+}
+
 /// Reconstructs just the currently visible sources of a committed private assessment using the
 /// requesting user's Q2 response. Missing, closed or partial source reads cannot authorize that source.
 pub(crate) async fn assessment_sources(
@@ -44,7 +52,7 @@ pub(crate) async fn assessment_sources(
     scope: &Scope,
     snapshot: &Snapshot,
     keys: &std::collections::BTreeSet<contracts::api::dashboard::ItemKey>,
-) -> Result<Snapshot, WorkError> {
+) -> Result<AssessmentRead, WorkError> {
     // ItemKey is case-normalized. Carry the reader's original repository spelling through Q2 and
     // apply(), which both key transport results by the exact ItemRef that was requested.
     let mut remaining = keys.clone();
@@ -69,9 +77,22 @@ pub(crate) async fn assessment_sources(
         },
     )?;
     let mut found = BTreeMap::new();
+    let mut denied = BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + crate::github::work::HTTP_TIMEOUT;
     for chunk in pulls.chunks(PR_BATCH) {
-        let fetched = client.assessment_details(chunk).await?;
-        found.extend(fetched.found);
+        let Ok(read) = tokio::time::timeout_at(deadline, client.pull_details(chunk)).await else {
+            break;
+        };
+        denied.extend(denied_sources(snapshot, &read, &BTreeMap::new()));
+        found.extend(
+            read.fetched
+                .found
+                .into_iter()
+                .filter(|(_, detail)| !detail.incomplete),
+        );
+        if read.error.is_some() {
+            break;
+        }
     }
     let mut current = snapshot.clone();
     current.issues.clear();
@@ -90,7 +111,7 @@ pub(crate) async fn assessment_sources(
         &PullRenames::new(),
         state.dashboard.now(),
     );
-    Ok(current)
+    Ok(AssessmentRead { current, denied })
 }
 
 /// What a re-read did.
@@ -214,6 +235,22 @@ pub(super) async fn reconcile_sources(
     read: &PullRead,
     event_ids: &BTreeMap<PrKey, i64>,
 ) -> Result<(), DbError> {
+    let sources = denied_sources(stored, read, event_ids);
+    if !sources.is_empty() {
+        state
+            .db
+            .dashboard()
+            .deny_sources(&scope.tenant_id, &scope.user_id, &sources)
+            .await?;
+    }
+    Ok(())
+}
+
+fn denied_sources(
+    stored: &Snapshot,
+    read: &PullRead,
+    event_ids: &BTreeMap<PrKey, i64>,
+) -> BTreeSet<ItemKey> {
     let rules = ScoreRules::new(&stored.own_login, &stored.settings);
     let mut sources = BTreeSet::new();
     let observations = read.absent.iter().map(|item| (item, None)).chain(
@@ -232,14 +269,7 @@ pub(super) async fn reconcile_sources(
                 .filter_map(|pr| invalidated_source(pr, item, signed, detail, &rules)),
         );
     }
-    if !sources.is_empty() {
-        state
-            .db
-            .dashboard()
-            .deny_sources(&scope.tenant_id, &scope.user_id, &sources)
-            .await?;
-    }
-    Ok(())
+    sources
 }
 
 /// Resolves an observation to the key in existing manifests. Signed events identify it across renames.
