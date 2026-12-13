@@ -552,14 +552,15 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
             "block" => {
                 let mut c = scope.walk();
                 for child in scope.named_children(&mut c).take_while(|_| work.visit()) {
-                    if ((function(child) || matches!(child.kind(), "const_item" | "static_item"))
+                    let shadows = ((function(child)
+                        || matches!(child.kind(), "const_item" | "static_item"))
                         && field(child, "name", s) == Some(name))
                         || (child.kind() == "let_declaration"
                             && child.end_byte() <= node.start_byte()
                             && child
                                 .child_by_field_name("pattern")
-                                .is_some_and(|p| pattern_mentions(work, p, s, name)))
-                    {
+                                .is_some_and(|p| pattern_mentions(work, p, s, name)));
+                    if shadows && attached(work, child, s, false) != Gate::Inactive {
                         return true;
                     }
                 }
@@ -583,6 +584,7 @@ fn local_binding(work: &Work, node: Node<'_>, s: &str, name: &str) -> bool {
                     .any(|p| {
                         p.child_by_field_name("pattern")
                             .is_some_and(|n| pattern_mentions(work, n, s, name))
+                            && attached(work, p, s, false) != Gate::Inactive
                     });
             }
             _ => {}
