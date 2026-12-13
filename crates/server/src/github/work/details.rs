@@ -333,6 +333,7 @@ pub struct HeadRepository {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IssueDetail {
+    pub(crate) id: Option<String>,
     pub(crate) state: String,
     pub(crate) title: String,
     pub(crate) body: String,
@@ -838,14 +839,15 @@ impl<T: TokenSource> WorkClient<T> {
                         "isPrivate issue(number: {}) {{ state title body
                  author {{ login }} labels(first: 20) {{ nodes {{ name }} }}
                  comments {{ totalCount }}
-                 milestone {{ title number state }} createdAt updatedAt }} nameWithOwner fullDatabaseId visibility",
+                 milestone {{ title number state }} createdAt updatedAt number id }} nameWithOwner fullDatabaseId visibility",
                         issue.number
                     ),
-                ).numbered_issue()
+                ).numbered_issue(issue.number)
             }, |item, result| {
                 let detail = match result {
                     Lookup::Absent(_) => Some(None),
                     Lookup::Value { value, complete: true } => value.get("issue")
+                        .filter(|v| v["number"].as_u64() == Some(u64::from(item.number)))
                         .filter(|v| ["author", "milestone"].iter().all(|field| v.get(field).is_some()))
                         .and_then(|v| IssueDetail::deserialize(v).ok())
                         .filter(|d| matches!(d.state.as_str(), "OPEN" | "CLOSED"))

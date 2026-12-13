@@ -291,6 +291,43 @@ async fn invalid_output_leaves_the_provisional_order() {
 }
 
 #[tokio::test]
+async fn full_scan_rejects_issue_closed_or_absent_in_discussion() {
+    for result in ["closed issue", "null issue", "partial issue"] {
+        let mut w = private_world().await;
+        w.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(w.state.dashboard.now()),
+            Duration::from_secs(120),
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        link_judge_payer(&w).await;
+        *w.gate.followup.lock().unwrap() = Some(("comments(last: 50)", result));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let runner = serve(w.state.clone(), sent.clone());
+        let done = w.refreshed().await;
+        runner.abort();
+        assert_eq!(done.ranking.unwrap().state, RankingState::Finished);
+        assert!(w.gate.followup.lock().unwrap().is_none());
+        let (_, snap) = plugin::stored(&w).await;
+        let granted = snap
+            .issues
+            .iter()
+            .any(|issue| issue.facts.number == 1187 && issue.access.is_some());
+        assert_eq!(granted, result == "partial issue", "{result}");
+        let sent = sent.lock().unwrap();
+        assert!(
+            sent.iter()
+                .any(|i| i.key.as_str() == "acme~platform~pr~1203")
+        );
+        assert_eq!(
+            sent.iter()
+                .any(|i| i.key.as_str() == "acme~platform~issue~1187"),
+            granted
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_scan_charges_only_for_prs_still_authorized_after_reach() {
     const REACH: &str = "id isPrivate";
     const HISTORY: &str = "orderBy: {field: UPDATED_AT";

@@ -536,7 +536,7 @@ fn add_candidate(
     true
 }
 
-fn updated_issue(
+pub(super) fn updated_issue(
     issue: &StoredIssue,
     item: &ItemRef,
     answer: IssueDetail,
@@ -552,6 +552,7 @@ fn updated_issue(
         Default::default()
     };
     let candidate = IssueCandidate {
+        node_id: answer.id,
         title: answer.title,
         url: String::new(),
         author: answer.author.and_then(|author| author.login),

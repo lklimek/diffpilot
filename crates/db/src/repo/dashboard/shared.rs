@@ -133,8 +133,17 @@ pub struct Publication {
 pub struct PublicProof {
     /// Denial generation captured before the GitHub read.
     pub generation: i64,
-    /// Immutable repository identity from the same observation.
+    /// Source as observed by the reader.
+    pub source: PublicSource,
+}
+
+/// Immutable origin and digest of the actual neutral prompt item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicSource {
+    /// GitHub repository ID.
     pub repository: i64,
+    /// SHA-256 of the serialized neutral item.
+    pub facts: [u8; 32],
 }
 
 impl PublicProof {
@@ -142,7 +151,7 @@ impl PublicProof {
     pub fn markers(self, key: &ItemKey) -> Vec<String> {
         let mut keys = vec![key.as_str().to_owned()];
         if let contracts::api::dashboard::ItemTarget::PullRequest { number, .. } = key.target() {
-            let id = self.repository;
+            let id = self.source.repository;
             keys.push(PrivateSource::Repository(id).marker());
             keys.push(PrivateSource::Pull(id, number).marker());
         }
@@ -155,9 +164,10 @@ pub type PublicObservations = BTreeMap<ItemKey, Option<PublicProof>>;
 
 type SourceGroups = BTreeMap<i64, Vec<String>>;
 
+/// Older manifests lack sibling digests and cannot authorize an import.
 #[derive(Deserialize)]
 struct PublicAnswer {
-    public_sources: BTreeMap<ItemKey, i64>,
+    public_sources: BTreeMap<ItemKey, PublicSource>,
     answer: Value,
 }
 
@@ -171,14 +181,14 @@ impl PublicAnswer {
         let target_proof = observed(target).flatten()?;
         if self.public_sources.is_empty()
             || self.public_sources.len() > contracts::agent::judge_work::MAX_ITEMS
-            || self.public_sources.get(target) != Some(&target_proof.repository)
+            || self.public_sources.get(target) != Some(&target_proof.source)
         {
             return None;
         }
         let mut proofs = BTreeMap::new();
         let mut groups = SourceGroups::new();
-        for (key, &repository) in &self.public_sources {
-            if repository <= 0
+        for (key, &source) in &self.public_sources {
+            if source.repository <= 0
                 || !matches!(
                     key.target(),
                     contracts::api::dashboard::ItemTarget::PullRequest { .. }
@@ -187,14 +197,11 @@ impl PublicAnswer {
                 return None;
             }
             let generation = match observed(key) {
-                Some(Some(p)) if p.repository == repository => p.generation,
+                Some(Some(p)) if p.source == source => p.generation,
                 Some(_) => return None,
                 None => 0,
             };
-            let proof = PublicProof {
-                repository,
-                generation,
-            };
+            let proof = PublicProof { source, generation };
             groups
                 .entry(generation)
                 .or_default()

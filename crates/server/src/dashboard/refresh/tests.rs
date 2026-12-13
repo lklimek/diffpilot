@@ -180,6 +180,15 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
         let doc = body["query"].as_str().unwrap();
         let target = if kind == "orderBy: {field: UPDATED_AT" {
             "repository(owner: \"acme\", name: \"platform\") { nameWithOwner fullDatabaseId isPrivate visibility pullRequests"
+        } else if matches!(
+            result,
+            "closed issue" | "null issue" | "partial issue" | "replacement issue"
+        ) {
+            "issue(number: 1187)"
+        } else if result == "replacement enumerated issue" {
+            "issue(number: 1525)"
+        } else if result == "replacement enumerated repo" {
+            "repository(owner: \"acme\", name: \"consensus\") { id isPrivate"
         } else if result == "other" {
             "repository(owner: \"acme\", name: \"docs-site\") { id isPrivate"
         } else if kind == "id isPrivate" {
@@ -212,6 +221,30 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
                         "number":1203,"state":result,"createdAt":"2026-11-16T11:20:00Z","updatedAt":now(),
                         "closedAt":(result != "OPEN").then(now),"mergedAt":(result == "MERGED").then(now),
                         "author":{"login":"mira-k"}}]}}}})
+                }
+                "closed issue" => {
+                    json!({"data":{alias:{"issue":{"state":"CLOSED","body":"","author":null,"createdAt":now(),"comments":{"nodes":[],"totalCount":0}}}}})
+                }
+                "null issue" => json!({"data":{alias:{"issue":null}}}),
+                "partial issue" => json!({"data":{alias:{"issue":null}},
+                    "errors":[{"type":"INTERNAL","path":[alias,"issue","comments"]}]}),
+                "replacement issue" | "replacement enumerated issue" => {
+                    let (name, id, n) = if result == "replacement issue" {
+                        ("acme/platform", 43, 1187)
+                    } else {
+                        ("acme/consensus", 44, 1525)
+                    };
+                    json!({"data":{alias:{"nameWithOwner":name,"fullDatabaseId":id,"isPrivate":n == 1187,"visibility":if n == 1187 {"PRIVATE"} else {"PUBLIC"},
+                        "issue":{"id":"different-issue","number":n,"state":"OPEN","title":"Replacement","body":"Replacement body",
+                        "author":null,"labels":{"nodes":[]},"comments":{"totalCount":0},"milestone":null,"createdAt":now(),"updatedAt":now()}}}})
+                }
+                "replacement issue repo" | "replacement enumerated repo" => {
+                    let name = if result == "replacement issue repo" {
+                        "acme/platform"
+                    } else {
+                        "acme/consensus"
+                    };
+                    json!({"data":{alias:{"id":"R_override","nameWithOwner":name,"fullDatabaseId":72,"isPrivate":true,"visibility":"PRIVATE"}}})
                 }
                 "replacement" => {
                     json!({"data":{alias:{"nameWithOwner":"acme/platform","fullDatabaseId":72,"isPrivate":true,"visibility":"PRIVATE",
@@ -939,6 +972,31 @@ async fn check_authenticated_observation(internal_private_flag: bool) {
             .filter(|pr| pr.facts.repo.name == "consensus")
             .all(|pr| !pr.confirmed_public && pr.private_observed_at.is_none())
     );
+}
+
+#[tokio::test]
+async fn full_scan_never_binds_discovered_issue_to_a_replacement_repository() {
+    for (number, kind, result) in [
+        (1187, "id isPrivate", "replacement issue repo"),
+        (1525, "id isPrivate", "replacement enumerated repo"),
+        (1187, "state title body", "replacement issue"),
+        (1525, "state title body", "replacement enumerated issue"),
+    ] {
+        let w = private_world().await;
+        *w.gate.followup.lock().unwrap() = Some((kind, result));
+        w.refreshed().await;
+        assert!(w.gate.followup.lock().unwrap().is_none());
+        let (_, snap) = plugin::stored(&w).await;
+        let issue = snap
+            .issues
+            .iter()
+            .find(|i| i.facts.number == number)
+            .expect("discovered issue");
+        if kind == "state title body" {
+            assert_eq!(issue.facts.title, "Replacement");
+        }
+        assert!(issue.access.is_none(), "{result}");
+    }
 }
 
 #[tokio::test]

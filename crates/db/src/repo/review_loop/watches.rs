@@ -33,6 +33,8 @@ pub struct WatchRecord {
     pub pull_request_id: i64,
     /// Pull request.
     pub pr: PrRef,
+    /// Immutable GitHub identity of the watched repository, when known.
+    pub repository_id: Option<i64>,
     /// Title.
     pub title: String,
     /// Watching since.
@@ -70,7 +72,7 @@ pub struct NewUserEvent {
     pub url: Option<String>,
 }
 
-const WATCH_SELECT: &str = "SELECT w.tenant_id, w.user_id, w.pull_request_id, r.owner, r.name, p.number, p.title, w.since,
+const WATCH_SELECT: &str = "SELECT w.tenant_id, w.user_id, w.pull_request_id, r.owner, r.name, r.github_id, p.number, p.title, w.since,
         w.probe, w.last_probe_at, w.last_auto_pass_at, w.last_auto_pass_questions, w.state, w.ended_at,
         w.pass_due_at, w.notified_for
     FROM pr_watches w JOIN pull_requests p ON p.id = w.pull_request_id JOIN repos r ON r.id = p.repo_id";
@@ -79,6 +81,7 @@ fn watch_from_row(row: &SqliteRow) -> Result<WatchRecord, DbError> {
     let pass_at = opt_ts_col(row, "last_auto_pass_at")?;
     let questions: Option<i64> = row.try_get("last_auto_pass_questions")?;
     Ok(WatchRecord {
+        repository_id: row.try_get("github_id")?,
         tenant_id: row.try_get("tenant_id")?,
         user_id: row.try_get("user_id")?,
         pull_request_id: row.try_get("pull_request_id")?,

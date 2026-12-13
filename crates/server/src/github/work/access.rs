@@ -20,7 +20,7 @@ pub(crate) struct Field {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
     Other,
-    Issue,
+    Issue(u32),
     History,
     OwnerRepositories,
 }
@@ -50,12 +50,12 @@ impl Field {
         field.target = Some((repo.clone(), Some(number)));
         field
     }
-    pub fn numbered_issue(mut self) -> Self {
-        self.projection = Projection::Issue;
+    pub fn numbered_issue(mut self, number: u32) -> Self {
+        self.projection = Projection::Issue(number);
         self
     }
     pub(super) fn item_field(&self) -> &'static str {
-        if self.projection == Projection::Issue {
+        if matches!(self.projection, Projection::Issue(_)) {
             "issue"
         } else {
             "pullRequest"
@@ -815,6 +815,19 @@ impl ReaderAccess {
                     }
                     continue;
                 };
+                if let Projection::Issue(n) = field.projection
+                    && matches!(
+                        data.item_evidence(&alias, Some(value), Some("issue"), true),
+                        Evidence::Denied(_)
+                    )
+                    && let Some(key) = (ItemRef {
+                        repo: repo.clone(),
+                        number: n,
+                    })
+                    .issue_key()
+                {
+                    receipt.denied.insert(key.to_string());
+                }
                 let evidence = data.evidence(&alias, Some(value), number.is_some(), true);
                 let details = floor.is_some();
                 let parent: &[&str] = if details {

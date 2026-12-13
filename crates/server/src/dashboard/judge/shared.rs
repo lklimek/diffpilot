@@ -18,8 +18,8 @@ use contracts::{
 use db::{
     error::DbError,
     repo::dashboard::{
-        PrivateProof, PublicObservations, PublicProof, Publication, SharedPrAssessment,
-        StoredJudgement, TargetProof,
+        PrivateProof, PublicObservations, PublicProof, PublicSource, Publication,
+        SharedPrAssessment, StoredJudgement, TargetProof,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,11 @@ pub(super) struct Neutral {
     pub model: ModelChoice,
     pub confirmed_public: bool,
     private_repository: Option<i64>,
-    pub(super) public_repository: Option<i64>,
+    pub(super) public_source: Option<PublicSource>,
+}
+
+fn digest(item: &JudgeItem) -> Result<[u8; 32], serde_json::Error> {
+    Ok(Sha256::digest(serde_json::to_vec(item)?).into())
 }
 
 impl Neutral {
@@ -47,7 +51,8 @@ impl Neutral {
         private_repository: Option<i64>,
         public_repository: Option<i64>,
     ) -> Result<Self, DbError> {
-        let facts = hex::encode(Sha256::digest(serde_json::to_vec(&item)?));
+        let digest = digest(&item)?;
+        let facts = hex::encode(digest);
         // Do not accept assessments from before public-only publication or across a visibility change.
         let visibility = if confirmed_public {
             "public-v4".to_owned()
@@ -65,7 +70,10 @@ impl Neutral {
             model: model.clone(),
             confirmed_public,
             private_repository,
-            public_repository,
+            public_source: public_repository.map(|repository| PublicSource {
+                repository,
+                facts: digest,
+            }),
         })
     }
 
@@ -179,6 +187,7 @@ pub(super) struct InvalidImports {
 }
 
 pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
+    let rules = super::ScoreRules::new(&snapshot.own_login, &snapshot.settings);
     snapshot
         .pull_requests
         .iter()
@@ -189,9 +198,25 @@ pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
                 .filter(|id| {
                     *id > 0 && pr.confirmed_public && !pr.private && !pr.auto_judge_blocked
                 })
-                .map(|repository| PublicProof {
-                    repository,
-                    generation: snapshot.private_generation.unwrap_or(0),
+                .and_then(|repository| {
+                    let scored = crate::dashboard::score::score_pr(
+                        &rules,
+                        &pr.facts,
+                        None,
+                        snapshot.scanned_at,
+                    )
+                    .ok()?;
+                    let release = input::release_context(&scored, &pr.facts.milestone_context);
+                    if release.is_some()
+                        && pr.facts.milestone_context.public_repository_id != Some(repository)
+                    {
+                        return None;
+                    }
+                    let facts = digest(&input::neutral_pr(pr, &key, release)).ok()?;
+                    Some(PublicProof {
+                        source: PublicSource { repository, facts },
+                        generation: snapshot.private_generation.unwrap_or(0),
+                    })
                 });
             Some((key, proof))
         })
@@ -205,7 +230,7 @@ pub(super) fn matches_public_sources(
     sources.iter().all(|(key, proof)| {
         observed
             .get(key)
-            .is_none_or(|p| p.is_some_and(|p| p.repository == proof.repository))
+            .is_none_or(|p| p.is_some_and(|p| p.source == proof.source))
     })
 }
 

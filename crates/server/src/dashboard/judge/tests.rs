@@ -4729,6 +4729,20 @@ async fn public_projection_respects_current_sibling_visibility_and_identity() {
     snap.pull_requests[1].repository_id = Some(43);
     h.rank_all("u1", &snap).await;
     assert!(h.judgements("u2", &snap).await.contains_key(&key(1)));
+    let imported = h.rank("u2", &snap).await;
+    assert_eq!(h.ranked("u2", imported).await.reused, 2);
+    let mut edited = snap.clone();
+    edited.pull_requests[1]
+        .facts
+        .body
+        .push_str(" Fresh sibling detail.");
+    assert!(!h.judgements("u2", &edited).await.contains_key(&key(1)));
+    assert!(h.judgements("u1", &edited).await.contains_key(&key(1)));
+    h.stored("u2", &edited).await;
+    assert_eq!(
+        h.localize("u2", key(1)).await,
+        axum::http::StatusCode::CONFLICT
+    );
     for private in [true, false] {
         let mut current = snap.clone();
         let sibling = &mut current.pull_requests[1];

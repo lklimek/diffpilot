@@ -1365,7 +1365,7 @@ impl<'a> Ranking<'a> {
             .iter()
             .map(|q| {
                 let source = q.neutral.as_ref().filter(|n| n.confirmed_public)?;
-                Some((q.item.key.clone(), source.public_repository?))
+                Some((q.item.key.clone(), source.public_source?))
             })
             .collect::<Option<std::collections::BTreeMap<_, _>>>();
         let public_inputs = public_sources.as_ref().map(|_| pending.clone());
@@ -1884,6 +1884,7 @@ pub(super) async fn request_rejudge(
             .as_ref()
             .is_some_and(|n| n.confirmed_public)
     {
+        // A public translation needs a currently usable source, including for a warm reader copy.
         record = None;
     }
     if localize && let Some(r) = &record {

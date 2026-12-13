@@ -25,8 +25,8 @@ use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transactio
 mod shared;
 pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 pub use shared::{
-    PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof, Publication,
-    SharedPrAssessment,
+    PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof, PublicSource,
+    Publication, SharedPrAssessment,
 };
 
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
@@ -4106,12 +4106,16 @@ mod tests {
         let dash = db.dashboard();
         let mut row = judgement(1, "public-v3-synthetic", at(0));
         row.item_key = ItemKey::parse("acme~pr~pr~1").unwrap();
+        let public = PublicSource {
+            repository: 42,
+            facts: [7; 32],
+        };
         let source = SharedPrAssessment {
             version: Default::default(),
             item_key: row.item_key.clone(),
             family: row.input_fingerprint.clone(),
             variant: "en".into(),
-            body: serde_json::json!({"public_sources": {"acme~pr~pr~1":42, "acme~pr~pr~2":42}, "answer": row.body}),
+            body: serde_json::json!({"public_sources": {"acme~pr~pr~1":public, "acme~pr~pr~2":public}, "answer": row.body}),
             model: row.model.clone(),
             judged_at: at(0),
         };
@@ -4130,7 +4134,7 @@ mod tests {
         tx.commit().await.unwrap();
         let proof = PublicProof {
             generation: 0,
-            repository: 42,
+            source: public,
         };
         let keys = [(&source.item_key, source.family.as_str())];
         let observed = [(source.item_key.clone(), Some(proof))].into();
@@ -4140,6 +4144,25 @@ mod tests {
             .unwrap()[0]
             .version
             .clone();
+        let sibling = ItemKey::parse("acme~pr~pr~2").unwrap();
+        let mut edited = observed.clone();
+        let mut newer = proof;
+        newer.source.facts = [8; 32];
+        edited.insert(sibling.clone(), Some(newer));
+        assert!(
+            dash.shared_pr_assessments(T, "u2", &keys, &edited)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut changed = version.clone();
+        changed.public.insert(sibling, newer);
+        assert!(
+            dash.import_assessments(T, "u2", None, &[(changed, row.clone())], || at(2))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let held = write_tx(&db.pool).await.unwrap();
         let writer = db.queue_source_denials(T, "u2", [PrivateSource::Pull(42, 2).marker()].into());
         writer.abort();

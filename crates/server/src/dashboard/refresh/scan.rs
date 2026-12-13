@@ -76,14 +76,6 @@ pub(super) async fn scan<T: TokenSource>(
     progress
         .step(ScanStepKey::SearchPrs, StepState::Running, None, None)
         .await?;
-    // Enumeration can also contribute issue text before the dedicated issue search.
-    let issue_generation = progress
-        .state()
-        .db
-        .dashboard()
-        .reader_generation(&progress.scope().tenant_id, &progress.scope().user_id)
-        .await?;
-    let issue_started_at = progress.now();
     let found = client.search_pull_requests(&logins).await?;
     notes.extend(found.notes);
     let mut candidates = found.candidates;
@@ -240,6 +232,22 @@ pub(super) async fn scan<T: TokenSource>(
         .step(ScanStepKey::Context, StepState::Running, None, None)
         .await?;
     let owned = owned_changes(client, input, &details.found, &mut notes).await?;
+    // Discovery supplies membership. Read the actual prompt and its immutable repository together.
+    let issue_generation = progress
+        .state()
+        .db
+        .dashboard()
+        .reader_generation(&progress.scope().tenant_id, &progress.scope().user_id)
+        .await?;
+    let issue_started_at = progress.now();
+    let issue_refs: Vec<_> = candidates
+        .issues
+        .iter()
+        .filter(|(_, c)| c.ranked())
+        .map(|(item, _)| item.clone())
+        .collect();
+    let mut issue_details = client.issues(&issue_refs, |_, detail| detail).await?;
+    notes.append(&mut issue_details.notes);
     let (mentions, mention_notes, unchecked_items) = mentions::collect(
         client,
         input.rules,
@@ -387,7 +395,7 @@ pub(super) async fn scan<T: TokenSource>(
         .denial_versions(
             &progress.scope().tenant_id,
             &progress.scope().user_id,
-            issue_generation,
+            issue_generation.min(private_generation),
         )
         .await?;
     let latest = versions
@@ -436,35 +444,42 @@ pub(super) async fn scan<T: TokenSource>(
     let issues: Vec<_> = candidates
         .issues
         .iter()
-        .map(|(item, candidate)| {
+        .filter_map(|(item, candidate)| {
             let mut issue = facts::issue(
                 item,
                 candidate,
                 milestones.get(&item.repo).cloned().unwrap_or_default(),
                 private.iter().any(|repo| same_repo(repo, &item.repo)),
             );
-            if let Some(id) = reach
-                .repository_ids
-                .get(&repo_name(&item.repo).to_ascii_lowercase())
-                .copied()
-            {
-                use db::repo::dashboard::PrivateSource;
-                let revoked = [PrivateSource::SignIn, PrivateSource::Repository(id)]
-                    .iter()
-                    .any(|source| {
-                        versions
-                            .get(&source.marker())
-                            .is_some_and(|g| *g > issue_generation)
-                    });
-                if !revoked {
-                    issue.access = Some(crate::dashboard::snapshot::IssueAccess {
-                        repository_id: id,
-                        observed_at: issue_started_at,
-                        generation: latest,
-                    });
-                }
+            if let Some(detail) = issue_details.found.remove(item) {
+                let detail = detail.filter(|d| d.state == "OPEN")?;
+                let same_issue = detail
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && Some(id) == candidate.node_id.as_ref());
+                issue = super::event::updated_issue(
+                    &issue,
+                    item,
+                    detail,
+                    issue_generation,
+                    issue_started_at,
+                );
+                issue.access = issue.access.filter(|proof| {
+                    use db::repo::dashboard::PrivateSource;
+                    let id = proof.repository_id;
+                    let revoked =
+                        |marker: &str| versions.get(marker).is_some_and(|g| *g > issue_generation);
+                    same_issue
+                        && reach
+                            .repository_ids
+                            .get(&repo_name(&item.repo).to_ascii_lowercase())
+                            == Some(&id)
+                        && !revoked(&PrivateSource::SignIn.marker())
+                        && !revoked(&PrivateSource::Repository(id).marker())
+                        && item.issue_key().is_some_and(|key| !revoked(key.as_str()))
+                });
             }
-            issue
+            Some(issue)
         })
         .collect();
     let checked = KindCounts {

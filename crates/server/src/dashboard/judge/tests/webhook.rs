@@ -67,6 +67,20 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
     github.queries.lock().unwrap().push(document.to_owned());
     let mut headers = HeaderMap::new();
     let scenario = *github.private_mode.lock().unwrap();
+    if document.contains("reviews(last: 1)") {
+        match scenario {
+            Some("watch_private") => {
+                return graphql(json!({"data":{"a0":{"nameWithOwner":"acme/wallet-ui",
+                "fullDatabaseId":99,"databaseId":99,"visibility":"PRIVATE","isPrivate":true,"pullRequest":null}}}));
+            }
+            Some("watch_denied") => {
+                return graphql(
+                    json!({"data":{"a0":null},"errors":[{"type":"NOT_FOUND","path":["a0"]}]}),
+                );
+            }
+            _ => {}
+        }
+    }
     if document.contains("isPrivate issue(number:") && scenario == Some("issue_closed") {
         return graphql(
             json!({"data":{"a0":{"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,
@@ -355,7 +369,10 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             pr["reviewRequests"] = json!({"totalCount": 1, "nodes": [
                 {"requestedReviewer": {"__typename": "User", "login": github.reviewer}}
             ]});
-            if let Some(mode) = scenario {
+            if scenario == Some("public_closed") {
+                pr["state"] = json!("CLOSED");
+            }
+            if let Some(mode) = scenario.filter(|m| *m != "public_closed") {
                 if mode == "denied" || mode == "repo_denied" || (mode == "partial" && number == 202)
                 {
                     data[format!("a{i}")] = if mode == "repo_denied" {
@@ -497,7 +514,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             json!({"pullRequest": pr})
         } else {
             json!({"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,"isPrivate":true,"visibility":"PRIVATE",
-                "issue": {"state": "OPEN", "title": "Changed issue", "body": "new body",
+                "issue": {"number": number, "state": "OPEN", "title": "Changed issue", "body": "new body",
                 "author": {"login":"bob"}, "createdAt": "2026-11-01T00:00:00Z",
                 "updatedAt": "2026-11-18T08:55:00Z", "labels": {"nodes": [{"name":"bug"}]},
                 "assignees": {"nodes": []}, "comments": {"totalCount": 7},
@@ -830,6 +847,124 @@ async fn issue_event_rereads_issue() {
     assert!(!fenced.contains("acme~wallet-ui~issue~2"));
 }
 
+async fn reservation(h: &Harness, id: RefreshId) -> JobRecord {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(job) = h.jobs(id).await.pop() {
+                return job;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn watch_fences_existing_public_import_and_unclaimed_job() {
+    for mode in ["watch_private", "watch_denied"] {
+        let (h, github) = setup("alice", 1, 4000).await;
+        h.link_payer("u2").await;
+        let mut snap = snapshot(prs(2), vec![], vec![]);
+        for pr in &mut snap.pull_requests {
+            pr.repository_id = Some(99);
+        }
+        h.rank_all("u1", &snap).await;
+        let import = h.rank("u2", &snap).await;
+        assert_eq!(h.ranked("u2", import).await.reused, 2);
+        let mut other = pr(3, "Unassessed");
+        other.repository_id = Some(99);
+        snap.pull_requests.push(other);
+        let run = h.rank("u2", &snap).await;
+        let job = reservation(&h, run).await;
+        let wall = Timestamp::now();
+        watch_pr(&h, 2, &["u2"], wall).await;
+        let watch = h
+            .db()
+            .review_loop()
+            .watches("u2")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        *github.private_mode.lock().unwrap() = Some(mode);
+        crate::review_loop::watch::event_probe(
+            &h.state,
+            watch.pull_request_id,
+            wall,
+            false,
+            &mut Default::default(),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(h.judgements("u2", &snap).await.is_empty(), "{mode}");
+        let claimed = h
+            .db()
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u2".into()],
+                job_token_hash: b"hash",
+                lease_until: wall + SignedDuration::from_hours(1),
+                now: wall,
+            })
+            .await
+            .unwrap();
+        assert!(claimed.is_none(), "{mode}");
+        assert_eq!(
+            h.db().jobs().get(job.id).await.unwrap().state,
+            JobState::Cancelled
+        );
+        assert!(h.judgements("u1", &snap).await.contains_key(&key(1)));
+    }
+}
+
+#[tokio::test]
+async fn first_claim_obeys_public_pull_edit_and_closure() {
+    for mode in [None, Some("public_closed")] {
+        let (mut h, github) = setup("alice", 1, 4000).await;
+        let at = Timestamp::now();
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(at),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        let mut snap = snapshot(vec![pr(1, "Original")], vec![], vec![]);
+        snap.scanned_at = at;
+        let id = h.rank("u1", &snap).await;
+        let job = reservation(&h, id).await;
+        *github.private_mode.lock().unwrap() = mode;
+        let mut dispatcher = Dispatcher::default();
+        let start = Instant::now();
+        enqueue(
+            &h,
+            &mut dispatcher,
+            start,
+            signal(ChangeKind::PullRequest, repo("wallet-ui"), Some(1)),
+        )
+        .await;
+        flush(&h, &mut dispatcher, start + WINDOW).await;
+        let claimed = h
+            .db()
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u1".to_string()],
+                job_token_hash: b"hash",
+                lease_until: at + SignedDuration::from_hours(1),
+                now: at,
+            })
+            .await
+            .unwrap();
+        assert!(claimed.is_none(), "edited public prompt stayed claimable");
+        assert_eq!(
+            h.db().jobs().get(job.id).await.unwrap().state,
+            JobState::Cancelled
+        );
+        assert_eq!(h.sent_since(at).await, 0);
+    }
+}
+
 #[tokio::test]
 async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
     for mode in [
@@ -851,16 +986,7 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
         let mut snap = snapshot(vec![], vec![item], vec![]);
         snap.scanned_at = at;
         let id = h.rank("u1", &snap).await;
-        let job = tokio::time::timeout(WAIT, async {
-            loop {
-                if let Some(job) = h.jobs(id).await.pop() {
-                    break job;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let job = reservation(&h, id).await;
         *github.private_mode.lock().unwrap() = mode;
         let mut dispatcher = Dispatcher::default();
         let start = Instant::now();

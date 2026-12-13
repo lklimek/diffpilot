@@ -385,6 +385,29 @@ async fn changed_probe_reads_the_pull_request_and_makes_a_pass_due() {
 }
 
 #[tokio::test]
+async fn watch_records_private_transition_of_public_repository() {
+    let w = world().await;
+    watched_482(&w).await;
+    let mut answer = probe_answer("2026-11-12T10:40:12Z");
+    let row = &mut answer["data"]["a0"];
+    row["databaseId"] = json!(100000482);
+    row["fullDatabaseId"] = json!(100000482);
+    row["nameWithOwner"] = json!("acme/node-client");
+    row["isPrivate"] = json!(true);
+    row["visibility"] = json!("PRIVATE");
+    mount_probe(&w.server, answer).await;
+    watch::tick_at(&w.state, Timestamp::now()).await.unwrap();
+    let denied = w
+        .state
+        .db
+        .dashboard()
+        .denied_since(DEFAULT_TENANT, "u1", 0)
+        .await
+        .unwrap();
+    assert!(denied.contains("github:100000482"), "{denied:?}");
+}
+
+#[tokio::test]
 async fn watch_records_terminal_rejection_after_token_rotation() {
     let w = world().await;
     let pr = watched_482(&w).await;
