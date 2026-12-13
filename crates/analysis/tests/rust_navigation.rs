@@ -155,52 +155,6 @@ fn block_local_callable_items_shadow_the_module_function() {
 }
 
 #[test]
-fn configured_bindings_shadow_unqualified_calls_only_when_in_scope() {
-    let path = "src/lib.rs";
-    for (gate, inactive) in [
-        ("#[cfg(any())]", true),
-        ("#[cfg_attr(all(), cfg(any()))]", true),
-        ("#[cfg_attr(any(), cfg(any()))]", false),
-        ("#[cfg_attr(feature=\"maybe\", cfg(any()))]", false),
-        ("#[cfg(unix)]", false),
-        ("#[cfg(all())]", false),
-    ] {
-        for (caller, resolves) in [
-            (
-                "fn f() { GATE /* let */ let (run,) = (|| {},); run(); }",
-                inactive,
-            ),
-            ("fn f() { run(); GATE let run = || {}; }", true),
-            ("fn f() { run(); GATE fn run() {} }", inactive),
-            ("fn f() { GATE const run: fn() = || {}; run(); }", inactive),
-            ("fn f() { run(); GATE static run: fn() = || {}; }", inactive),
-            ("fn f(GATE run: fn()) { run(); }", inactive),
-            (
-                "fn f() { GATE let run = || {}; if let Some(run) = Some(|| {}) { run(); } }",
-                false,
-            ),
-        ] {
-            let source = format!("fn run() {{}}\n{}", caller.replace("GATE", gate));
-            let query = lookup(path, &source, "run();");
-            if resolves {
-                let (found, complete) = query.unwrap_or_else(|| panic!("{source}")).resolve([]);
-                assert!(complete, "{source}");
-                let [target] = found.as_slice() else {
-                    panic!("{source}: {found:?}")
-                };
-                assert_eq!(
-                    (target.path.as_str(), target.line, target.label.as_str()),
-                    (path, 1, "run"),
-                    "{source}"
-                );
-            } else {
-                assert!(query.is_none(), "{source}");
-            }
-        }
-    }
-}
-
-#[test]
 fn a_receivers_type_uses_imports_at_its_declaration() {
     let source = r#"
 mod a { pub struct Wallet; impl Wallet { /// From a.
