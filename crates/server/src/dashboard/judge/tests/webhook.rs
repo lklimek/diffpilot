@@ -3348,10 +3348,11 @@ async fn missing_private_sibling(h: &Harness, user: &str, path: &str) {
         .denied_since(DEFAULT_TENANT, user, floor)
         .await
         .unwrap();
-    assert_eq!(
-        denied,
-        [key(202).as_str().to_owned(), "github:42#202".into()].into()
-    );
+    let mut expected = HashSet::from([key(202).to_string(), "github:42#202".into()]);
+    if path == "event" {
+        expected.insert("github:43#201".into());
+    }
+    assert_eq!(denied, expected, "{path}");
 }
 
 #[tokio::test]
