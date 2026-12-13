@@ -2008,3 +2008,65 @@ async fn disconnect_while_waiting_to_publish_leaves_the_position_uncached() {
     );
     assert_eq!(resolver.cache.lock().await.len(), 1);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn disconnect_during_cold_origin_read_holds_admission_until_git_finishes() {
+    let (dir, sha) = fixture_repo();
+    // The first cat-file process waits for EOF while reading this repository-local include.
+    let fifo = dir.path().join(".git/pause");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(dir.path())
+            .args(["config", "--local", "include.path", "pause"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let resolver = Resolver::new(None);
+    let position = SymbolQuery {
+        path: "src/user.rs".into(),
+        side: LineSide::Head,
+        line: 7,
+        column: 4,
+    };
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let _other = slots.acquire().await.unwrap();
+    let permit = Arc::new(slots.clone().acquire_owned().await.unwrap());
+    let mut request = Box::pin(resolver.resolve(dir.path(), &sha, &position, permit));
+    let writer = tokio::select! {
+        result = &mut request => panic!("origin read finished before opening the FIFO: {result:?}"),
+        writer = tokio::time::timeout(super::WAIT, async {
+            loop {
+                if let Ok(writer) = tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo) {
+                    break writer;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }) => writer.expect("git opened the FIFO for reading"),
+    };
+    std::fs::remove_file(fifo).unwrap();
+    drop(request);
+    assert!(
+        slots.try_acquire().is_err(),
+        "cancelled Git read still occupies its lookup slot"
+    );
+    drop(writer);
+    let (_, retry) = super::reserve_on(&slots, std::future::ready(()))
+        .await
+        .unwrap();
+    assert!(resolver.cache.lock().await.is_empty());
+    let found = resolver
+        .resolve(dir.path(), &sha, &position, retry)
+        .await
+        .unwrap();
+    assert!(found.precise);
+    assert_eq!(found.definitions[0].path, "src/api.inc");
+}

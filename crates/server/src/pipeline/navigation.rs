@@ -74,7 +74,7 @@ fn limits(total: u64) -> Limits {
 
 pub(crate) type LookupPermit = Arc<tokio::sync::OwnedSemaphorePermit>;
 
-/// Bound preparation as well as immutable reads. The blocking parser retains a permit on cancellation.
+/// Bound preparation and immutable reads. Blocking reads and parsing retain admission on cancellation.
 pub(crate) async fn reserve() -> Result<LookupPermit, MirrorError> {
     reserve_after(std::future::ready(()))
         .await
@@ -151,9 +151,14 @@ impl Resolver {
                 return Ok(hit);
             }
         }
-        let first =
-            mirror::read_blobs(dir, vec![(sha.clone(), position.path.clone())], limits(MIB))
-                .await?;
+        let (repo, rev, origin) = (dir.to_owned(), sha.clone(), position.path.clone());
+        let read_permit = permit.clone();
+        let first = mirror::in_read_slot(move || {
+            let _hold = read_permit;
+            analysis::blob::read_blobs(&repo, &[(&rev, &origin)], limits(MIB))
+        })
+        .await?
+        .map_err(|error| mirror::blob_error(error, "cat-file", WAIT))?;
         let Some(Blob::Content(bytes)) = first.into_iter().next() else {
             return Ok(Found::default());
         };

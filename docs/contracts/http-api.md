@@ -134,7 +134,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   repositories may be absent, in which case the UI links through the base repository at the same commit.
   An authenticated lookup reads at most 1 MiB per file plus 2 MiB of related modules. Two lookups may run
   concurrently. The resolver builds one Rust syntax tree at a time. After a reader disconnects,
-  admitted revision preparation and blocking parser work retain their slots until completion.
+  admitted revision preparation, blocking Git reads and parsing retain their slots until completion.
   The disconnected lookup drops its helper and cannot publish a position.
   Concurrent requests for the same analysis revision share preparation. The application retains the
   changed paths and their visibility for the four most recently inspected analysis or manual revisions.
