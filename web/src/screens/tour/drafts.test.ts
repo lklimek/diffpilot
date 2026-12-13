@@ -26,6 +26,20 @@ it("keeps drafts per user and analysis in sessionStorage; a new page reads them 
   expect(renderHook(() => useCommentDrafts("a1", "alice")).result.current.get("k96")).toBe("");
 });
 
+it("carries a pending edit through a warm Files to Flows transition before cleanup", () => {
+  const files = renderHook(() => useCommentDrafts("a1", "alice"));
+  act(() => files.result.current.set("first", "pending"));
+  expect(stored()).toBe("{}");
+  const flows = renderHook(() => useCommentDrafts("a1", "alice"));
+  expect(flows.result.current.get("first")).toBe("pending");
+  files.unmount();
+  act(() => flows.result.current.set("second", "another edit"));
+  flows.unmount();
+  const reload = renderHook(() => useCommentDrafts("a1", "alice"));
+  expect(reload.result.current.get("first")).toBe("pending");
+  expect(reload.result.current.get("second")).toBe("another edit");
+});
+
 it("recovers a translated contribution from a draft saved without positions", () => {
   const contribution = "LLM-suggested — review before posting\n\nCheck.";
   window.sessionStorage.setItem(

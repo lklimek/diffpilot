@@ -259,33 +259,52 @@ interface DraftStore extends CommentDrafts {
   listen: (refresh: () => void) => () => void;
 }
 
+// A warm route can render before the outgoing editor's effect flushes its pending write.
+// Key by the owner object so a new login generation cannot inherit a retired writer.
+type DraftSnapshot = () => Map<string, KeptDraft[]>;
+const pendingDrafts = new WeakMap<DraftNamespace, Map<AnalysisId, DraftSnapshot>>();
+
 function createStore(id: AnalysisId, login: string | null): DraftStore {
   const storage = draftStorage(login, id, storageKey);
   let active = true;
   const drafts = new Map<string, KeptDraft>();
-  const recovered = read(storage?.keys);
+  const pending = storage && pendingDrafts.get(storage.owner)?.get(id);
+  const recovered = pending ? pending() : read(storage?.keys);
   for (const [target, versions] of recovered) drafts.set(target, versions.shift()!);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const snapshot: DraftSnapshot = () => {
+    const rows = new Map<string, KeptDraft[]>();
+    for (const target of new Set([...drafts.keys(), ...recovered.keys()])) {
+      const current = drafts.get(target);
+      const older = recovered.get(target) ?? [];
+      if (current || older.length) rows.set(target, current ? [current, ...older] : [...older]);
+    }
+    return rows;
+  };
   const flush = () => {
     if (timer === undefined) return;
     clearTimeout(timer);
     timer = undefined;
     if (!storage || storage.owner.revoked) return;
+    const writers = pendingDrafts.get(storage.owner);
+    if (writers?.get(id) !== snapshot) return;
+    writers.delete(id);
     const rows = new Map<string, unknown[]>();
-    for (const target of new Set([...drafts.keys(), ...recovered.keys()])) {
-      const activeDraft = drafts.get(target);
-      const older = recovered.get(target) ?? [];
-      const versions = activeDraft ? [activeDraft, ...older] : older;
-      if (versions.length)
-        rows.set(
-          target,
-          versions.map((draft) => (draft.postKey || draft.suggestions.length ? draft : draft.text)),
-        );
+    for (const [target, versions] of snapshot()) {
+      rows.set(
+        target,
+        versions.map((draft) => (draft.postKey || draft.suggestions.length ? draft : draft.text)),
+      );
     }
     persist(storage, rows);
   };
   const schedule = () => {
     clearTimeout(timer);
+    if (storage) {
+      const writers = pendingDrafts.get(storage.owner) ?? new Map<AnalysisId, DraftSnapshot>();
+      writers.set(id, snapshot);
+      pendingDrafts.set(storage.owner, writers);
+    }
     timer = setTimeout(flush, DRAFT_WRITE_MS);
   };
   return {
