@@ -19,6 +19,24 @@ const target = {
   href: "/review#lines?file=src/lib.rs&line=9",
 };
 
+it("keeps whitespace inspection linear across a partial range of comments", () => {
+  const lines = [...Array<string>(64).fill("// notes"), 'tail"#; run();'];
+  const trim = String.prototype.trim;
+  let inspected = 0;
+  const spy = vi.spyOn(String.prototype, "trim").mockImplementation(function (this: string) {
+    inspected += this.length;
+    return trim.call(this);
+  });
+  let mask;
+  try {
+    mask = rustSymbolRows([{ from: 2, side: "head", lines }]).get("head:66");
+  } finally {
+    spy.mockRestore();
+  }
+  expect(mask).toBe("~~~~~~; run();");
+  expect(inspected).toBeLessThanOrEqual(lines.join("\n").length * 2);
+});
+
 it("looks up the exact UTF-8 column on explicit activation, preserves text and renders safe source docs", async () => {
   const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));
   render(<SingleLine text="/* Ł */ run();" tokens={undefined} side="base" line={21} lookup={lookup} />);

@@ -435,14 +435,18 @@ mod tests {
             "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'",
         )
         .unwrap();
-        fs::write(dir.path().join("src/lib.rs"), "mod user; mod api;").unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            r#"mod user; #[path="api.inc"] mod api;"#,
+        )
+        .unwrap();
         fs::write(
             dir.path().join("src/user.rs"),
             "use crate::api::target as call;\nfn run(){ call(); }",
         )
         .unwrap();
         let put = |doc: &str| {
-            fs::write(dir.path().join("src/api.rs"), doc).unwrap();
+            fs::write(dir.path().join("src/api.inc"), doc).unwrap();
             git(&["add", "src", "Cargo.toml"]);
             git(&["commit", "-qm", "fixture"]);
             CommitSha(git(&["rev-parse", "HEAD"]))
@@ -479,7 +483,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(found.precise);
-            assert_eq!(found.definitions[0].path, "src/api.rs");
+            assert_eq!(found.definitions[0].path, "src/api.inc");
             assert_eq!(found.definitions[0].line, line);
             assert_eq!(found.definitions[0].documentation, doc);
         }
@@ -495,31 +499,54 @@ mod tests {
             base_sha: base,
             head_sha: head,
         };
-        let mut visibility = Visibility::default();
-        visibility.head.insert("src/user.rs".into(), true);
-        visibility.head.insert("src/api.rs".into(), false);
+        use analysis::diff::{FileDiff, FileStatus};
+        use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
+        let files = ["src/user.rs", "src/api.inc"].map(|path| FileDiff {
+            path: path.into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            binary: false,
+            hunks: vec![],
+        });
+        let mut prepass = prepass(&pr.repo, &files, &[], &|_, _| None).unwrap();
+        prepass.not_rendered.push(NotRendered {
+            file: "src/api.inc".into(),
+            side: LineSide::Head,
+            reason: NotRenderedReason::Generated,
+        });
+        let mut visibility = Visibility::from_diff(&files, &prepass);
         let query = SymbolQuery {
             path: "src/user.rs".into(),
             side: LineSide::Head,
             line: 2,
             column: 10,
         };
-        let response = read(
-            dir.path(),
-            &pr,
-            &visibility,
-            query.clone(),
-            None,
-            true,
-            reserve().await.unwrap(),
-        )
-        .await
-        .unwrap();
-        assert!(!response.precise);
-        assert!(
-            response.candidates.is_empty(),
-            "a hidden target must expose neither its signature nor its Rustdoc"
-        );
+        for manual in [true, false] {
+            for side in [LineSide::Head, LineSide::Base] {
+                let position = SymbolQuery {
+                    side,
+                    ..query.clone()
+                };
+                let response = read(
+                    dir.path(),
+                    &pr,
+                    &visibility,
+                    position,
+                    None,
+                    manual,
+                    reserve().await.unwrap(),
+                )
+                .await
+                .unwrap();
+                if side == LineSide::Head {
+                    assert!(!response.precise && response.candidates.is_empty());
+                } else {
+                    assert!(response.precise && response.candidates[0].in_files);
+                    assert_eq!(response.candidates[0].documentation, "Previous.");
+                    assert_eq!(response.candidates[0].path, "src/api.inc");
+                }
+            }
+        }
         visibility.head.insert("src/user.rs".into(), false);
         assert!(matches!(
             read(
