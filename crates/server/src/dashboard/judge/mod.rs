@@ -926,13 +926,21 @@ impl<'a> Ranking<'a> {
             state,
             counts,
             judgements,
+            shared: &[],
             progress,
         };
         let update = self
             .state
             .db
             .dashboard()
-            .write_ranking(tenant, user, self.run.refresh_id, self.run.attempt, &write)
+            .write_ranking(
+                tenant,
+                user,
+                self.run.refresh_id,
+                self.run.attempt,
+                &write,
+                || self.state.dashboard.now(),
+            )
             .await;
         match update {
             Ok(RankingUpdate::Applied) => Ok(()),
