@@ -2,7 +2,7 @@ import { useAnchoredPanel } from "../popover/useAnchoredPanel";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LineSide, SymbolCandidate } from "../../api/generated/types";
-import { rustSymbolRows } from "./rustSymbolCode";
+import { rustSymbolRows, type RustSymbolMask } from "./rustSymbolCode";
 import { CodeText } from "./tokens";
 import { MAX_HIGHLIGHT_CHARS, type Token } from "./highlight";
 
@@ -105,11 +105,15 @@ export function symbolMasks(
   return rustSymbolRows(ranges);
 }
 
-function* callableWords(code: string) {
+function* callableWords(text: string, lexical: RustSymbolMask) {
   const suffix = /\s*(?:\(|::<|<|$)/y;
+  const code = typeof lexical === "string" ? lexical : text;
   for (const word of code.matchAll(/(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*/gu)) {
-    suffix.lastIndex = word.index + word[0].length;
-    if (suffix.test(code)) yield word;
+    const callable = (mask: string) => {
+      suffix.lastIndex = word.index + word[0].length;
+      return mask.startsWith(word[0], word.index) && suffix.test(mask);
+    };
+    if (typeof lexical === "string" ? callable(lexical) : lexical.some(callable)) yield word;
   }
 }
 
@@ -122,7 +126,7 @@ export function SymbolText({
   lookup,
 }: {
   text: string;
-  lexical: string | undefined;
+  lexical: RustSymbolMask | undefined;
   tokens: Token[] | undefined;
   side: LineSide;
   line: number;
@@ -172,7 +176,7 @@ export function SymbolText({
   const rendered: ReactNode[] = [];
   let from = 0;
   const exact = tokens?.map((t) => t.content).join("") === text ? tokens : undefined;
-  for (const word of callableWords(lexical)) {
+  for (const word of callableWords(text, lexical)) {
     if (rendered.length >= 96) break;
     const at = word.index!;
     const name = word[0];

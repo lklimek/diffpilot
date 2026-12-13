@@ -13,28 +13,8 @@ function closesPartialLiteral(text: string, quote: number) {
   return /^(?:#+|[ \t]*(?:[,;.)}\]=]|\r?\n|$))/.test(text.slice(quote + 1));
 }
 
-// A leading line comment may instead finish a block opened before the range.
-// Both readings start in known lexical states, so neither needs further recovery.
-function ambiguousCommentTail(text: string, lineEnd: number): string {
-  const carried = maskRust(text, false);
-  if (lineEnd === text.length) return carried;
-  const later = text.slice(lineEnd);
-  const ordinary = maskRust(later, false);
-  if (carried.endsWith(ordinary)) return carried;
-  let code = carried.slice(0, lineEnd);
-  for (let i = 0; i < later.length; i++) {
-    const ordinaryChar = ordinary.charAt(i);
-    const carriedChar = carried.charAt(lineEnd + i);
-    const sourceChar = later.charAt(i);
-    // Either reading can expose code or separate a name from its call parentheses.
-    if (ordinaryChar === sourceChar || carriedChar === sourceChar) code += sourceChar;
-    else code += ordinaryChar === " " || carriedChar === " " ? " " : "~";
-  }
-  return code;
-}
-
 // Mask trivia without moving UTF-16 indices. Strings interrupt a call suffix; comments act as whitespace.
-function maskRust(text: string, partial: boolean): string {
+function maskRust(text: string, partial: boolean, keepAlternative?: (mask: string) => void): string {
   const tokens =
     /(?<![\p{ID_Continue}])(?:br|cr|r)(#{0,255})"|"|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\])'|\/\/[^\n]*|\/\*/gu;
   const ordinaryEnd = /\\[\s\S]|"/g;
@@ -59,10 +39,13 @@ function maskRust(text: string, partial: boolean): string {
     } else if (partial && token[0].startsWith("//") && !hasCode && !gap.trim()) {
       const close = token[0].indexOf("*/");
       if (close >= 0) {
-        const tail = start + close + 2;
-        return (
-          code + gap + " ".repeat(close + 2) + ambiguousCommentTail(text.slice(tail), tokens.lastIndex - tail)
-        );
+        // The range could start in a block comment. Keep the line-comment reading for later rows too.
+        if (tokens.lastIndex < text.length)
+          keepAlternative?.(
+            code + gap + " ".repeat(token[0].length) + maskRust(text.slice(tokens.lastIndex), false),
+          );
+        tokens.lastIndex = start + close + 2;
+        partial = false;
       }
     } else if (token[0] === '"') {
       if (partial && !hasCode && closesPartialLiteral(text, start)) {
@@ -90,19 +73,25 @@ export const rustSymbolCode = (text: string, line: number) =>
   text.length <= MAX_LINE ? maskRust(text, line > 1) : "";
 
 type Range = Pick<LinesResponse, "from" | "side" | "lines">;
+export type RustSymbolMask = string | [string, string];
 
 export function rustSymbolRows(ranges: Range[]) {
-  const rows = new Map<string, string>();
+  const rows = new Map<string, RustSymbolMask>();
   let side: Range["side"] | undefined,
     next = 0;
   let run: string[] = [];
   const flush = () => {
     if (!run.length) return;
     const first = next - run.length;
-    const code = maskRust(run.join("\n"), first > 1);
+    let alternative: string | undefined;
+    const code = maskRust(run.join("\n"), first > 1, (mask) => {
+      alternative = mask;
+    });
     let at = 0;
     run.forEach((text, i) => {
-      rows.set(`${side}:${first + i}`, code.slice(at, at + text.length));
+      const current = code.slice(at, at + text.length);
+      const other = alternative?.slice(at, at + text.length);
+      rows.set(`${side}:${first + i}`, other === undefined || other === current ? current : [current, other]);
       at += text.length + 1;
     });
     run = [];

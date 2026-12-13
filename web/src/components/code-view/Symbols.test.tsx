@@ -49,7 +49,40 @@ it("recovers a carried block comment only once and skips the following line comm
 it("keeps a call after a multiline string opened past a carried comment terminator", () => {
   const lines = ['// note */ let value = "first', 'second"; pick();'];
   const lexical = rustSymbolRows([{ from: 20, side: "base", lines }]);
-  expect(lexical.get("base:21")?.slice(lines[1]!.indexOf("pick"))).toBe("pick();");
+  render(
+    <SymbolText
+      text={lines[1]!}
+      lexical={lexical.get("base:21")}
+      tokens={undefined}
+      side="base"
+      line={21}
+      lookup={vi.fn(async () => ({ precise: false, candidates: [] }))}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Inspect pick" })).toBeVisible();
+});
+
+it("inspects a call separated from its arguments by a comment in one reading of a partial hunk", async () => {
+  const lines = ['// note */ let value = "first', 'sęcond"; pick /* " note */ (); // hidden()'];
+  const lexical = rustSymbolRows([{ from: 20, side: "base", lines }]);
+  const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));
+  render(
+    <SymbolText
+      text={lines[1]!}
+      lexical={lexical.get("base:21")}
+      tokens={undefined}
+      side="base"
+      line={21}
+      lookup={lookup}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Inspect hidden" })).toBeNull();
+  const pick = screen.getByRole("button", { name: "Inspect pick" });
+  fireEvent.mouseEnter(pick);
+  expect(await screen.findByText("fn run()")).toBeVisible();
+  expect(lookup).toHaveBeenLastCalledWith("base", 21, 10, false);
+  fireEvent.click(pick, { ctrlKey: true });
+  expect(lookup).toHaveBeenLastCalledWith("base", 21, 10, true);
 });
 
 it("examines an ambiguous line comment at most once per interpretation", () => {
