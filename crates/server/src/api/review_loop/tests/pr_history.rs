@@ -91,6 +91,27 @@ async fn add_member(w: &World, tenant: &str, user: &str, github_id: i64) {
 }
 
 #[tokio::test]
+async fn watch_controls_only_read_rows_for_the_verified_session() {
+    let w = world().await;
+    for uri in [
+        PR,
+        &format!("{PR}/comments"),
+        HISTORY,
+        "/api/v1/watches",
+        "/api/v1/analyses",
+    ] {
+        let request = Request::get(uri)
+            .header(COOKIE, &w.cookie)
+            .header("x-csrf-token", "previous-reader")
+            .body(Body::empty())
+            .unwrap();
+        let reply = w.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{uri}");
+        w.get(uri).await;
+    }
+}
+
+#[tokio::test]
 async fn pr_page_get_upserts_opening() {
     let w = world().await;
     w.get(PR).await;

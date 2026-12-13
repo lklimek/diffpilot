@@ -39,23 +39,26 @@ const prKey = (pr: PrRef) => [pr.repo.owner, pr.repo.name, pr.number] as const;
 const overviewKey = (pr: PrRef) => ["comments", ...prKey(pr)] as const;
 const itemsKey = (pr: PrRef | null) => ["comment-items", ...(pr ? prKey(pr) : [])] as const;
 
-export const cachedCommentsOverview = (client: QueryClient, pr: PrRef) =>
-  client.getQueryData<CommentsOverview>(overviewKey(pr));
+export const cachedCommentsOverview = (client: QueryClient, pr: PrRef, scope: number) =>
+  client.getQueryData<CommentsOverview>([...overviewKey(pr), scope]);
 
 /** One authorized read of an analysis to identify its pull request. */
 export const useAnalysisOnce = (id: AnalysisId, enabled = true) =>
   useQuery({ queryKey: ["analysis-once", id], queryFn: () => api.getAnalysis(id), enabled });
 
 /** The PR page (RC1). */
-export const usePrPage = (pr: PrRef) =>
-  useQuery({ queryKey: ["pr-page", ...prKey(pr)], queryFn: () => api.getPrPage(pr) });
+export const usePrPage = (pr: PrRef, scope: number | undefined) =>
+  useQuery({
+    queryKey: ["pr-page", ...prKey(pr), scope],
+    queryFn: scope === undefined ? skipToken : () => api.getPrPage(pr, scope),
+  });
 
 /** Comments overview: header, counts, rounds, queue (RC2); read again every minute. */
-export const useCommentsOverview = (pr: PrRef, enabled = true) =>
+export const useCommentsOverview = (pr: PrRef, enabled: boolean, scope: number | undefined) =>
   useQuery({
-    queryKey: overviewKey(pr),
-    queryFn: () => api.getComments(pr),
-    enabled,
+    queryKey: [...overviewKey(pr), scope],
+    queryFn: scope === undefined ? skipToken : () => api.getComments(pr, scope),
+    enabled: enabled && scope !== undefined,
     refetchInterval: COMMENTS_POLL_MS,
   });
 
@@ -197,7 +200,8 @@ export const useDecideRest = (pr: PrRef) =>
   });
 
 /** The reader's watched PRs (RW2). */
-export const useWatches = () => useQuery({ queryKey: ["watches"], queryFn: api.listWatches });
+export const useWatches = (scope: number) =>
+  useQuery({ queryKey: ["watches", scope], queryFn: () => api.listWatches(scope) });
 
 /** Everything that shows the review-loop state of `pr` is read again. */
 function useInvalidatePr(pr: PrRef) {
@@ -220,7 +224,7 @@ export function useVisitComments(pr: PrRef) {
     retry: false,
     onSuccess: () =>
       Promise.all([
-        client.invalidateQueries({ queryKey: overviewKey(pr), exact: true }),
+        client.invalidateQueries({ queryKey: overviewKey(pr) }),
         client.invalidateQueries({ queryKey: [...itemsKey(pr), "imported-unseen"], exact: true }),
         client.invalidateQueries({ queryKey: ["dashboard-items"] }),
       ]),
@@ -446,7 +450,10 @@ export function useWatchPr(pr: PrRef) {
   const client = useQueryClient();
   const invalidate = useInvalidatePr(pr);
   return useMutation({
-    mutationFn: (watch: boolean) => (watch ? api.watchPr(pr) : api.unwatchPr(pr)),
+    mutationFn: ({ watch, scope }: { watch: boolean; scope: number | undefined }) => {
+      const session = api.requireSessionScope(scope);
+      return watch ? api.watchPr(pr, session) : api.unwatchPr(pr, session);
+    },
     onSettled: () =>
       Promise.all([
         invalidate(),

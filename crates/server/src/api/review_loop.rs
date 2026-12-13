@@ -32,7 +32,7 @@ use contracts::time::Timestamp;
 
 use crate::api::dashboard::refresh::mark_present;
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::{Session, SessionCsrf, access_tokens::TokenOnly};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf, access_tokens::TokenOnly};
 use crate::github::mirror::MirrorError;
 use crate::review_loop::assess::{self, PassReason};
 use crate::review_loop::{self, ItemAction, LoopError, MIN_REREAD, PrHandle, views};
@@ -287,7 +287,7 @@ async fn item_of(
 
 async fn pr_page(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ApiResult<Json<PrPage>> {
     mark_present(&state, &session);
@@ -314,7 +314,7 @@ async fn pr_page(
 
 async fn overview(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ApiResult<Json<CommentsOverview>> {
     mark_present(&state, &session);

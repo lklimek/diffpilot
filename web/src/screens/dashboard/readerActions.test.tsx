@@ -1,0 +1,146 @@
+import { QueryClient } from "@tanstack/react-query";
+import { act, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import items from "../../../../fixtures/dashboard/api/items.json";
+import summary from "../../../../fixtures/dashboard/api/summary.json";
+import { prPage, setWatched } from "../../mocks/review-loop";
+import { FakeEventSource } from "../../__tests__/fake-event-source";
+import { renderRoute, startMockServer } from "../../__tests__/screen";
+
+const server = startMockServer();
+beforeEach(() => vi.stubGlobal("EventSource", FakeEventSource));
+afterEach(() => vi.unstubAllGlobals());
+const row = items.items.find((item) => item.id === "NC-482")!;
+const mention = {
+  ...summary.mentions[0]!,
+  kind: "pr",
+  item_key: row.key,
+  repo: row.repo,
+  number: row.number,
+};
+const prPath = "/pr/acme/node-client/482";
+const snooze = `/api/v1/dashboard/items/${row.key}/snooze`;
+const watch = "/api/v1/prs/acme/node-client/482/watch";
+const hide = `/api/v1/dashboard/mentions/${mention.id}/hide`;
+
+it.each([
+  ["Snooze", "/", "put", snooze],
+  ["Wake", "/", "delete", snooze],
+  ["Watch", "/", "put", watch],
+  ["Unwatch", "/", "delete", watch],
+  ["Hide", "/", "post", hide],
+  ["Hide", prPath, "post", hide],
+  ["Watch", prPath, "put", watch],
+  ["Watch", `${prPath}/comments`, "put", watch],
+  ["Unwatch", "/prs", "delete", watch],
+] as const)("keeps %s on %s bound to the reader who opened it", async (action, path, method, url) => {
+  let login = "alice";
+  const tokens: (string | null)[] = [];
+  const applied: string[] = [];
+  server.use(
+    http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+    http.post(
+      "/api/v1/prs/acme/node-client/482/comments/visit",
+      () => new HttpResponse(null, { status: 204 }),
+    ),
+    http.get("/api/v1/dashboard", () =>
+      HttpResponse.json({
+        ...summary,
+        mentions: [mention],
+        snapshot: {
+          ...summary.snapshot,
+          exclusions: {
+            items: [{ ...row, reason: "snoozed" }],
+            counts: [{ reason: "snoozed", count: 1 }],
+            total: 1,
+          },
+        },
+      }),
+    ),
+    http.get("/api/v1/dashboard/items", () =>
+      HttpResponse.json({ ...items, items: [{ ...row, watched: action === "Unwatch" }] }),
+    ),
+    http[method](url, ({ request }) => {
+      const token = request.headers.get("X-CSRF-Token");
+      tokens.push(token);
+      if (token !== login)
+        return HttpResponse.json({ code: "csrf_rejected", message: "Sign-in changed." }, { status: 403 });
+      applied.push(login);
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderRoute(path, client);
+  const user = userEvent.setup();
+  async function control() {
+    if (action === "Hide") {
+      const hideButton = { name: /^Hide mention from/ };
+      const toggle = await screen.findByRole("button", { name: "Mentions (1)" });
+      if (toggle.getAttribute("aria-expanded") === "false") await user.click(toggle);
+      return screen.findByRole("button", hideButton);
+    }
+    if (path === prPath || path === `${prPath}/comments`)
+      return screen.findByRole("button", { name: path === prPath ? "Watch" : "Watch this PR" });
+    if (path === "/prs") {
+      await user.click(await screen.findByRole("button", { name: "More actions for acme/node-client #482" }));
+      return screen.findByRole("menuitem", { name: "Stop watching" });
+    }
+    if (action === "Wake") {
+      await user.click(await screen.findByRole("button", { name: /^Status:/ }));
+      await user.click(await screen.findByRole("menuitemradio", { name: /^Excluded and snoozed/ }));
+      return screen.findByRole("button", { name: `Wake now ${row.id}` });
+    }
+    await user.click(await screen.findByRole("button", { name: `More actions for ${row.id}` }));
+    if (action === "Snooze") {
+      await user.click(await screen.findByRole("menuitem", { name: "Snooze…" }));
+      return screen.findByRole("button", { name: "3 days" });
+    }
+    const toggle = await screen.findByRole("menuitemcheckbox", { name: "Watch comments" });
+    expect(toggle).toHaveAttribute("aria-checked", String(action === "Unwatch"));
+    return toggle;
+  }
+  const stale = await control();
+  login = "bob";
+  await user.click(stale);
+  await waitFor(() => expect(tokens.length).toBeGreaterThan(0));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(applied).toEqual([]);
+  expect(tokens).toEqual(["alice"]);
+
+  await user.click(await control());
+  await waitFor(() => expect(applied).toEqual(["bob"]));
+});
+
+it("waits for the new reader's own Watch state on the same PR", async () => {
+  let login = "alice";
+  const reads: (string | null)[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+    http.get("/api/v1/prs/acme/node-client/482", async ({ request }) => {
+      reads.push(request.headers.get("X-CSRF-Token"));
+      if (login === "bob") await waiting;
+      return HttpResponse.json(prPage());
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderRoute(prPath, client);
+  await screen.findByRole("button", { name: "Watch" });
+  login = "bob";
+  setWatched(true);
+  try {
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["me"], exact: true });
+    });
+    await waitFor(() => expect(reads).toEqual(["alice", "bob"]));
+    expect(screen.queryByRole("button", { name: "Watch" })).toBeNull();
+  } finally {
+    release();
+  }
+  expect(await screen.findByRole("button", { name: "Watching" })).toHaveAttribute("aria-pressed", "true");
+});

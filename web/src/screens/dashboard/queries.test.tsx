@@ -319,7 +319,7 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
     });
     const useHook = () => {
       const summary = useDashboardSummary(scope);
-      useSaveBrowserTimeZone(summary.data);
+      useSaveBrowserTimeZone(summary.data, scope);
       return summary;
     };
     const first = renderHook(useHook, { wrapper: wrapper().wrapper });
@@ -334,12 +334,43 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
     server.events.removeAllListeners();
   });
 
+  it("keeps an automatic zone save and its failure with the initiating reader", async () => {
+    let login = "alice";
+    const seen: (string | null)[] = [];
+    const saved: string[] = [];
+    server.use(
+      http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })),
+      http.put("/api/v1/settings/dashboard/time-zone", ({ request }) => {
+        const token = request.headers.get("X-CSRF-Token");
+        seen.push(token);
+        if (token !== login)
+          return HttpResponse.json({ code: "csrf_rejected", message: "Reload." }, { status: 403 });
+        saved.push(login);
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    const alice = (await api.getBrowserSession()).sessionScope;
+    const summary = { ...SUMMARY_FIXTURE, schedule: { ...SUMMARY_FIXTURE.schedule, time_zone: null } };
+    login = "bob";
+    const hook = renderHook(({ reader }) => useSaveBrowserTimeZone(summary, reader), {
+      wrapper: wrapper().wrapper,
+      initialProps: { reader: alice },
+    });
+    await waitFor(() => expect(saved.length || hook.result.current.failed).toBeTruthy());
+    expect(saved).toEqual([]);
+    expect(seen).toEqual(["alice"]);
+    hook.rerender({ reader: (await api.getBrowserSession()).sessionScope });
+    expect(hook.result.current.failed).toBe(false);
+    await waitFor(() => expect(saved).toEqual(["bob"]));
+    expect(seen).toEqual(["alice", "bob"]);
+  });
+
   it("reports a refused zone (422), so the note can point to Settings", async () => {
     setDashboardScenario("no-time-zone-refused");
     const { result } = renderHook(
       () => {
         const summary = useDashboardSummary(scope);
-        return useSaveBrowserTimeZone(summary.data);
+        return useSaveBrowserTimeZone(summary.data, scope);
       },
       { wrapper: wrapper().wrapper },
     );
@@ -349,7 +380,7 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
     const again = renderHook(
       () => {
         const summary = useDashboardSummary(scope);
-        const savedZone = useSaveBrowserTimeZone(summary.data);
+        const savedZone = useSaveBrowserTimeZone(summary.data, scope);
         return { summary: summary.data, savedZone };
       },
       { wrapper: wrapper().wrapper },
@@ -366,7 +397,7 @@ describe("useSaveBrowserTimeZone (R6b)", () => {
     const { result } = renderHook(
       () => {
         const summary = useDashboardSummary(scope);
-        useSaveBrowserTimeZone(summary.data);
+        useSaveBrowserTimeZone(summary.data, scope);
         return summary;
       },
       { wrapper: wrapper().wrapper },
@@ -484,7 +515,7 @@ it("treats an already gone mention as a successful hide and refreshes the summar
     ),
   );
   const hook = renderHook(useHideMention, { wrapper: w });
-  act(() => hook.result.current.mutate("gone"));
+  act(() => hook.result.current.mutate({ id: "gone", scope }));
   await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
   expect(hook.result.current.error).toBeNull();
   expect(invalidate).toHaveBeenCalledWith({ queryKey: SUMMARY_KEY });
@@ -498,10 +529,10 @@ it("keeps real hide failures and clears them after another hide succeeds", async
     ),
   );
   const hook = renderHook(useHideMention, { wrapper: w });
-  act(() => hook.result.current.mutate("one"));
+  act(() => hook.result.current.mutate({ id: "one", scope }));
   await waitFor(() => expect(hook.result.current.error).not.toBeNull());
   server.use(http.post("/api/v1/dashboard/mentions/:id/hide", () => new HttpResponse(null, { status: 204 })));
-  act(() => hook.result.current.mutate("two"));
+  act(() => hook.result.current.mutate({ id: "two", scope }));
   await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
   expect(hook.result.current.error).toBeNull();
 });

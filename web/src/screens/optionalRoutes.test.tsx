@@ -3,6 +3,7 @@ import { act, screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { expect, it, vi } from "vitest";
 import { renderRoute, startMockServer } from "../__tests__/screen";
+import { api } from "../api/client";
 import { routes } from "../api/generated/routes";
 
 const server = startMockServer();
@@ -48,7 +49,7 @@ it.each([
     try {
       renderRoute(page, client);
       await waitFor(() => {
-        const data = client.getQueryData(key);
+        const data = client.getQueryData(route === "listMyPrs" ? [...key, api.currentSessionScope()] : key);
         if (missing === null) expect(data).toBeNull();
         else expect(data).toMatchObject(missing);
       });

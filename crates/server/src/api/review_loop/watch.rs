@@ -25,7 +25,7 @@ use super::{ApiResult, PrPath, handle_of};
 use crate::api::error::ApiFailure;
 use crate::api::events::{HEARTBEAT, StreamSlot, holding, session_live};
 use crate::api::llm_activity;
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::review_loop::watch;
 use crate::state::AppState;
 
@@ -70,7 +70,10 @@ async fn unwatch_pr(
 }
 
 /// RW2.
-async fn list(State(state): State<AppState>, session: Session) -> ApiResult<Json<WatchList>> {
+async fn list(
+    State(state): State<AppState>,
+    ScopedReadSession(session): ScopedReadSession,
+) -> ApiResult<Json<WatchList>> {
     Ok(Json(watch::list(&state, &session).await?))
 }
 

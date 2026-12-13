@@ -435,8 +435,8 @@ export function createApiClient(baseUrl = "") {
         sessionListeners.delete(listener);
       };
     },
-    listMyPrs: (query: PrHistoryQuery, signal?: AbortSignal) =>
-      optional<PrHistory>("listMyPrs", { query: definedParams(query), signal }),
+    listMyPrs: (query: PrHistoryQuery, sessionScope: number, signal?: AbortSignal) =>
+      optional<PrHistory>("listMyPrs", { query: definedParams(query), signal, sessionScope }),
     /** Ends the session (`POST /auth/logout`); the CSRF token of the old session is dropped. */
     logout: async (body: LogoutRequest) => {
       await call<void>("authLogout", { body });
@@ -445,8 +445,8 @@ export function createApiClient(baseUrl = "") {
     },
     resolvePr: (body: ResolvePrRequest) => call<ResolvePrResponse>("resolvePr", { body }),
     createAnalysis: (body: CreateAnalysisRequest) => call<AnalysisSummary>("createAnalysis", { body }),
-    listMyAnalyses: (query: MyAnalysesQuery = {}) =>
-      call<MyAnalyses>("listMyAnalyses", { query: { ...query } }),
+    listMyAnalyses: (query: MyAnalysesQuery, sessionScope: number) =>
+      call<MyAnalyses>("listMyAnalyses", { query: { ...query }, sessionScope }),
     getAnalysis: (id: AnalysisId) => call<AnalysisSummary>("getAnalysis", { params: { id } }),
     getTour: (id: AnalysisId) => call<Tour>("getTour", { params: { id } }),
     getLines: (id: AnalysisId, query: RangeQuery) =>
@@ -626,17 +626,23 @@ export function createApiClient(baseUrl = "") {
     /** One page of ranked items; `etag` of the same request's previous answer makes a 304 `unchanged`. */
     listDashboardItems: (query: ItemQuery, sessionScope: number, etag: string | null = null) =>
       conditional<ItemPage>("listDashboardItems", { query: itemQueryParams(query), sessionScope }, etag),
-    hideDashboardMention: (id: string) => call<void>("hideDashboardMention", { params: { id } }),
+    hideDashboardMention: (id: string, sessionScope: number) =>
+      call<void>("hideDashboardMention", { params: { id }, sessionScope }),
     setP0Suppressed: (key: string, suppressed: boolean, sessionScope: number) =>
       call<void>(suppressed ? "suppressDashboardP0" : "restoreDashboardP0", {
         params: { key },
         sessionScope,
       }),
     /** Snoozes one ranked item for `days` (1–365, R12); a later snooze replaces it. */
-    snoozeDashboardItem: (key: string, days: number) =>
-      call<void>("snoozeDashboardItem", { params: { key }, body: { days } satisfies SnoozeRequest }),
+    snoozeDashboardItem: (key: string, days: number, sessionScope: number) =>
+      call<void>("snoozeDashboardItem", {
+        params: { key },
+        body: { days } satisfies SnoozeRequest,
+        sessionScope,
+      }),
     /** Ends an item's snooze now ("Wake now", R13). */
-    wakeDashboardItem: (key: string) => call<void>("wakeDashboardItem", { params: { key } }),
+    wakeDashboardItem: (key: string, sessionScope: number) =>
+      call<void>("wakeDashboardItem", { params: { key }, sessionScope }),
     startDashboardRefresh: (sessionScope: number, body?: StartRefreshRequest) =>
       call<RefreshStatus>("startDashboardRefresh", { body, sessionScope }),
     rejudgeDashboardItem: (key: string, localize: boolean, sessionScope: number) =>
@@ -650,9 +656,12 @@ export function createApiClient(baseUrl = "") {
       call<RefreshStatus>("cancelDashboardRefresh", { params: { id }, sessionScope }),
     rankDashboardRefresh: (id: RefreshId, sessionScope: number) =>
       call<RefreshStatus>("rankDashboardRefresh", { params: { id }, sessionScope }),
-    setDashboardTimeZone: (body: SetTimeZoneRequest) => call<void>("setDashboardTimeZone", { body }),
-    getPrPage: (pr: PrRef) => call<PrPage>("getPrPage", { params: prParams(pr) }),
-    getComments: (pr: PrRef) => call<CommentsOverview>("getComments", { params: prParams(pr) }),
+    setDashboardTimeZone: (body: SetTimeZoneRequest, sessionScope: number) =>
+      call<void>("setDashboardTimeZone", { body, sessionScope }),
+    getPrPage: (pr: PrRef, sessionScope: number) =>
+      call<PrPage>("getPrPage", { params: prParams(pr), sessionScope }),
+    getComments: (pr: PrRef, sessionScope: number) =>
+      call<CommentsOverview>("getComments", { params: prParams(pr), sessionScope }),
     getGithubThread: async (pr: PrRef, thread: string) => {
       // Dot segments are normalised by the browser to a different, stateful Comments endpoint.
       if (!thread || thread === "." || thread === "..")
@@ -698,9 +707,11 @@ export function createApiClient(baseUrl = "") {
       call<MarkedItems>("listMarkedItems", { query: definedParams({ cursor }) }),
     listCarryOvers: (query: CarryOverQuery) =>
       call<CarryOverPage>("listCarryOvers", { query: definedParams(query) }),
-    watchPr: (pr: PrRef) => call<void>("watchPr", { params: prParams(pr) }),
-    unwatchPr: (pr: PrRef) => call<void>("unwatchPr", { params: prParams(pr) }),
-    listWatches: () => call<WatchList>("listWatches"),
+    watchPr: (pr: PrRef, sessionScope: number) =>
+      call<void>("watchPr", { params: prParams(pr), sessionScope }),
+    unwatchPr: (pr: PrRef, sessionScope: number) =>
+      call<void>("unwatchPr", { params: prParams(pr), sessionScope }),
+    listWatches: (sessionScope: number) => call<WatchList>("listWatches", { sessionScope }),
     getNotificationSettings: () => call<NotificationSettings>("getNotificationSettings"),
     putNotificationChannel: (kind: ChannelKind, body: PutChannelRequest) =>
       call<NotificationChannel>("putNotificationChannel", { params: { kind }, body }),

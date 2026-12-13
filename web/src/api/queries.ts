@@ -41,8 +41,12 @@ export const useMe = () =>
   });
 
 /** The reader's own analyses, the latest per PR, newest first (Recent reviews); disabled while signed out. */
-export const useMyAnalyses = (enabled: boolean, limit?: number) =>
-  useQuery({ queryKey: ["my-analyses", limit], queryFn: () => api.listMyAnalyses({ limit }), enabled });
+export const useMyAnalyses = (enabled: boolean, limit: number, scope: number) =>
+  useQuery({
+    queryKey: ["my-analyses", limit, scope],
+    queryFn: () => api.listMyAnalyses({ limit }, scope),
+    enabled,
+  });
 
 /** The review-ready analysis's tour, including pending flow placeholders. */
 export const useTour = (id: AnalysisId, enabled = true) =>

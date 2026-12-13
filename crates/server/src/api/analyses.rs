@@ -26,7 +26,7 @@ use contracts::routes::{
 use db::error::DbError;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::{Session, SessionCsrf, UserTokenError};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf, UserTokenError};
 use crate::github::mirror::MirrorError;
 use crate::github::rest::GithubError;
 use crate::jobs::executor::ExecutorError;
@@ -368,7 +368,7 @@ async fn create(
 /// another user's analyses is listed, whatever their repository.
 async fn list_mine(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     query: Result<Query<MyAnalysesQuery>, QueryRejection>,
 ) -> ApiResult<Json<MyAnalyses>> {
     let Query(query) = query.map_err(failure)?;

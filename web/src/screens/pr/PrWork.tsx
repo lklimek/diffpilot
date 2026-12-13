@@ -95,7 +95,7 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
         onWithBotsChange={setWithBots}
         expanded={mentionsExpanded}
         onExpandedChange={setMentionsExpanded}
-        onHide={(mention) => hide.mutate(mention)}
+        onHide={(id) => hide.mutate({ id, scope })}
         hidingIds={hide.pendingIds}
         now={now}
       />

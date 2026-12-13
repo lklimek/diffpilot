@@ -221,7 +221,7 @@ export function DashboardScreen() {
         coverage={summary.mention_coverage}
         withBots={page.withBots}
         onWithBotsChange={page.setWithBots}
-        onHide={(id) => page.hideMention.mutate(id)}
+        onHide={(id) => page.hideMention.mutate({ id, scope: page.scope })}
         hidingIds={page.hideMention.pendingIds}
         prHref={prHref}
         onNavigate={go}
@@ -316,7 +316,7 @@ export function DashboardScreen() {
           statusDescriptions={ranking?.statusDescriptions}
           exclusions={snapshot.exclusions}
           exclusionList={DashboardExclusions}
-          onWake={(key) => page.wake.mutate({ key })}
+          onWake={(key) => page.wake.mutate({ key, scope: page.scope })}
           wakingKeys={page.wake.pendingKeys}
           onRejudge={(key, localize) => page.rejudge.mutate({ key, localize, scope: page.scope })}
           rejudgingKeys={page.rejudge.pendingKeys}
@@ -330,7 +330,12 @@ export function DashboardScreen() {
           onWatch={(item, watching) =>
             item.repo &&
             item.number !== null &&
-            page.watch.mutate({ key: item.key, watching, pr: { repo: item.repo, number: item.number } })
+            page.watch.mutate({
+              key: item.key,
+              watching,
+              scope: page.scope,
+              pr: { repo: item.repo, number: item.number },
+            })
           }
           watchingKeys={page.watch.pendingKeys}
           onNavigate={go}
@@ -355,7 +360,7 @@ export function DashboardScreen() {
             page.p0Suppression.mutate({ key, suppressed, scope: page.scope })
           }
           p0PendingKeys={page.p0Suppression.pendingKeys}
-          onSnooze={(item, days) => page.snooze.mutate({ key: item.key, days })}
+          onSnooze={(item, days) => page.snooze.mutate({ key: item.key, days, scope: page.scope })}
           snoozingKeys={page.snooze.pendingKeys}
           now={now}
         />

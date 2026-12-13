@@ -64,7 +64,7 @@ const KEYS: [string, string][] = [
 
 /** V1 Questions (plan §3.2, §2.4): one question at a time, groups, "Decide the rest", PR-level questions. */
 export function QuestionsScreen() {
-  const { pr, overview, items, needsYou, askAnswers, login, now, statusHost, focusQueueStatus } =
+  const { pr, scope, overview, items, needsYou, askAnswers, login, now, statusHost, focusQueueStatus } =
     useComments();
   const [search, setSearch] = useSearchParams();
   const client = useQueryClient();
@@ -212,7 +212,7 @@ export function QuestionsScreen() {
         : { state: "loading" };
 
   const afterDecided = (what: string, next: number[] | null, mark = false) => {
-    const left = cachedCommentsOverview(client, pr)?.counts.needs_you ?? needsYou;
+    const left = cachedCommentsOverview(client, pr, scope)?.counts.needs_you ?? needsYou;
     setAnnouncement(
       `${what}: ${mark ? "Not a review point" : "decision recorded"}. ${left} ${left === 1 ? "question" : "questions"} left.`,
     );

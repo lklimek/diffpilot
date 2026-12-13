@@ -154,7 +154,7 @@ export function useDashboardPage() {
   const items = useDashboardItems(data?.revision, data?.snapshot != null, scope);
   useRefreshEvents(data?.latest_refresh, scope);
   useRefreshEvents(snapshotRefresh.data, scope);
-  const timeZoneSave = useSaveBrowserTimeZone(data);
+  const timeZoneSave = useSaveBrowserTimeZone(data, scope);
   const now = useNow();
   const [filter, setFilter] = useKindFilter();
   const start = useStartRefresh();

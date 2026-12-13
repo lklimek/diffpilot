@@ -1,7 +1,7 @@
 import { useId } from "react";
 import { Link, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import { errorText } from "../../api/client";
-import { useMe, useResolvePr } from "../../api/queries";
+import { useReviewSession, useResolvePr } from "../../api/queries";
 import { usePrPage, useReadComments, useWatchPr } from "../../api/review-loop";
 import { useNow } from "../../app/now";
 import { usePrTabSubject } from "../../app/tabStatus";
@@ -12,6 +12,7 @@ import { CollapsibleSection } from "../../components/collapsible/CollapsibleSect
 import { ProcessCommentsCard } from "../../components/comments/ProcessCommentsCard";
 import { OpenExternal } from "../../components/dashboard/common/OpenExternal";
 import { StatusPopover } from "../../components/status/StatusPopover";
+import { SignInCard } from "../../components/sign-in/SignInCard";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { ReviewTopBar } from "../shell/ReviewTopBar";
 import { APP_NAV_HREFS, MY_WORK_PATH } from "../shell/paths";
@@ -25,11 +26,12 @@ export function PrScreen() {
   const params = useParams();
   const admittedPr = useOutletContext<PrRef | null>();
   const pr = admittedPr ?? prOfParams(params);
-  const page = usePrPage(pr);
+  const { reader, me } = useReviewSession();
+  const scope = reader?.sessionScope;
+  const page = usePrPage(pr, scope);
   const { progressId: legacyProgressId } = (useLocation().state ?? {}) as { progressId?: AnalysisId };
   const progressId = params.analysisId ?? legacyProgressId;
   usePrTabSubject(pr);
-  const me = useMe();
   const login = me.data?.user?.login ?? null;
   const check = useResolvePr(prGithubUrl(pr), login !== null);
   const warningId = useId();
@@ -68,7 +70,11 @@ export function PrScreen() {
           tabIndex={-1}
           className="mx-auto grid w-full min-w-0 flex-1 max-w-[1600px] content-start gap-3 px-3 py-4 sm:px-5"
         >
-          {page.isPending && <StatusMessage kind="loading">Loading the pull request…</StatusMessage>}
+          {me.isSuccess && !me.data.user && <SignInCard loginHref="/auth/github/login" />}
+          {me.isError && <StatusMessage kind="error">{errorText(me.error)}</StatusMessage>}
+          {page.isPending && (me.isPending || !!me.data?.user) && (
+            <StatusMessage kind="loading">Loading the pull request…</StatusMessage>
+          )}
           {page.isError && (
             <>
               <StatusMessage kind="error">{errorText(page.error)}</StatusMessage>
@@ -138,7 +144,7 @@ export function PrScreen() {
                   summary={data.comments}
                   watch={data.watch}
                   watchBusy={watch.isPending}
-                  onWatchChange={(on) => watch.mutate(on)}
+                  onWatchChange={(on) => watch.mutate({ watch: on, scope })}
                   now={now}
                   questionsHref={commentsPath(pr)}
                   tableHref={commentsPath(pr, "table")}
