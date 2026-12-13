@@ -14,7 +14,7 @@ use super::query::{Document, Field, Fragment, Selection};
 /// GitHub's page-size limit of a connection.
 const MAX_PAGE: i64 = 100;
 /// Resolver-listed node types and their connection types.
-const LISTED: &[&str] = &["PullRequest", "Issue", "Repository"];
+const LISTED: &[&str] = &["PullRequest", "Issue", "Repository", "Release", "Milestone"];
 
 /// What a field returns: a scalar, objects of these types, or (neither) only `null` was seen.
 #[derive(Debug, Default)]
@@ -95,6 +95,8 @@ fn arg_spec(typename: &str, field: &str, connection: bool) -> ArgSpec {
             ("headRefName", Expect::Str, false),
             ("orderBy", Expect::Order, false),
         ],
+        ("Repository", "releases") => &[FIRST, ("orderBy", Expect::Order, false)],
+        ("Repository", "milestones") => &[FIRST, STATES, ("orderBy", Expect::Order, false)],
         ("Repository", "issues") => &[STATES, FIRST, LAST, AFTER],
         ("Organization" | "User", "repositories") => {
             &[FIRST, LAST, AFTER, ("isArchived", Expect::Bool, false)]
@@ -158,6 +160,12 @@ impl Schema {
         add("Query", "repositoryOwner", object("User"));
         add("Query", "rateLimit", object("RateLimit"));
         add("Repository", "fullDatabaseId", scalar());
+        add("Repository", "releases", object("Connection:Release"));
+        add("Repository", "milestones", object("Connection:Milestone"));
+        for field in ["tagName", "isDraft", "isPrerelease"] {
+            add("Release", field, scalar());
+        }
+        add("Milestone", "title", scalar());
         add("Repository", "pullRequest", object("PullRequest"));
         add("PullRequest", "headRepository", object("Repository"));
         add("Repository", "issue", object("Issue"));

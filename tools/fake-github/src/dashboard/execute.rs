@@ -322,6 +322,47 @@ impl Executor<'_> {
                     )
                 })
             }
+            ("Repository", "releases") => {
+                let key = name_with_owner(parent).to_ascii_lowercase();
+                let rows = world
+                    .rest
+                    .releases
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .map(|release| {
+                        json!({
+                            "__typename":"Release",
+                            "tagName":release["tag_name"],
+                            "isDraft":release["draft"],
+                            "isPrerelease":release["prerelease"]
+                        })
+                    })
+                    .collect();
+                connection(rows, field)
+            }
+            ("Repository", "milestones") => {
+                let key = name_with_owner(parent).to_ascii_lowercase();
+                let rows = world
+                    .rest
+                    .milestones
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|milestone| {
+                        let state = milestone["state"]
+                            .as_str()
+                            .map(|state| Value::String(state.to_ascii_uppercase()));
+                        state
+                            .as_ref()
+                            .is_some_and(|state| allows(arg("states"), state))
+                    })
+                    .map(|milestone| {
+                        json!({"__typename":"Milestone", "title":milestone["title"]})
+                    })
+                    .collect();
+                connection(rows, field)
+            }
             ("Repository", "pullRequests" | "issues") => {
                 let repository = name_with_owner(parent);
                 let nodes = if field.name == "issues" { &world.issues } else { &world.pull_requests };

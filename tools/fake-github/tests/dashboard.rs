@@ -1115,6 +1115,45 @@ async fn releases_and_milestones_answer_q7_and_q8() {
 }
 
 #[tokio::test]
+async fn graphql_milestones_filter_before_paginating() {
+    let fake = spawn().await;
+    let answer = fake
+        .graphql(
+            r#"{
+                open: repository(owner: "acme", name: "platform") {
+                    milestones(states: [OPEN], first: 1) {
+                        totalCount pageInfo { hasNextPage } nodes { title }
+                    }
+                }
+                closed: repository(owner: "acme", name: "platform") {
+                    milestones(states: [CLOSED], first: 1) {
+                        totalCount pageInfo { hasNextPage } nodes { title }
+                    }
+                }
+            }"#,
+        )
+        .await;
+    assert_eq!(answer["data"]["open"]["milestones"]["totalCount"], 2);
+    assert_eq!(
+        answer["data"]["open"]["milestones"]["pageInfo"]["hasNextPage"],
+        true
+    );
+    assert_eq!(
+        answer["data"]["open"]["milestones"]["nodes"][0]["title"],
+        "v2.4"
+    );
+    assert_eq!(answer["data"]["closed"]["milestones"]["totalCount"], 1);
+    assert_eq!(
+        answer["data"]["closed"]["milestones"]["pageInfo"]["hasNextPage"],
+        false
+    );
+    assert_eq!(
+        answer["data"]["closed"]["milestones"]["nodes"][0]["title"],
+        "v2.3"
+    );
+}
+
+#[tokio::test]
 async fn contents_answer_raw_or_base64_json_for_q3() {
     let fake = spawn().await;
     let path = "/repos/acme/review-policies/contents/policies/platform.json";

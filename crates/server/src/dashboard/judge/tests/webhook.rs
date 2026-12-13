@@ -12,6 +12,7 @@ use crate::webhooks::dispatch::Dispatcher;
 #[derive(Clone)]
 struct Github {
     queries: Arc<Mutex<Vec<String>>>,
+    private_mode: Arc<Mutex<Option<&'static str>>>,
     reviewer: &'static str,
     cost: u32,
     remaining: u32,
@@ -35,6 +36,16 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             ),
         );
     }
+    if document.contains("entries(first: 100, after:")
+        && *github.private_mode.lock().unwrap() == Some("mixed_page")
+    {
+        return (
+            headers,
+            Json(
+                json!({"data":null,"errors":[{"type":"RATE_LIMITED","message":"fixture stack limit"}]}),
+            ),
+        );
+    }
     if !document.contains("a0: repository") {
         let cost = *github.review_page_cost.lock().unwrap();
         if let Some(cost) = cost {
@@ -55,6 +66,12 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
         "../../../../../../fixtures/dashboard/github/pull-requests.json"
     ))
     .unwrap();
+    if *github.private_mode.lock().unwrap() == Some("expire") {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(12)).await;
+        tokio::time::resume();
+    }
+    let mut errors = Vec::new();
     for (i, field) in document.split("repository(owner:").skip(1).enumerate() {
         let (lookup, rest) = field.split_once("(number: ").unwrap();
         let number = rest.split_once(')').unwrap().0.parse::<u32>().unwrap();
@@ -80,6 +97,54 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             pr["reviewRequests"] = json!({"totalCount": 1, "nodes": [
                 {"requestedReviewer": {"__typename": "User", "login": github.reviewer}}
             ]});
+            if let Some(mode) = *github.private_mode.lock().unwrap() {
+                if mode == "denied" || (mode == "partial" && number == 202) {
+                    data[format!("a{i}")] = Value::Null;
+                    continue;
+                }
+                if mode == "unscoped" && number == 202 {
+                    errors.push(json!({"type":"FORBIDDEN"}));
+                }
+                if mode == "wrong_number" && number == 202 {
+                    pr["number"] = json!(999);
+                }
+                if mode == "partial_field" && number == 202 {
+                    errors.push(json!({"type":"FORBIDDEN", "path":[format!("a{i}"), "pullRequest","milestone"]}));
+                }
+                pr["baseRepository"]["fullDatabaseId"] = json!(42);
+                pr["baseRepository"]["visibility"] = json!("PRIVATE");
+                pr["baseRepository"]["isPrivate"] = json!(true);
+                pr["author"] = json!({"__typename":"User","login":"alice"});
+                pr["milestone"] = Value::Null;
+                pr["reviewRequests"] = json!({"totalCount":0,"nodes":[]});
+                if mode.starts_with("mixed_") {
+                    if number == 203 {
+                        data[format!("a{i}")] = Value::Null;
+                        continue;
+                    }
+                    if number == 201 && mode == "mixed_page" {
+                        pr["stackEntry"] = json!({"position":1,"stack":{"id":"stack","baseRefName":"main","size":2,
+                            "entries":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"cursor"}}}});
+                    }
+                    if number == 202 {
+                        match mode {
+                            "mixed_closed" => pr["state"] = json!("CLOSED"),
+                            "mixed_identity" => pr["baseRepository"]["fullDatabaseId"] = json!(88),
+                            "mixed_title" | "mixed_page" => {
+                                pr["title"] = json!("A changed neutral title")
+                            }
+                            "mixed_partial" => {
+                                pr["title"] = json!("Indeterminate alias");
+                                errors.push(json!({"type":"FORBIDDEN", "path":[format!("a{i}"),"pullRequest","milestone"]}));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if mode == "changed" && number == 202 {
+                    pr["title"] = json!("Edited on GitHub");
+                }
+            }
             json!({"pullRequest": pr})
         } else {
             json!({"issue": {"state": "OPEN", "title": "Changed issue", "body": "new body",
@@ -90,7 +155,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
         };
         data[format!("a{i}")] = value;
     }
-    (headers, Json(json!({"data": data})))
+    (headers, Json(json!({"data": data, "errors": errors})))
 }
 
 fn review_answer(document: &str, variables: &Value, cost: u32) -> Value {
@@ -130,6 +195,7 @@ fn review_answer(document: &str, variables: &Value, cost: u32) -> Value {
 async fn setup(reviewer: &'static str, cost: u32, remaining: u32) -> (Harness, Github) {
     let github = Github {
         queries: Arc::default(),
+        private_mode: Arc::default(),
         reviewer,
         cost,
         remaining,
