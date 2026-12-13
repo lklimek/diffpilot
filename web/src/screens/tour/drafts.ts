@@ -150,6 +150,8 @@ function persist(storage: DraftStorage, rows: Map<string, unknown[]>, keys = sto
 interface KeptDraft {
   text: string;
   suggestions: DraftSuggestion[];
+  /** The only pending request allowed to merge with this prefill after a refusal or discard. */
+  postKey?: string;
 }
 
 function readSuggestions(text: string, values: unknown): DraftSuggestion[] {
@@ -226,7 +228,11 @@ function read(keys?: string[]) {
     const entry = typeof value === "string" ? { text: value } : (value as Partial<KeptDraft> | null);
     if (typeof entry?.text === "string" && entry.text !== "") {
       const versions = drafts.get(target) ?? [];
-      versions.push({ text: entry.text, suggestions: readSuggestions(entry.text, entry.suggestions) });
+      versions.push({
+        text: entry.text,
+        suggestions: readSuggestions(entry.text, entry.suggestions),
+        postKey: typeof entry.postKey === "string" ? entry.postKey : undefined,
+      });
       drafts.set(target, versions);
     }
   }
@@ -273,7 +279,7 @@ function createStore(id: AnalysisId, login: string | null): DraftStore {
       if (versions.length)
         rows.set(
           target,
-          versions.map((draft) => (draft.suggestions.length ? draft : draft.text)),
+          versions.map((draft) => (draft.postKey || draft.suggestions.length ? draft : draft.text)),
         );
     }
     persist(storage, rows);
@@ -307,9 +313,29 @@ function createStore(id: AnalysisId, login: string | null): DraftStore {
         const suggestions = retained
           .filter((s) => !updated.some((change) => change.source === s.source))
           .concat(updated);
-        drafts.set(target, { text, suggestions });
+        drafts.set(target, { text, suggestions, postKey: current?.postKey });
       }
       schedule();
+    },
+    preparePost: (target, postKey) => {
+      if (!active || storage?.owner.revoked) return;
+      const previous = drafts.get(target);
+      if (previous?.postKey === postKey) return;
+      const versions = recovered.get(target) ?? [];
+      const index = versions.findIndex((version) => version.postKey === postKey);
+      const matching = index < 0 ? undefined : versions.splice(index, 1)[0];
+      if (previous) versions.unshift(previous);
+      recovered.set(target, versions);
+      drafts.set(target, matching ?? { text: "", suggestions: [], postKey });
+    },
+    finishPost: (target, postKey) => {
+      if (!active || storage?.owner.revoked) return;
+      const current = drafts.get(target);
+      if (current?.postKey !== postKey) return;
+      delete current.postKey;
+      // Save the editable copy before the pending queue drops the request.
+      schedule();
+      flush();
     },
     listen: (refresh) => {
       active = true;
