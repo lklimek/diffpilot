@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Enforces the crate dependency rules of docs/implementation-plan.md §3 and §4.1 (A1, A2, A11)
-# from `cargo metadata`.
+# Checks crate dependencies and production Rust source against docs/implementation-plan.md §3–4.
 #
 # Usage:
 #   scripts/check-architecture.sh                    check the workspace
@@ -9,12 +8,13 @@
 #
 # Also from the sources (A11): non-test Rust code in crates/ and tools/ declares no `Result<_, String>`, no
 # `Box<dyn ...Error>` and uses no `anyhow::`/`eyre::` paths. Non-test: outside tests/ and benches/, files not named
-# *tests.rs, and lines before a file's inline `#[cfg(test)] mod NAME {` (an out-of-line `mod NAME;` is skipped).
+# *tests.rs, skipping rustfmt-formatted inline test modules.
+# The source scan also checks gateway database isolation, Codex CLI ownership and launcher-only Docker access.
 #
 # Not caught here (left to review, plan §4.2): hand-written GitHub HTTP calls through a generic client
 # (reqwest) outside server::github; sqlx types leaking through db's public API (A2); database or GitHub
 # crates whose names match none of the patterns below, or that arrive transitively through another
-# crate; module-level ownership inside a crate (A3-A6).
+# crate; indirect calls and module-level rules without a distinctive source signature.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -73,22 +73,49 @@ ERROR_ALLOW=(
 
 # source_violations ROOT: one line per non-allow-listed match in non-test Rust code below ROOT.
 source_violations() {
-  local root="$1" file rel hit text entry allowed
+  local root="$1" file rel rule number text entry allowed
   while IFS= read -r -d '' file; do
     rel="${file#"$root/"}"
-    while IFS= read -r hit; do
-      text="${hit#*|}"
+    while IFS='|' read -r rule number text; do
+      if [[ "$rule" != A11 ]]; then
+        echo "$rel:$number: $rule"
+        continue
+      fi
       allowed=0
       for entry in "${ERROR_ALLOW[@]}"; do [[ "$entry" == "$rel|$text" ]] && allowed=1; done
-      ((allowed)) || echo "A11: $rel:${hit%%|*}: $text; use a thiserror enum"
-    done < <(awk -v pat="$ERROR_PATTERN" '
+      ((allowed)) || echo "A11: $rel:$number: $text; use a thiserror enum"
+    done < <(awk -v pat="$ERROR_PATTERN" -v path="$rel" '
+      BEGIN {
+        gateway = path ~ /^crates\/server\/src\/(gateway(\.rs$|\/)|gateway_main\.rs$)/
+        launcher = path ~ /^crates\/runner\/src\/launcher(\.rs$|\/)/
+        provider = path ~ /^crates\/runner\/src\/provider(\.rs$|\/)/
+      }
+      skipping {
+        if (index($0, indent "}") == 1) skipping = 0
+        next
+      }
       pending && /^[[:space:]]*$/ { next }
       pending && /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;/ { pending = 0; next }
-      pending && /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]/ { exit }
+      pending && /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]/ {
+        match($0, /^[[:space:]]*/); indent = substr($0, 1, RLENGTH)
+        skipping = $0 !~ /}([[:space:]]*\/\/.*)?[[:space:]]*$/
+        pending = 0; next
+      }
       { pending = 0 }
       /^[[:space:]]*#\[cfg\(test\)\]/ { pending = 1; next }
       /^[[:space:]]*\/\// { next }
-      $0 ~ pat { line = $0; sub(/^[[:space:]]+/, "", line); print FNR "|" line }' "$file")
+      $0 ~ pat { line = $0; sub(/^[[:space:]]+/, "", line); print "A11|" FNR "|" line }
+      {
+        line = $0; sub(/[[:space:]]+\/\/.*/, "", line)
+        db = line ~ /(^|[^[:alnum:]_])db[[:space:]]*::|(use|extern crate)[[:space:]]+db([^[:alnum:]_]|$)|\.[[:space:]]*db([^[:alnum:]_]|$)/
+        codex_command = line ~ /"([^" ]*\/bin\/)?codex("|[[:space:]])|"app-server"|(^|[^[:alnum:]_])CODEX_HOME([^[:alnum:]_]|$)/
+        session_flags = line ~ /--(ask-for-approval|dangerously-bypass-approvals-and-sandbox|skip-git-repo-check)([^[:alnum:]_-]|$)/
+        docker = line ~ /(^|[^[:alnum:]_])bollard[[:space:]]*::|(use|extern crate)[[:space:]]+bollard([^[:alnum:]_]|$)|docker\.sock([^[:alnum:]_]|$)|(^|[^[:alnum:]_])DOCKER_HOST([^[:alnum:]_]|$)/
+        if (gateway && db) print "gateway must not use the application database|" FNR
+        if (!gateway && !provider && (session_flags || (!launcher && codex_command)))
+          print "Codex CLI ownership violation|" FNR
+        if (!launcher && docker) print "Docker access belongs to the runner launcher|" FNR
+      }' "$file")
   done < <(find "$root/crates" "$root/tools" -name '*.rs' -not -path '*/tests/*' -not -path '*/benches/*' \
     -not -name '*tests.rs' -print0 2> /dev/null | sort -z)
 }
@@ -196,11 +223,12 @@ self_test() {
   jq 'del(.packages[] | select(.name == "db"))' "$real" > "$tmp/15.json"
   expect_fail "missing crate" "$tmp/15.json" "expected workspace crate db is missing"
 
-  # Source check (A11): a tree with one violation per form, test code and comments that must pass.
+  # Isolated fixtures for error conventions and module ownership.
   src="$tmp/src"
   mkdir -p "$src/crates/x/src" "$src/crates/x/tests" "$src/tools/t/src"
   expect_source() { # expect_source NAME pass|fail FILE CONTENT
-    rm -rf "${src:?}/crates/x/src"/* "$src/crates/x/tests"/* "$src/tools/t/src"/*
+    find "$src" -type f -name '*.rs' -delete
+    mkdir -p "$(dirname "$src/$3")"
     printf '%s\n' "$4" > "$src/$3"
     local got=pass
     [[ -z "$(source_violations "$src")" ]] || got=fail
@@ -221,6 +249,24 @@ self_test() {
   expect_source "integration test" pass crates/x/tests/it.rs 'fn b() -> Result<(), String> { Ok(()) }'
   expect_source "tests file" pass crates/x/src/concurrency_tests.rs 'fn b() -> Result<(), String> { Ok(()) }'
   expect_source "comment" pass crates/x/src/lib.rs '/// Never returns Result<(), String>.'
+  expect_source "gateway cannot import db" fail crates/server/src/gateway/store.rs 'use db as storage;'
+  expect_source "gateway entry cannot call db" fail crates/server/src/gateway_main.rs 'let pool = db::open(path);'
+  expect_source "gateway cannot use application database through state" fail crates/server/src/gateway.rs 'state.db.fetch(job).await'
+  expect_source "server repository can import db" pass crates/server/src/jobs.rs 'use db::repo;'
+  expect_source "Codex executable outside owner" fail crates/runner/src/jobs.rs 'Command::new("codex");'
+  expect_source "Codex home outside owner" fail crates/runner/src/jobs.rs 'env::var("CODEX_HOME")'
+  expect_source "Codex subcommand outside owner" fail crates/server/src/jobs.rs 'cmd.arg("app-server");'
+  expect_source "Codex approval flag outside owner" fail crates/runner/src/config.rs 'cmd.arg("--ask-for-approval");'
+  expect_source "launcher cannot set session policy" fail crates/runner/src/launcher/template.rs 'cmd.arg("--ask-for-approval");'
+  expect_source "provider owns Codex commands" pass crates/runner/src/provider/mod.rs 'Command::new("codex");'
+  expect_source "launcher owns worker command" pass crates/runner/src/launcher/template.rs 'cmd.arg("app-server");'
+  expect_source "gateway owns upstream config" pass crates/server/src/gateway/auth.rs 'env::var("CODEX_HOME")'
+  expect_source "API may name the gateway" pass crates/server/src/api/settings.rs 'router.route("/api/v1/settings/codex", get(status));'
+  expect_source "Docker socket outside launcher" fail crates/runner/src/worker.rs 'let socket = "unix:///var/run/docker.sock";'
+  expect_source "Docker client outside launcher" fail crates/server/src/api.rs 'use bollard::Docker;'
+  expect_source "launcher owns Docker" pass crates/runner/src/launcher/serve.rs 'use bollard::Docker;'
+  expect_source "production code after test module" fail crates/runner/src/config.rs \
+    $'#[cfg(test)]\nmod tests {\n    fn fake() {}\n}\nconst HOME: &str = "CODEX_HOME";'
   ERROR_ALLOW+=('crates/x/src/lib.rs|fn a() -> Result<(), String> { Ok(()) }')
   expect_source "allow-listed line" pass crates/x/src/lib.rs 'fn a() -> Result<(), String> { Ok(()) }'
   expect_source "allow-list is per line" fail crates/x/src/lib.rs 'fn c() -> Result<(), String> { Ok(()) }'
