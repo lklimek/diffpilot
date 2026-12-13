@@ -287,6 +287,30 @@ fn const_generic_receivers_follow_item_and_namespace_boundaries() {
 }
 
 #[test]
+fn only_an_unshadowed_primitive_impl_can_be_ruled_out_by_its_spelling() {
+    for (prefix, receiver, precise) in [
+        ("", "u8", true),
+        ("type u8 = A;", "u8", false),
+        ("use self::A as u8;", "u8", false),
+        ("#[rewrite]", "u8", false),
+        ("type Byte = u8;", "Byte", false),
+        ("", "(u8,)", false),
+    ] {
+        let source = format!(
+            "struct A; impl A {{ fn pick(self) {{}} }} trait Pick {{ fn pick(self); }}
+             {prefix} impl Pick for {receiver} {{ fn pick(self) {{}} }}
+             fn call(a: A) {{ a.pick(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "pick();")
+            .unwrap()
+            .resolve([]);
+        assert_eq!(found.len(), 1, "{source}");
+        assert_eq!(found[0].label, "A::pick");
+        assert_eq!(complete, precise, "{source}");
+    }
+}
+
+#[test]
 fn a_const_parameter_shadows_a_free_callable_in_the_value_namespace() {
     let source = "fn call() {} fn other() {} fn nested<const call:u8>() {call();}";
     assert!(lookup("src/lib.rs", source, "call();").is_none());

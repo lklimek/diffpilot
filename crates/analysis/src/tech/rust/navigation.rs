@@ -1718,7 +1718,21 @@ fn matches_in(
                 continue;
             }
             let Some(scope) = declaration_scope(work, path, n, s) else {
-                incomplete = true;
+                // A primitive spelling can still be an alias or be rewritten by an attribute.
+                let unrelated_primitive = trait_impl
+                    && q.kind == CallKind::Method
+                    && container
+                        .and_then(|item| item.child_by_field_name("type"))
+                        .is_some_and(|ty| {
+                            let name = text(ty, s);
+                            ty.kind() == "primitive_type"
+                                && q.owner
+                                    .as_deref()
+                                    .is_some_and(|owner| work.identifier_name(owner) != name)
+                                && binding(work, ty, s, name, Namespace::Type, 0) == Ok(None)
+                                && !may_be_rewritten(work, path, n, s)
+                        });
+                incomplete |= !unrelated_primitive;
                 continue;
             };
             // A qualified path can name a function in a module or an associated function.
