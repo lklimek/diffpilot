@@ -37,16 +37,18 @@ impl PullRequests<'_> {
         repo: Option<&RepoRef>,
     ) -> Result<(), DbError> {
         let Some(repo) = repo else {
-            // GitHub reports null for a deleted fork; earlier proof for this immutable head still applies.
+            // Keep the historical identity, but route links through the base when GitHub reports a deleted fork.
+            sqlx::query("UPDATE pr_head_sources SET available=0 WHERE tenant_id=? AND pull_request_id=? AND head_sha=?")
+                .bind(tenant).bind(id).bind(&sha.0).execute(self.pool).await?;
             return Ok(());
         };
         sqlx::query("INSERT INTO pr_head_sources(tenant_id, pull_request_id, head_sha, owner, name) VALUES(?, ?, ?, ?, ?)
-            ON CONFLICT(tenant_id, pull_request_id, head_sha) DO UPDATE SET owner=excluded.owner, name=excluded.name")
+            ON CONFLICT(tenant_id, pull_request_id, head_sha) DO UPDATE SET owner=excluded.owner, name=excluded.name, available=1")
             .bind(tenant).bind(id).bind(&sha.0).bind(&repo.owner).bind(&repo.name).execute(self.pool).await?;
         Ok(())
     }
 
-    /// The observed repository for this PR and commit; older snapshots may have none.
+    /// The source repository if it was available at the last observation of this head.
     pub async fn head_source(
         &self,
         tenant: &str,
@@ -54,7 +56,7 @@ impl PullRequests<'_> {
         sha: &CommitSha,
     ) -> Result<Option<RepoRef>, DbError> {
         let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT owner, name FROM pr_head_sources WHERE tenant_id=? AND pull_request_id=? AND head_sha=?",
+            "SELECT owner, name FROM pr_head_sources WHERE tenant_id=? AND pull_request_id=? AND head_sha=? AND available=1",
         )
         .bind(tenant).bind(id)
         .bind(&sha.0)

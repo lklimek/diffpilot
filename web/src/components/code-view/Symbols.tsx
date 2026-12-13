@@ -91,8 +91,9 @@ function colored(text: string, tokens: Token[] | undefined, from: number, to: nu
 // Mask trivia without moving UTF-16 indices. Strings interrupt a call suffix; comments act as whitespace.
 function* callableWords(text: string) {
   if (text.length > 4096) return;
+  // A quote followed by expression punctuation can close a literal begun on an earlier row.
   const tokens =
-    /(?:br|cr|r)(#{0,255})"|"(?:\\.|[^"\\])*"?|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\])'|\/\/.*|\/\*/gu;
+    /(?<![\p{ID_Continue}])(?:br|cr|r)(#{0,255})"|"#*(?=\s*[,;.?)\]}])|"(?:\\.|[^"\\])*"?|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\])'|\/\/.*|\/\*/gu;
   const delimiters = /\/\*|\*\//g;
   let from = 0,
     code = "";
@@ -115,9 +116,12 @@ function* callableWords(text: string) {
     code += text.slice(from, token.index) + (comment ? " " : "~").repeat(tokens.lastIndex - token.index);
     from = tokens.lastIndex;
   }
-  yield* (code + text.slice(from)).matchAll(
-    /(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*(?=\s*(?:\(|::<|<|$))/gu,
-  );
+  code += text.slice(from);
+  const suffix = /\s*(?:\(|::<|<|$)/y;
+  for (const word of code.matchAll(/(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*/gu)) {
+    suffix.lastIndex = word.index + word[0].length;
+    if (suffix.test(code)) yield word;
+  }
 }
 
 export function SymbolText({

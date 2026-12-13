@@ -11,7 +11,7 @@ use analysis::prepass::Prepass;
 use contracts::api::files::ReviewRevision;
 use contracts::api::pr::PrSummary;
 use contracts::common::{PrRef, RepoRef};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 use crate::auth::Session;
 use crate::github::mirror::{self, MirrorError};
@@ -130,12 +130,16 @@ impl<T: Send + Sync + 'static> Entry<T> {
     async fn get_or_prepare(
         self: &Arc<Self>,
         slots: Arc<Semaphore>,
+        turn: Option<OwnedMutexGuard<()>>,
         work: impl Future<Output = Result<T, LoadError>> + Send + 'static,
     ) -> Result<Arc<T>, LoadError> {
         if let Some(value) = self.value.get() {
             return Ok(value.clone());
         }
-        let turn = self.gate.clone().lock_owned().await;
+        let turn = match turn {
+            Some(turn) => turn,
+            None => self.gate.clone().lock_owned().await,
+        };
         if let Some(value) = self.value.get() {
             return Ok(value.clone());
         }
@@ -162,6 +166,13 @@ pub(crate) struct Admitted {
     pub(crate) pr_id: i64,
     repo_github_id: i64,
     code: Arc<Entry<Code>>,
+}
+
+impl Admitted {
+    /// Wait for this revision's elected preparation before reserving shared symbol capacity.
+    pub(crate) async fn symbol_turn(&self) -> OwnedMutexGuard<()> {
+        self.code.gate.clone().lock_owned().await
+    }
 }
 
 struct Inner {
@@ -267,7 +278,7 @@ impl Cache {
         let (state, session, pr) = (state.clone(), session.clone(), pr.clone());
         let slots = self.0.preparations.clone();
         entry
-            .get_or_prepare(slots, async move {
+            .get_or_prepare(slots, None, async move {
                 let (pull, pr_id) = ingest::fetch_pull(&state, &session, &pr).await?;
                 let revision = Revision::Manual {
                     tenant: session.tenant_id.clone(),
@@ -297,7 +308,7 @@ impl Cache {
         pr: &PrRef,
     ) -> Result<Arc<Review>, LoadError> {
         let admitted = self.admit(state, session, pr).await?;
-        let code = self.code(state, &admitted).await?;
+        let code = self.code(state, &admitted, None).await?;
         let mut pr = admitted.pr.clone();
         let base_tip = std::mem::replace(&mut pr.base_sha, code.view.base_sha.clone());
         Ok(Arc::new(Review {
@@ -315,11 +326,12 @@ impl Cache {
         &self,
         state: &AppState,
         admitted: &Arc<Admitted>,
+        turn: OwnedMutexGuard<()>,
     ) -> Result<Arc<Prepared>, LoadError> {
         if let Some(view) = state.navigation_views.ready(&admitted.revision) {
             return Ok(view);
         }
-        let view = self.code(state, admitted).await?.view.clone();
+        let view = self.code(state, admitted, Some(turn)).await?.view.clone();
         state
             .navigation_views
             .publish(admitted.revision.clone(), view.clone());
@@ -330,13 +342,14 @@ impl Cache {
         &self,
         state: &AppState,
         admitted: &Arc<Admitted>,
+        turn: Option<OwnedMutexGuard<()>>,
     ) -> Result<Arc<Code>, LoadError> {
         let entry = admitted.code.clone();
         let state = state.clone();
         let slots = self.0.preparations.clone();
         let mut pr = admitted.pr.clone();
         entry
-            .get_or_prepare(slots, async move {
+            .get_or_prepare(slots, turn, async move {
                 let mirror =
                     mirror::ensure_commits(&state.config, &pr.repo, &[&pr.base_sha, &pr.head_sha])
                         .await?;
@@ -381,7 +394,7 @@ mod tests {
             let x = x.clone();
             let slots = slots.clone();
             async move {
-                x.get_or_prepare(slots, async move {
+                x.get_or_prepare(slots, None, async move {
                     started.send(()).unwrap();
                     gate.await.unwrap();
                     Ok(1)
@@ -390,8 +403,9 @@ mod tests {
             }
         });
         running.await.unwrap();
-        let duplicate =
-            x.get_or_prepare(slots.clone(), async { panic!("duplicate initialization") });
+        let duplicate = x.get_or_prepare(slots.clone(), None, async {
+            panic!("duplicate initialization")
+        });
         tokio::pin!(duplicate);
         tokio::select! {biased; _ = &mut duplicate => panic!("X was still preparing"), _ = std::future::ready(()) => {}}
         first.abort();
@@ -400,7 +414,7 @@ mod tests {
         assert_eq!(
             *tokio::time::timeout(
                 Duration::from_secs(2),
-                y.get_or_prepare(slots.clone(), async { Ok(2) })
+                y.get_or_prepare(slots.clone(), None, async { Ok(2) })
             )
             .await
             .unwrap()

@@ -5,6 +5,7 @@ CREATE TABLE pr_head_sources (
     head_sha TEXT NOT NULL,
     owner TEXT NOT NULL,
     name TEXT NOT NULL,
+    available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
     PRIMARY KEY (tenant_id, pull_request_id, head_sha),
     FOREIGN KEY (pull_request_id, tenant_id) REFERENCES pull_requests(id, tenant_id) ON DELETE CASCADE
 ) STRICT;
