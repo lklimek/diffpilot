@@ -33,7 +33,7 @@ use db::repo::Db;
 use db::repo::access_tokens::{TOUCH_INTERVAL, TokenCredential};
 use subtle::ConstantTimeEq;
 
-use super::{Cookie, Session};
+use super::{Cookie, Session, liveness};
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::config::Config;
 use crate::secrets::{SecretError, random_token, sha256};
@@ -409,10 +409,20 @@ impl TokenGate {
         parts: &Parts,
         audit: &mut AuditIds,
     ) -> Result<TokenPrincipal, TokenAuthError> {
-        if Cookie::Session.read(&parts.headers, true).is_some()
-            || Cookie::Session.read(&parts.headers, false).is_some()
-        {
-            return Err(TokenAuthError::CookieAndToken);
+        let presented = bearer(parts).and_then(|token| token_id(token).map(|id| (token, id)));
+        if presented.is_some() {
+            // Check both cookie names without touching the sessions' idle timeouts.
+            let sessions = self.state.db.sessions();
+            for https in [true, false] {
+                if let Some(cookie) = Cookie::Session.read(&parts.headers, https)
+                    && sessions
+                        .live(&sha256(cookie.as_bytes()), liveness(Timestamp::now()))
+                        .await?
+                        .is_some()
+                {
+                    return Err(TokenAuthError::CookieAndToken);
+                }
+            }
         }
         let matched = parts
             .extensions
@@ -424,9 +434,8 @@ impl TokenGate {
             TokenUse::Identify => None,
         };
         // Authentication first: a valid token is never refused by the failure limit of its address, which only
-        // counts and throttles failures. Malformed tokens never reach the database; a well-formed one costs one
-        // primary-key read, as a session cookie does.
-        let Some((credential, principal)) = self.authenticate(parts, audit).await? else {
+        // counts and throttles failures. A malformed token never reaches the database.
+        let Some((credential, principal)) = self.authenticate(presented, audit).await? else {
             let client = client_address(parts, &self.state.config);
             return Err(
                 match self.limits.failures.hit(client, None, Instant::now()) {
@@ -458,13 +467,10 @@ impl TokenGate {
     /// expired, revoked or of a user off the allow-list.
     async fn authenticate(
         &self,
-        parts: &Parts,
+        presented: Option<(&str, AccessTokenId)>,
         audit: &mut AuditIds,
     ) -> Result<Option<(TokenCredential, TokenPrincipal)>, TokenAuthError> {
-        let Some(presented) = bearer(parts) else {
-            return Ok(None);
-        };
-        let Some(id) = token_id(presented) else {
+        let Some((presented, id)) = presented else {
             return Ok(None);
         };
         audit.token_id = Some(id.clone());

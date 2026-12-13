@@ -739,7 +739,8 @@ async fn revoked_expired_or_unlisted_user_token_is_rejected() {
 async fn token_and_cookie_together_are_rejected() {
     let s = setup().await;
     let uri = uri(&GET_REVIEW_STATE, s.analysis);
-    for cookie in [s.cookie.as_str(), "sr_session=whatever"] {
+    let http_cookie = s.cookie.replace("__Host-", "");
+    for cookie in [s.cookie.as_str(), &http_cookie] {
         let request = Request::get(&uri)
             .header(AUTHORIZATION, format!("Bearer {}", s.token))
             .header(COOKIE, cookie)
@@ -749,6 +750,17 @@ async fn token_and_cookie_together_are_rejected() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{cookie}");
         assert_eq!(error["code"], "invalid_request");
     }
+}
+
+#[tokio::test]
+async fn unknown_session_cookie_does_not_change_bearer_authentication() {
+    let s = setup().await;
+    let me = |token: &str| request("GET", GET_ME.path, Some(token), Some("sr_session=unknown"));
+    let (status, body) = status_and_body(&s.app, me(&s.token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["login"], "lklimek");
+    assert_eq!(body["csrf_token"], Value::Null);
+    assert_unauthenticated(&send(&s.app, me("srp_invalid")).await, "invalid bearer");
 }
 
 /// RFC 6750 §2.3 query tokens are refused, so a token never ends up in a URL; the header is the only way.
@@ -1170,10 +1182,14 @@ async fn sign_out_everywhere_revokes_the_users_tokens() {
         send(&s.app, logout(false)).await.status(),
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        get_with_token(&s.app, GET_ME.path, &s.token).await.0,
-        StatusCode::OK
-    );
+    let (status, me) = status_and_body(
+        &s.app,
+        request("GET", GET_ME.path, Some(&s.token), Some(&s.cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["user"]["login"], "lklimek");
+    assert_eq!(me["csrf_token"], Value::Null);
     let cookie = session_cookie(&s.state, DEFAULT_TENANT).await;
     assert_eq!(cookie, s.cookie);
     assert_eq!(
@@ -1191,7 +1207,7 @@ async fn sign_out_everywhere_revokes_the_users_tokens() {
 async fn token_session_liveness_follows_revocation() {
     let s = setup().await;
     let (_, principal) = read_token(&s.state, "u1").await;
-    let session = Session::of_token(&principal, crate::auth::BrowserTransport { https: true });
+    let session = Session::of_token(&principal);
     assert_eq!(session.csrf_token(), None);
     assert!(session.is_live(&s.state).await.expect("check"));
     s.state
@@ -1208,7 +1224,7 @@ async fn token_session_liveness_follows_revocation() {
         Timestamp::now() - SignedDuration::from_secs(1),
     )
     .await;
-    let session = Session::of_token(&expired, crate::auth::BrowserTransport { https: true });
+    let session = Session::of_token(&expired);
     assert!(!session.is_live(&s.state).await.expect("check"));
 }
 

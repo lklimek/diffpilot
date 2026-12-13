@@ -811,8 +811,7 @@ async fn logout_clears_session() {
         ))
         .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let cleared = set_cookie(&response, "__Host-sr_session").expect("cookie cleared");
-    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(set_cookies(&response).is_empty());
     let harness = &h;
     let me = |cookie: String| async move {
         json_body(harness.send(get_with_cookie("/api/v1/me", &cookie)).await).await
@@ -843,11 +842,49 @@ async fn logout_clears_session() {
     );
 }
 
+#[tokio::test]
+async fn replacement_login_survives_an_earlier_logout_response() {
+    let h = harness().await;
+    let original = h.sign_in("lklimek", 1001).await;
+    let logout = h
+        .send(logout_request(
+            Some(&original.cookie),
+            Some(&original.csrf),
+            false,
+        ))
+        .await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+
+    h.github.reset().await;
+    h.mock_github_user("Claudius-Maginificent", 2002).await;
+    let login = h.callback(&h.start_login().await).await;
+    assert_eq!(location(&login), "/");
+    let mut jar = cookie_store::CookieStore::default();
+    let origin = &h.state.config.public_url;
+    for response in [&login, &logout] {
+        let cookies = set_cookies(response)
+            .into_iter()
+            .map(|line| cookie_store::RawCookie::parse(line).expect("valid Set-Cookie"));
+        jar.store_response_cookies(cookies, origin);
+    }
+    let cookie = jar
+        .get_request_values(origin)
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert_eq!(me_login(&h, &original.cookie).await, None);
+    assert_eq!(
+        me_login(&h, &cookie).await.as_deref(),
+        Some("Claudius-Maginificent")
+    );
+}
+
 /// `/api/v1/me` login for this `Cookie` header, or `None` when the request is signed out.
 async fn me_login(h: &Harness, cookie: &str) -> Option<String> {
-    json_body(h.send(get_with_cookie("/api/v1/me", cookie)).await).await["user"]["login"]
-        .as_str()
-        .map(str::to_owned)
+    let response = h.send(get_with_cookie("/api/v1/me", cookie)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let me = json_body(response).await;
+    me["user"]["login"].as_str().map(str::to_owned)
 }
 
 /// A session of `user_id` created `created_ago`, last seen then, with a 7-day expiry; returns its cookie.

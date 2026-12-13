@@ -40,7 +40,8 @@ secrets (runner secret, per-job token; `docs/contracts/http-api.md` "Listeners a
    v1 does without one.
 5. **One central extractor.** A middleware on the public API router handles `Authorization: Bearer srp_…` (any other
    `Authorization` value, e.g. an authenticating proxy's, passes to the session check untouched): a request
-   with both a session cookie and an `srp_` bearer token → 400 `invalid_request`; a route not marked `read` or a non-safe
+   with both a live session cookie and a well-formed `srp_` bearer token → 400 `invalid_request`. A revoked,
+   expired or unknown cookie grants no session and the bearer check proceeds normally. A route not marked `read` or a non-safe
    method → 403 `token_not_accepted`; unknown, malformed, expired, revoked or unlisted → 401 `unauthenticated` with
    `WWW-Authenticate: Bearer` (no reason given); valid but missing the route's scope → 403 `insufficient_scope`.
    On success it inserts a `TokenPrincipal`; the existing session extractor yields the principal from the cookie or

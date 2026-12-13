@@ -219,7 +219,6 @@ pub struct Session {
     credential: Credential,
     /// SHA-256 of the presented credential (session token or access token).
     token_hash: [u8; 32],
-    transport: BrowserTransport,
 }
 
 /// How the request authenticated.
@@ -295,33 +294,25 @@ impl Session {
         }
     }
 
-    fn of_token(principal: &TokenPrincipal, transport: BrowserTransport) -> Self {
+    fn of_token(principal: &TokenPrincipal) -> Self {
         Self {
             user_id: principal.user_id.clone(),
             tenant_id: principal.tenant_id.clone(),
             credential: Credential::AccessToken(principal.token_id.clone()),
             token_hash: principal.token_hash,
-            transport,
         }
     }
 
     /// The token's principal if the token check admitted one, else the session cookie's session.
     async fn load_any(parts: &Parts, state: &AppState) -> Result<Option<Self>, AuthError> {
         match parts.extensions.get::<TokenPrincipal>() {
-            Some(principal) => Ok(Some(Self::of_token(
-                principal,
-                BrowserTransport::of(parts, &state.config),
-            ))),
+            Some(principal) => Ok(Some(Self::of_token(principal))),
             None => Self::load(parts, state).await,
         }
     }
 
     pub(crate) fn token_hash(&self) -> &[u8] {
         &self.token_hash
-    }
-
-    pub(crate) fn transport(&self) -> BrowserTransport {
-        self.transport
     }
 
     async fn load(parts: &Parts, state: &AppState) -> Result<Option<Self>, AuthError> {
@@ -355,7 +346,6 @@ impl Session {
                 csrf_token: record.csrf_token,
             },
             token_hash,
-            transport,
         }))
     }
 }

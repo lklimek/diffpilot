@@ -35,7 +35,7 @@ curl -sS -H "Authorization: Bearer $SR_TOKEN" https://review.example/api/v1/dash
 ```
 
 - Header only: `?access_token=…` answers 400 `invalid_request` (a token must never appear in a URL).
-- No cookie with a token: a request carrying both a session cookie and an `srp_` bearer token answers 400
+- No cookie with a token: a request carrying both a live session cookie and a well-formed `srp_` bearer token answers 400
   `invalid_request`. Any other `Authorization` value is not a token attempt and goes to the session check (401
   without a session).
 - No CSRF token is needed or used (a bearer token is not an ambient credential).
@@ -157,7 +157,7 @@ fields and treat unknown enum values (`kind`, `component`, `status`, `tier`, `To
 
 | ID | Status | `code` | When | What to do |
 |---|---|---|---|---|
-| E1 | 400 | `invalid_request` | token in the query string; cookie and token together; a malformed filter | fix the request |
+| E1 | 400 | `invalid_request` | token in the query string; live session cookie and token together; a malformed filter | fix the request |
 | E2 | 401 | `unauthenticated` + `WWW-Authenticate: Bearer` | token missing its `Bearer ` scheme, malformed, unknown, wrong, expired, revoked, or its user off the allow-list (no reason given) | create a new token in Settings |
 | E3 | 403 | `token_not_accepted` | the route or method does not accept tokens (anything but the reads of §3) | read only |
 | E4 | 403 | `insufficient_scope` | the token lacks the route's scope | create a token with that scope |
