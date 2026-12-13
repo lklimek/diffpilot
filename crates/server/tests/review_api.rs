@@ -1164,8 +1164,8 @@ async fn cancelled_manual_preparation_and_analysis_share_two_slots_while_a_dupli
     let (duplicate_result, third_result) =
         tokio::join!(&mut duplicate, h.get(&second).with_subscriber(subscriber));
     for (status, error) in [duplicate_result, third_result] {
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
-        assert_eq!(error["code"], "internal", "{error}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(error["code"], "unavailable", "{error}");
     }
     release_manual.send(()).unwrap();
     release_analysis.send(()).unwrap();

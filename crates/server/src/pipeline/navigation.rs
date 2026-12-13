@@ -75,7 +75,7 @@ fn limits(total: u64) -> Limits {
 pub(crate) type LookupPermit = Arc<tokio::sync::OwnedSemaphorePermit>;
 
 /// Bound preparation and immutable reads. Blocking reads and parsing retain admission on cancellation.
-pub(crate) async fn reserve() -> Result<LookupPermit, MirrorError> {
+pub(crate) async fn reserve() -> Result<LookupPermit, LinesError> {
     reserve_after(std::future::ready(()))
         .await
         .map(|(_, permit)| permit)
@@ -84,7 +84,7 @@ pub(crate) async fn reserve() -> Result<LookupPermit, MirrorError> {
 /// Bound the combined wait for a revision election and a lookup slot.
 pub(crate) async fn reserve_after<T>(
     turn: impl Future<Output = T>,
-) -> Result<(T, LookupPermit), MirrorError> {
+) -> Result<(T, LookupPermit), LinesError> {
     reserve_on(&SLOTS, turn).await
 }
 
@@ -92,7 +92,7 @@ pub(crate) async fn reserve_after<T>(
 pub(crate) async fn reserve_on<T>(
     slots: &Arc<Semaphore>,
     turn: impl Future<Output = T>,
-) -> Result<(T, LookupPermit), MirrorError> {
+) -> Result<(T, LookupPermit), LinesError> {
     tokio::time::timeout(WAIT, async {
         let turn = turn.await;
         let permit = slots
@@ -103,27 +103,22 @@ pub(crate) async fn reserve_on<T>(
         Ok((turn, Arc::new(permit)))
     })
     .await
-    .map_err(|_| MirrorError::Timeout {
-        operation: "symbol lookup",
-        timeout: WAIT,
-    })?
+    .map_err(|_| LinesError::SymbolBudget)?
 }
 
 async fn parse_in_slot<T: Send + 'static>(
     permit: LookupPermit,
     parse: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, MirrorError> {
+) -> Result<T, LinesError> {
     let parser = tokio::time::timeout(WAIT, PARSER.lock())
         .await
-        .map_err(|_| MirrorError::Timeout {
-            operation: "Rust parser",
-            timeout: WAIT,
-        })?;
+        .map_err(|_| LinesError::SymbolBudget)?;
     mirror::in_read_slot(move || {
         let _hold = (permit, parser);
         parse()
     })
     .await
+    .map_err(Into::into)
 }
 
 impl Resolver {
