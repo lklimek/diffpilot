@@ -115,7 +115,7 @@ test.describe("My work (msw)", () => {
     await alarm.getByRole("button", { name: "Remove P0" }).click();
     await expect(wakeTime).toHaveText(original);
     const repeated = await page.evaluate(async () =>
-      fetch("/api/v1/dashboard/items/acme~platform~issue~1187/p0-suppression", {
+      fetch("/api/v1/dashboard/items/acme~platform~issue~1187/p0-suppression?target=fixture-issue-A", {
         method: "PUT",
         headers: { "X-CSRF-Token": "fixture-csrf-token-482" },
       }).then((response) => response.status),
