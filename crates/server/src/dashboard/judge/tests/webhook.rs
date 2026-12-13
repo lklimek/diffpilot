@@ -929,6 +929,19 @@ async fn reservation(h: &Harness, id: RefreshId) -> JobRecord {
     .unwrap()
 }
 
+async fn claim_linked_once(h: &Harness, payer: &str, at: Timestamp) -> Option<JobRecord> {
+    h.db()
+        .jobs()
+        .claim_linked(ClaimParams {
+            payer_ids: &[payer.to_owned()],
+            job_token_hash: b"hash",
+            lease_until: at + SignedDuration::from_hours(1),
+            now: at,
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn watch_fences_existing_public_import_and_unclaimed_job() {
     for mode in ["watch_private", "watch_denied"] {
@@ -968,17 +981,7 @@ async fn watch_fences_existing_public_import_and_unclaimed_job() {
         .await
         .unwrap();
         assert!(h.judgements("u2", &snap).await.is_empty(), "{mode}");
-        let claimed = h
-            .db()
-            .jobs()
-            .claim_linked(ClaimParams {
-                payer_ids: &["u2".into()],
-                job_token_hash: b"hash",
-                lease_until: wall + SignedDuration::from_hours(1),
-                now: wall,
-            })
-            .await
-            .unwrap();
+        let claimed = claim_linked_once(&h, "u2", wall).await;
         assert!(claimed.is_none(), "{mode}");
         assert_eq!(
             h.db().jobs().get(job.id).await.unwrap().state,
@@ -1014,17 +1017,7 @@ async fn first_claim_obeys_public_pull_edit_and_closure() {
         )
         .await;
         flush(&h, &mut dispatcher, start + WINDOW).await;
-        let claimed = h
-            .db()
-            .jobs()
-            .claim_linked(ClaimParams {
-                payer_ids: &["u1".to_string()],
-                job_token_hash: b"hash",
-                lease_until: at + SignedDuration::from_hours(1),
-                now: at,
-            })
-            .await
-            .unwrap();
+        let claimed = claim_linked_once(&h, "u1", at).await;
         assert!(claimed.is_none(), "edited public prompt stayed claimable");
         assert_eq!(
             h.db().jobs().get(job.id).await.unwrap().state,
@@ -1077,17 +1070,7 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
         )
         .await;
         flush(&h, &mut dispatcher, start + WINDOW).await;
-        let claimed = h
-            .db()
-            .jobs()
-            .claim_linked(ClaimParams {
-                payer_ids: &["u1".to_string()],
-                job_token_hash: b"hash",
-                lease_until: at + SignedDuration::from_hours(1),
-                now: at,
-            })
-            .await
-            .unwrap();
+        let claimed = claim_linked_once(&h, "u1", at).await;
         if matches!(
             mode,
             Some("issue_partial" | "issue_missing_node" | "issue_missing_repo")
