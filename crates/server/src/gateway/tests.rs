@@ -286,11 +286,11 @@ async fn usage_deduplicates_response_ids_across_keys_and_restart_without_time_wi
         requests: Some(1),
     };
     g.store
-        .meter(&u, &key.id, "response-a", usage)
+        .meter(&u, &key.id, "response-a", usage, 0)
         .await
         .expect("meter");
     g.store
-        .meter(&u, &key.id, "response-a", usage)
+        .meter(&u, &key.id, "response-a", usage, 0)
         .await
         .expect("duplicate");
     let next = g
@@ -298,11 +298,11 @@ async fn usage_deduplicates_response_ids_across_keys_and_restart_without_time_wi
         .await
         .expect("rotate");
     g.store
-        .meter(&u, &next.id, "response-a", usage)
+        .meter(&u, &next.id, "response-a", usage, 0)
         .await
         .expect("cross-key duplicate");
     g.store
-        .meter(&u, &key.id, "response-final", usage)
+        .meter(&u, &key.id, "response-final", usage, 0)
         .await
         .expect("late final");
     let other = Gateway::for_test(d.path(), &up.uri()).expect("restart");
@@ -1542,7 +1542,7 @@ async fn pruning_response_ids_keeps_lifetime_totals_and_retained_key_totals() {
         ..Usage::default()
     };
     g.store
-        .meter(&u, &key.id, "old-response", usage)
+        .meter(&u, &key.id, "old-response", usage, 0)
         .await
         .expect("meter");
     let mut tx = g.store.lock(&u).await.expect("record");
@@ -1579,7 +1579,7 @@ async fn pruning_response_ids_keeps_lifetime_totals_and_retained_key_totals() {
             .is_empty()
     );
     g.store
-        .meter(&u, &key.id, "new-response", usage)
+        .meter(&u, &key.id, "new-response", usage, 0)
         .await
         .expect("meter");
     assert_eq!(
@@ -1808,6 +1808,7 @@ async fn retired_key_usage_stays_addressable_for_worker_reconciliation() {
                 input_tokens: 12,
                 ..Usage::default()
             },
+            0,
         )
         .await
         .expect("meter");
@@ -1984,11 +1985,11 @@ async fn meter_capacity_folds_oldest_response_without_rejecting_completion() {
     tx.save().expect("seed meters");
     drop(tx);
     g.store
-        .meter(&u, &key.id, "new-response", usage)
+        .meter(&u, &key.id, "new-response", usage, 0)
         .await
         .expect("fold at capacity");
     g.store
-        .meter(&u, &key.id, "new-response", usage)
+        .meter(&u, &key.id, "new-response", usage, 0)
         .await
         .expect("deduplicate");
     let tx = g.store.lock(&u).await.expect("record");
@@ -2435,4 +2436,64 @@ fn startup_errors_name_invalid_scope_settings_without_secret_contents() {
         }
     }
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn late_quota_responses_cannot_pause_a_relinked_account_and_still_meter_usage() {
+    for status in [429, 200] {
+        let (_dir, upstream, g, user) = fixture().await;
+        seed(&g, &user, bundle(now() + 86400)).await;
+        let key = g
+            .mint(&ContainerId::Judge {
+                payer: user.clone(),
+            })
+            .await
+            .unwrap();
+        let quota = json!({"code":"usage_limit_reached","resets_at":now()+900});
+        let response = if status == 429 {
+            ResponseTemplate::new(status).set_body_json(json!({"error":quota}))
+        } else {
+            let failed = json!({"type":"response.failed","response":{"error":quota}});
+            ResponseTemplate::new(status)
+                .set_body_bytes(format!("{}data: {failed}\n\n", completed("old-call")))
+        };
+        let observed = Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(response.set_delay(Duration::from_millis(300)))
+            .expect(1)
+            .mount_as_scoped(&upstream)
+            .await;
+        let router = g.model_router();
+        let request = tokio::spawn(async move {
+            let response = call(
+                router,
+                "POST",
+                "/v1/responses",
+                key.key.expose(),
+                json!({"store":false,"stream":true}),
+            )
+            .await;
+            let status = response.status();
+            collect(response).await;
+            status
+        });
+        tokio::time::timeout(Duration::from_secs(3), observed.wait_until_satisfied())
+            .await
+            .unwrap();
+        let mut tx = g.store.lock(&user).await.unwrap();
+        tx.record.generation += 1;
+        tx.record.bundle = Some(bundle(now() + 86400));
+        tx.save().unwrap();
+        drop(tx);
+        assert_eq!(request.await.unwrap().as_u16(), status);
+        let tx = g.store.lock(&user).await.unwrap();
+        assert!(tx.record.resets_at.is_none());
+        assert!(tx.record.last_call.is_none());
+        drop(tx);
+        assert_eq!(
+            g.usage(&user, None).await.unwrap().usage.input_tokens,
+            if status == 200 { 10 } else { 0 }
+        );
+        g.shutdown().await;
+    }
 }

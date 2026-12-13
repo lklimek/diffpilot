@@ -39,6 +39,12 @@ pub(super) struct Record {
     pub resets_at: Option<i64>,
 }
 
+impl Record {
+    pub fn active_generation(&self, generation: u64) -> bool {
+        self.generation == generation && self.bundle.is_some()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Key {
     pub container: ContainerId,
@@ -255,12 +261,14 @@ impl Store {
         Ok(serde_json::from_str(clear.expose_secret())?)
     }
 
+    /// Completed usage belongs to the payer even after relinking. Call health belongs to the active generation.
     pub async fn meter(
         self: &Arc<Self>,
         user: &UserId,
         key: &str,
         response: &str,
         usage: Usage,
+        generation: u64,
     ) -> Result<(), Error> {
         usage
             .checked_add(Usage::default())
@@ -288,10 +296,12 @@ impl Store {
                     recorded_at: now(),
                 },
             );
-            tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
-                at: contracts::time::Timestamp::now(),
-                status: contracts::job::result::LlmCallStatus::Working,
-            });
+            if tx.record.active_generation(generation) {
+                tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
+                    at: contracts::time::Timestamp::now(),
+                    status: contracts::job::result::LlmCallStatus::Working,
+                });
+            }
             tx.save()?;
         }
         Ok(())
