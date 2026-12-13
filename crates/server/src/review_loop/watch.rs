@@ -143,13 +143,12 @@ struct NodeId {
 }
 
 /// The aliased lookup of one pull request (a GraphQL string literal is a JSON string).
-fn lookup(pr: &PrRef) -> String {
-    format!(
-        "repository(owner: {}, name: {}) {{ databaseId isPrivate pullRequest(number: {}) {{ state headRefOid updatedAt \
-         reviewThreads {{ totalCount }} comments {{ totalCount }} reviews(last: 1) {{ nodes {{ id }} }} }} }}",
-        Value::from(pr.repo.owner.as_str()),
-        Value::from(pr.repo.name.as_str()),
-        pr.number
+fn lookup(pr: &PrRef) -> crate::github::work::Field {
+    crate::github::work::Field::pull_with_parent(
+        &pr.repo,
+        pr.number,
+        "databaseId isPrivate ",
+        "state headRefOid updatedAt reviewThreads { totalCount } comments { totalCount } reviews(last: 1) { nodes { id } }",
     )
 }
 

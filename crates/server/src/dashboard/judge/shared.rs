@@ -17,7 +17,9 @@ use contracts::{
 };
 use db::{
     error::DbError,
-    repo::dashboard::{PrivateProof, Publication, SharedPrAssessment, StoredJudgement},
+    repo::dashboard::{
+        PrivateProof, Publication, SharedPrAssessment, StoredJudgement, TargetProof,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -158,13 +160,105 @@ pub(super) fn usable_record(candidate: &Candidate<'_>, record: &StoredJudgement)
                 .is_some_and(|n| n.confirmed_public))
 }
 
+#[derive(Default)]
+pub(super) struct InvalidImports {
+    pub affected: HashSet<ItemKey>,
+    pub denied_targets: HashSet<ItemKey>,
+    pub grants: HashMap<ItemKey, TargetProof>,
+}
+
+/// Recheck the sources from the original assessment before using a stored reader copy.
+pub(super) async fn invalid_private_imports(
+    state: &AppState,
+    scope: &Scope,
+    candidates: &[Candidate<'_>],
+    rows: &[StoredJudgement],
+    scan: Option<&PrivateAccess>,
+) -> Result<InvalidImports, DbError> {
+    let mut invalid = InvalidImports::default();
+    let mut admissions = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.job_id.is_none() && r.input_fingerprint.starts_with("private-v1-"))
+    {
+        let admission = row
+            .body
+            .get("private_import")
+            .and_then(|v| db::repo::dashboard::PrivateImport::deserialize(v).ok());
+        if let Some(admission) = admission.filter(|a| {
+            a.publication > 0
+                && a.generation >= 0
+                && a.sources.len() <= super::MAX_ITEMS
+                && a.sources.contains_key(&row.item_key)
+        }) {
+            admissions.push((&row.item_key, admission));
+        } else {
+            // An older private copy without its original siblings must be admitted again.
+            invalid.affected.insert(row.item_key.clone());
+        }
+    }
+    let Some(floor) = admissions.iter().map(|(_, a)| a.generation).min() else {
+        return Ok(invalid);
+    };
+    let versions = state
+        .db
+        .dashboard()
+        .denial_versions(&scope.tenant_id, &scope.user_id, floor)
+        .await?;
+    let current: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|c| {
+            let n = c.neutral.as_ref()?;
+            Some((&c.item.key, (n.private_repository?, n.family.as_str())))
+        })
+        .collect();
+    for (target, admission) in admissions {
+        for (key, family) in &admission.sources {
+            let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) = (
+                db::repo::dashboard::PrivateImport::repository_id(family),
+                key.target(),
+            ) else {
+                invalid.affected.insert(target.clone());
+                continue;
+            };
+            let denied = source_markers(key, id, number)
+                .iter()
+                .any(|k| versions.get(k).is_some_and(|g| *g > admission.generation));
+            if denied && key == target {
+                invalid.denied_targets.insert(target.clone());
+            }
+            let Some(&(current_id, actual)) = current.get(key) else {
+                invalid.affected.insert(target.clone());
+                continue;
+            };
+            let matches = id == current_id
+                && family
+                    .rsplit_once('.')
+                    .zip(actual.rsplit_once('.'))
+                    .is_some_and(|((_, old), (_, current))| old == current);
+            if denied
+                || !matches
+                || scan.is_some_and(|a| a.observed(key, actual, state.dashboard.now()).is_none())
+            {
+                invalid.affected.insert(target.clone());
+            }
+        }
+    }
+    Ok(invalid)
+}
+
 /// The latest possible age of the reader's authenticated Q2 query when a private result is imported.
 /// The committed watermark describes what was available before Q2, independently of validation time.
 const PRIVATE_ACCESS_SECS: i64 = 10 * 60;
 
 #[derive(Default)]
 pub(super) struct PrivateAccess {
-    generation: i64,
+    pub generation: i64,
+    pub denied_targets: HashSet<ItemKey>,
+    pub unknown: HashSet<ItemKey>,
+    targets: HashMap<ItemKey, (String, Option<i64>, Option<Timestamp>)>,
+    previous: HashMap<ItemKey, TargetProof>,
+    versions: BTreeMap<String, i64>,
     sources: HashMap<ItemKey, (String, Timestamp, i64)>,
 }
 
@@ -177,84 +271,184 @@ struct PrivateAnswer {
     answer: serde_json::Value,
 }
 
-#[derive(Default)]
-pub(super) struct Denials {
-    /// Every source that failed this attempt's checks.
-    sources: BTreeSet<ItemKey>,
-    /// Authenticated evidence that can also invalidate earlier observations.
-    observed: BTreeSet<ItemKey>,
-    pub targets: HashSet<ItemKey>,
+fn source_markers(key: &ItemKey, id: i64, number: u32) -> [String; 3] {
+    use db::repo::dashboard::PrivateSource;
+    [
+        key.as_str().to_owned(),
+        PrivateSource::Repository(id).marker(),
+        PrivateSource::Pull(id, number).marker(),
+    ]
 }
 
-impl Denials {
-    pub async fn invalidate(
-        &mut self,
-        state: &AppState,
-        scope: &Scope,
-        click: Option<&ItemKey>,
-    ) -> Result<(), DbError> {
-        if self.observed.is_empty() {
-            return Ok(());
-        }
-        self.observed.extend(click.cloned());
-        state
-            .db
-            .dashboard()
-            .deny_sources(&scope.tenant_id, &scope.user_id, &self.observed)
-            .await
+fn target_proof(repository_id: i64, facts: String, generation: i64, at: Timestamp) -> TargetProof {
+    let expires_at = Timestamp::from_second(at.as_second() + PRIVATE_ACCESS_SECS)
+        .unwrap_or(Timestamp::UNIX_EPOCH);
+    TargetProof {
+        repository_id,
+        facts,
+        generation,
+        expires_at,
+        local: true,
     }
+}
+
+fn fact_digest(family: &str) -> &str {
+    family.rsplit('.').next().unwrap_or_default()
 }
 
 impl PrivateAccess {
     pub fn from_scan(
         candidates: &[Candidate<'_>],
-        started: Timestamp,
-        scanned: Timestamp,
+        window: Option<(Timestamp, Timestamp)>,
         generation: i64,
-        denied: &HashSet<String>,
+        versions: BTreeMap<String, i64>,
     ) -> Self {
-        let sources = candidates
-            .iter()
-            .filter_map(|c| {
-                let Source::Pr(pr) = c.source else {
-                    return None;
-                };
-                let n = c.neutral.as_ref()?;
-                n.private_repository?;
-                let observed = pr.private_observed_at?;
-                if denied.contains(c.item.key.as_str()) {
-                    return None;
-                }
-                (started <= observed && observed <= scanned).then(|| {
-                    (
-                        c.item.key.clone(),
-                        (
-                            n.family.clone(),
-                            observed,
-                            pr.private_watermark.unwrap_or(0),
-                        ),
-                    )
-                })
-            })
-            .collect();
-        Self {
-            sources,
+        let mut access = Self {
             generation,
+            ..Default::default()
+        };
+        let started = window.map(|(start, end)| start.min(end));
+        for c in candidates {
+            let Source::Pr(pr) = c.source else { continue };
+            if pr.confirmed_public && !pr.auto_judge_blocked {
+                continue;
+            }
+            let key = &c.item.key;
+            let Some(n) = &c.neutral else { continue };
+            let facts = fact_digest(&n.family).to_owned();
+            let id = pr.binding();
+            let at = pr.private_observed_at.or(started);
+            access
+                .targets
+                .insert(key.clone(), (n.family.clone(), id, at));
+            if at.is_none()
+                || id.is_none()
+                || (!pr.private && !pr.confirmed_public && pr.internal_repository_id.is_none())
+            {
+                access.unknown.insert(key.clone());
+            }
+            let blocked = pr.auto_judge_blocked
+                || access
+                    .paid_markers(key, None)
+                    .iter()
+                    .any(|k| versions.get(k).is_some_and(|v| *v > generation));
+            if !blocked
+                && let Some(repository_id) = pr.repository_id.or(pr.internal_repository_id)
+                && let Some(at) = pr.private_observed_at
+            {
+                access.previous.insert(
+                    key.clone(),
+                    target_proof(repository_id, facts, generation, at),
+                );
+            }
+            if blocked {
+                access.denied_targets.insert(key.clone());
+            } else if let Some((started, scanned)) = window
+                && n.is_private()
+                && let Some(at) = pr
+                    .private_observed_at
+                    .filter(|at| started <= *at && *at <= scanned)
+            {
+                access.sources.insert(
+                    key.clone(),
+                    (n.family.clone(), at, pr.private_watermark.unwrap_or(0)),
+                );
+            }
+        }
+        access.versions = versions;
+        access
+    }
+
+    pub fn scan_expired(&self, key: &ItemKey, now: Timestamp) -> bool {
+        self.targets
+            .get(key)
+            .and_then(|t| t.2)
+            .is_some_and(|at| now.as_second() - at.as_second() >= PRIVATE_ACCESS_SECS)
+    }
+
+    pub fn request_proof(&self, row: &StoredJudgement) -> Option<TargetProof> {
+        row.rejudge_requested_at?;
+        row.private_request()
+            .or_else(|| self.previous.get(&row.item_key).cloned())
+    }
+
+    pub fn current(&self, key: &ItemKey, proof: &TargetProof, now: Timestamp) -> bool {
+        proof.expires_at > now && self.admitted(key, proof, &self.versions)
+    }
+
+    fn admitted(
+        &self,
+        key: &ItemKey,
+        proof: &TargetProof,
+        versions: &BTreeMap<String, i64>,
+    ) -> bool {
+        self.targets.get(key).is_some_and(|(family, id, _)| {
+            fact_digest(family) == proof.facts && id.is_none_or(|id| id == proof.repository_id)
+        }) && self
+            .paid_markers(key, Some(proof))
+            .iter()
+            .all(|m| versions.get(m).is_none_or(|v| *v <= proof.generation))
+    }
+
+    pub fn matches(&self, queued: &super::Queued) -> bool {
+        let key = &queued.item.key;
+        let Some((family, _, _)) = self.targets.get(key) else {
+            return queued.source.1.is_empty();
+        };
+        let markers = self.paid_markers(key, None);
+        !queued.source.1.is_empty()
+            && queued.neutral.as_ref().is_some_and(|n| n.family == *family)
+            && queued.source.1.iter().all(|m| markers.contains(m))
+    }
+
+    pub fn paid_markers(&self, key: &ItemKey, proof: Option<&TargetProof>) -> Vec<String> {
+        let Some((_, binding, _)) = self.targets.get(key) else {
+            return Vec::new();
+        };
+        match (proof.map(|p| p.repository_id).or(*binding), key.target()) {
+            (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) => {
+                source_markers(key, id, number).into()
+            }
+            _ => vec![key.as_str().to_owned()],
         }
     }
 
+    pub fn renew_versions(&mut self, versions: BTreeMap<String, i64>) {
+        self.denied_targets.extend(self.revoked(&versions));
+        self.versions.extend(versions);
+    }
+
+    fn revoked(&self, denied: &BTreeMap<String, i64>) -> HashSet<ItemKey> {
+        self.targets
+            .keys()
+            .filter(|key| {
+                self.paid_markers(key, None)
+                    .iter()
+                    .any(|m| denied.get(m).is_some_and(|g| *g > self.generation))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Local click candidates alone grant no access: watermark zero requires a new authenticated Q2.
-    pub fn for_recheck(candidates: &[Candidate<'_>], now: Timestamp, generation: i64) -> Self {
-        Self {
-            generation,
-            sources: candidates
-                .iter()
-                .filter_map(|c| {
-                    let n = c.neutral.as_ref().filter(|n| n.is_private())?;
-                    Some((c.item.key.clone(), (n.family.clone(), now, 0)))
-                })
-                .collect(),
-        }
+    pub fn for_recheck(
+        candidates: &[Candidate<'_>],
+        now: Timestamp,
+        generation: i64,
+        versions: BTreeMap<String, i64>,
+    ) -> Self {
+        let current = versions.values().copied().max().unwrap_or(generation);
+        let mut access = Self::from_scan(candidates, None, generation, versions);
+        // Old target evidence keeps its snapshot floor; a required live manifest check starts at the current floor.
+        access.generation = current;
+        access.sources = candidates
+            .iter()
+            .filter_map(|c| {
+                let n = c.neutral.as_ref().filter(|n| n.is_private())?;
+                Some((c.item.key.clone(), (n.family.clone(), now, 0)))
+            })
+            .collect();
+        access
     }
 
     fn observed(&self, key: &ItemKey, family: &str, now: Timestamp) -> Option<i64> {
@@ -304,10 +498,6 @@ impl PrivateAccess {
         })
     }
 
-    pub fn discard(&mut self, denied: &Denials) {
-        self.sources.retain(|key, _| !denied.sources.contains(key));
-    }
-
     /// The publication identity is immutable, but later evidence for a source applies to every
     /// eligible manifest, including versions already committed before the full scan.
     pub async fn open(
@@ -317,77 +507,133 @@ impl PrivateAccess {
         scope: &Scope,
         snapshot: &Snapshot,
         language: LlmLanguage,
-    ) -> Result<Denials, DbError> {
+        languages_requested: &HashMap<ItemKey, String>,
+    ) -> Result<InvalidImports, DbError> {
         let now = state.dashboard.now();
         let mut manifests = HashMap::new();
-        let mut needed = BTreeSet::new();
+        let mut invalid = InvalidImports::default();
+        let mut needed: BTreeSet<_> = languages_requested.keys().cloned().collect();
         for answers in hits.values_mut() {
             answers.retain_mut(|a| {
                 if !is_private(a) {
                     return true;
+                }
+                let exact = languages_requested.get(&a.item_key);
+                if exact.is_some_and(|variant| variant != &a.variant) {
+                    return false;
                 }
                 let Ok(envelope) = serde_json::from_value::<PrivateAnswer>(a.body.take()) else {
                     return false;
                 };
                 if envelope.sources.get(&a.item_key) != Some(&a.family)
                     || envelope.sources.len() > super::MAX_ITEMS
-                    || !self.covers(&envelope.sources, now)
                 {
                     return false;
                 }
-                if envelope.sources.iter().any(|(key, family)| {
-                    self.observed(key, family, now)
-                        .is_none_or(|watermark| watermark < a.version.id)
-                }) {
+                if !self.covers(&envelope.sources, now) {
+                    if envelope
+                        .sources
+                        .keys()
+                        .any(|key| self.denied_targets.contains(key))
+                    {
+                        invalid.affected.insert(a.item_key.clone());
+                    }
+                    return false;
+                }
+                let recheck = exact.is_some()
+                    || envelope.sources.iter().any(|(key, family)| {
+                        self.observed(key, family, now)
+                            .is_none_or(|watermark| watermark < a.version.id)
+                    });
+                if recheck {
                     needed.extend(envelope.sources.keys().cloned());
                 }
                 a.version.proof = self.proof(&envelope.sources, now);
-                manifests.insert(a.version.id, envelope.sources);
+                manifests.insert(a.version.id, (envelope.sources, recheck));
                 a.body = envelope.answer;
                 true
             });
         }
-        if needed.is_empty() {
-            return Ok(Denials::default());
+        let started = now;
+        if needed.is_empty() && invalid.affected.is_empty() {
+            return Ok(invalid);
         }
-        let mut verified = Sources::new();
-        let mut denied = Denials::default();
-        if let Ok(read) = refresh::reread::assessment_sources(state, scope, snapshot, &needed).await
-        {
-            denied.observed = read.denied;
-            for c in
-                super::runtime_candidates(state, &scope.user_id, &read.current, language).await?
-            {
+        let dashboard = state.db.dashboard();
+        let (tenant, user) = (&scope.tenant_id, &scope.user_id);
+        let floor = dashboard.reader_generation(tenant, user).await?;
+        let mut verified = HashMap::new();
+        let read_started = tokio::time::Instant::now();
+        let current =
+            match refresh::reread::assessment_sources(state, scope, snapshot, &needed).await {
+                Ok(current) => Some(current),
+                Err(crate::github::work::WorkError::Observation(error)) => return Err(error),
+                Err(_) => None,
+            };
+        if let Some(current) = current {
+            for c in super::runtime_candidates(state, &scope.user_id, &current, language).await? {
                 if let Some(n) = c.neutral
-                    && n.is_private()
+                    && let Source::Pr(pr) = c.source
+                    && let Some(id) = pr.repository_id.or(pr.internal_repository_id)
                 {
-                    verified.insert(c.item.key, n.family);
+                    verified.insert(c.item.key, (id, n.family));
                 }
             }
+        }
+        let observed = state.dashboard.readers().sources.learn(
+            tenant,
+            user,
+            read_started,
+            read_started + std::time::Duration::from_secs(PRIVATE_ACCESS_SECS as u64),
+            verified
+                .iter()
+                .filter(|(key, _)| self.targets.contains_key(*key))
+                .map(|(key, (id, _))| (key, *id)),
+        );
+        if !observed.is_empty() {
+            state
+                .db
+                .queue_source_denials(tenant, user, observed)
+                .await
+                .map_err(|_| DbError::Conflict)??;
         }
         let now = state.dashboard.now();
-        for sources in manifests.values() {
-            for (key, family) in sources {
-                if denied.observed.contains(key)
-                    || self.observed(key, family, now).is_none()
-                    || (needed.contains(key) && verified.get(key) != Some(family))
-                {
-                    denied.sources.insert(key.clone());
-                }
-            }
-        }
+        let denied = dashboard
+            .denial_versions(tenant, user, self.generation.min(floor))
+            .await?;
+        let revoked = self.revoked(&denied);
+
         for answers in hits.values_mut() {
             answers.retain(|a| {
-                let rejected = manifests
-                    .get(&a.version.id)
-                    .is_some_and(|sources| sources.keys().any(|key| denied.sources.contains(key)));
-                if rejected {
-                    denied.targets.insert(a.item_key.clone());
+                let Some((sources, recheck)) = manifests.get(&a.version.id) else {
+                    return true;
+                };
+                let allowed = self.covers(sources, now)
+                    && sources.iter().all(|(key, family)| {
+                        !revoked.contains(key)
+                            && (!*recheck
+                                || verified.get(key).is_some_and(|(_, seen)| seen == family))
+                    });
+                if !allowed {
+                    invalid.affected.insert(a.item_key.clone());
                 }
-                !rejected
+                allowed
             });
         }
-        Ok(denied)
+        for key in invalid.affected.iter().chain(languages_requested.keys()) {
+            let live = verified
+                .get(key)
+                .map(|(id, family)| target_proof(*id, fact_digest(family).into(), floor, started));
+            let proof = live.as_ref().or_else(|| self.previous.get(key));
+            if let Some(p) = proof
+                && self.admitted(key, p, &denied)
+            {
+                invalid.grants.insert(key.clone(), p.clone());
+            } else {
+                invalid.denied_targets.insert(key.clone());
+            }
+        }
+        invalid.denied_targets.extend(revoked);
+        Ok(invalid)
     }
 }
 

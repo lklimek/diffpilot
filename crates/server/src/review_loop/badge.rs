@@ -406,6 +406,8 @@ mod tests {
             created_at: at,
             repository_id: None,
             internal_repository_id: None,
+            denial_repository_id: None,
+            auto_judge_blocked: false,
             private_watermark: None,
             private_observed_at: None,
             confirmed_public: false,

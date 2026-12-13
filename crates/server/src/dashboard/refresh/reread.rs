@@ -2,12 +2,12 @@
 //! snapshot are read again from GitHub with the scan's details query alone (no search, no enumeration, no context
 //! reads, no ranking job) and written back while that snapshot is still current.
 
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use contracts::api::dashboard::{ItemKey, RefreshFailureCode, RefreshState};
 use contracts::time::Timestamp;
 use db::error::DbError;
-use serde_json::Value;
 
 use super::facts::{self, PrContext};
 use super::{Scope, history};
@@ -16,7 +16,8 @@ use crate::dashboard::score::ScoreRules;
 use crate::dashboard::snapshot::{self, Snapshot, StoredPr};
 use crate::dashboard::snooze;
 use crate::github::work::{
-    ItemRef, PR_BATCH, PrCandidate, PullDetail, PullRead, UserTokens, WorkClient, WorkError,
+    ItemRef, PR_BATCH, PrCandidate, PullDetail, PullRead, TokenSource, UserTokens, WorkClient,
+    WorkError,
 };
 use crate::state::AppState;
 
@@ -37,12 +38,37 @@ pub(crate) enum RereadError {
     Incomplete { missing: usize },
 }
 
-/// Current authenticated PR facts and source changes established by the same Q2 read.
-pub(crate) struct AssessmentRead {
-    /// Only complete observations can authorize private reuse.
-    pub current: Snapshot,
-    /// Source keys explicitly absent or invalidated by complete observations.
-    pub denied: BTreeSet<ItemKey>,
+/// Bind names only to verified snapshot identities. Signed lifecycle requests may use a renamed spelling.
+pub(super) fn reader_access(
+    state: &AppState,
+    scope: &Scope,
+    stored: Option<&Snapshot>,
+    signed: impl Iterator<Item = (ItemRef, i64)>,
+) -> crate::github::work::ReaderAccess {
+    let tracked = stored
+        .into_iter()
+        .flat_map(|snap| snap.pull_requests.iter())
+        .filter_map(|pr| {
+            let class = if pr.confirmed_public {
+                Some("PUBLIC")
+            } else if pr.private {
+                Some("PRIVATE")
+            } else {
+                pr.internal_repository_id.map(|_| "INTERNAL")
+            };
+            Some((pr.item_ref(), pr.binding()?, class))
+        });
+    state
+        .dashboard
+        .readers()
+        .sources
+        .track(crate::github::work::ReaderAccess::new(
+            state.db.clone(),
+            &scope.tenant_id,
+            &scope.user_id,
+            tracked,
+            signed,
+        ))
 }
 
 /// Reconstructs just the currently visible sources of a committed private assessment using the
@@ -52,7 +78,7 @@ pub(crate) async fn assessment_sources(
     scope: &Scope,
     snapshot: &Snapshot,
     keys: &std::collections::BTreeSet<contracts::api::dashboard::ItemKey>,
-) -> Result<AssessmentRead, WorkError> {
+) -> Result<Snapshot, WorkError> {
     // ItemKey is case-normalized. Carry the reader's original repository spelling through Q2 and
     // apply(), which both key transport results by the exact ItemRef that was requested.
     let mut remaining = keys.clone();
@@ -75,23 +101,37 @@ pub(crate) async fn assessment_sources(
             state: state.clone(),
             user_id: scope.user_id.clone(),
         },
-    )?;
+    )?
+    .with_access(reader_access(
+        state,
+        scope,
+        Some(snapshot),
+        std::iter::empty(),
+    ))
+    .with_deadline(tokio::time::Instant::now() + crate::github::work::HTTP_TIMEOUT);
     let mut found = BTreeMap::new();
-    let mut denied = BTreeSet::new();
-    let deadline = tokio::time::Instant::now() + crate::github::work::HTTP_TIMEOUT;
+    let previous = PriorSources::new(snapshot);
     for chunk in pulls.chunks(PR_BATCH) {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        let read = client.pull_details(chunk, Some(deadline)).await;
-        denied.extend(denied_sources(snapshot, &read, &BTreeMap::new()));
+        let read = read_changes(
+            state,
+            scope,
+            &previous,
+            &BTreeMap::new(),
+            &client,
+            chunk,
+            false,
+        )
+        .await?;
         found.extend(
             read.fetched
                 .found
                 .into_iter()
-                .filter(|(_, detail)| !detail.incomplete),
+                .filter(|(_, p)| !p.incomplete),
         );
-        if read.error.is_some() {
+        if let Some(error) = read.error {
+            if matches!(error, WorkError::Observation(_)) {
+                return Err(error);
+            }
             break;
         }
     }
@@ -112,7 +152,7 @@ pub(crate) async fn assessment_sources(
         &PullRenames::new(),
         state.dashboard.now(),
     );
-    Ok(AssessmentRead { current, denied })
+    Ok(current)
 }
 
 /// What a re-read did.
@@ -179,16 +219,12 @@ async fn read_locked(
         Ok(snapshot) => snapshot,
         Err(reason) => return Ok(Reread::Skipped(reason.description())),
     };
-    let item = |pr: &StoredPr| ItemRef {
-        repo: pr.facts.repo.clone(),
-        number: pr.facts.number,
-    };
     let pulls: Vec<_> = stored
         .pull_requests
         .iter()
         .filter(|pr| changed.contains(&PrKey::new(&pr.facts.repo, pr.facts.number)))
         .take(REREAD_LIMIT)
-        .map(item)
+        .map(StoredPr::item_ref)
         .collect();
     if pulls.is_empty() {
         return Ok(Reread::Skipped("none of the user's pull requests changed"));
@@ -197,9 +233,19 @@ async fn read_locked(
         state: state.clone(),
         user_id: scope.user_id.clone(),
     };
-    let client = WorkClient::new(state.config.github.api_url.clone(), tokens)?;
-    let read = client.reread_pulls(&pulls).await;
-    reconcile_sources(state, scope, &stored, &read, &BTreeMap::new()).await?;
+    let client = WorkClient::new(state.config.github.api_url.clone(), tokens)?.with_access(
+        reader_access(state, scope, Some(&stored), std::iter::empty()),
+    );
+    let read = read_changes(
+        state,
+        scope,
+        &PriorSources::new(&stored),
+        &BTreeMap::new(),
+        &client,
+        &pulls,
+        true,
+    )
+    .await?;
     let fetched = read.into_result()?;
     if fetched.found.len() != pulls.len() || !fetched.notes.is_empty() {
         return Err(RereadError::Incomplete {
@@ -228,68 +274,90 @@ async fn read_locked(
     }
 }
 
-/// Fence observations independently of whether the aggregate can replace the display snapshot.
-pub(super) async fn reconcile_sources(
-    state: &AppState,
-    scope: &Scope,
-    stored: &Snapshot,
-    read: &PullRead,
-    event_ids: &BTreeMap<PrKey, i64>,
-) -> Result<(), DbError> {
-    let sources = denied_sources(stored, read, event_ids);
-    if !sources.is_empty() {
-        state
-            .db
-            .dashboard()
-            .deny_sources(&scope.tenant_id, &scope.user_id, &sources)
-            .await?;
-    }
-    Ok(())
+/// Index the previous private facts once across all physical Q2 batches in a scan.
+pub(super) struct PriorSources<'a> {
+    pulls: BTreeMap<(i64, u32), Vec<&'a StoredPr>>,
+    rules: ScoreRules,
 }
 
-fn denied_sources(
-    stored: &Snapshot,
-    read: &PullRead,
-    event_ids: &BTreeMap<PrKey, i64>,
-) -> BTreeSet<ItemKey> {
-    let rules = ScoreRules::new(&stored.own_login, &stored.settings);
-    let mut sources = BTreeSet::new();
-    let observations = read.absent.iter().map(|item| (item, None)).chain(
-        read.fetched
-            .found
-            .iter()
-            .filter(|(_, detail)| !detail.incomplete)
-            .map(|(item, detail)| (item, Some(detail))),
-    );
-    for (item, detail) in observations {
-        let signed = event_ids.get(&PrKey::new(&item.repo, item.number)).copied();
-        sources.extend(
-            stored
-                .pull_requests
-                .iter()
-                .filter_map(|pr| invalidated_source(pr, item, signed, detail, &rules)),
-        );
+impl<'a> PriorSources<'a> {
+    pub(super) fn new(snapshot: &'a Snapshot) -> Self {
+        let mut pulls: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for pr in &snapshot.pull_requests {
+            if !pr.confirmed_public
+                && let Some(id) = pr.binding()
+            {
+                pulls.entry((id, pr.facts.number)).or_default().push(pr);
+            }
+        }
+        Self {
+            pulls,
+            rules: ScoreRules::new(&snapshot.own_login, &snapshot.settings),
+        }
     }
-    sources
+}
+
+/// Register completed sources before a sibling fetch can delay or cancel a read.
+pub(super) async fn read_changes<T: TokenSource>(
+    state: &AppState,
+    scope: &Scope,
+    prior: &PriorSources<'_>,
+    event_ids: &BTreeMap<PrKey, i64>,
+    client: &WorkClient<T>,
+    pulls: &[ItemRef],
+    stacks: bool,
+) -> Result<PullRead, WorkError> {
+    let writes = std::sync::Mutex::new(Vec::new());
+    let read = client
+        .read_details(pulls, stacks, |item, detail| {
+            let Some(id) = detail.base_repository.as_ref().and_then(|r| r.github_id()) else {
+                return;
+            };
+            let Some(previous) = prior.pulls.get(&(id, item.number)) else {
+                return;
+            };
+            let signed = event_ids.get(&PrKey::new(&item.repo, item.number)).copied();
+            let mut sources = BTreeSet::new();
+            for pr in previous {
+                if let Some(key) = invalidated_source(pr, item, id, signed, detail, &prior.rules) {
+                    sources.insert(key.as_str().to_owned());
+                    sources
+                        .insert(db::repo::dashboard::PrivateSource::Pull(id, item.number).marker());
+                }
+            }
+            if !sources.is_empty() {
+                let write =
+                    state
+                        .db
+                        .queue_source_denials(&scope.tenant_id, &scope.user_id, sources);
+                writes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(write);
+            }
+        })
+        .await;
+    for write in writes
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        write.await.map_err(|_| WorkError::Interrupted)??;
+    }
+    Ok(read)
 }
 
 /// Resolves an observation to the key in existing manifests. Signed events identify it across renames.
 fn invalidated_source(
     pr: &StoredPr,
     item: &ItemRef,
+    id: i64,
     signed_id: Option<i64>,
-    detail: Option<&PullDetail>,
+    detail: &PullDetail,
     rules: &ScoreRules,
 ) -> Option<ItemKey> {
-    let stored_id = pr.repository_id.filter(|id| *id > 0)?;
-    let tracked = pr.private
-        && !pr.confirmed_public
-        && pr.facts.number == item.number
-        && match signed_id {
-            Some(id) => id == stored_id,
-            None => super::scan::same_repo(&pr.facts.repo, &item.repo),
-        };
-    if !tracked {
+    if signed_id.is_some_and(|signed| signed != id)
+        || (signed_id.is_none() && !super::scan::same_repo(&pr.facts.repo, &item.repo))
+    {
         return None;
     }
     let stored = ItemRef {
@@ -297,27 +365,19 @@ fn invalidated_source(
         number: item.number,
     };
     let key = stored.pr_key()?;
-    let Some(detail) = detail else {
-        return Some(key);
-    };
     let base = detail.base_repository.as_ref()?;
     let current = ItemRef::parse(&base.name_with_owner, item.number)?;
-    let current_id = base.github_id().filter(|id| *id > 0)?;
-    if signed_id.is_some_and(|id| id != current_id) {
-        return None;
-    }
     let visibility = base.visibility_for(&current.repo);
-    let changed = current_id != stored_id
-        || !super::scan::same_repo(&current.repo, &stored.repo)
-        || matches!(detail.state.as_str(), "MERGED" | "CLOSED")
-        || matches!(visibility, Some("PUBLIC" | "INTERNAL"))
-        || (detail.state == "OPEN"
-            && visibility == Some("PRIVATE")
-            && !crate::dashboard::judge::same_private_input(
-                pr,
-                &refreshed_pr(pr, &current, detail, rules),
-                &key,
-            ));
+    // Repository transitions have already fenced their immutable ID at response receipt.
+    let changed = super::scan::same_repo(&current.repo, &stored.repo)
+        && (matches!(detail.state.as_str(), "MERGED" | "CLOSED")
+            || (detail.state == "OPEN"
+                && matches!(visibility, Some("PRIVATE" | "INTERNAL"))
+                && !crate::dashboard::judge::same_private_input(
+                    pr,
+                    &refreshed_pr(pr, &current, detail, rules),
+                    &key,
+                )));
     changed.then_some(key)
 }
 
@@ -366,9 +426,10 @@ pub(super) async fn read_current(
     else {
         return Ok(Err(SnapshotUnavailable::Skipped("no snapshot")));
     };
-    let Some(stored) = snapshot::readable(document) else {
+    let Some(mut stored) = snapshot::readable(document) else {
         return Ok(Err(SnapshotUnavailable::Skipped("unreadable snapshot")));
     };
+    snapshot::restore_bindings(state, &scope.tenant_id, &scope.user_id, &mut stored).await?;
     Ok(Ok((record, stored)))
 }
 
@@ -466,6 +527,12 @@ fn refreshed_pr(
             },
         },
     );
+    if new.repository_id.is_none() && new.internal_repository_id.is_none() {
+        new.denial_repository_id = pr.binding();
+    }
+    new.auto_judge_blocked = pr.auto_judge_blocked
+        && (detail.incomplete
+            || (new.repository_id.is_none() && new.internal_repository_id.is_none()));
     new.facts.relations.clone_from(&old.relations);
     new.facts.dependents.clone_from(&old.dependents);
     new.facts.stacked_on.clone_from(&old.stacked_on);

@@ -6,6 +6,8 @@
 //! and no error carries it. Errors for which [`WorkError::ends_refresh`] holds fail the refresh; every other
 //! failure of one item, repository or owner becomes a [`ScanNote`] and the scan goes on.
 
+mod access;
+pub(crate) use access::{Field, ReaderAccess, SourceObservers};
 mod batch;
 mod budget;
 mod client;

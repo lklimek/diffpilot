@@ -81,7 +81,18 @@ pub(crate) async fn reread_items(
         state: state.clone(),
         user_id: scope.user_id.clone(),
     };
+    let signed = items
+        .pulls
+        .values()
+        .chain(items.candidates.values())
+        .filter_map(|item| {
+            items
+                .pull_repo_ids
+                .get(&PrKey::new(&item.repo, item.number))
+                .map(|&id| (item.clone(), id))
+        });
     let client = WorkClient::new(state.config.github.api_url.clone(), tokens)?
+        .with_access(reread::reader_access(state, scope, Some(&stored), signed))
         .with_event_budget(budget, instant);
     let rules = ScoreRules::new(&stored.own_login, &stored.settings);
     let mut pulls = Vec::new();
@@ -177,8 +188,16 @@ pub(crate) async fn reread_items(
     let mut dirty = false;
     let mut retry = None;
     for (index, batch) in wanted.chunks(PR_BATCH).enumerate() {
-        let read = client.reread_pulls(batch).await;
-        reread::reconcile_sources(state, scope, &stored, &read, &items.pull_repo_ids).await?;
+        let read = reread::read_changes(
+            state,
+            scope,
+            &reread::PriorSources::new(&stored),
+            &items.pull_repo_ids,
+            &client,
+            batch,
+            true,
+        )
+        .await?;
         let mut fetched = match read.into_result() {
             Ok(fetched) => fetched,
             Err(error) => {

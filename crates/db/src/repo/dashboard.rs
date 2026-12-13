@@ -322,9 +322,17 @@ pub struct SendCaps {
     pub per_day: u32,
 }
 
+/// Reader generation, target markers, and proof deadline check at write admission.
+pub type SendProof<'a> = (
+    &'a std::collections::BTreeMap<i64, Vec<String>>,
+    &'a (dyn Fn() -> bool + Sync),
+);
+
 /// A batch about to be sent to the judge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JudgeSend {
+#[derive(Clone, Copy)]
+pub struct JudgeSend<'a> {
+    /// Source markers for private inputs and the snapshot generation that authorized them.
+    pub private_sources: Option<SendProof<'a>>,
     /// Job id to reserve for.
     pub job_id: JobId,
     /// Number of items in the batch.
@@ -339,6 +347,8 @@ pub struct JudgeSend {
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendReservation {
+    /// A target was invalidated before admission; the caller must remove affected inputs.
+    SourcesChanged,
     /// Counted: the items may be sent.
     Reserved,
     /// The refresh's cap would be exceeded; nothing counted.
@@ -1323,7 +1333,7 @@ impl Dashboard<'_> {
         user_id: &str,
         id: RefreshId,
         attempt: u32,
-        send: JudgeSend,
+        send: JudgeSend<'_>,
         caps: SendCaps,
     ) -> Result<SendReservation, DbError> {
         let mut tx = write_tx(self.pool).await?;
@@ -1340,6 +1350,18 @@ impl Dashboard<'_> {
         let Some(sent) = current else {
             return Ok(SendReservation::Stale);
         };
+        if let Some((groups, unexpired)) = send.private_sources {
+            for (floor, keys) in groups {
+                if !shared::sources_current(&mut tx, self.pending, tenant_id, user_id, *floor, keys)
+                    .await?
+                {
+                    return Ok(SendReservation::SourcesChanged);
+                }
+            }
+            if !unexpired() {
+                return Ok(SendReservation::SourcesChanged);
+            }
+        }
         let items = i64::from(send.items);
         if caps
             .per_refresh
@@ -1612,25 +1634,29 @@ impl Dashboard<'_> {
         Ok(())
     }
 
-    /// Persists re-judge requests on existing judgements for this user.
+    /// Sets or clears rejudge requests on the reader’s existing judgements.
     pub async fn request_rejudgements(
         &self,
         tenant_id: &str,
         user_id: &str,
         keys: &[ItemKey],
-        now: Timestamp,
+        now: impl Into<Option<Timestamp>>,
+        authorization: Option<TargetProof>,
     ) -> Result<(), DbError> {
         if keys.is_empty() {
             return Ok(());
         }
         sqlx::query(
-            "UPDATE dashboard_judgements SET rejudge_requested_at = ?4, last_seen_at = MAX(last_seen_at, ?4)
+            "UPDATE dashboard_judgements SET rejudge_requested_at = ?4, last_seen_at = MAX(last_seen_at, COALESCE(?4, last_seen_at)),
+             body = CASE WHEN ?5 IS NOT NULL THEN json_set(body, '$.reader_only_rejudge', json(?5))
+                         ELSE json_remove(body, '$.reader_only_rejudge') END
              WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3))",
         )
         .bind(tenant_id)
         .bind(user_id)
         .bind(serde_json::to_string(keys)?)
-        .bind(ts(now))
+        .bind(now.into().map(ts))
+        .bind(authorization.map(|proof| serde_json::to_string(&proof)).transpose()?)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -4116,18 +4142,29 @@ mod tests {
         };
         let rows = [(version, row.clone())];
         let time = std::cell::Cell::new(at(9));
+        let valid = std::sync::atomic::AtomicBool::new(true);
+        let unexpired = || valid.load(std::sync::atomic::Ordering::SeqCst);
+        let markers = [(0, vec![PrivateSource::Pull(42, 1).marker()])].into();
+        let guarded = JudgeSend {
+            private_sources: Some((&markers, &unexpired)),
+            ..send(1, at(9), at(0))
+        };
         let held = write_tx(&db.pool).await.unwrap();
         let pending = async {
             tokio::join!(
                 dash.import_assessments(T, "u2", None, &rows, || time.get()),
-                dash.write_ranking(T, "u1", refresh, 0, &write, || time.get())
+                dash.write_ranking(T, "u1", refresh, 0, &write, || time.get()),
+                dash.reserve_sends(T, "u1", refresh, 0, guarded, CAPS)
             )
         };
         tokio::pin!(pending);
         tokio::select! { biased; _ = &mut pending => panic!("SQLite writer held"), () = tokio::task::yield_now() => {} }
         time.set(at(10));
+        valid.store(false, std::sync::atomic::Ordering::SeqCst);
         held.commit().await.unwrap();
-        let (import, update) = pending.await;
+        let (import, update, charged) = pending.await;
+        assert_eq!(charged.unwrap(), SendReservation::SourcesChanged);
+        assert_eq!(dash.sent_today(T, "u1", at(0)).await.unwrap(), 0);
         assert!(import.unwrap().is_empty());
         assert_eq!(update.unwrap(), RankingUpdate::Applied);
         assert_eq!(dash.assessment_watermark().await.unwrap(), current);
@@ -4153,14 +4190,31 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        // A second denial arrives after this reader regains access but while its paid send is waiting.
+        let u2 = ranking(&db, "u2", 0).await;
+        let floor = dash.reader_generation(T, "u2").await.unwrap();
+        let marker = PrivateSource::Pull(42, 2).marker();
+        let independent = PrivateSource::Pull(99, 1).marker();
+        let groups = [(floor, vec![marker.clone()]), (0, vec![independent])].into();
+        let grant = JudgeSend {
+            private_sources: Some((&groups, &|| true)),
+            ..send(2, at(9), at(0))
+        };
+        let held = write_tx(&db.pool).await.unwrap();
+        let send = dash.reserve_sends(T, "u2", u2, 0, grant, CAPS);
+        tokio::pin!(send);
+        tokio::select! { biased; _ = &mut send => panic!("SQLite writer held"), () = tokio::task::yield_now() => {} }
+        let denied = db.queue_source_denials(T, "u2", [marker].into());
         // A cancelled reader can lose its flush task while SQLite still holds the writer. Its
         // synchronously registered observation must already block both admission paths.
-        let held = write_tx(&db.pool).await.unwrap();
         let writer =
             db.queue_source_denials(T, "u1", [PrivateSource::Repository(42).marker()].into());
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled());
         held.commit().await.unwrap();
+        assert_eq!(send.await.unwrap(), SendReservation::SourcesChanged);
+        denied.await.unwrap().unwrap();
+        assert_eq!(dash.sent_today(T, "u2", at(0)).await.unwrap(), 0);
         assert!(
             dash.import_assessments(T, "u1", None, &rows, || at(1))
                 .await
@@ -4720,8 +4774,9 @@ mod tests {
         per_day: 15,
     };
 
-    fn send(items: u32, sent_at: Timestamp, day_start: Timestamp) -> JudgeSend {
+    fn send(items: u32, sent_at: Timestamp, day_start: Timestamp) -> JudgeSend<'static> {
         JudgeSend {
+            private_sources: None,
             job_id: JobId::new_random(),
             items,
             sent_at,
@@ -4824,6 +4879,7 @@ mod tests {
                     id,
                     0,
                     JudgeSend {
+                        private_sources: None,
                         job_id: spec.job_id,
                         ..send(1, at(1), at(0))
                     },

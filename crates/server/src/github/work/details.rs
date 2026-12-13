@@ -9,7 +9,8 @@ use contracts::time::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::batch::{Lookup, PR_BATCH, literal, query};
+use super::access::Field;
+use super::batch::{Lookup, PR_BATCH, literal};
 use super::client::{TokenSource, WorkClient, WorkError};
 use super::{Fetched, ItemRef, Milestone, note, repo_name, timestamp};
 
@@ -41,9 +42,6 @@ createdAt requestedReviewer { __typename ... on User { login } ... on Bot { logi
 commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { \
 pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion startedAt \
 checkSuite { workflowRun { workflow { name } } } } ... on StatusContext { context state createdAt } } } } } } } }";
-
-/// `mergeStateStatus` per pull request, as GitHub answered it (Q17).
-pub type MergeStates = BTreeMap<ItemRef, String>;
 
 /// A GraphQL connection's nodes.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -116,7 +114,7 @@ pub struct PullRepository {
 }
 
 impl PullRepository {
-    pub(crate) fn visibility_for(&self, repo: &RepoRef) -> Option<&str> {
+    pub(crate) fn visibility_for(&self, repo: &RepoRef) -> Option<&'static str> {
         if !self.name_with_owner.eq_ignore_ascii_case(&repo_name(repo)) {
             return None;
         }
@@ -346,7 +344,7 @@ pub(crate) struct IssueDetail {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullDetail {
-    /// A nullable Q2 field carried a GitHub error. Local reads may still show the returned facts.
+    /// A selected assessment field was omitted or GitHub reported a partial result. Local reads can still show the returned facts.
     #[serde(skip)]
     pub(crate) incomplete: bool,
     /// Number.
@@ -548,14 +546,6 @@ enum ReachKey {
     Owner(String),
 }
 
-fn repository(repo: &RepoRef, inner: &str) -> String {
-    format!(
-        "repository(owner: {}, name: {}) {{ {inner} }}",
-        literal(&repo.owner),
-        literal(&repo.name)
-    )
-}
-
 fn left_out(item: &ItemRef, what: &str, issue: bool) -> ScanNote {
     let key = if issue {
         item.issue_key()
@@ -568,38 +558,90 @@ fn left_out(item: &ItemRef, what: &str, issue: bool) -> ScanNote {
     )
 }
 
-/// Q2 observations kept even when the aggregate reread cannot update the snapshot.
-#[derive(Default)]
-pub(crate) struct PullRead {
-    pub(crate) fetched: Fetched<PullDetail>,
+/// Per-PR observations retained when the aggregate Q2 or Q17 request fails.
+pub(crate) struct PullRead<T = PullDetail> {
+    pub(crate) fetched: Fetched<T>,
     pub(crate) absent: Vec<ItemRef>,
     pub(crate) error: Option<WorkError>,
 }
 
-impl PullRead {
-    pub(crate) fn into_result(self) -> Result<Fetched<PullDetail>, WorkError> {
-        self.error.map_or(Ok(self.fetched), Err)
-    }
-
-    fn observe(&mut self, pr: &ItemRef, lookup: Lookup<'_>) {
-        match lookup {
-            Lookup::Absent => self.absent.push(pr.clone()),
-            Lookup::Value { value, complete } => {
-                if let Some(value) = value.get("pullRequest").filter(|v| !v.is_null()) {
-                    match PullDetail::deserialize(value) {
-                        Ok(mut detail) if detail.number == pr.number => {
-                            detail.incomplete = !complete;
-                            self.fetched.found.insert(pr.clone(), detail);
-                        }
-                        Err(error) => {
-                            tracing::debug!(%pr, %error, "GitHub pull request details did not parse")
-                        }
-                        _ => {}
-                    }
-                }
-            }
+impl<T> Default for PullRead<T> {
+    fn default() -> Self {
+        Self {
+            fetched: Fetched::default(),
+            absent: Vec::new(),
+            error: None,
         }
     }
+}
+
+impl<T> PullRead<T> {
+    pub(crate) fn into_result(mut self) -> Result<Fetched<T>, WorkError> {
+        // A later PR-level denial supersedes this lookup's first page.
+        for pr in self.absent {
+            if self.fetched.found.remove(&pr).is_some() {
+                self.fetched.notes.push(left_out(&pr, "Details", false));
+            }
+        }
+        self.error.map_or(Ok(self.fetched), Err)
+    }
+}
+
+// A nullable parent may be explicitly null; a selected member within a returned object must exist.
+fn selected(value: &Value, path: &[&str]) -> bool {
+    if path.is_empty() || value.is_null() {
+        return true;
+    }
+    if let Some(nodes) = value.as_array() {
+        return nodes.iter().all(|node| selected(node, path));
+    }
+    value
+        .get(path[0])
+        .is_some_and(|child| selected(child, &path[1..]))
+}
+
+fn assessed_check(check: &Value) -> bool {
+    let fields: &[&str] = match check["__typename"].as_str() {
+        Some("CheckRun") if selected(check, &["checkSuite", "workflowRun", "workflow", "name"]) => {
+            &["name", "status", "conclusion", "startedAt"]
+        }
+        Some("StatusContext") => &["context", "state", "createdAt"],
+        _ => return false,
+    };
+    fields.iter().all(|field| check.get(field).is_some())
+}
+
+fn assessed_commit(node: &Value) -> bool {
+    let Some(rollup) = node.pointer("/commit/statusCheckRollup") else {
+        return false;
+    };
+    rollup.is_null()
+        || rollup
+            .pointer("/contexts/nodes")
+            .and_then(Value::as_array)
+            .is_some_and(|checks| checks.iter().all(assessed_check))
+}
+
+/// The display decoder tolerates partial replies. Proof requires all selected nullable/defaulted
+/// members that supply the neutral input and repository eligibility, including nested CI contexts.
+fn assessed_fields_present(pr: &Value) -> bool {
+    let paths: &[&[&str]] = &[
+        &["body"],
+        &["reviewDecision"],
+        &["milestone", "title"],
+        &["author", "login"],
+        &["author", "__typename"],
+        &["baseRepository", "fullDatabaseId"],
+        &["baseRepository", "visibility"],
+        &["baseRepository", "defaultBranchRef", "name"],
+        &["labels", "nodes", "name"],
+        &["reviewThreads", "nodes", "isResolved"],
+    ];
+    paths.iter().all(|path| selected(pr, path))
+        && pr
+            .pointer("/commits/nodes")
+            .and_then(Value::as_array)
+            .is_some_and(|nodes| nodes.iter().all(assessed_commit))
 }
 
 impl<T: TokenSource> WorkClient<T> {
@@ -608,10 +650,19 @@ impl<T: TokenSource> WorkClient<T> {
         self.reread_pulls(pulls).await.into_result()
     }
 
-    /// Retains parsed first-page evidence across sibling or stack pagination failure.
     pub(crate) async fn reread_pulls(&self, pulls: &[ItemRef]) -> PullRead {
-        let mut read = self.pull_details(pulls, None).await;
-        if read.error.is_none() {
+        self.read_details(pulls, true, |_, _| {}).await
+    }
+
+    /// The callback sees each complete Q2 detail before a split retry, stack page or unrelated await.
+    pub(crate) async fn read_details(
+        &self,
+        pulls: &[ItemRef],
+        stacks: bool,
+        observe: impl Fn(&ItemRef, &PullDetail),
+    ) -> PullRead {
+        let mut read = self.pull_details(pulls, observe).await;
+        if stacks && read.error.is_none() {
             for pr in pulls {
                 if let Some(stack) = read
                     .fetched
@@ -619,47 +670,77 @@ impl<T: TokenSource> WorkClient<T> {
                     .get_mut(pr)
                     .and_then(|detail| detail.stack_entry.as_mut())
                     .and_then(|entry| entry.stack.as_mut())
-                    && let Err(error) = self.read_remaining_stack_entries(pr, stack).await
                 {
-                    read.error = Some(error);
-                    break;
+                    match self.read_remaining_stack_entries(pr, stack).await {
+                        Ok(true) => read.absent.push(pr.clone()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            read.error = Some(error);
+                            break;
+                        }
+                    }
                 }
             }
         }
         read
     }
 
-    /// Q2 observations, including explicit absences and completed siblings of a failed read.
-    pub(crate) async fn pull_details(
+    async fn pull_details(
         &self,
         pulls: &[ItemRef],
-        deadline: Option<tokio::time::Instant>,
+        observe: impl Fn(&ItemRef, &PullDetail),
     ) -> PullRead {
+        self.read_pulls(pulls, PULL_FRAGMENT, "...Pull", |pr, value, complete| {
+            match PullDetail::deserialize(value) {
+                Ok(mut detail) if detail.number == pr.number => {
+                    detail.incomplete = !complete || !assessed_fields_present(value);
+                    if !detail.incomplete {
+                        observe(pr, &detail);
+                    }
+                    Some(detail)
+                }
+                Err(error) => {
+                    tracing::debug!(%pr,%error,"GitHub pull request details did not parse");
+                    None
+                }
+                _ => None,
+            }
+        })
+        .await
+    }
+
+    async fn read_pulls<V>(
+        &self,
+        pulls: &[ItemRef],
+        fragment: &str,
+        fields: &str,
+        decode: impl Fn(&ItemRef, &Value, bool) -> Option<V>,
+    ) -> PullRead<V> {
         use std::sync::{Mutex, PoisonError};
         let read = Mutex::new(PullRead::default());
-        let request = self.batched_observing(
-            pulls,
-            PR_BATCH,
-            PULL_FRAGMENT,
-            |pr| {
-                repository(
-                    &pr.repo,
-                    &format!("pullRequest(number: {}) {{ ...Pull }}", pr.number),
-                )
-            },
-            |pr, lookup| {
-                read.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .observe(pr, lookup)
-            },
-        );
-        // The deadline cancels pending HTTP work; completed physical responses remain in `read`.
-        let answers = match deadline {
-            Some(end) => tokio::time::timeout_at(end, request)
-                .await
-                .unwrap_or(Err(WorkError::Interrupted)),
-            None => request.await,
-        };
+        let answers = self
+            .batched_observing(
+                pulls,
+                PR_BATCH,
+                fragment,
+                |pr| Field::pull(pr, fields),
+                |pr, lookup| {
+                    let mut read = read.lock().unwrap_or_else(PoisonError::into_inner);
+                    match lookup {
+                        Lookup::Absent(_) => read.absent.push(pr.clone()),
+                        Lookup::Value { value, complete } => {
+                            if let Some(detail) = value
+                                .get("pullRequest")
+                                .filter(|v| !v.is_null())
+                                .and_then(|v| decode(pr, v, complete))
+                            {
+                                read.fetched.found.insert(pr.clone(), detail);
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
         let mut read = read.into_inner().unwrap_or_else(PoisonError::into_inner);
         read.error = answers.err();
         read.fetched.notes = pulls
@@ -670,27 +751,25 @@ impl<T: TokenSource> WorkClient<T> {
         read
     }
 
+    /// Extends the stack and returns true only when the repository or PR lookup proves absence.
     async fn read_remaining_stack_entries(
         &self,
         pr: &ItemRef,
         stack: &mut PullStack,
-    ) -> Result<(), WorkError> {
+    ) -> Result<bool, WorkError> {
         let mut cursors = HashSet::new();
         while let Some(cursor) = stack.entries.next_cursor() {
             if !cursors.insert(cursor.to_owned()) {
                 break;
             }
-            let lookup = repository(
-                &pr.repo,
-                &format!(
-                    "pullRequest(number: {}) {{ stackEntry {{ stack {{ id entries(first: 100, after: {}) {{ \
-                     pageInfo {{ hasNextPage endCursor }} nodes {{ position pullRequest {{ number state }} }} \
-                     }} }} }} }}",
-                    pr.number,
+            let lookup = Field::pull(
+                pr,
+                format!(
+                    "stackEntry {{ stack {{ id entries(first: 100, after: {}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ position pullRequest {{ number state }} }} }} }} }}",
                     literal(cursor)
                 ),
             );
-            let data = match self.graphql(&query("", &[lookup])).await {
+            let mut data = match self.fields("", &[lookup], 1).await {
                 Ok(data) => data,
                 Err(error) if error.ends_refresh() => return Err(error),
                 Err(error) => {
@@ -698,8 +777,12 @@ impl<T: TokenSource> WorkClient<T> {
                     break;
                 }
             };
-            let page =
-                &data.get("a0").unwrap_or(&Value::Null)["pullRequest"]["stackEntry"]["stack"];
+            let scoped = data.scoped_to(&["a0"]);
+            let value = match data.take_lookup("a0", scoped) {
+                Lookup::Absent(_) => return Ok(true),
+                Lookup::Value { value, .. } => value,
+            };
+            let page = &value["pullRequest"]["stackEntry"]["stack"];
             if page["id"].as_str() != Some(stack.id.as_str()) {
                 break;
             }
@@ -720,30 +803,15 @@ impl<T: TokenSource> WorkClient<T> {
             }
             stack.entries.page_info = page_info;
         }
-        Ok(())
+        Ok(false)
     }
 
-    /// `mergeStateStatus` of open pull requests, read again (Q17), ten per query. A pull request GitHub does not
-    /// resolve, or whose batch fails, is absent (its first answer stands).
-    pub async fn merge_states(&self, pulls: &[ItemRef]) -> Result<MergeStates, WorkError> {
-        let answers = self
-            .batched(pulls, PR_BATCH, "", |pr| {
-                repository(
-                    &pr.repo,
-                    &format!("pullRequest(number: {}) {{ mergeStateStatus }}", pr.number),
-                )
-            })
-            .await?;
-        Ok(answers
-            .resolved
-            .into_iter()
-            .filter_map(|(pr, value)| {
-                let state = value["pullRequest"]["mergeStateStatus"]
-                    .as_str()?
-                    .to_owned();
-                Some((pr, state))
-            })
-            .collect())
+    /// Q17 retains definitive absences independently of the merge state and any later batch failure.
+    pub(crate) async fn merge_states(&self, pulls: &[ItemRef]) -> PullRead<String> {
+        self.read_pulls(pulls, "", "mergeStateStatus", |_, value, _| {
+            value["mergeStateStatus"].as_str().map(str::to_owned)
+        })
+        .await
     }
 
     /// Issue facts, with a null issue in a visible repository treated as absent.
@@ -753,9 +821,9 @@ impl<T: TokenSource> WorkClient<T> {
     ) -> Result<Fetched<Option<IssueDetail>>, WorkError> {
         let answers = self
             .batched(issues, PR_BATCH, "", |issue| {
-                repository(
+                Field::repository(
                     &issue.repo,
-                    &format!(
+                    format!(
                         "isPrivate issue(number: {}) {{ state title body
                  author {{ login }} labels(first: 20) {{ nodes {{ name }} }}
                  comments {{ totalCount }}
@@ -794,9 +862,9 @@ impl<T: TokenSource> WorkClient<T> {
     ) -> Result<Fetched<Option<Milestone>>, WorkError> {
         let answers = self
             .batched(issues, ISSUE_BATCH, "", |issue| {
-                repository(
+                Field::repository(
                     &issue.repo,
-                    &format!(
+                    format!(
                         "issue(number: {}) {{ milestone {{ title number state }} }}",
                         issue.number
                     ),
@@ -839,13 +907,15 @@ impl<T: TokenSource> WorkClient<T> {
             .collect();
         let answers = self
             .batched(pulls, PR_BATCH, "", |pr| {
-                repository(
+                Field::pull_with_parent(
                     &pr.repo,
+                    pr.number,
+                    "nameWithOwner fullDatabaseId isPrivate visibility ",
                     &format!(
-                        "pullRequest(number: {}) {{ state createdAt closedAt mergedAt author {{ login }}{reviews} }}",
-                        pr.number
+                        "number state createdAt closedAt mergedAt author {{ login }}{reviews}"
                     ),
                 )
+                .history()
             })
             .await?;
         let mut fetched = Fetched::default();
@@ -900,10 +970,10 @@ impl<T: TokenSource> WorkClient<T> {
             .collect();
         let answers = self
             .batched(&keys, REACH_BATCH, "", |key| match key {
-                ReachKey::Repo(repo) => repository(repo, "id isPrivate"),
-                ReachKey::Owner(login) => {
-                    format!("repositoryOwner(login: {}) {{ id }}", literal(login))
+                ReachKey::Repo(repo) => {
+                    Field::repository(repo, "id isPrivate nameWithOwner fullDatabaseId visibility")
                 }
+                ReachKey::Owner(login) => Field::owner(login, "id"),
             })
             .await?;
         let mut reach = Reach::default();

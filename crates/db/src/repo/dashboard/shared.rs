@@ -174,17 +174,6 @@ impl Dashboard<'_> {
         .await?)
     }
 
-    /// Record explicit denials for the reader's dashboard items.
-    pub async fn deny_sources(
-        &self,
-        tenant: &str,
-        user: &str,
-        sources: &std::collections::BTreeSet<ItemKey>,
-    ) -> Result<(), DbError> {
-        let keys = sources.iter().map(|key| key.as_str().to_owned()).collect();
-        self.record_source_denials(tenant, user, &keys).await
-    }
-
     /// The caller resolved these item keys or immutable source markers under the reader's credential.
     async fn record_source_denials(
         &self,

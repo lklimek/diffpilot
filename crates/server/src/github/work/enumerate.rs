@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::batch::{literal, query};
+use super::access::Field;
+use super::batch::literal;
 use super::client::{TokenSource, WorkClient, WorkError};
 use super::details::{Count, HistoryPr, Login, Name, Nodes, ReviewRequest};
 use super::search::{Candidates, IssueCandidate, IssueRelation, PrRelation};
@@ -165,13 +166,13 @@ impl<T: TokenSource> WorkClient<T> {
     /// `path` leads from it to the connection.
     async fn all_nodes<N: DeserializeOwned>(
         &self,
-        lookup: impl Fn(&str) -> String,
+        lookup: impl Fn(&str) -> Field,
         path: &[&str],
     ) -> Result<Vec<N>, WorkError> {
         let mut nodes = Vec::new();
         let mut after = String::new();
         loop {
-            let mut data = self.graphql(&query("", &[lookup(&after)])).await?;
+            let mut data = self.fields("", &[lookup(&after)], 1).await?.fields;
             let mut connection = data.remove("a0").unwrap_or(Value::Null);
             for key in path {
                 connection = connection[*key].take();
@@ -215,13 +216,7 @@ impl<T: TokenSource> WorkClient<T> {
         for owner in owners {
             let listed = self
                 .all_nodes::<ActiveRepo>(
-                    |after| {
-                        format!(
-                            "repositoryOwner(login: {}) {{ repositories(first: 100, isArchived: false{after}) {{ \
-                             pageInfo {{ hasNextPage endCursor }} nodes {{ nameWithOwner pushedAt }} }} }}",
-                            literal(owner)
-                        )
-                    },
+                    |after| Field::owner_repositories(owner, after, "pushedAt"),
                     &["repositories"],
                 )
                 .await;
@@ -294,14 +289,15 @@ impl<T: TokenSource> WorkClient<T> {
         let mut after = String::new();
         for page_number in 1..=self.authored_pages {
             let lookup = format!(
-                "repository(owner: {}, name: {}) {{ nameWithOwner pullRequests(first: {}, orderBy: {{field: \
+                "nameWithOwner fullDatabaseId isPrivate visibility pullRequests(first: {}, orderBy: {{field: \
                  UPDATED_AT, direction: DESC}}{after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ number \
-                 state createdAt updatedAt closedAt mergedAt author {{ login }} }} }} }}",
-                literal(&repo.owner),
-                literal(&repo.name),
+                 state createdAt updatedAt closedAt mergedAt author {{ login }} }} }}",
                 self.page_size
             );
-            let mut data = self.graphql(&query("", &[lookup])).await?;
+            let mut data = self
+                .fields("", &[Field::repository(repo, lookup).history()], 1)
+                .await?
+                .fields;
             let mut repository = data.remove("a0").unwrap_or(Value::Null);
             read.name = repository["nameWithOwner"].as_str().map(str::to_owned);
             let connection = repository["pullRequests"].take();
@@ -360,14 +356,8 @@ impl<T: TokenSource> WorkClient<T> {
         for owner in owners {
             let listed = self
                 .all_nodes::<OwnerRepo>(
-                    |after| {
-                        format!(
-                            "repositoryOwner(login: {}) {{ repositories(first: 100, isArchived: false{after}) {{ \
-                             pageInfo {{ hasNextPage endCursor }} nodes {{ nameWithOwner \
-                             pullRequests(states: OPEN) {{ totalCount }} issues(states: OPEN) {{ totalCount }} }} }} }}",
-                            literal(owner)
-                        )
-                    },
+                    |after| Field::owner_repositories(owner, after,
+                        "pullRequests(states: OPEN) { totalCount } issues(states: OPEN) { totalCount }"),
                     &["repositories"],
                 )
                 .await;
@@ -415,11 +405,12 @@ impl<T: TokenSource> WorkClient<T> {
         let mut found = Candidates::default();
         let lookup = |connection: &'static str, nodes: &'static str| {
             move |after: &str| {
-                format!(
-                    "repository(owner: {}, name: {}) {{ {connection}(states: OPEN, first: 50{after}) {{ \
-                     pageInfo {{ hasNextPage endCursor }} nodes {{ {nodes} }} }} }}",
-                    literal(&repo.owner),
-                    literal(&repo.name)
+                Field::repository(
+                    repo,
+                    format!(
+                        "{connection}(states: OPEN, first: 50{after}) {{ \
+                     pageInfo {{ hasNextPage endCursor }} nodes {{ {nodes} }} }}"
+                    ),
                 )
             }
         };

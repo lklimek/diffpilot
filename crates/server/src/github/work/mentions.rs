@@ -1,6 +1,6 @@
 //! Bounded conversation windows, isolated from the large ranking detail query.
 
-use super::batch::literal;
+use super::access::Field;
 use super::{
     Actor, Comment, Fetched, ItemRef, Nodes, ReviewNode, ReviewThread, TokenSource, WorkClient,
     WorkError,
@@ -94,11 +94,9 @@ impl<T: TokenSource> WorkClient<T> {
     ) -> Result<Fetched<IssueDiscussion>, WorkError> {
         let answers = self
             .batched(items, 1, "", |item| {
-                format!(
-                    "repository(owner: {}, name: {}) {{ issue(number: {}) {{ {DISCUSSION} }} }}",
-                    literal(&item.repo.owner),
-                    literal(&item.repo.name),
-                    item.number
+                Field::repository(
+                    &item.repo,
+                    format!("issue(number: {}) {{ {DISCUSSION} }}", item.number),
                 )
             })
             .await?;
@@ -128,10 +126,11 @@ impl<T: TokenSource> WorkClient<T> {
         &self,
         items: &[ItemRef],
     ) -> Result<Fetched<PullDiscussion>, WorkError> {
-        let answers = self.batched(items, 1, "", |item| format!(
-            "repository(owner: {}, name: {}) {{ pullRequest(number: {}) {{ isDraft {DISCUSSION} {REVIEWS} }} }}",
-            literal(&item.repo.owner), literal(&item.repo.name), item.number
-        )).await?;
+        let answers = self
+            .batched(items, 1, "", |item| {
+                Field::pull(item, format!("isDraft {DISCUSSION} {REVIEWS}"))
+            })
+            .await?;
         let mut result = Fetched::default();
         for (item, value) in answers.resolved {
             match serde_json::from_value::<PullDiscussion>(value["pullRequest"].clone()) {
