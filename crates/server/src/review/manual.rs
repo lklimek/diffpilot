@@ -401,6 +401,117 @@ async fn prepare_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn admission() -> Admitted {
+        let response: contracts::api::pr::ResolvePrResponse = serde_json::from_str(include_str!(
+            "../../../../fixtures/pr-482/api-seed/default/pr-resolve.json"
+        ))
+        .unwrap();
+        Admitted {
+            revision: Revision::Manual {
+                tenant: "reader".into(),
+                pr_id: 1,
+                repo_github_id: 1,
+                base_tip: response.pr.base_sha.clone(),
+                head: response.pr.head_sha.clone(),
+            },
+            pr: response.pr,
+            pr_id: 1,
+            repo_github_id: 1,
+            checked_at: Instant::now(),
+            code: Entry::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn symbol_admission_gives_simultaneous_readers_one_wait_each() {
+        use crate::pipeline::navigation::reserve_on;
+        let admitted = admission();
+        let views = Views::default();
+        views.publish(
+            admitted.revision.clone(),
+            Arc::new(Prepared {
+                base_sha: admitted.pr.base_sha.clone(),
+                mirror: Default::default(),
+                visibility: Visibility::default(),
+            }),
+        );
+        let slots = Arc::new(Semaphore::new(0));
+        let reserve = || reserve_on(&slots, admitted.symbol_turn(&views));
+        let start = Instant::now();
+        let (first, second) = tokio::join!(reserve(), reserve());
+        assert!(matches!(first, Err(MirrorError::Timeout { .. })));
+        assert!(matches!(second, Err(MirrorError::Timeout { .. })));
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        assert!(matches!(
+            admitted.symbol_turn(&views).await,
+            SymbolTurn::Ready(_)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_symbol_wait_shares_one_deadline_for_election_and_permit() {
+        use crate::pipeline::navigation::reserve_on;
+        let admitted = admission();
+        let views = Views::default();
+        let slots = Arc::new(Semaphore::new(0));
+        let initializer = admitted.code.gate.lock().await;
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(initializer);
+        };
+        let start = Instant::now();
+        let (result, ()) = tokio::join!(reserve_on(&slots, admitted.symbol_turn(&views)), release);
+        assert!(matches!(result, Err(MirrorError::Timeout { .. })));
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        assert!(admitted.code.gate.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_initializer_keeps_its_slot_and_duplicate_reuses_its_code() {
+        use crate::pipeline::navigation::{finish, reserve_on};
+        let admitted = admission();
+        let views = Views::default();
+        let slots = Arc::new(Semaphore::new(2));
+        let reserve = || reserve_on(&slots, admitted.symbol_turn(&views));
+        let (SymbolTurn::Prepare(turn), permit) = reserve().await.unwrap() else {
+            panic!("cold revision")
+        };
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let entry = admitted.code.clone();
+        let code = Code {
+            view: Arc::new(Prepared {
+                base_sha: admitted.pr.base_sha.clone(),
+                mirror: Default::default(),
+                visibility: Visibility::default(),
+            }),
+            files: vec![],
+            prepass: analysis::prepass::prepass(&admitted.pr.repo, &[], &[], &|_, _| None).unwrap(),
+        };
+        let request = tokio::spawn(finish(permit, async move {
+            entry
+                .get_or_prepare(Arc::new(Semaphore::new(1)), Some(turn), async move {
+                    started.send(()).unwrap();
+                    gate.await.unwrap();
+                    Ok(code)
+                })
+                .await
+                .unwrap()
+        }));
+        running.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let duplicate = reserve();
+        tokio::pin!(duplicate);
+        assert!(futures::poll!(&mut duplicate).is_pending());
+        assert_eq!(slots.available_permits(), 1);
+        release.send(()).unwrap();
+        let (turn, _permit) = duplicate.await.unwrap();
+        assert!(matches!(turn, SymbolTurn::Ready(_)));
+        assert!(views.ready(&admitted.revision).is_some());
+        assert!(admitted.code.gate.try_lock().is_ok());
+    }
+
     #[tokio::test]
     async fn duplicate_cold_request_leaves_the_other_preparation_slot_free() {
         let slots = Arc::new(Semaphore::new(2));
