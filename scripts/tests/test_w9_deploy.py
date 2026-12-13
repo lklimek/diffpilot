@@ -39,6 +39,7 @@ INNER
         "services": {
             "launcher": {
                 "network_mode": "none",
+                "depends_on": {"worker-image": {}, "fetch-image": {}},
                 "volumes": [{"target": "/var/run/docker.sock"}],
                 "environment": {
                     "SR_WORKER_IMAGE": "fake@sha256:abc",
@@ -57,6 +58,21 @@ INNER
         },
         "networks": {"worker": {"internal": True}, "judge": {"internal": True}},
     }
+    for service, image in (
+        ("worker-image", "fake@sha256:abc"),
+        ("fetch-image", "fake@sha256:def"),
+    ):
+        config["services"][service] = {
+            "image": image,
+            "entrypoint": ["/bin/sleep", "infinity"],
+            "restart": "unless-stopped",
+            "pull_policy": "never",
+            "network_mode": "none",
+            "read_only": True,
+            "user": "10002:10002",
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+        }
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps(config))
     for selected in ("SR_STACK_TMPDIR", "RUNNER_TEMP", "TMPDIR"):
