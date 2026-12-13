@@ -373,7 +373,13 @@ impl<'a> Ranking<'a> {
                         .current(key, p, self.state.dashboard.now())
                 });
                 by_key.get(key).is_some_and(|c| {
-                    shared::usable_record_at(c, row, verified.map(|p| p.repository_id))
+                    shared::usable_record_at(
+                        c,
+                        row,
+                        verified.map(|p| p.repository_id).or_else(|| {
+                            invalid.verified_repository(key, self.state.dashboard.now())
+                        }),
+                    )
                 })
             });
             self.reader_only.extend(rows.iter().filter_map(|r| {
@@ -734,14 +740,15 @@ impl<'a> Ranking<'a> {
 
     fn reserved_pull(&self, queued: &Queued) -> Option<db::repo::dashboard::ReservedPull> {
         let neutral = queued.neutral.as_ref()?;
-        let verified_repository = self
+        let proof = self
             .reader_only
             .get(&queued.item.key)
             .and_then(Option::as_ref)
-            .map(|proof| proof.repository_id);
+            .filter(|_| neutral.repository_id.is_none());
         Some(db::repo::dashboard::ReservedPull {
-            identity: neutral.identity(verified_repository)?,
-            reader_verified: neutral.repository_id.is_none(),
+            identity: neutral.identity(proof.map(|p| p.repository_id))?,
+            reader_verified: proof.is_some(),
+            proof: proof.cloned(),
         })
     }
 
@@ -823,6 +830,9 @@ impl<'a> Ranking<'a> {
                     &requested,
                 )
                 .await?;
+            self.counts.reused += self
+                .reuse_verified_payers(&mut queue, &local.grants)
+                .await?;
             self.reader_only
                 .extend(local.denied_targets.into_iter().map(|k| (k, None)));
             self.reader_only
@@ -869,6 +879,56 @@ impl<'a> Ranking<'a> {
             .into_iter()
             .filter(|q| !imported.contains(&q.item.key))
             .collect())
+    }
+
+    /// Reconsider payer rows missed before the authenticated read supplied a partial PR's repository ID.
+    async fn reuse_verified_payers(
+        &self,
+        queue: &mut Vec<Queued>,
+        grants: &HashMap<ItemKey, TargetProof>,
+    ) -> Result<u32, DbError> {
+        let targets: HashMap<_, _> = queue
+            .iter()
+            .filter(|q| q.new && !q.requested)
+            .filter_map(|q| {
+                Some((
+                    q.item.key.clone(),
+                    (q.neutral.as_ref()?, grants.get(&q.item.key)?),
+                ))
+            })
+            .collect();
+        let keys: Vec<_> = targets.keys().cloned().collect();
+        let (tenant, user) = self.scope();
+        let dashboard = self.state.db.dashboard();
+        let mut reused = HashSet::new();
+        let mut outdated = HashSet::new();
+        for row in dashboard.judgements(tenant, user, &keys).await? {
+            let Some(&(neutral, proof)) = targets.get(&row.item_key) else {
+                continue;
+            };
+            if proof.expires_at <= self.state.dashboard.now()
+                || !neutral.can_renew(&row, proof)
+                || body_of(&row).is_none()
+                || !dashboard
+                    .renew_payer_binding(tenant, user, &row, proof)
+                    .await?
+            {
+                continue;
+            }
+            if self.run.mode == RankMode::ScanWithRejudge && !fresh(&row, &neutral.fingerprint()) {
+                outdated.insert(row.item_key);
+            } else {
+                reused.insert(row.item_key);
+            }
+        }
+        queue.retain_mut(|q| {
+            if outdated.contains(&q.item.key) {
+                q.new = false;
+                q.force = true;
+            }
+            !reused.contains(&q.item.key)
+        });
+        Ok(count(reused.len()))
     }
 
     /// Take immediately available work first. Only if every remaining key is held do we wait
@@ -1508,16 +1568,18 @@ impl<'a> Ranking<'a> {
         let model = spec.model.model;
         let now = self.state.dashboard.now();
         let (tenant, user) = self.scope();
-        let mut sources = self
+        let sources = self
             .state
             .db
             .dashboard()
             .reserved_sources(tenant, user, job)
-            .await?
+            .await?;
+        let (mut pulls, todos) = sources
+            .map(|s| (s.pulls, Some(s.todos)))
             .unwrap_or_default();
         if valid
             .iter()
-            .any(|(q, _)| q.neutral.is_some() && !sources.pulls.contains_key(&q.item.key))
+            .any(|(q, _)| q.neutral.is_some() && !pulls.contains_key(&q.item.key))
         {
             return Err(RankError::DifferentJob);
         }
@@ -1527,8 +1589,11 @@ impl<'a> Ranking<'a> {
             .map(|(queued, answer)| {
                 let mut body = Body::of(answer, &queued.item, self.language);
                 body.todo_source.clone_from(&singleton_todo);
-                body.pull_identity = sources.pulls.remove(&queued.item.key).map(|p| p.identity);
-                body.todo_sources.clone_from(&sources.todos);
+                if let Some(pull) = pulls.remove(&queued.item.key) {
+                    body.pull_identity = Some(pull.identity);
+                    body.pull_proof = pull.proof;
+                }
+                body.todo_sources.clone_from(&todos);
                 let body = serde_json::to_value(body)?;
                 if (public_sources.is_some() || private_sources.is_some())
                     && let Some(n) = &queued.neutral
@@ -1849,9 +1914,13 @@ async fn judgements(
                     .import_deadlines
                     .get(&r.item_key)
                     .is_none_or(|at| *at > state.dashboard.now())
-                && asked
-                    .get(&r.item_key)
-                    .is_some_and(|c| shared::usable_record(c, r))
+                && asked.get(&r.item_key).is_some_and(|c| {
+                    shared::usable_record_at(
+                        c,
+                        r,
+                        invalid.verified_repository(&r.item_key, state.dashboard.now()),
+                    )
+                })
         })
         .map(|r| (r.item_key.clone(), r))
         .collect();
@@ -1985,21 +2054,24 @@ pub(super) async fn request_rejudge(
         .await?
         .into_iter()
         .next();
-    let mut record = previous
-        .clone()
-        .filter(|r| shared::usable_record(candidate, r));
     let observed = shared::public_observations(&snapshot);
-    let invalid = shared::invalid_imports(
+    let admission = shared::invalid_imports(
         state,
         scope,
         &candidates,
-        record.as_slice(),
+        previous.as_slice(),
         &observed,
         None,
     )
-    .await?
-    .affected
-    .contains(key);
+    .await?;
+    let mut record = previous.clone().filter(|r| {
+        shared::usable_record_at(
+            candidate,
+            r,
+            admission.verified_repository(key, state.dashboard.now()),
+        )
+    });
+    let invalid = admission.affected.contains(key);
     if localize
         && invalid
         && candidate
@@ -2073,6 +2145,18 @@ pub(super) async fn request_rejudge(
             if record.is_none() {
                 record = previous
                     .filter(|r| shared::usable_record_at(candidate, r, Some(proof.repository_id)));
+            }
+            if n.repository_id.is_none()
+                && let Some(row) = &record
+                && n.can_renew(row, &proof)
+                && dashboard
+                    .renew_payer_binding(tenant, user, row, &proof)
+                    .await?
+                && localize
+                && candidate_fresh(row, candidate)
+                && body_of(row).is_some()
+            {
+                return Ok(false);
             }
             authorization = Some(proof);
         }
@@ -2216,11 +2300,6 @@ pub(crate) async fn capped_count(
         .collect();
     let keys: Vec<_> = capped_candidates.keys().cloned().collect();
     let mut judged = state.db.dashboard().judgements(tenant, user, &keys).await?;
-    judged.retain(|row| {
-        capped_candidates
-            .get(&row.item_key)
-            .is_some_and(|c| shared::usable_record(c, row))
-    });
     let invalid = shared::invalid_imports(
         state,
         &Scope {
@@ -2233,6 +2312,15 @@ pub(crate) async fn capped_count(
         None,
     )
     .await?;
+    judged.retain(|row| {
+        capped_candidates.get(&row.item_key).is_some_and(|c| {
+            shared::usable_record_at(
+                c,
+                row,
+                invalid.verified_repository(&row.item_key, state.dashboard.now()),
+            )
+        })
+    });
     Ok(count(
         keys.len().saturating_sub(
             judged

@@ -4126,6 +4126,68 @@ async fn signed_replacement_fences_the_existing_sibling_import() {
 }
 
 #[tokio::test]
+async fn live_paid_partial_pull_survives_restart_and_renews_without_another_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.sqlite");
+    let (mut h, _, mut snap) = private_world_in(Db::open(&path).await.unwrap()).await;
+    snap.pull_requests.retain(|p| p.facts.number == 201);
+    snap.pull_requests[0].repository_id = None;
+    snap.pull_requests[0].private_observed_at = None;
+    let run = h.rank_private("u2", &snap).await;
+    assert_eq!(paid_ranking(&h, run).await.1, [key(201)]);
+    let at = h.state.dashboard.now();
+    h.state.db = Db::open(&path).await.unwrap();
+    h.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(at),
+        SCAN_LIMIT,
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    assert!(h.judgements("u2", &snap).await.contains_key(&key(201)));
+    let mut changed = snap.clone();
+    changed.pull_requests[0].facts.title.push('!');
+    assert!(h.judgements("u2", &changed).await.is_empty());
+    changed = snap.clone();
+    changed.pull_requests[0].denial_repository_id = Some(99);
+    assert!(h.judgements("u2", &changed).await.is_empty());
+
+    changed = snap.clone();
+    changed.pull_requests[0].auto_judge_blocked = true;
+    assert!(h.judgements("u2", &changed).await.is_empty());
+
+    h.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(at + SignedDuration::from_secs(605)),
+        SCAN_LIMIT,
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    assert!(h.judgements("u2", &snap).await.is_empty());
+    snap.scanned_at = h.state.dashboard.now();
+    let rerun = h.rank_private("u2", &snap).await;
+    assert!(paid_ranking(&h, rerun).await.1.is_empty());
+    assert!(h.judgements("u2", &snap).await.contains_key(&key(201)));
+    h.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(snap.scanned_at + SignedDuration::from_secs(605)),
+        SCAN_LIMIT,
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    assert!(h.judgements("u2", &snap).await.is_empty());
+    assert!(
+        !request_rejudge(&h.state, &scope("u2"), &key(201), true)
+            .await
+            .unwrap()
+    );
+    assert!(h.judgements("u2", &snap).await.contains_key(&key(201)));
+    h.db()
+        .queue_source_denials(DEFAULT_TENANT, "u2", ["github:42#201".to_owned()].into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(h.judgements("u2", &snap).await.is_empty());
+}
+
+#[tokio::test]
 async fn repository_denial_on_another_pr_fences_singleton_import_and_paid_publication() {
     for bound in [false, true] {
         check_partial_sibling("repo_denied", bound).await;

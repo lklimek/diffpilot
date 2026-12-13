@@ -52,13 +52,22 @@ const LOCAL_DATE: &str = "%Y-%m-%d";
 /// item, so "nothing changed, no job" stays cheap.
 const JUDGEMENTS_SQL: &str = "SELECT * FROM dashboard_judgements
     WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3))
+      AND (json_type(body, '$.todo_sources')='array'
+           OR (json_type(body, '$.todo_sources') IS NULL
+               AND NOT EXISTS (SELECT 1 FROM dashboard_private_pr_denials d
+               WHERE d.tenant_id=?1 AND d.user_id=?2
+                 AND (d.item_key='memcan:opt-out' OR d.item_key GLOB 'memcan:project:*'))
+               AND COALESCE((SELECT include_todos FROM dashboard_settings WHERE tenant_id=?1 AND user_id=?2), 1))
+           OR (item_key GLOB '*~pr~*' AND json_type(body,'$.pull_identity')='object'))
       AND NOT EXISTS (
-        SELECT 1 FROM json_each(COALESCE(body->'$.todo_sources', (
-            SELECT s.source_proof->'$.todos' FROM dashboard_sends s
-            WHERE s.tenant_id=?1 AND s.user_id=?2 AND s.job_id=dashboard_judgements.job_id
-        ))) task JOIN dashboard_private_pr_denials d ON d.tenant_id=?1 AND d.user_id=?2
-          AND d.item_key IN ('memcan:opt-out', 'memcan:project:' || (task.value->>'$.project'))
-          AND d.generation > (task.value->>'$.generation')
+        SELECT 1 FROM json_each(body, '$.todo_sources') task
+        WHERE NOT EXISTS (SELECT 1 FROM dashboard_settings s
+            WHERE s.tenant_id=?1 AND s.user_id=?2 AND s.include_todos=1
+              AND (EXISTS (SELECT 1 FROM json_each(s.memcan_extra_projects) WHERE value=task.value->>'$.project')
+                   OR EXISTS (SELECT 1 FROM json_each(s.repositories) WHERE value->>'$.repo.name'=task.value->>'$.project')))
+           OR EXISTS (SELECT 1 FROM dashboard_private_pr_denials d
+               WHERE d.tenant_id=?1 AND d.user_id=?2 AND d.generation > (task.value->>'$.generation')
+                 AND d.item_key IN ('memcan:opt-out', 'memcan:project:' || (task.value->>'$.project')))
       ) ORDER BY item_key";
 /// LLM judgements a user's refreshes started since a time made (index `dashboard_refreshes_by_user`).
 const JUDGED_SINCE_SQL: &str = "SELECT COALESCE(SUM(judged), 0) FROM dashboard_refreshes
@@ -373,6 +382,9 @@ pub struct ReservedPull {
     /// The authenticated live read supplied the absent repository ID in the snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reader_verified: bool,
+    /// Authenticated observation used when the repository was absent from the source snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<TargetProof>,
 }
 
 /// A paid prompt's sources, checked at reservation, claim and publication.
@@ -472,7 +484,7 @@ pub struct StoredJudgement {
     pub rejudge_requested_at: Option<Timestamp>,
 }
 /// Reader-local evidence for sending the stored target, independent of shared-answer eligibility.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetProof {
     /// Authenticated GitHub visibility. Older requests retain only a denial-routing identity.
     #[serde(default)]
@@ -1707,6 +1719,35 @@ impl Dashboard<'_> {
             .fetch_all(self.pool)
             .await?;
         rows.iter().map(judgement_of).collect()
+    }
+
+    /// Attaches fresh reader evidence only to the same payer's unchanged, original job.
+    pub async fn renew_payer_binding(
+        &self,
+        tenant: &str,
+        user: &str,
+        row: &StoredJudgement,
+        proof: &TargetProof,
+    ) -> Result<bool, DbError> {
+        let Some(job) = row.job_id else {
+            return Ok(false);
+        };
+        let updated = sqlx::query(
+            "UPDATE dashboard_judgements SET body=json_set(body,'$.pull_proof',json(?1))
+            WHERE tenant_id=?2 AND user_id=?3 AND item_key=?4 AND job_id=?5 AND input_fingerprint=?6
+            AND body->>'$.pull_identity.repository_id'=?7 AND body->>'$.pull_identity.node_id'=?8",
+        )
+        .bind(serde_json::to_string(proof)?)
+        .bind(tenant)
+        .bind(user)
+        .bind(row.item_key.as_str())
+        .bind(job.to_string())
+        .bind(&row.input_fingerprint)
+        .bind(proof.repository_id)
+        .bind(row.body["pull_identity"]["node_id"].as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     /// Immutable target identities attached to pending reader requests in a replaced snapshot.

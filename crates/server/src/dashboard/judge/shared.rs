@@ -108,15 +108,26 @@ impl Neutral {
         })
     }
 
+    pub fn matches_identity(&self, row: &StoredJudgement, verified: Option<i64>) -> bool {
+        let target = &row.body["pull_identity"];
+        self.node_id
+            .as_deref()
+            .is_some_and(|node| target["node_id"].as_str() == Some(node))
+            && self
+                .repository_id
+                .or(verified)
+                .is_some_and(|id| target["repository_id"].as_i64() == Some(id))
+    }
+
+    pub fn can_renew(&self, row: &StoredJudgement, proof: &TargetProof) -> bool {
+        row.job_id.is_some()
+            && self.matches_identity(row, Some(proof.repository_id))
+            && stored_fact_digest(row) == Some(proof.facts.as_str())
+    }
+
     /// Legacy neutral keys did not store facts independently of the model/profile.
     pub fn facts_changed(&self, record: &StoredJudgement) -> bool {
-        let previous = record
-            .input_fingerprint
-            .split_once(':')
-            .and_then(|(family, _)| family.rsplit_once('.'));
-        previous
-            .zip(self.family.rsplit_once('.'))
-            .is_some_and(|((_, old), (_, current))| old != current)
+        stored_fact_digest(record).is_some_and(|old| old != fact_digest(&self.family))
     }
 
     pub fn lookup_key(&self) -> (&ItemKey, &str) {
@@ -184,10 +195,6 @@ pub(super) fn prepare(
 
 /// Per-reader imports have no job. Keep only the same proven visibility/identity boundary,
 /// rejecting pre-provenance public sibling results. A payer's job follows the same immutable target.
-pub(super) fn usable_record(candidate: &Candidate<'_>, record: &StoredJudgement) -> bool {
-    usable_record_at(candidate, record, None)
-}
-
 pub(super) fn usable_record_at(
     candidate: &Candidate<'_>,
     record: &StoredJudgement,
@@ -205,16 +212,12 @@ pub(super) fn usable_record_at(
                     .is_some_and(|(old, _)| old == identity)
             });
     }
-    if let Some(neutral) = &candidate.neutral {
-        let Some(identity) = neutral.identity(verified_repository) else {
-            return false;
-        };
-        let target = &record.body["pull_identity"];
-        if target["node_id"].as_str() != Some(identity.node_id.as_str())
-            || target["repository_id"].as_i64() != Some(identity.repository_id)
-        {
-            return false;
-        }
+    if candidate
+        .neutral
+        .as_ref()
+        .is_some_and(|n| !n.matches_identity(record, verified_repository))
+    {
+        return false;
     }
     record.job_id.is_some()
         || !record.input_fingerprint.contains(':')
@@ -242,6 +245,15 @@ pub(super) struct InvalidImports {
     pub import_deadlines: HashMap<ItemKey, Timestamp>,
     pub denied_targets: HashSet<ItemKey>,
     pub grants: HashMap<ItemKey, TargetProof>,
+}
+
+impl InvalidImports {
+    pub fn verified_repository(&self, key: &ItemKey, now: Timestamp) -> Option<i64> {
+        self.grants
+            .get(key)
+            .filter(|p| p.expires_at > now)
+            .map(|p| p.repository_id)
+    }
 }
 
 pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
@@ -293,7 +305,7 @@ pub(super) fn matches_public_sources(
     })
 }
 
-/// Recheck the sources from the original assessment before using a stored reader copy.
+/// Recheck persisted payer bindings and the original sources of shared reader copies.
 pub(super) async fn invalid_imports(
     state: &AppState,
     scope: &Scope,
@@ -348,9 +360,18 @@ pub(super) async fn invalid_imports(
             invalid.affected.insert(row.item_key.clone());
         }
     }
+    let payer_proofs: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            row.job_id?;
+            let proof = TargetProof::deserialize(row.body.get("pull_proof")?).ok()?;
+            Some((&row.item_key, proof))
+        })
+        .collect();
     let Some(floor) = admissions
         .iter()
         .map(|(_, a)| a.generation)
+        .chain(payer_proofs.iter().map(|(_, p)| p.generation))
         .chain(
             public
                 .iter()
@@ -365,6 +386,17 @@ pub(super) async fn invalid_imports(
         .dashboard()
         .denial_versions(&scope.tenant_id, &scope.user_id, floor)
         .await?;
+    if !payer_proofs.is_empty() {
+        let access = PrivateAccess::from_scan(candidates, None, floor, BTreeMap::new());
+        for (key, proof) in payer_proofs {
+            if !access.denied_targets.contains(key)
+                && proof.expires_at > state.dashboard.now()
+                && access.admitted(key, &proof, &versions)
+            {
+                invalid.grants.insert(key.clone(), proof);
+            }
+        }
+    }
     for (key, sources) in public {
         for (source, proof) in sources {
             if proof
@@ -494,6 +526,11 @@ fn target_proof(
         expires_at: expires_at(at),
         local: true,
     }
+}
+
+fn stored_fact_digest(row: &StoredJudgement) -> Option<&str> {
+    let (family, _) = row.input_fingerprint.split_once(':')?;
+    family.rsplit_once('.').map(|(_, facts)| facts)
 }
 
 fn fact_digest(family: &str) -> &str {

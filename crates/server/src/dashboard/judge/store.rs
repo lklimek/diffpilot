@@ -32,9 +32,12 @@ pub(super) struct Body {
     /// PR node and repository observed for the prompt, also retained on shared projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_identity: Option<PullIdentity>,
+    /// Payer-only live proof binding a partial snapshot to its repository and neutral facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_proof: Option<db::repo::dashboard::TargetProof>,
     /// Every TODO in the paid prompt, including siblings that may influence this answer.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub todo_sources: Vec<db::repo::dashboard::TodoSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_sources: Option<Vec<db::repo::dashboard::TodoSource>>,
     /// Complete provenance for a personal answer produced by a singleton TODO prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo_source: Option<db::repo::dashboard::TodoSource>,
@@ -97,9 +100,10 @@ impl Body {
             why: answer.why,
             next: answer.next,
             language: Some(language),
-            todo_sources: Vec::new(),
+            todo_sources: None,
             todo_source: None,
             pull_identity: None,
+            pull_proof: None,
         }
     }
 
