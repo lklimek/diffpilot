@@ -1,13 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, renderHook, screen, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import type { ReactNode } from "react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import fileSeed from "../../mocks/files-482.json";
 import { seedFor } from "../../mocks/fixtures";
 import { startMockServer } from "../../__tests__/screen";
-import type { AnalysisSummary, FilesResponse, LinesResponse, RangeQuery } from "../../api/generated/types";
+import type {
+  AnalysisSummary,
+  FilesResponse,
+  LinesResponse,
+  MeResponse,
+  RangeQuery,
+} from "../../api/generated/types";
 import {
   ChunkedCode,
   DiffCode,
@@ -228,3 +234,87 @@ it("looks up the base Rust path of a rename using its UTF-8 byte column", async 
     ["old.rs", "base", "7", "9"],
   ]);
 });
+
+it.each(
+  [
+    { precise: true, internal: true, keyboard: false },
+    { precise: true, internal: false, keyboard: true },
+    { precise: false, internal: true, keyboard: true },
+    { precise: false, internal: false, keyboard: false },
+  ].flatMap((options) => [false, true].map((switched) => ({ ...options, switched }))),
+)(
+  "checks the originating reader before opening a candidate ($precise, $internal, $keyboard, $switched)",
+  async ({ precise, internal, keyboard, switched }) => {
+    const { pr } = seedFor("default", "analysis") as AnalysisSummary;
+    const path = "src/wallet.rs";
+    const query = { path, side: "head" as const, from: 1, to: 1 };
+    const candidate = {
+      path,
+      label: "Wallet::open",
+      line: 9,
+      column: 3,
+      signature: "fn open()",
+      documentation: "",
+      in_files: internal,
+    };
+    const destination = document.createElement("a");
+    const follow = vi.spyOn(destination, "click").mockImplementation(() => {});
+    const tab = { opener: {}, document: { createElement: () => destination }, close: vi.fn() };
+    const open = vi.spyOn(window, "open").mockImplementation(() => tab as unknown as Window);
+    try {
+      server.use(
+        http.get("/api/v1/analyses/:id/lines", () =>
+          HttpResponse.json({
+            ...query,
+            total_lines: 1,
+            lines: ["wallet.open()"],
+            changed: [],
+            deleted: [],
+            moved: [],
+            comments: { scope: "in_diff", line_thread_ranges: [] },
+          }),
+        ),
+        http.get("/api/v1/analyses/:id/symbol", () =>
+          HttpResponse.json({
+            commit: pr.head_sha,
+            repository: pr.repo,
+            precise,
+            candidates: precise ? [candidate] : [{ ...candidate, label: "Other::open", line: 2 }, candidate],
+          }),
+        ),
+      );
+      show(<RangeCode ctx={{ ...ctx(), pr }} query={query} />);
+      const word = await screen.findByRole("button", { name: "Inspect open" });
+      word.focus();
+      await userEvent.keyboard("{Enter}");
+      const link = await screen.findByRole("link", { name: /Open Wallet::open/ });
+      if (switched) {
+        const me = seedFor("default", "me") as MeResponse;
+        server.use(
+          http.get("/api/v1/me", () => HttpResponse.json({ ...me, csrf_token: "replacement-reader" })),
+        );
+      }
+      if (keyboard) {
+        link.focus();
+        await userEvent.keyboard("{Enter}");
+      } else await userEvent.click(link);
+      if (switched) {
+        await waitFor(() => expect(tab.close).toHaveBeenCalledOnce());
+        expect(follow).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(follow).toHaveBeenCalledOnce());
+        expect(destination).toHaveAttribute(
+          "href",
+          expect.stringContaining(
+            internal ? "file=src%2Fwallet.rs&side=head&line=9" : `/blob/${pr.head_sha}/src/wallet.rs#L9`,
+          ),
+        );
+        expect(tab.close).not.toHaveBeenCalled();
+      }
+      expect(open).toHaveBeenCalledWith("about:blank", "_blank");
+      expect(link).not.toHaveAttribute("href");
+    } finally {
+      open.mockRestore();
+    }
+  },
+);

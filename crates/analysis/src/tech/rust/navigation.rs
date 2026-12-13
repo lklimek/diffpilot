@@ -1276,6 +1276,16 @@ fn receiver_type<'tree>(
         }
         let ty = binding.child_by_field_name("type")?;
         let form = Receiver::from_type(work, ty);
+        let ty = if binding.kind() == "parameter" && receiver::is_self_type(ty, s) {
+            associated_container(binding.parent()?.parent()?)
+                .filter(|item| {
+                    item.kind() == "impl_item" && item.child_by_field_name("trait").is_none()
+                })
+                .and_then(|item| item.child_by_field_name("type"))
+                .unwrap_or(ty)
+        } else {
+            ty
+        };
         if let Some((other, other_form)) = candidate
             && (form != other_form
                 || !type_path(work, path, ty, s)?.agrees(work, &type_path(work, path, other, s)?))
@@ -1451,9 +1461,11 @@ fn literal_doc(node: Node<'_>, s: &str) -> Option<String> {
         return None;
     }
     let raw = text(node, s);
-    let value = raw.get(raw.find('"')?.checked_add(1)?..raw.rfind('"')?)?;
+    let value = raw
+        .get(raw.find('"')?.checked_add(1)?..raw.rfind('"')?)?
+        .replace("\r\n", "\n");
     if node.kind() == "raw_string_literal" {
-        return Some(value.into());
+        return Some(value);
     }
     if node.kind() != "string_literal" {
         return None;

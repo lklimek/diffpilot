@@ -65,7 +65,9 @@ it("pins manual Files to both commits and drops an invalid destination", () => {
 });
 
 it("reserves the tab synchronously and navigates only to a single precise destination", async () => {
-  const tab = { opener: {}, location: { replace: vi.fn() }, close: vi.fn() };
+  const destination = document.createElement("a");
+  const follow = vi.spyOn(destination, "click").mockImplementation(() => {});
+  const tab = { opener: {}, document: { createElement: () => destination }, close: vi.fn() };
   const open = vi.spyOn(window, "open").mockImplementation(() => tab as unknown as Window);
   try {
     const result = symbolLinks(pr, "a", "head", reply);
@@ -79,11 +81,12 @@ it("reserves the tab synchronously and navigates only to a single precise destin
         throw Error("Session changed");
       }),
     ).rejects.toThrow("Session changed");
-    expect(tab.location.replace).not.toHaveBeenCalled();
+    expect(follow).not.toHaveBeenCalled();
     expect(tab.close).toHaveBeenCalledOnce();
     tab.close.mockClear();
     await lookupDefinition(true, fetch, () => {});
-    expect(tab.location.replace).toHaveBeenCalledWith(result.candidates[0]!.href);
+    expect(follow).toHaveBeenCalledOnce();
+    expect(destination).toHaveAttribute("href", result.candidates[0]!.href);
     await lookupDefinition(
       true,
       async () => ({ ...result, precise: false }),

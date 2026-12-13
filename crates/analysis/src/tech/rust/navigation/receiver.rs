@@ -31,6 +31,15 @@ impl Receiver {
     }
 }
 
+pub(super) fn is_self_type(ty: Node<'_>, s: &str) -> bool {
+    let base = if ty.kind() == "reference_type" {
+        ty.child_by_field_name("type")
+    } else {
+        Some(ty)
+    };
+    base.is_some_and(|node| node.kind() == "type_identifier" && text(node, s) == "Self")
+}
+
 /// A wrapped or nested receiver is eligible for a possible target only.
 pub(super) fn method_receiver(
     work: &Work,
@@ -56,12 +65,7 @@ pub(super) fn method_receiver(
         "self_parameter" => Some(Receiver::Value),
         "parameter" if first.child_by_field_name("pattern")?.kind() == "self" => {
             let ty = first.child_by_field_name("type")?;
-            let base = if ty.kind() == "reference_type" {
-                ty.child_by_field_name("type")?
-            } else {
-                ty
-            };
-            if base.kind() == "type_identifier" && text(base, s) == "Self" {
+            if is_self_type(ty, s) {
                 Receiver::from_type(work, ty)
             } else {
                 None

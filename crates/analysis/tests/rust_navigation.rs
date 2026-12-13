@@ -196,6 +196,63 @@ fn documented(){}"###;
     assert_eq!(q.local[0].documentation, "**Raw**\nŁA");
 }
 
+#[test]
+fn rustdoc_normalizes_crlf_before_decoding_attribute_escapes() {
+    let source =
+        "#[doc = \"First \\\r\n  paragraph.\"]\r\n#[doc = r\"Line\r\nbreak\"]\r\nfn documented(){}";
+    let target = precise_target(source, "documented()").unwrap();
+    assert_eq!((target.line, target.column), (5, 3));
+    assert_eq!(target.documentation, "First paragraph.\nLine\nbreak");
+}
+
+#[test]
+fn module_path_normalizes_crlf_before_decoding_attribute_escapes() {
+    let source = "#[path = \"nested/\\\r\n  actual.rs\"] mod api;\r\nfn run(){ api::pick(); }";
+    let (hits, complete) = lookup("src/lib.rs", source, "pick();").unwrap().resolve([
+        ("src/nested/actual.rs", "\r\npub fn pick(){}"),
+        ("src/api.rs", "pub fn pick(){}"),
+    ]);
+    assert!(complete);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        (hits[0].path.as_str(), hits[0].line),
+        ("src/nested/actual.rs", 2)
+    );
+}
+
+#[test]
+fn explicitly_self_typed_parameter_resolves_the_inherent_owner() {
+    for (receiver, annotation) in [
+        ("self", "Wallet"),
+        ("self", "Self"),
+        ("&self", "&Self"),
+        ("&mut self", "&mut Self"),
+    ] {
+        let source = format!(
+            "struct Wallet;\nimpl Wallet {{\n fn open({receiver}) -> u8 {{ 1 }}\n fn forward(value: {annotation}) -> u8 {{ value.open() }}\n}}"
+        );
+        let target = precise_target(&source, "open()").expect(annotation);
+        assert_eq!((target.label.as_str(), target.line), ("Wallet::open", 3));
+    }
+}
+
+#[test]
+fn explicitly_self_typed_parameter_keeps_trait_and_specialization_uncertainty() {
+    let source = r#"struct Wallet<T = bool>(T);
+trait Open { fn open(self); }
+impl Open for Wallet<u8> { fn open(self) {} }
+impl Wallet { fn open(self) {} }
+impl Wallet<u8> {
+    fn forward(value: Self) { value.open(); } // specialized
+    fn nested() {
+        trait Local: Open + Sized { fn forward(value: Self) { value.open(); } } // trait
+    }
+}"#;
+    for marker in ["open(); } // specialized", "open(); } } // trait"] {
+        assert!(precise_target(source, marker).is_none());
+    }
+}
+
 const OUTER_CONSTANT: &str = "struct A;
 impl A { fn pick(self) -> u8 { 1 } }
 trait Pick { fn pick(self) -> u8; }

@@ -16,7 +16,7 @@ const target = {
   signature: "fn run()",
   documentation: "**Examples** and `safe` <img src=x>",
   in_files: true,
-  href: "/review#lines?file=src/lib.rs&line=9",
+  open: vi.fn(async () => {}),
 };
 
 it("keeps the next row inspectable after a line comment describing delimiters in a partial hunk", () => {
@@ -141,7 +141,7 @@ it("looks up the exact UTF-8 column on explicit activation, preserves text and r
   const dialog = screen.getByRole("dialog", { name: "Rust definition" });
   expect(dialog).toHaveTextContent("Examples and safe <img src=x>");
   expect(dialog.querySelector("img")).toBeNull();
-  expect(screen.getByRole("link", { name: /Open api::run/ })).toHaveAttribute("target", "_blank");
+  expect(screen.getByRole("link", { name: /Open api::run/ })).not.toHaveAttribute("href");
 });
 
 it("requests direct navigation during the modified click", () => {
@@ -156,10 +156,7 @@ it("shows individual ambiguous candidates and explains an unavailable lookup", a
     .fn()
     .mockResolvedValueOnce({
       precise: false,
-      candidates: [
-        target,
-        { ...target, label: "other::run", href: "https://github.com/acme/fork/blob/sha/src/lib.rs#L20" },
-      ],
+      candidates: [target, { ...target, label: "other::run", line: 20 }],
     })
     .mockRejectedValueOnce(new Error("offline"));
   render(<SingleLine text="run(); next()" tokens={undefined} side="head" line={1} lookup={lookup} />);

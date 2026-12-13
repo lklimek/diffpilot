@@ -8,7 +8,7 @@ import { MAX_HIGHLIGHT_CHARS, type Token } from "./highlight";
 
 export type SymbolResult = {
   precise: boolean;
-  candidates: (SymbolCandidate & { href: string | null; viaBase?: boolean })[];
+  candidates: (SymbolCandidate & { open: (() => Promise<void>) | null; viaBase?: boolean })[];
 };
 export interface SymbolLookup {
   (side: LineSide, line: number, column: number, open?: boolean): Promise<SymbolResult>;
@@ -172,6 +172,8 @@ export function SymbolText({
       if (id === seq.current) setActive({ ...position, failed: true });
     }
   };
+  const navigationFailed = () =>
+    setActive((current) => (current && current === active ? { ...current, failed: true } : current));
   const rendered: ReactNode[] = [];
   let from = 0;
   const exact = tokens?.map((t) => t.content).join("") === text ? tokens : undefined;
@@ -216,7 +218,7 @@ export function SymbolText({
             e.preventDefault();
             e.stopPropagation();
             if (active?.anchor === e.currentTarget && active.result && !(e.ctrlKey || e.metaKey))
-              panel.current?.querySelector("a")?.focus();
+              panel.current?.querySelector("button")?.focus();
             else void inspect(e.currentTarget, column(), e.ctrlKey || e.metaKey);
           }
         }}
@@ -263,16 +265,22 @@ export function SymbolText({
                   <section key={`${c.path}:${c.line}:${c.column}`} className="space-y-1">
                     <pre className="whitespace-pre-wrap">{c.signature}</pre>
                     {c.documentation ? <Rustdoc text={c.documentation} /> : <p>No source Rustdoc.</p>}
-                    {c.href ? (
-                      <a
-                        href={c.href}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                    {c.open ? (
+                      <button
+                        type="button"
+                        role="link"
+                        onClick={() => void c.open?.().catch(navigationFailed)}
+                        onAuxClick={(event) => {
+                          if (event.button === 1) {
+                            event.preventDefault();
+                            event.currentTarget.click();
+                          }
+                        }}
                         className="text-accent underline"
                       >
                         Open {c.label} · {c.path}:{c.line}
                         {c.viaBase ? " · via base repository" : ""}
-                      </a>
+                      </button>
                     ) : (
                       <p>
                         {c.label} · {c.path}:{c.line} · Repository unavailable

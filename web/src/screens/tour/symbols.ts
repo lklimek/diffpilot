@@ -21,7 +21,7 @@ export function symbolLinks(
   revision: CodeRevision,
   side: LineSide,
   response: SymbolResponse,
-): SymbolResult {
+) {
   const commit = side === "base" ? pr.base_sha : pr.head_sha;
   if (response.commit !== commit || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(commit) || !validRepo(pr.repo))
     throw new Error("Source revision changed");
@@ -46,25 +46,44 @@ export function symbolLinks(
   };
 }
 
-/** A cold modified click reserves its tab during the browser gesture. */
-export async function lookupDefinition(
-  open: boolean | undefined,
-  fetch: () => Promise<SymbolResult>,
-  checkSession: (navigating: boolean) => void | Promise<void>,
-) {
+/** Reserve a blank tab during the browser gesture and discard it if validation fails. */
+async function withDefinitionTab<T>(open: boolean | undefined, action: (tab: Window | null) => Promise<T>) {
   const tab = open ? window.open("about:blank", "_blank") : null;
   if (tab) tab.opener = null;
   try {
-    const result = await fetch();
-    const href = result.precise && result.candidates.length === 1 && result.candidates[0]?.href;
-    await checkSession(Boolean(tab && href));
-    if (tab) {
-      if (href) tab.location.replace(href);
-      else tab.close();
-    }
-    return result;
+    return await action(tab);
   } catch (error) {
     tab?.close();
     throw error;
   }
+}
+
+export function lookupDefinition(
+  open: boolean | undefined,
+  fetch: () => Promise<ReturnType<typeof symbolLinks>>,
+  checkSession: (navigating: boolean) => void | Promise<void>,
+): Promise<SymbolResult> {
+  const navigate = async (tab: Window | null, href: string | null) => {
+    await checkSession(Boolean(tab && href));
+    if (!tab) return;
+    if (!href) {
+      tab.close();
+      return;
+    }
+    const link = tab.document.createElement("a");
+    link.href = href;
+    link.rel = "noreferrer";
+    link.click();
+  };
+  return withDefinitionTab(open, async (tab) => {
+    const { precise, candidates } = await fetch();
+    await navigate(tab, precise && candidates.length === 1 ? candidates[0]!.href : null);
+    return {
+      precise,
+      candidates: candidates.map(({ href, ...candidate }) => ({
+        ...candidate,
+        open: href ? () => withDefinitionTab(true, (reserved) => navigate(reserved, href)) : null,
+      })),
+    };
+  });
 }

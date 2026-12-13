@@ -106,13 +106,20 @@ for (const view of ["Files", "Flows"] as const) {
           "Builds the HTTP request",
         );
         const original = page.url();
-        const [opened] = await Promise.all([
-          page.waitForEvent("popup"),
-          word.click({ modifiers: ["Control"] }),
-        ]);
+        const activate = () => {
+          if (!classic) return word.click({ modifiers: ["Control"] });
+          const candidate = panel.getByRole("link");
+          return base ? candidate.click({ button: "middle" }) : candidate.press("Enter");
+        };
+        const [opened] = await Promise.all([page.waitForEvent("popup"), activate()]);
         await expect(opened).toHaveURL(
           new RegExp(`/files#lines\\?file=src%2Frpc%2Fclient.rs&side=${side}&line=${base ? 174 : 113}$`),
         );
+        expect(await opened.evaluate(() => [document.referrer, window.opener, history.length])).toEqual([
+          "",
+          null,
+          1,
+        ]);
         expect(page.url()).toBe(original);
         await opened.close();
       });
