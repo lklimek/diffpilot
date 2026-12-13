@@ -107,3 +107,33 @@ it("reserves the tab synchronously and navigates only to a single precise destin
     open.mockRestore();
   }
 });
+
+it.each([
+  ["disappeared", { ...reply, candidates: [] }],
+  ["moved on the same line", { ...reply, candidates: [{ ...candidate, column: 8 }] }],
+  ["lost the fork", { ...reply, repository: null }],
+  ["changed destination", { ...reply, candidates: [{ ...candidate, in_files: true }] }],
+  ["changed revision", { ...reply, commit: pr.base_sha }],
+  ["became unavailable", null],
+] satisfies [string, SymbolResponse | null][])(
+  "closes the reserved tab when the inspected definition %s",
+  async (_, refreshed) => {
+    const follow = vi.fn();
+    const tab = { opener: {}, document: { createElement: () => ({ click: follow }) }, close: vi.fn() };
+    const open = vi.spyOn(window, "open").mockImplementation(() => tab as unknown as Window);
+    try {
+      let source: SymbolResponse | null = reply;
+      const fetch = async () => {
+        if (!source) throw Error("offline");
+        return symbolLinks(pr, "a", "head", source);
+      };
+      const result = await lookupDefinition(false, fetch, () => {});
+      source = refreshed;
+      await expect(result.candidates[0]!.open!()).rejects.toThrow();
+      expect(tab.close).toHaveBeenCalledOnce();
+      expect(follow).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+    }
+  },
+);

@@ -64,13 +64,22 @@ it("reloads a pinned manual review at the new revision and drops the previous li
     expect(hash).toBe("");
     expect(screen.getByRole("region", review)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Reload Files" })).toBeNull();
+    // Finish the new review request before MSW resets this test's handlers.
+    const queryKey = ["pending-review", { revision: { head_sha: next.head_sha } }];
+    expect(client.getQueriesData({ queryKey })[0]?.[1]).toEqual(readStore("pendingReview"));
   });
 });
 
 it("rejects a definition link whose pinned revision was already stale on entry", async () => {
-  server.use(route("getPrFiles", () => HttpResponse.json({ ...initial, pr: next })));
+  const pending = vi.fn(() => HttpResponse.json(readStore("pendingReview")));
+  server.use(
+    route("getPrFiles", () => HttpResponse.json({ ...initial, pr: next })),
+    route("getPrPendingReview", pending),
+  );
   renderRoute(pinned);
   expect(
     await screen.findByText("This link points to an earlier revision of the pull request."),
   ).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Manual review" })).toBeNull();
+  expect(pending).not.toHaveBeenCalled();
 });

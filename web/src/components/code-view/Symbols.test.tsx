@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
 import { rustSymbolCode, rustSymbolRows } from "./rustSymbolCode";
@@ -165,6 +165,30 @@ it("shows individual ambiguous candidates and explains an unavailable lookup", a
   fireEvent.keyDown(screen.getByRole("button", { name: "Inspect next" }), { key: "Enter" });
   expect(await screen.findByText(/lookup unavailable/i)).toBeVisible();
 });
+
+it.each([false, true])(
+  "reports an open failure only for the current result (changed: %s)",
+  async (changed) => {
+    let fail!: (reason: Error) => void;
+    const opening = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    const lookup = vi
+      .fn()
+      .mockResolvedValueOnce({ precise: true, candidates: [{ ...target, open: () => opening }] })
+      .mockResolvedValueOnce({ precise: true, candidates: [{ ...target, label: "api::next" }] });
+    render(<SingleLine text="run(); next()" tokens={undefined} side="head" line={1} lookup={lookup} />);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect run" }));
+    fireEvent.click(await screen.findByRole("link", { name: /Open api::run/ }));
+    if (changed) {
+      fireEvent.click(screen.getByRole("button", { name: "Inspect next" }));
+      await screen.findByRole("link", { name: /Open api::next/ });
+    }
+    await act(async () => fail(Error("offline")));
+    if (changed) expect(screen.getByRole("link", { name: /Open api::next/ })).toBeVisible();
+    else expect(screen.getByText("Source lookup unavailable.")).toBeVisible();
+  },
+);
 
 it("accepts assistive activation without requiring pointer hover", async () => {
   const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));
