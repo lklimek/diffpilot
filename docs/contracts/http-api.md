@@ -1138,6 +1138,8 @@ POST requires session + CSRF and returns `DeviceLink`; DELETE requires session +
 explicit gateway unlink. Both GET routes require a session; status returns `CredentialStatus`, while link
 polling returns the staged view (an existing usable credential remains usable during replacement).
 Unsupported modes and extra secret/base-URL fields are rejected before contacting the gateway.
+Both views include an optional nullable `telemetry.link_generation` counter. Link and unlink advance it.
+Refreshing a token preserves it. A replacement link starts with fresh plan, quota and call observations.
 Both views include gateway link time, the last primary and secondary plan samples, server-computed payer UTC
 today/month usage and claimed/running container identities. Each window exposes `used_percent`, `resets_at`,
 and optional, nullable `window_minutes` and `observed_at` from the same observation. Older gateways may omit

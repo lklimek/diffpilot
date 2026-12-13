@@ -288,6 +288,8 @@ pub enum Completion {
 /// The job-token hash with the claim it was issued for, read in one statement so they belong together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobAuthorization {
+    /// Payer of the authenticated attempt, used to serialize quota settlement with account changes.
+    pub payer: contracts::ids::UserId,
     /// Immutable job kind selecting the protocol for this attempt.
     pub kind: JobKind,
     /// Hash of the current claim's job token; none before a claim and after a lease expiry.
@@ -1096,9 +1098,27 @@ impl Jobs<'_> {
         Ok(recorded)
     }
 
-    /// Stores the result of `result.attempt` and applies the matching transition; idempotent per attempt. In the
-    /// same transaction it records the LLM call outcome on the job's credential, pauses the credential after a
-    /// usage limit and marks it unusable after a credential failure, so a crash never keeps one without the other.
+    /// Current credential tenant and link generation if the active attempt crossed an account change.
+    /// A replay of an already settled result needs no gateway observation.
+    pub async fn replacement_quota_link(
+        &self,
+        job: JobId,
+        attempt: u32,
+    ) -> Result<Option<(String, u32)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT c.tenant_id, c.link_generation FROM jobs j JOIN llm_credentials c ON c.user_id=j.payer_id
+             WHERE j.id=? AND j.attempt=? AND j.state IN ('claimed','running') AND c.state='linked'
+               AND c.link_generation<>j.claimed_link_generation",
+        )
+        .bind(job.to_string())
+        .bind(attempt)
+        .fetch_optional(self.pool)
+        .await?)
+    }
+
+    /// Stores the result and job transition once per attempt. In the same transaction, updates call
+    /// health, quota pause and relink status only for the account link recorded at claim. The job
+    /// keeps its reported usage even if the payer has since linked a replacement account.
     pub async fn complete(
         &self,
         result: &JobResult,
@@ -1728,13 +1748,14 @@ impl Jobs<'_> {
     /// The token hash together with the attempt, state and lease it belongs to (one consistent read).
     pub async fn authorization(&self, job: JobId) -> Result<JobAuthorization, DbError> {
         let row = sqlx::query(
-            "SELECT kind, job_token_hash, attempt, state, lease_expires_at, cancel_requested FROM jobs WHERE id = ?",
+            "SELECT kind, payer_id, job_token_hash, attempt, state, lease_expires_at, cancel_requested FROM jobs WHERE id = ?",
         )
         .bind(job.to_string())
         .fetch_one(self.pool)
         .await?;
         let state: String = row.try_get("state")?;
         Ok(JobAuthorization {
+            payer: contracts::ids::UserId(row.try_get("payer_id")?),
             kind: parse_wire(row.try_get("kind")?, "jobs.kind")?,
             token_hash: row.try_get("job_token_hash")?,
             attempt: row.try_get("attempt")?,

@@ -42,6 +42,18 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub fn active_link(&self, link_generation: u32) -> bool {
+        self.link_generation == link_generation && self.bundle.is_some()
+    }
+
+    pub fn observe_reset(&mut self, reset: Option<i64>) {
+        let now = now();
+        let until = reset
+            .filter(|&t| t > now && contracts::time::Timestamp::from_second(t).is_some())
+            .unwrap_or(now + 1800);
+        self.resets_at = Some(self.resets_at.map_or(until, |existing| existing.max(until)));
+    }
+
     pub fn active_generation(&self, generation: u64) -> bool {
         self.generation == generation && self.bundle.is_some()
     }
@@ -263,14 +275,14 @@ impl Store {
         Ok(serde_json::from_str(clear.expose_secret())?)
     }
 
-    /// Completed usage belongs to the payer even after relinking. Call health belongs to the active generation.
+    /// Completed usage belongs to the payer even after relinking. Call health belongs to the active account link.
     pub async fn meter(
         self: &Arc<Self>,
         user: &UserId,
         key: &str,
         response: &str,
         usage: Usage,
-        generation: u64,
+        link_generation: u32,
     ) -> Result<(), Error> {
         usage
             .checked_add(Usage::default())
@@ -298,7 +310,7 @@ impl Store {
                     recorded_at: now(),
                 },
             );
-            if tx.record.active_generation(generation) {
+            if tx.record.active_link(link_generation) {
                 tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
                     at: contracts::time::Timestamp::now(),
                     status: contracts::job::result::LlmCallStatus::Working,

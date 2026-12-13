@@ -258,11 +258,15 @@ model repair. Flow tests pin both strict-schema and relink failures to a single 
 ## W6 approved account-status and conditional-settings amendments
 
 Coordinator-approved D13 completion (2026-11-24): `CredentialStatus.telemetry` is secret-free. The gateway
-reports `linked_at` only after committing the current link (refresh never changes it), and primary/secondary
+reports an optional, nullable `link_generation` that advances on link or unlink. Token refresh preserves it.
+Legacy links may omit this field. The gateway reports `linked_at` only after committing the current link
+(refresh never changes it), and primary/secondary
 `used_percent`, `resets_at` and optional `window_minutes` from the matching response headers
 (`x-codex-{primary,secondary}-{used-percent,reset-at,window-minutes}`). Each window retains one response's
 fields together with its gateway receipt time (`observed_at`). A response without that window preserves its
-last sample. Missing fields are nullable. Older records have no observation time. Relinking clears both windows.
+last sample. Missing fields are nullable. Older records have no observation time. Relinking clears both windows,
+the quota deadline and last call. Delayed responses from a previous link still contribute completed usage.
+A response across a token refresh on the same link can update call health and extend a quota deadline.
 No probe, login, refresh or token export is used to populate telemetry.
 
 The server adds `tokens_today` and `tokens_month` for the signed-in payer across memberships, using UTC calendar

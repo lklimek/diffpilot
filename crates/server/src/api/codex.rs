@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 type Locks = HashMap<UserId, Weak<Mutex<()>>>;
 static USERS: LazyLock<Mutex<Locks>> = LazyLock::new(Mutex::default);
 
-async fn lock(user: &UserId) -> tokio::sync::OwnedMutexGuard<()> {
+pub(super) async fn lock(user: &UserId) -> tokio::sync::OwnedMutexGuard<()> {
     let mutex = {
         let mut users = USERS.lock().await;
         users.retain(|_, value| value.strong_count() > 0);

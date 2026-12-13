@@ -254,7 +254,7 @@ impl Gateway {
                 etag.as_deref(),
             )
             .await?;
-        let generation = if response.status() == StatusCode::UNAUTHORIZED {
+        let (generation, link_generation) = if response.status() == StatusCode::UNAUTHORIZED {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let access = self.access(&user, Some(access.generation)).await?;
             response = self
@@ -290,14 +290,14 @@ impl Gateway {
                     StatusCode::UNAUTHORIZED,
                 ));
             }
-            access.generation
+            (access.generation, access.link_generation)
         } else {
-            access.generation
+            (access.generation, access.link_generation)
         };
         let status = response.status();
         let output_headers = response_headers(response.headers());
         if let Err(error) = self
-            .capture_limits(&user, generation, response.headers())
+            .capture_limits(&user, link_generation, response.headers())
             .await
         {
             if status.is_success() || status == StatusCode::NOT_MODIFIED {
@@ -345,7 +345,7 @@ impl Gateway {
         if !status.is_success() {
             let result = async {
                 let mut tx = self.store.lock(&user).await?;
-                if tx.record.active_generation(generation) {
+                if tx.record.active_link(link_generation) {
                     tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
                         at: contracts::time::Timestamp::now(),
                         status: contracts::job::result::LlmCallStatus::NotWorking {
@@ -359,12 +359,9 @@ impl Gateway {
                 if status == StatusCode::TOO_MANY_REQUESTS {
                     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                     let mut tx = self.store.lock(&user).await?;
-                    if tx.record.active_generation(generation) {
-                        tx.record.resets_at = Some(
-                            value
-                                .pointer("/error/resets_at")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(super::now() + 1800),
+                    if tx.record.active_link(link_generation) {
+                        tx.record.observe_reset(
+                            value.pointer("/error/resets_at").and_then(Value::as_i64),
                         );
                         tx.save()?;
                     }
@@ -465,7 +462,7 @@ impl Gateway {
                         }
                         return;
                     }
-                    if upstream_failed && let Ok(mut tx) = store.lock(&user).await && tx.record.active_generation(generation) {
+                    if upstream_failed && let Ok(mut tx) = store.lock(&user).await && tx.record.active_link(link_generation) {
                         tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
                             at: contracts::time::Timestamp::now(),
                             status: contracts::job::result::LlmCallStatus::NotWorking {
@@ -485,12 +482,7 @@ impl Gateway {
                                     | "spend_limit_exceeded"
                             )
                         ) {
-                            tx.record.resets_at = Some(
-                                event
-                                    .pointer("/response/error/resets_at")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(super::now() + 1800),
-                            );
+                            tx.record.observe_reset(event.pointer("/response/error/resets_at").and_then(Value::as_i64));
                         }
                         if tx.save().is_err() {
                             return;
@@ -499,7 +491,7 @@ impl Gateway {
                     if let Ok(Some((id, usage))) = completed
                         && !metered.contains(&id)
                     {
-                        if metered.len() >= 256 || store.meter(&user, &key, &id, usage, generation).await.is_err() {
+                        if metered.len() >= 256 || store.meter(&user, &key, &id, usage, link_generation).await.is_err() {
                             log_rejection("usage_accounting_failed");
                             if let Some(sender) = sender.take() {
                                 let _ = sender.send(Err(std::io::Error::other("model usage persistence failed"))).await;
@@ -534,7 +526,7 @@ impl Gateway {
     async fn capture_limits(
         &self,
         user: &UserId,
-        generation: u64,
+        link_generation: u32,
         headers: &HeaderMap,
     ) -> Result<(), Error> {
         let observed_at = contracts::time::Timestamp::now();
@@ -548,7 +540,7 @@ impl Gateway {
             .collect();
         if !limits.is_empty() {
             let mut tx = self.store.lock(user).await?;
-            if !tx.record.active_generation(generation) {
+            if !tx.record.active_link(link_generation) {
                 return Ok(());
             }
             tx.record.observe_limits(limits, observed_at);

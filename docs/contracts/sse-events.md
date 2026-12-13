@@ -32,7 +32,8 @@ their usual Authorization header.
   running {done,total} → finished | failed | paused | cancelled). `paused {resumes_at, done, total}` keeps the
   progress (`total` null before the plan) while a job waits for the usage limit: its own (`resumes_at` of the
   job) or its credential's, paused by any job (another analysis, an earlier round; `paused_until` of the
-  credential). When `resumes_at` passes, the state returns to planning/running. The stream stays open after a terminal state
+  credential). A deadline passing or a replacement account allows the job to requeue.
+  The state returns to planning/running once the current credential permits work. The stream stays open after a terminal state
   (re-analysis and Ask still emit) until the client closes it.
 - **Stage** (`planning`, `running`, `paused`: optional `stage {kind, flow?, part?, started_at}`): the stage of the
   analysis's live job, read from the jobs table on every summary (REST and SSE alike, so a reconnect snapshot

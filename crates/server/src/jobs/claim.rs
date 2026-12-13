@@ -137,7 +137,7 @@ pub async fn claim(
     if !resumed.is_empty() {
         tracing::info!(
             jobs = resumed.len(),
-            "paused jobs queued again after the usage limit reset"
+            "paused jobs queued again after a usage limit reset or account change"
         );
     }
     db.analyses().ack_session_drops(&request.retired).await?;

@@ -78,6 +78,9 @@ pub enum RunnerError {
     /// The task settling a private result stopped before it could acknowledge the runner.
     #[error("private translation settlement was interrupted")]
     SettlementInterrupted,
+    /// The replacement account's current quota could not be verified before settlement.
+    #[error("the gateway quota observation is unavailable")]
+    QuotaSync,
     /// The attempt's installation token could not be read for scrubbing.
     #[error("the job's installation token could not be read")]
     InstallationToken(#[from] TokenStoreError),
@@ -102,6 +105,7 @@ impl ApiErrorSource for RunnerError {
                 | ClaimError::StaleFlowContext { .. },
             )
             | Self::InstallationToken(_)
+            | Self::QuotaSync
             | Self::SettlementInterrupted => ApiErrorCode::Internal,
         }
     }
@@ -125,6 +129,7 @@ impl ApiErrorSource for RunnerError {
                 | ClaimError::StaleFlowContext { .. },
             )
             | Self::InstallationToken(_)
+            | Self::QuotaSync
             | Self::SettlementInterrupted => {
                 Cow::Borrowed("Something went wrong on the server. Try again later.")
             }
@@ -202,6 +207,7 @@ fn authorize_runner(state: &AppState, headers: &HeaderMap) -> Result<(), RunnerE
 /// A request authorised by a job token, bound to the attempt that token was issued for.
 #[derive(Debug)]
 struct Authorized {
+    payer: contracts::ids::UserId,
     kind: JobKind,
     job: JobId,
     attempt: u32,
@@ -239,6 +245,7 @@ async fn authorize_job(
         return Err(RunnerError::Unauthenticated);
     }
     Ok(Authorized {
+        payer: claim.payer,
         kind: claim.kind,
         job,
         attempt: claim.attempt,
@@ -500,6 +507,39 @@ async fn post_result(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The proxy can select a replacement account after claim. Only the gateway can say whether
+/// that account is paused. Serialize this observation with Settings, without holding a DB transaction.
+async fn quota_guard(
+    state: &AppState,
+    auth: &Authorized,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, RunnerError> {
+    let guard = super::codex::lock(&auth.payer).await;
+    if let Some((tenant, generation)) = state
+        .db
+        .jobs()
+        .replacement_quota_link(auth.job, auth.attempt)
+        .await?
+    {
+        let status = state
+            .config
+            .codex_gateway
+            .as_ref()
+            .ok_or(RunnerError::QuotaSync)?
+            .status(&auth.payer, false)
+            .await
+            .map_err(|_| RunnerError::QuotaSync)?;
+        if status.telemetry.link_generation.unwrap_or_default() < generation {
+            return Err(RunnerError::QuotaSync);
+        }
+        state
+            .db
+            .llm_credentials()
+            .put_status(&tenant, &auth.payer.0, &status)
+            .await?;
+    }
+    Ok(guard)
+}
+
 async fn apply_result(
     state: &AppState,
     auth: &Authorized,
@@ -530,7 +570,18 @@ async fn apply_result(
             *resets_at = accepted;
         }
     }
+    let quota = if matches!(result.outcome, JobOutcome::UsageLimited { .. }) {
+        let budget = std::time::Duration::from_secs(u64::from(LeaseTiming::V1.heartbeat_secs));
+        Some(
+            tokio::time::timeout(budget, quota_guard(state, auth))
+                .await
+                .map_err(|_| RunnerError::QuotaSync)??,
+        )
+    } else {
+        None
+    };
     let completion = state.db.jobs().complete(&result, now).await?;
+    drop(quota);
     if let Completion::Applied { state: job_state } = completion {
         if auth.kind == JobKind::TranslateComment
             && job_state == JobState::Succeeded
@@ -1271,6 +1322,171 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let job = harness.state.db.jobs().get(claimed.job).await.expect("get");
         assert_eq!((job.ready_output, job.result), (None, None));
+    }
+
+    async fn quota_harness(admin: &wiremock::MockServer) -> Harness {
+        let mut config = crate::config::tests::test_config();
+        config.codex_gateway = Some(
+            crate::gateway::client::Admin::new(
+                admin.uri().parse().unwrap(),
+                "fixture-admin".into(),
+            )
+            .unwrap(),
+        );
+        let state = AppState::with_queue(config, db::repo::Db::in_memory().await.unwrap());
+        let h = Harness {
+            app: runner_router(state.clone()),
+            state,
+        };
+        h.enqueue(CREDENTIAL).await;
+        h
+    }
+
+    async fn sync_link(h: &Harness, generation: u32) -> contracts::gateway::CredentialStatus {
+        let credentials = h.state.db.llm_credentials();
+        let mut status = credentials.status(CREDENTIAL).await.unwrap().unwrap();
+        status.telemetry.link_generation = Some(generation);
+        credentials
+            .put_status(db::repo::DEFAULT_TENANT, CREDENTIAL, &status)
+            .await
+            .unwrap();
+        status
+    }
+
+    fn limited(claimed: &Claimed, reset: Timestamp) -> JobResult {
+        let mut result = succeeded(claimed.job, 1);
+        result.outcome = JobOutcome::UsageLimited {
+            resets_at: Some(reset),
+        };
+        result.usage = Some(contracts::job::result::Usage {
+            input_tokens: 7,
+            ..Default::default()
+        });
+        result
+    }
+
+    #[tokio::test]
+    async fn quota_on_replacement_before_first_call_blocks_the_next_poll() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path as route},
+        };
+        let admin = MockServer::start().await;
+        let h = quota_harness(&admin).await;
+        sync_link(&h, 1).await;
+        let claimed = h.claim(CREDENTIAL).await;
+        let mut current = sync_link(&h, 2).await;
+        let reset = Timestamp::from_second(Timestamp::now().as_second() + 900).unwrap();
+        // The replacement observed the actual 429 after the last Settings sync.
+        current.paused_until = Some(reset);
+        Mock::given(method("GET"))
+            .and(route("/admin/credentials/u1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&current))
+            .expect(1)
+            .mount(&admin)
+            .await;
+        let result = limited(&claimed, reset);
+        let url = path(RUNNER_RESULT.path, claimed.job);
+        assert_eq!(
+            h.send(&url, Some(&claimed.token), &result).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, poll) = h
+            .send(
+                RUNNER_CLAIM.path,
+                Some(&h.secret()),
+                claim_request(CREDENTIAL),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            serde_json::from_value::<ClaimResponse>(poll)
+                .unwrap()
+                .claim
+                .is_none()
+        );
+        let active = h.state.db.llm_credentials().get(CREDENTIAL).await.unwrap();
+        assert_eq!(active.paused_until, Some(reset));
+        assert_eq!(h.state.db.jobs().get(claimed.job).await.unwrap().attempt, 1);
+    }
+
+    #[tokio::test]
+    async fn quota_relink_status_failure_retries_without_reapplying_usage() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let admin = MockServer::start().await;
+        let h = quota_harness(&admin).await;
+        sync_link(&h, 1).await;
+        let claimed = h.claim(CREDENTIAL).await;
+        sync_link(&h, 2).await;
+        let current = sync_link(&h, 3).await;
+        let result = limited(&claimed, Timestamp::now() + SignedDuration::from_hours(1));
+        let url = path(RUNNER_RESULT.path, claimed.job);
+        let unavailable = Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount_as_scoped(&admin)
+            .await;
+        assert!(
+            h.send(&url, Some(&claimed.token), &result)
+                .await
+                .0
+                .is_server_error()
+        );
+        drop(unavailable);
+        let job = h.state.db.jobs().get(claimed.job).await.unwrap();
+        assert!(job.result.is_none());
+        assert_eq!(job.state, JobState::Claimed);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&current))
+            .expect(1)
+            .mount(&admin)
+            .await;
+        for _ in 0..2 {
+            assert_eq!(
+                h.send(&url, Some(&claimed.token), &result).await.0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        let job = h.state.db.jobs().get(claimed.job).await.unwrap();
+        assert_eq!(job.result.unwrap().usage, result.usage);
+        assert_eq!(
+            h.state
+                .db
+                .llm_credentials()
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .paused_until,
+            None
+        );
+        let retry = h.claim(CREDENTIAL).await;
+        assert_eq!(retry.job, claimed.job);
+        assert_eq!(h.state.db.jobs().get(claimed.job).await.unwrap().attempt, 2);
+    }
+
+    #[tokio::test]
+    async fn matching_link_quota_settles_without_gateway_status() {
+        let admin = wiremock::MockServer::start().await;
+        let h = quota_harness(&admin).await;
+        sync_link(&h, 1).await;
+        let claimed = h.claim(CREDENTIAL).await;
+        let result = limited(&claimed, Timestamp::now() + SignedDuration::from_hours(1));
+        let url = path(RUNNER_RESULT.path, claimed.job);
+        assert_eq!(
+            h.send(&url, Some(&claimed.token), &result).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            h.state
+                .db
+                .llm_credentials()
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .paused_until
+                .is_some()
+        );
+        assert!(admin.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

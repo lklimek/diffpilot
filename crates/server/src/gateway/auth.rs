@@ -82,6 +82,7 @@ pub(super) struct Access {
     pub account: String,
     pub fedramp: bool,
     pub generation: u64,
+    pub link_generation: u32,
 }
 
 #[derive(Deserialize)]
@@ -459,6 +460,7 @@ fn model_access(record: &super::store::Record) -> Result<Access, Error> {
         account: bundle.account.clone(),
         fedramp: bundle.fedramp,
         generation: record.generation,
+        link_generation: record.link_generation,
     })
 }
 
@@ -716,7 +718,7 @@ impl Record {
         })
     }
 
-    fn replace_link(&mut self) -> Result<(), Error> {
+    pub(super) fn replace_link(&mut self) -> Result<(), Error> {
         self.link_generation = self.link_generation.checked_add(1).ok_or(Error::Usage)?;
         self.limits.clear();
         self.plan_windows.clear();
