@@ -173,7 +173,7 @@ export function SymbolText({
     }
   };
   const openCandidate = async (button: HTMLButtonElement, candidate: SymbolResult["candidates"][number]) => {
-    const id = seq.current;
+    const id = ++seq.current;
     try {
       await candidate.open?.();
     } catch {

@@ -185,6 +185,31 @@ it.each(["{Enter}", "[Space]"])("returns focus and retries with %s after a faile
   expect(open).toHaveBeenCalledOnce();
 });
 
+it("keeps the second candidate focused when the first open fails late", async () => {
+  const user = userEvent.setup();
+  let fail!: (reason: Error) => void;
+  const first = new Promise<void>((_, reject) => {
+    fail = reject;
+  });
+  const second = vi.fn(async () => {});
+  const lookup = async () => ({
+    precise: false,
+    candidates: [
+      { ...target, open: () => first },
+      { ...target, label: "other::run", line: 20, open: second },
+    ],
+  });
+  render(<SingleLine text="run()" tokens={undefined} side="head" line={1} lookup={lookup} />);
+  screen.getByRole("button", { name: "Inspect run" }).focus();
+  await user.keyboard("{Enter}{Enter}{Enter}{Tab}{Enter}");
+  const link = screen.getByRole("link", { name: /Open other::run/ });
+  expect(second).toHaveBeenCalledOnce();
+  expect(link).toHaveFocus();
+  await act(async () => fail(Error("offline")));
+  expect(link).toHaveFocus();
+  expect(screen.queryByText("Source lookup unavailable.")).toBeNull();
+});
+
 it.each([false, true])(
   "reports an open failure only for the current result (changed: %s)",
   async (changed) => {
