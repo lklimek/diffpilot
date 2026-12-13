@@ -546,7 +546,7 @@ it("keeps a P0 failure when a later update of another row succeeds first", async
       ({ params }) => new Promise<Response>((resolve) => replies.set(String(params.key), resolve)),
     ),
   );
-  const hook = renderHook(useP0Suppression, { wrapper: w });
+  const hook = renderHook(() => useP0Suppression(scope), { wrapper: w });
   const first = hook.result.current.mutateAsync({ key: "first", suppressed: true, scope });
   await waitFor(() => expect(replies.has("first")).toBe(true));
   const second = hook.result.current.mutateAsync({ key: "second", suppressed: true, scope });
