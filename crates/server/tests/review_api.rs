@@ -1140,7 +1140,10 @@ async fn cancelled_manual_preparation_and_analysis_share_two_slots_while_a_dupli
         (request, waiting, release)
     };
     let (reader, preparing, release_manual) = start_blocked(manual.clone());
-    preparing.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), preparing)
+        .await
+        .unwrap()
+        .unwrap();
     let duplicate = h.get(&manual);
     tokio::pin!(duplicate);
     assert!(
@@ -1158,17 +1161,21 @@ async fn cancelled_manual_preparation_and_analysis_share_two_slots_while_a_dupli
 
     let reads = diff_count::DiffReads::default();
     let subscriber = tracing_subscriber::registry().with(reads.clone());
-    let (status, _) = h.get(&second).with_subscriber(subscriber).await;
+    let (duplicate_result, third_result) =
+        tokio::join!(&mut duplicate, h.get(&second).with_subscriber(subscriber));
+    for (status, error) in [duplicate_result, third_result] {
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert_eq!(error["code"], "internal", "{error}");
+    }
     release_manual.send(()).unwrap();
     release_analysis.send(()).unwrap();
     assert_eq!(reader2.await.unwrap().0, StatusCode::OK);
-    assert_eq!(duplicate.await.0, StatusCode::OK);
+    assert_eq!(h.get(&manual).await.0, StatusCode::OK);
     assert_eq!(
         reads.count(),
         0,
         "a third cold preparation must wait for capacity"
     );
-    assert!(!status.is_success());
     assert_eq!(h.get(&second).await.0, StatusCode::OK);
 }
 
@@ -1433,6 +1440,7 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     pull["response"]["head"]["repo"] = Value::Null;
     Mock::given(method("GET"))
         .and(path("/api/repos/acme/node-client/pulls/482"))
+        .and(header("authorization", "Bearer ghu_test_u-alice"))
         .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
         .expect(1)
         .mount(&remote)
@@ -1445,7 +1453,9 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     let mut deleted_fork = definition;
     deleted_fork["repository"] = Value::Null;
     assert_eq!(again, deleted_fork);
-    assert_eq!(h.get(&analysis_symbol).await.1["repository"], Value::Null);
+    let (status, analysis_definition) = h.get(&analysis_symbol).await;
+    assert_eq!(status, StatusCode::OK, "{analysis_definition}");
+    assert_eq!(analysis_definition.get("repository"), Some(&Value::Null));
     assert_eq!(
         diffs.count(),
         before,
