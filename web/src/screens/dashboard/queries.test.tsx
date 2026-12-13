@@ -588,12 +588,14 @@ it("keeps real hide failures and clears them after another hide succeeds", async
 
 it("keeps a P0 failure when a later update of another row succeeds first", async () => {
   const { wrapper: w } = wrapper();
+  const targets = new Map<string, string[]>();
   const replies = new Map<string, (response: Response) => void>();
   server.use(
-    http.put(
-      "/api/v1/dashboard/items/:key/p0-suppression",
-      ({ params }) => new Promise<Response>((resolve) => replies.set(String(params.key), resolve)),
-    ),
+    http.put("/api/v1/dashboard/items/:key/p0-suppression", ({ params, request }) => {
+      const key = String(params.key);
+      targets.set(key, new URL(request.url).searchParams.getAll("target"));
+      return new Promise<Response>((resolve) => replies.set(key, resolve));
+    }),
   );
   const hook = renderHook(() => useP0Suppression(scope), { wrapper: w });
   const first = hook.result.current.mutateAsync({
@@ -610,6 +612,8 @@ it("keeps a P0 failure when a later update of another row succeeds first", async
     scope,
   });
   await waitFor(() => expect(replies.size).toBe(2));
+  expect(targets.get("first")).toEqual(["first-target"]);
+  expect(targets.get("second")).toEqual(["second-target"]);
   await act(async () => {
     replies.get("second")!(new HttpResponse(null, { status: 204 }));
     await second;
