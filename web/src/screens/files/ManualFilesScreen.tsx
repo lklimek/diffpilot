@@ -108,6 +108,7 @@ function Admission({
   reload: () => Promise<ManualFilesResponse | undefined>;
 }) {
   const location = useLocation();
+  const navigate = useNavigate();
   const [analysed] = useState(reply.analysis_id);
   const [opened, setOpened] = useState(reply);
   const pin = new URLSearchParams(location.search);
@@ -133,11 +134,14 @@ function Admission({
       scope={scope}
       checkFailed={checkFailed}
       outdated={stale || Boolean(reply.files.current_head && reply.files.current_head !== opened.pr.head_sha)}
-      onReload={async () => {
-        const fresh = await reload();
-        if (!fresh) return false;
+      reload={reload}
+      onReloaded={(fresh) => {
+        if ((pin.has("head_sha") || pin.has("base_sha")) && revisionKey(fresh) !== revisionKey(opened)) {
+          pin.set("head_sha", fresh.pr.head_sha);
+          pin.set("base_sha", fresh.pr.base_sha);
+          void navigate({ pathname: location.pathname, search: pin.toString(), hash: "" }, { replace: true });
+        }
         setOpened(fresh);
-        return true;
       }}
     />
   );
@@ -149,14 +153,16 @@ function ManualReview({
   scope,
   outdated,
   checkFailed,
-  onReload,
+  reload: readLatest,
+  onReloaded,
 }: {
   reply: ManualFilesResponse;
   login: string;
   scope: number;
   outdated: boolean;
   checkFailed: boolean;
-  onReload: () => Promise<boolean>;
+  reload: () => Promise<ManualFilesResponse | undefined>;
+  onReloaded: (fresh: ManualFilesResponse) => void;
 }) {
   const { pr, files, threads, threads_status: threadsStatus, analysis_id: analysis } = reply;
   const location = useLocation();
@@ -182,10 +188,7 @@ function ManualReview({
   const [showPending, setShowPending] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [writeRejected, setWriteRejected] = useState(false);
-  const reload = useMutation({
-    mutationFn: onReload,
-    onSuccess: (loaded) => loaded && setWriteRejected(false),
-  });
+  const reload = useMutation({ mutationFn: readLatest });
   const moved = outdated || writeRejected;
   const writesBlocked = moved || checkFailed;
   const [hideContextChanges, changeContextVisibility] = useHideContextChanges(login);
@@ -442,7 +445,15 @@ function ManualReview({
                 className={buttonClass("plain", true)}
                 aria-disabled={reload.isPending || undefined}
                 onClick={() => {
-                  if (!reload.isPending) reload.mutate();
+                  if (reload.isPending) return;
+                  reload.mutate(undefined, {
+                    onSuccess: (fresh) => {
+                      if (fresh) {
+                        setWriteRejected(false);
+                        onReloaded(fresh);
+                      }
+                    },
+                  });
                 }}
               >
                 {reload.isPending ? "Reloading Files…" : "Reload Files"}
@@ -450,7 +461,7 @@ function ManualReview({
             </Tooltip>
           }
         >
-          {reload.data === false && <p>Could not load the current revision. Try again.</p>}
+          {reload.isSuccess && !reload.data && <p>Could not load the current revision. Try again.</p>}
         </Banner>
       )}
       <Workspace
