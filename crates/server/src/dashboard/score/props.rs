@@ -204,7 +204,8 @@ proptest! {
             }
             prop_assert_eq!(p.points_tenths.is_none(), p.status == PartStatus::Pending);
             if p.status == PartStatus::Estimated {
-                prop_assert!(p.basis.starts_with(ESTIMATE), "{}", p.basis);
+                let prefix = if p.component == C::HumanWaiting { "local estimate: " } else { ESTIMATE };
+                prop_assert!(p.basis.starts_with(prefix), "{}", p.basis);
             }
         }
     }
