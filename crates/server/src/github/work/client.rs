@@ -371,6 +371,21 @@ impl<T: TokenSource> WorkClient<T> {
         kind: CallKind,
         build: impl Fn(&Client) -> RequestBuilder,
     ) -> Result<Response, WorkError> {
+        let result = self.send_attempts(kind, build).await;
+        if let Err(error) = &result
+            && error.sign_in_required()
+            && let Some(reader) = &self.access
+        {
+            reader.deny_sign_in().await?;
+        }
+        result
+    }
+
+    async fn send_attempts(
+        &self,
+        kind: CallKind,
+        build: impl Fn(&Client) -> RequestBuilder,
+    ) -> Result<Response, WorkError> {
         let mut last_search = match kind {
             CallKind::Search => Some(self.last_search.lock().await),
             CallKind::Other => None,

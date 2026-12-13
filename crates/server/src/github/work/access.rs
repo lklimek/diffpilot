@@ -714,6 +714,27 @@ impl ReaderAccess {
             bindings: Arc::new(Mutex::new(bindings)),
         }
     }
+    pub fn track_repositories(self, repositories: impl Iterator<Item = (RepoRef, i64)>) -> Self {
+        {
+            let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+            for (repo, id) in repositories {
+                let name = repo_name(&repo).to_ascii_lowercase();
+                bindings.names.entry(name.clone()).or_insert(id);
+                bindings.identities.entry(id).or_insert((name, None));
+                bindings.keys.entry(id).or_default();
+            }
+        }
+        self
+    }
+
+    pub(super) async fn deny_sign_in(&self) -> Result<(), WorkError> {
+        self.db
+            .queue_sign_in_denial(&self.tenant, &self.user)
+            .await
+            .map_err(|_| WorkError::Interrupted)??;
+        Ok(())
+    }
+
     pub fn tick(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::Relaxed)
     }

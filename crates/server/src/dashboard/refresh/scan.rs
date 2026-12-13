@@ -76,6 +76,14 @@ pub(super) async fn scan<T: TokenSource>(
     progress
         .step(ScanStepKey::SearchPrs, StepState::Running, None, None)
         .await?;
+    // Enumeration can also contribute issue text before the dedicated issue search.
+    let issue_generation = progress
+        .state()
+        .db
+        .dashboard()
+        .reader_generation(&progress.scope().tenant_id, &progress.scope().user_id)
+        .await?;
+    let issue_started_at = progress.now();
     let found = client.search_pull_requests(&logins).await?;
     notes.extend(found.notes);
     let mut candidates = found.candidates;
@@ -379,14 +387,15 @@ pub(super) async fn scan<T: TokenSource>(
         .denial_versions(
             &progress.scope().tenant_id,
             &progress.scope().user_id,
-            private_generation,
+            issue_generation,
         )
         .await?;
     let latest = versions
         .values()
         .copied()
         .max()
-        .unwrap_or(private_generation);
+        .unwrap_or(private_generation)
+        .max(private_generation);
     for pr in &mut pull_requests {
         let item = ItemRef {
             repo: pr.facts.repo.clone(),
@@ -403,6 +412,8 @@ pub(super) async fn scan<T: TokenSource>(
             .or_else(|| binding.map(|b| b.repository_id));
         pr.denial_repository_id = id.filter(|_| pr.repository_id.is_none());
         if denied_by_name
+            || (!pr.confirmed_public
+                && denied(&db::repo::dashboard::PrivateSource::SignIn.marker()))
             || denied(key.as_str())
             || id.is_some_and(|id| {
                 use db::repo::dashboard::PrivateSource;
@@ -426,12 +437,34 @@ pub(super) async fn scan<T: TokenSource>(
         .issues
         .iter()
         .map(|(item, candidate)| {
-            facts::issue(
+            let mut issue = facts::issue(
                 item,
                 candidate,
                 milestones.get(&item.repo).cloned().unwrap_or_default(),
                 private.iter().any(|repo| same_repo(repo, &item.repo)),
-            )
+            );
+            if let Some(id) = reach
+                .repository_ids
+                .get(&repo_name(&item.repo).to_ascii_lowercase())
+                .copied()
+            {
+                use db::repo::dashboard::PrivateSource;
+                let revoked = [PrivateSource::SignIn, PrivateSource::Repository(id)]
+                    .iter()
+                    .any(|source| {
+                        versions
+                            .get(&source.marker())
+                            .is_some_and(|g| *g > issue_generation)
+                    });
+                if !revoked {
+                    issue.access = Some(crate::dashboard::snapshot::IssueAccess {
+                        repository_id: id,
+                        observed_at: issue_started_at,
+                        generation: latest,
+                    });
+                }
+            }
+            issue
         })
         .collect();
     let checked = KindCounts {

@@ -1170,7 +1170,9 @@ Cards show only the frozen primary; secondary results are comparison-only.
   C2 requests one item. When idle it restarts ranking on the current snapshot for that request under the daily
   cap. An active scan can take the request within both scan ranking caps.
 - A validated public PR assessment can be reused within its tenant when the reader's scan recorded public
-  visibility and every source in its judge batch was verified public. A private assessment also records the
+  visibility and an immutable repository ID. The server checks every public PR in the original prompt against
+  the reader's repository and PR denials, including when a different PR supplied the displayed answer.
+  A private assessment also records the
   immutable repository identity and input fingerprint of every PR in its batch. A fresh full scan must see
   all those sources unchanged. The scan records the last committed assessment before it reads GitHub PRs.
   For a newer result, the server verifies the original PRs again with the reader's GitHub credentials before
@@ -1210,7 +1212,9 @@ Cards show only the frozen primary; secondary results are comparison-only.
   A successful authenticated PR read can renew the reader's access to local milestone or release context.
   A repository binding on partial details can enforce a denial. Unknown visibility or a missing repository
   binding requires a successful live target check. Queued nonpublic inputs keep their original source
-  markers. A refresh that removes, renames or changes the target invalidates the queued payload.
+  markers. Private GitHub issues carry a read deadline and repository and sign-in markers through first
+  claim. Terminal GitHub sign-in loss invalidates earlier private evidence across the user's memberships.
+  A refresh that removes, renames or changes the target invalidates the queued payload.
   Verified internal and reader-only repository bindings participate in subsequent denials, including
   after a restart. Public language requests remain eligible in a mixed ranking batch. Independently verified PRs remain eligible. Passive reads,
   events and retries do not import new private prose. Eligible concurrent scans share in-flight work.

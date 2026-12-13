@@ -4219,7 +4219,7 @@ async fn source_access_publish_checks_all_public_batch_inputs() {
 #[tokio::test]
 async fn source_access_reader_checks_public_shared_hits() {
     let (h, github) = setup("alice", 1, 5000).await;
-    let snap = snapshot(vec![pr(202, "Target")], vec![], vec![]);
+    let snap = snapshot(vec![pr(201, "Target"), pr(202, "Sibling")], vec![], vec![]);
     h.rank_all("u1", &snap).await;
     h.stored("u2", &snap).await;
     *github.private_mode.lock().unwrap() = Some("partial");
@@ -4227,11 +4227,11 @@ async fn source_access_reader_checks_public_shared_hits() {
     let stale = read(&h, "u2").await;
     assert!(stale.pull_requests[0].confirmed_public);
     assert!(h.judgements("u2", &stale).await.is_empty());
-    h.localize("u2", key(202)).await;
+    h.localize("u2", key(201)).await;
     let imported = h
         .db()
         .dashboard()
-        .judgements(DEFAULT_TENANT, "u2", &[key(202)])
+        .judgements(DEFAULT_TENANT, "u2", &[key(201)])
         .await
         .unwrap();
     assert!(imported.is_empty());

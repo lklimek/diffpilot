@@ -224,6 +224,7 @@ impl UserTokens<'_> {
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+        super::dashboard::record_sign_in_denial(&mut tx, user_id).await?;
         tx.commit().await?;
         Ok(true)
     }

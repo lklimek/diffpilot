@@ -356,6 +356,11 @@ pub async fn recover(state: &AppState) -> Result<(), DbError> {
             "dashboard refresh interrupted by the server restart");
         super::judge::cancel_jobs(state, refresh.id, None).await;
     }
+    state
+        .db
+        .jobs()
+        .cancel_obsolete_judges(state.dashboard.now())
+        .await?;
     let released = state
         .db
         .dashboard()

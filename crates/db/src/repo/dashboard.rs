@@ -23,7 +23,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transaction};
 
 mod shared;
-pub(super) use shared::{PendingDenials, reserved_sources_current};
+pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 pub use shared::{
     PrivateImport, PrivateProof, PrivateSource, PublicProof, Publication, SharedPrAssessment,
 };
@@ -4110,7 +4110,7 @@ mod tests {
             item_key: row.item_key.clone(),
             family: row.input_fingerprint.clone(),
             variant: "en".into(),
-            body: row.body.clone(),
+            body: serde_json::json!({"public_sources": {"acme~pr~pr~1":42, "acme~pr~pr~2":42}, "answer": row.body}),
             model: row.model.clone(),
             judged_at: at(0),
         };
@@ -4129,12 +4129,14 @@ mod tests {
         tx.commit().await.unwrap();
         let proof = PublicProof {
             generation: 0,
-            repository: Some(42),
+            repository: 42,
         };
         let keys = [(&source.item_key, source.family.as_str(), Some(proof))];
-        let version = dash.shared_pr_assessments(T, "u2", &keys).await.unwrap()[0].version;
+        let version = dash.shared_pr_assessments(T, "u2", &keys).await.unwrap()[0]
+            .version
+            .clone();
         let held = write_tx(&db.pool).await.unwrap();
-        let writer = db.queue_source_denials(T, "u2", [PrivateSource::Pull(42, 1).marker()].into());
+        let writer = db.queue_source_denials(T, "u2", [PrivateSource::Pull(42, 2).marker()].into());
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled());
         held.commit().await.unwrap();

@@ -634,7 +634,7 @@ impl<'a> Ranking<'a> {
             && snapshot
                 .last_event_at
                 .is_none_or(|at| at <= holder.started_at);
-        if snapshot.pull_requests.is_empty() {
+        if snapshot.pull_requests.is_empty() && snapshot.issues.is_empty() {
             return Ok(Default::default());
         }
         let (tenant, user) = self.scope();
@@ -945,7 +945,7 @@ impl<'a> Ranking<'a> {
             queue.push(Queued {
                 scan_expires_at: self.private_access.scan_expiry(&item.key),
                 source: (
-                    self.private_access.generation,
+                    self.private_access.floor(&item.key),
                     self.private_access.paid_markers(&item.key, None),
                 ),
                 item: candidate.neutral.as_ref().map_or(item, |n| n.item.clone()),
@@ -1333,10 +1333,14 @@ impl<'a> Ranking<'a> {
             }
         };
         // A result can contain generated prose influenced by any sibling in the actual prompt.
-        let public_batch = pending
+        let public_sources = pending
             .iter()
-            .all(|q| q.neutral.as_ref().is_some_and(|n| n.confirmed_public));
-        let public_inputs = public_batch.then(|| pending.clone());
+            .map(|q| {
+                let source = q.neutral.as_ref().filter(|n| n.confirmed_public)?;
+                Some((q.item.key.clone(), source.public_repository?))
+            })
+            .collect::<Option<std::collections::BTreeMap<_, _>>>();
+        let public_inputs = public_sources.as_ref().map(|_| pending.clone());
         let private_sources = self
             .private_access
             .batch_sources(&pending, self.state.dashboard.now())
@@ -1377,7 +1381,7 @@ impl<'a> Ranking<'a> {
             .into_iter()
             .map(|(queued, answer)| {
                 let body = serde_json::to_value(Body::of(answer, &queued.item, self.language))?;
-                if (public_batch || private_sources.is_some())
+                if (public_sources.is_some() || private_sources.is_some())
                     && let Some(n) = &queued.neutral
                 {
                     shared_answers.push(SharedPrAssessment {
@@ -1388,7 +1392,7 @@ impl<'a> Ranking<'a> {
                         body: if let Some(sources) = &private_sources {
                             shared::private_body(sources, &body)?
                         } else {
-                            body.clone()
+                            serde_json::json!({"public_sources": public_sources, "answer": body})
                         },
                         model: model.clone(),
                         judged_at: now,
@@ -1415,7 +1419,7 @@ impl<'a> Ranking<'a> {
         let writer = self.state.dashboard.readers().writer(&self.run.scope).await;
         // A click or reread can revoke an input while the producer waits. Publish only under the
         // same current proofs as an import. Its paid judgement still belongs to this user.
-        if private_sources.is_some() || public_batch {
+        if private_sources.is_some() || public_sources.is_some() {
             let (tenant, user) = self.scope();
             let (holder, current) = snapshot::load(self.state, tenant, user)
                 .await?

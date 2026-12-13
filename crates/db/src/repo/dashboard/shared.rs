@@ -9,6 +9,7 @@ type SourceVersions = BTreeMap<String, u64>;
 pub(in crate::repo) struct PendingDenials {
     serial: AtomicU64,
     sources: Mutex<BTreeMap<(String, String), SourceVersions>>,
+    sign_ins: Mutex<BTreeMap<String, u64>>,
     flush: tokio::sync::Mutex<()>,
 }
 impl PendingDenials {
@@ -22,6 +23,20 @@ impl PendingDenials {
             .extend(sources.into_iter().map(|key| (key, serial)));
     }
     fn current(&self, tenant: &str, user: &str) -> SourceVersions {
+        let mut sources = self.local(tenant, user);
+        if let Some(serial) = self.sign_in(user) {
+            sources.insert(PrivateSource::SignIn.marker(), serial);
+        }
+        sources
+    }
+    fn sign_in(&self, user: &str) -> Option<u64> {
+        self.sign_ins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(user)
+            .copied()
+    }
+    fn local(&self, tenant: &str, user: &str) -> SourceVersions {
         self.sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -42,6 +57,22 @@ impl PendingDenials {
 }
 
 impl Db {
+    /// One GitHub credential is shared by all of the user's tenant memberships.
+    pub fn queue_sign_in_denial(
+        &self,
+        tenant: &str,
+        user: &str,
+    ) -> tokio::task::JoinHandle<Result<(), DbError>> {
+        let serial = self.pending_denials.serial.fetch_add(1, Ordering::Relaxed);
+        self.pending_denials
+            .sign_ins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(user.into(), serial);
+        let (db, tenant, user) = (self.clone(), tenant.to_owned(), user.to_owned());
+        tokio::spawn(async move { db.dashboard().flush_denials(&tenant, &user).await })
+    }
+
     /// Register synchronously so cancellation of a GitHub aggregate cannot let a concurrent
     /// SQLite admission pass the observation. The detached writer survives its original reader.
     pub fn queue_source_denials(
@@ -87,14 +118,14 @@ pub struct PrivateProof {
 }
 
 /// The immutable publication and this reader's evidence, checked after SQLite grants the writer.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Publication {
     /// Monotonic database publication identity.
     pub id: i64,
     /// Required for private imports and submissions.
     pub proof: Option<PrivateProof>,
     /// Reader snapshot admitting a public cache hit.
-    pub public: Option<PublicProof>,
+    pub public: BTreeMap<ItemKey, PublicProof>,
 }
 
 /// The reader's snapshot floor and repository binding for a public PR.
@@ -102,21 +133,71 @@ pub struct Publication {
 pub struct PublicProof {
     /// Denial generation captured before the GitHub read.
     pub generation: i64,
-    /// Optional immutable repository identity from the same observation.
-    pub repository: Option<i64>,
+    /// Immutable repository identity from the same observation.
+    pub repository: i64,
 }
 
 impl PublicProof {
-    /// Canonical item and any bound repository/pull markers covered by the reader's proof.
+    /// Canonical item and immutable repository/pull markers for a verified source.
     pub fn markers(self, key: &ItemKey) -> Vec<String> {
         let mut keys = vec![key.as_str().to_owned()];
-        if let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) =
-            (self.repository, key.target())
-        {
+        if let contracts::api::dashboard::ItemTarget::PullRequest { number, .. } = key.target() {
+            let id = self.repository;
             keys.push(PrivateSource::Repository(id).marker());
             keys.push(PrivateSource::Pull(id, number).marker());
         }
         keys
+    }
+}
+
+type SourceGroups = BTreeMap<i64, Vec<String>>;
+
+#[derive(Deserialize)]
+struct PublicAnswer {
+    public_sources: BTreeMap<ItemKey, i64>,
+    answer: Value,
+}
+
+impl PublicAnswer {
+    /// An unobserved sibling can contribute public prose only in the absence of a reader denial.
+    fn admission(
+        &self,
+        target: &ItemKey,
+        observed: &BTreeMap<ItemKey, PublicProof>,
+    ) -> Option<(BTreeMap<ItemKey, PublicProof>, SourceGroups)> {
+        if self.public_sources.is_empty()
+            || self.public_sources.len() > contracts::agent::judge_work::MAX_ITEMS
+            || self.public_sources.get(target) != Some(&observed.get(target)?.repository)
+        {
+            return None;
+        }
+        let mut proofs = BTreeMap::new();
+        let mut groups = SourceGroups::new();
+        for (key, &repository) in &self.public_sources {
+            if repository <= 0
+                || !matches!(
+                    key.target(),
+                    contracts::api::dashboard::ItemTarget::PullRequest { .. }
+                )
+            {
+                return None;
+            }
+            let generation = match observed.get(key) {
+                Some(p) if p.repository == repository => p.generation,
+                Some(_) => return None,
+                None => 0,
+            };
+            let proof = PublicProof {
+                repository,
+                generation,
+            };
+            groups
+                .entry(generation)
+                .or_default()
+                .extend(proof.markers(key));
+            proofs.insert(key.clone(), proof);
+        }
+        Some((proofs, groups))
     }
 }
 
@@ -178,7 +259,20 @@ impl Dashboard<'_> {
             return Ok(());
         }
         let _writer = self.pending.flush.lock().await;
-        let sources = self.pending.current(tenant, user);
+        if let Some(serial) = self.pending.sign_in(user) {
+            let mut tx = write_tx(self.pool).await?;
+            record_sign_in_denial(&mut tx, user).await?;
+            tx.commit().await?;
+            let mut pending = self
+                .pending
+                .sign_ins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.get(user) == Some(&serial) {
+                pending.remove(user);
+            }
+        }
+        let sources = self.pending.local(tenant, user);
         if !sources.is_empty() {
             self.record_source_denials(tenant, user, &sources.keys().cloned().collect())
                 .await?;
@@ -255,44 +349,43 @@ impl Dashboard<'_> {
         for (version, row) in entries {
             let publication: Option<(String,String)> = sqlx::query_as("SELECT family,body FROM dashboard_shared_pr_assessments WHERE tenant_id=? AND item_key=? AND publication_id=?")
                 .bind(tenant).bind(row.item_key.as_str()).bind(version.id).fetch_optional(&mut *tx).await?;
-            if let Some((family, body)) = publication
-                && (!family.starts_with("public-")
-                    || match version.public {
-                        Some(proof) => {
-                            sources_current(
-                                &mut tx,
-                                self.pending,
-                                tenant,
-                                user,
-                                proof.generation,
-                                &proof.markers(&row.item_key),
-                            )
-                            .await?
-                        }
-                        None => false,
-                    })
-                && let Some(sources) = admitted_sources(
-                    &mut tx,
-                    self.pending,
-                    (tenant, user),
-                    &family,
-                    &body,
-                    version.proof,
-                    &now,
-                )
-                .await?
+            let Some((family, body)) = publication else {
+                continue;
+            };
+
+            if family.starts_with("public-") {
+                let Some((_, groups)) = serde_json::from_str::<PublicAnswer>(&body)
+                    .ok()
+                    .and_then(|a| a.admission(&row.item_key, &version.public))
+                else {
+                    continue;
+                };
+                if !groups_current(&mut tx, self.pending, tenant, user, &groups).await? {
+                    continue;
+                }
+            }
+            if let Some(sources) = admitted_sources(
+                &mut tx,
+                self.pending,
+                (tenant, user),
+                &family,
+                &body,
+                version.proof,
+                &now,
+            )
+            .await?
             {
                 let mut row = row.clone();
-                if let Some(proof) = version.public {
-                    let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
-                        column: "dashboard_judgements.body",
-                    })?;
-                    body.insert("public_import".into(), serde_json::to_value(proof)?);
+                let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
+                    column: "dashboard_judgements.body",
+                })?;
+                if family.starts_with("public-") {
+                    body.insert(
+                        "public_import".into(),
+                        serde_json::to_value(&version.public)?,
+                    );
                 }
                 if let Some(proof) = version.proof {
-                    let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
-                        column: "dashboard_judgements.body",
-                    })?;
                     body.insert(
                         "private_import".to_owned(),
                         serde_json::to_value(PrivateImport {
@@ -327,51 +420,89 @@ impl Dashboard<'_> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let requested: Vec<_> = keys
+        let observed: BTreeMap<_, _> = keys
             .iter()
-            .map(|(key, family, proof)| (key, family, proof, proof.map(|p| p.markers(key))))
+            .filter_map(|(key, _, p)| Some(((*key).clone(), (*p)?)))
             .collect();
         let mut waiting = self.pending.current(tenant, user);
-        let rows = sqlx::query("SELECT a.*,json_extract(k.value, '$[2]') AS public_proof
-             FROM json_each(?1) k JOIN dashboard_shared_pr_assessments a
+        let mut tx = crate::repo::read_tx(self.pool).await?;
+        let rows = sqlx::query("SELECT a.* FROM json_each(?1) k JOIN dashboard_shared_pr_assessments a
              ON a.tenant_id=?2 AND a.item_key=json_extract(k.value, '$[0]') AND a.family=json_extract(k.value, '$[1]')
-             WHERE a.family NOT LIKE 'public-%' OR (
-                json_extract(k.value,'$[2]') IS NOT NULL AND NOT EXISTS (
-                    SELECT 1 FROM dashboard_private_pr_denials d
-                    WHERE d.tenant_id=?2 AND d.user_id=?3 AND d.generation>json_extract(k.value,'$[2].generation')
-                      AND d.item_key IN (SELECT value FROM json_each(k.value,'$[3]'))))
              ORDER BY a.judged_at DESC, a.variant")
-            .bind(serde_json::to_string(&requested)?).bind(tenant).bind(user).fetch_all(self.pool).await?;
-        waiting.extend(self.pending.current(tenant, user));
-        let mut answers = Vec::new();
+            .bind(serde_json::to_string(keys)?).bind(tenant).fetch_all(&mut *tx).await?;
+        let mut candidates = Vec::new();
+        let mut markers = BTreeSet::new();
         for row in &rows {
             let item_key = ItemKey::parse(&row.try_get::<String, _>("item_key")?)
                 .map_err(|_| DbError::Corrupt { column: "item_key" })?;
             let family: String = row.try_get("family")?;
-            let public: Option<PublicProof> = row
-                .try_get::<Option<String>, _>("public_proof")?
-                .map(|s| serde_json::from_str(&s))
-                .transpose()?;
-            if public.is_some_and(|p| p.markers(&item_key).iter().any(|k| waiting.contains_key(k)))
-            {
-                continue;
+            let mut body = json_column(row, "body")?;
+            let mut public = BTreeMap::new();
+            let mut groups = SourceGroups::new();
+            if family.starts_with("public-") {
+                let Ok(answer) = PublicAnswer::deserialize(&body) else {
+                    continue;
+                };
+                let Some(admission) = answer.admission(&item_key, &observed) else {
+                    continue;
+                };
+                (public, groups) = admission;
+                markers.extend(groups.values().flatten().cloned());
+                body = answer.answer;
             }
-            answers.push(SharedPrAssessment {
-                version: Publication {
-                    id: row.try_get("publication_id")?,
-                    proof: None,
-                    public,
+            candidates.push((
+                groups,
+                SharedPrAssessment {
+                    version: Publication {
+                        id: row.try_get("publication_id")?,
+                        proof: None,
+                        public,
+                    },
+                    item_key,
+                    family,
+                    variant: row.try_get("variant")?,
+                    body,
+                    model: row.try_get("model")?,
+                    judged_at: parse_ts(&row.try_get::<String, _>("judged_at")?, "judged_at")?,
                 },
-                item_key,
-                family,
-                variant: row.try_get("variant")?,
-                body: json_column(row, "body")?,
-                model: row.try_get("model")?,
-                judged_at: parse_ts(&row.try_get::<String, _>("judged_at")?, "judged_at")?,
-            });
+            ));
         }
+        let versions: BTreeMap<String, i64> = sqlx::query_as(
+            "SELECT item_key,generation FROM dashboard_private_pr_denials WHERE tenant_id=? AND user_id=?
+             AND item_key IN (SELECT value FROM json_each(?))",
+        ).bind(tenant).bind(user).bind(serde_json::to_string(&markers)?).fetch_all(&mut *tx).await?.into_iter().collect();
+        tx.commit().await?;
+        waiting.extend(self.pending.current(tenant, user));
+        let answers = candidates
+            .into_iter()
+            .filter_map(|(groups, answer)| {
+                groups
+                    .iter()
+                    .all(|(floor, keys)| {
+                        keys.iter().all(|k| {
+                            !waiting.contains_key(k) && versions.get(k).is_none_or(|v| v <= floor)
+                        })
+                    })
+                    .then_some(answer)
+            })
+            .collect();
         Ok(answers)
     }
+}
+
+pub(in crate::repo) async fn record_sign_in_denial(
+    tx: &mut SqliteConnection,
+    user: &str,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO dashboard_private_pr_denials(tenant_id,user_id,item_key)
+                 SELECT tenant_id,user_id,? FROM memberships WHERE user_id=?",
+    )
+    .bind(PrivateSource::SignIn.marker())
+    .bind(user)
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 /// Authenticate the source keys in the actual stored/submitted envelope under the write lock.

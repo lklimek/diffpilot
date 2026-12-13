@@ -42,6 +42,15 @@ pub(super) enum Lookup {
     Value { value: Value, complete: bool },
 }
 
+impl Lookup {
+    pub(super) fn value_and_completeness(self) -> (Value, bool) {
+        match self {
+            Self::Value { value, complete } => (value, complete),
+            Self::Absent(value) => (value, false),
+        }
+    }
+}
+
 impl QueryData {
     pub(super) fn scoped_to(&self, aliases: &[impl AsRef<str>]) -> bool {
         self.errors.iter().all(|error| {

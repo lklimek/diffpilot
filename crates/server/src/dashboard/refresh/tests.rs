@@ -942,6 +942,40 @@ async fn check_authenticated_observation(internal_private_flag: bool) {
 }
 
 #[tokio::test]
+async fn full_scan_orders_private_reads_against_the_reader_sign_in_fence() {
+    let w = private_world().await;
+    w.refreshed().await;
+    *w.gate.followup.lock().unwrap() = Some(("id isPrivate", "hold"));
+    let scan = w.start().await;
+    w.gate.held().await;
+    w.state
+        .db
+        .queue_source_denials(
+            DEFAULT_TENANT,
+            "u1",
+            [db::repo::dashboard::PrivateSource::SignIn.marker()].into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    w.gate.open();
+    w.settle(scan.id).await;
+    let (_, mut stale) = plugin::stored(&w).await;
+    let source = plugin::pr_mut(&mut stale, "acme/platform", 1203);
+    assert!(source.auto_judge_blocked && source.private_observed_at.is_none());
+    w.refreshed().await;
+    let (_, mut fresh) = plugin::stored(&w).await;
+    assert!(
+        fresh
+            .issues
+            .iter()
+            .any(|issue| issue.private && issue.access.is_some_and(|p| p.repository_id == 43))
+    );
+    let source = plugin::pr_mut(&mut fresh, "acme/platform", 1203);
+    assert!(!source.auto_judge_blocked && source.private_observed_at.is_some());
+}
+
+#[tokio::test]
 async fn cancelled_full_scan_preserves_completed_private_source_changes() {
     for (update, definitive) in [
         (json!({"state":"CLOSED"}), true),

@@ -49,17 +49,21 @@ pub(super) fn reader_access(
         .into_iter()
         .flat_map(|snap| snap.pull_requests.iter())
         .map(|pr| (pr.item_ref(), pr.binding(), pr.binding_class()));
-    state
-        .dashboard
-        .readers()
-        .sources
-        .track(crate::github::work::ReaderAccess::new(
+    state.dashboard.readers().sources.track(
+        crate::github::work::ReaderAccess::new(
             state.db.clone(),
             &scope.tenant_id,
             &scope.user_id,
             tracked,
             signed,
-        ))
+        )
+        .track_repositories(
+            stored
+                .into_iter()
+                .flat_map(|snap| snap.issues.iter())
+                .filter_map(|issue| Some((issue.facts.repo.clone(), issue.access?.repository_id))),
+        ),
+    )
 }
 
 /// Reconstructs just the currently visible sources of a committed private assessment using the
@@ -120,16 +124,7 @@ pub(crate) async fn assessment_sources(
                 .filter(|(_, p)| !p.incomplete),
         );
         if let Some(error) = read.error {
-            if error.sign_in_required() {
-                let marker = db::repo::dashboard::PrivateSource::SignIn.marker();
-                state
-                    .db
-                    .queue_source_denials(&scope.tenant_id, &scope.user_id, [marker].into())
-                    .await
-                    .map_err(|_| WorkError::Interrupted)??;
-                return Err(error);
-            }
-            if matches!(error, WorkError::Observation(_)) {
+            if error.sign_in_required() || matches!(error, WorkError::Observation(_)) {
                 return Err(error);
             }
             break;

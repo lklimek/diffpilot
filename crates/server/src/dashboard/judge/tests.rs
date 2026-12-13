@@ -137,6 +137,11 @@ fn issue(number: u32, title: &str) -> StoredIssue {
             milestone_context: MilestoneContext::default(),
         },
         private: true,
+        access: Some(snapshot::IssueAccess {
+            repository_id: 42,
+            observed_at: now(),
+            generation: 0,
+        }),
         comments: 2,
         opened_at: None,
     }
@@ -2554,16 +2559,7 @@ async fn unclaimed_judge_job_ends_the_ranking() {
         .expect("queued, within the limit");
     assert_eq!(ranking.live, RankingState::Running);
     ranking.unclaimed_since = Some(long_ago);
-    h.db()
-        .llm_credentials()
-        .register(
-            DEFAULT_TENANT,
-            &contracts::ids::UserId("u2".into()),
-            true,
-            now(),
-        )
-        .await
-        .unwrap();
+    h.link_payer("u2").await;
     let candidates = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
         .await
         .unwrap();
@@ -3125,7 +3121,25 @@ async fn retry_ranking_judges_what_is_left() {
 async fn recovery_cancels_orphan_judge_jobs() {
     let h = harness().await;
     let finished = h.stored("u1", &snapshot(vec![], vec![], vec![])).await;
-    h.reserve(finished, JobId::new_random(), now()).await;
+    let mut orphan = db::repo::analyses::testing::judge_spec(finished);
+    orphan.payer.0 = CREDENTIAL_ID.to_owned();
+    h.reserve(finished, orphan.job_id, now()).await;
+    let orphan = h
+        .state
+        .executor
+        .submit(JobRequest {
+            spec: orphan,
+            priority: JobPriority::Interactive,
+            stage: JobStage::Judge {
+                refresh: finished,
+                batch: 1,
+            },
+            generation: 0,
+            pr_repo: None,
+        })
+        .await
+        .expect("submit before cancellation")
+        .job_id;
     assert_eq!(
         h.db()
             .dashboard()
@@ -3172,6 +3186,7 @@ async fn recovery_cancels_orphan_judge_jobs() {
         1,
         "only the claimed job can still report tokens"
     );
+    handles.push(orphan);
     for job in handles {
         let record = h.db().jobs().get(job).await.expect("job");
         assert!(record.cancel_requested, "{job}");
@@ -3255,6 +3270,98 @@ async fn another_users_items_never_enter_a_batch() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn private_issue_paid_source_requires_reader_and_repository() {
+    let snap = snapshot(vec![], vec![issue(7, "Private issue")], vec![]);
+    let items = candidates(&snap, LlmLanguage::En);
+    let access =
+        shared::PrivateAccess::from_scan(&items, Some((now(), now())), 0, Default::default());
+    let key = &items[0].item.key;
+    assert!(access.requires_reader(key));
+    let markers = access.paid_markers(key, None);
+    assert!(markers.contains(&db::repo::dashboard::PrivateSource::SignIn.marker()));
+    assert!(markers.contains(&db::repo::dashboard::PrivateSource::Repository(42).marker()));
+    assert!(access.scan_expiry(key).is_some());
+}
+
+#[tokio::test]
+async fn private_issue_reservation_checks_the_reader_again_at_first_claim() {
+    use crate::dashboard::plugin::PrKey;
+    use db::repo::dashboard::PrivateSource;
+    for marker in [PrivateSource::SignIn, PrivateSource::Repository(42)] {
+        let mut h = harness().await;
+        let at = Timestamp::now();
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(at),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        let mut item = issue(7, "Private issue");
+        item.access = Some(snapshot::IssueAccess {
+            repository_id: 42,
+            observed_at: at,
+            generation: 0,
+        });
+        let mut probe = pr(201, "Draft");
+        probe.auto_judge_blocked = true;
+        let mut snap = snapshot(vec![probe], vec![item], vec![]);
+        snap.scanned_at = at;
+        let id = h.rank("u1", &snap).await;
+        tokio::time::timeout(WAIT, async {
+            while h.jobs(id).await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("issue is queued");
+        let jobs = h.jobs(id).await;
+        assert_eq!(
+            JudgeWorkInput::from_prompt(&jobs[0].spec.prompt)
+                .unwrap()
+                .items[0]
+                .facts
+                .title,
+            "Private issue"
+        );
+        if marker == PrivateSource::SignIn {
+            let error = refresh::reread::reread(
+                &h.state,
+                &scope("u1"),
+                &[PrKey::new(&repo("wallet-ui"), 201)].into(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, refresh::reread::RereadError::Github(e) if e.sign_in_required())
+            );
+        } else {
+            h.db()
+                .queue_source_denials(DEFAULT_TENANT, "u1", [marker.marker()].into())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let claimed = h
+            .db()
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u1".to_owned()],
+                job_token_hash: b"hash",
+                lease_until: at + SignedDuration::from_hours(1),
+                now: at,
+            })
+            .await
+            .unwrap();
+        assert!(claimed.is_none());
+        assert_eq!(
+            h.db().jobs().get(jobs[0].id).await.unwrap().state,
+            JobState::Cancelled
+        );
+        assert_eq!(h.sent_since(at).await, 0);
+    }
 }
 
 #[tokio::test]
@@ -4263,6 +4370,10 @@ fn shared_hash_covers_model_effort_language_and_pr_data() {
         .unwrap();
         items.remove(0).neutral.unwrap()
     };
+    let mut unbound = snap.clone();
+    unbound.pull_requests[0].repository_id = None;
+    let unbound = hash("model-a", ReasoningEffort::Low, LlmLanguage::En, &unbound);
+    assert!(unbound.lookup_key(0).2.is_none());
     let original = hash("model-a", ReasoningEffort::Low, LlmLanguage::En, &snap);
     let translated = hash("model-a", ReasoningEffort::Low, LlmLanguage::Pl, &snap);
     assert_eq!(original.item, translated.item);
@@ -4378,16 +4489,7 @@ async fn cold_public_prs_pack_across_repositories_and_unknown_visibility_is_isol
 #[tokio::test]
 async fn rejected_shared_work_releases_a_waiting_reader_to_judge_the_pr() {
     let h = harness().await;
-    h.db()
-        .llm_credentials()
-        .register(
-            DEFAULT_TENANT,
-            &contracts::ids::UserId("u2".into()),
-            true,
-            now(),
-        )
-        .await
-        .unwrap();
+    h.link_payer("u2").await;
     let snap = snapshot(prs(1), vec![], vec![]);
     let first = h.rank("u1", &snap).await;
     let invalid = h.claim().await;

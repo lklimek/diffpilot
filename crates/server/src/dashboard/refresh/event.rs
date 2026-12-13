@@ -247,6 +247,12 @@ pub(crate) async fn reread_items(
         }
     }
     for (index, batch) in issues[..issue_limit].chunks(PR_BATCH).enumerate() {
+        let generation = state
+            .db
+            .dashboard()
+            .reader_generation(&scope.tenant_id, &scope.user_id)
+            .await?;
+        let started_at = state.dashboard.now();
         let fetched = match client.issues(batch).await {
             Ok(fetched) => fetched,
             Err(error) => {
@@ -262,7 +268,7 @@ pub(crate) async fn reread_items(
             }
         };
         dirty |= !fetched.found.is_empty();
-        apply_issues(&mut stored, fetched.found);
+        apply_issues(&mut stored, fetched.found, generation, started_at);
         if !fetched.notes.is_empty() {
             retry = Some(EventReadError::Github(WorkError::ExecutionFailed));
         }
@@ -462,7 +468,12 @@ fn add_candidate(
     true
 }
 
-fn apply_issues(stored: &mut Snapshot, mut detail: BTreeMap<ItemRef, Option<IssueDetail>>) {
+fn apply_issues(
+    stored: &mut Snapshot,
+    mut detail: BTreeMap<ItemRef, Option<IssueDetail>>,
+    generation: i64,
+    started_at: Timestamp,
+) {
     let before = stored.issues.len();
     stored.issues.retain_mut(|issue| {
         let item = ItemRef { repo: issue.facts.repo.clone(), number: issue.facts.number };
@@ -489,6 +500,9 @@ fn apply_issues(stored: &mut Snapshot, mut detail: BTreeMap<ItemRef, Option<Issu
             author_association: None,
         };
         let mut reread = facts::issue(&item, &candidate, milestone, answer.private.unwrap_or(issue.private));
+        reread.access = answer.repository_id.map(|repository_id| crate::dashboard::snapshot::IssueAccess {
+            repository_id, generation, observed_at: started_at,
+        });
         // Snapshot membership and relations come from the scan for both PRs and issues.
         reread.facts.relations = std::mem::take(&mut issue.facts.relations);
         *issue = reread;

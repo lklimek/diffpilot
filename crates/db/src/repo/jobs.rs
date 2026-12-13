@@ -1267,6 +1267,27 @@ impl Jobs<'_> {
         Ok(self.cancel_job(job, now, false).await?.0)
     }
 
+    /// Reconcile waiting jobs left behind by a finished or superseded dashboard ranking.
+    pub async fn cancel_obsolete_judges(&self, now: Timestamp) -> Result<(), DbError> {
+        loop {
+            let mut tx = super::write_tx(self.pool).await?;
+            let orphan: Option<String> = sqlx::query_scalar(
+                "SELECT j.id FROM jobs j JOIN dashboard_refreshes d ON d.id=j.refresh_id
+                 WHERE j.kind='judge_work' AND j.state IN ('queued','paused')
+                   AND (d.state<>'ranking' OR d.ranking_attempt<>j.round) LIMIT 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(id) = orphan else { return Ok(()) };
+            let job = parse_wire(&id, "jobs.id")?;
+            let (current, row) = current(&mut tx, job).await?;
+            let tenant: String = row.try_get("tenant_id")?;
+            cancel_waiting(&mut tx, job, &current, &row, now).await?;
+            commit_job_transition(tx, job, true, JobState::Cancelled, now).await?;
+            self.changes.publish(&tenant);
+        }
+    }
+
     /// Relinquish a judge job only while no runner holds it. The state check and existing zero-usage
     /// refund share the transaction with cancellation, including when a claim races the handoff.
     pub async fn cancel_waiting_judge(&self, job: JobId, now: Timestamp) -> Result<bool, DbError> {

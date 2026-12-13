@@ -468,6 +468,7 @@ pub(super) fn issue(
             milestone,
         },
         private,
+        access: None,
         comments: candidate.comments,
         opened_at: Some(candidate.created_at),
     }
