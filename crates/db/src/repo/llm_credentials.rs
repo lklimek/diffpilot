@@ -20,12 +20,23 @@ pub struct LlmCredentials<'a> {
 pub struct CredentialRecord {
     /// The credential.
     pub payer: UserId,
+    /// Whether this account can supply a runner credential.
+    pub linked: bool,
+    /// The gateway must reconcile a usage limit before another claim.
+    pub quota_sync_pending: bool,
     /// Paused by a usage limit until then.
     pub paused_until: Option<Timestamp>,
     /// Unusable since then (refresh failed; the owner must sign in again).
     pub unusable_since: Option<Timestamp>,
     /// Outcome of the last call made with it.
     pub last_call: Option<LlmCallOutcome>,
+}
+
+impl CredentialRecord {
+    /// Temporary claim blockers shared by queued jobs and waiting payers.
+    pub fn claims_paused(&self, now: Timestamp) -> bool {
+        self.quota_sync_pending || self.paused_until.is_some_and(|until| until > now)
+    }
 }
 
 fn optional_ts(row: &SqliteRow, column: &'static str) -> Result<Option<Timestamp>, DbError> {
@@ -324,7 +335,7 @@ impl LlmCredentials<'_> {
     pub async fn get(&self, id: &str) -> Result<CredentialRecord, DbError> {
         let mut tx = super::read_tx(self.pool).await?;
         let row = sqlx::query(
-            "SELECT user_id AS id, paused_until, relink_needed_at AS unusable_since, last_call_at, last_call_ok, last_call_message
+            "SELECT user_id AS id, state, quota_sync_due IS NOT NULL AS quota_sync_pending, paused_until, relink_needed_at AS unusable_since, last_call_at, last_call_ok, last_call_message
              FROM llm_credentials WHERE user_id = ?",
         )
         .bind(id)
@@ -333,6 +344,8 @@ impl LlmCredentials<'_> {
         tx.commit().await?;
         Ok(CredentialRecord {
             payer: contracts::ids::UserId(row.try_get("id")?),
+            linked: row.try_get::<&str, _>("state")? == "linked",
+            quota_sync_pending: row.try_get("quota_sync_pending")?,
             paused_until: optional_ts(&row, "paused_until")?,
             unusable_since: optional_ts(&row, "unusable_since")?,
             last_call: last_call_from_row(&row)?,

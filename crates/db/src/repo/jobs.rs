@@ -3207,7 +3207,21 @@ mod tests {
                 .unwrap();
             tx.commit().await.unwrap();
         };
+        assert!(
+            !credentials
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .claims_paused(at(1))
+        );
         mark(1).await;
+        assert!(
+            credentials
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .claims_paused(at(2))
+        );
         let stale = credentials
             .reserve_quota_sync(CREDENTIAL, at(2), at(17))
             .await
@@ -3216,6 +3230,13 @@ mod tests {
         mark(3).await;
         credentials.reconcile_quota(stale, &current).await.unwrap();
         assert!(claim(&db, 4).await.is_none());
+        assert!(
+            credentials
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .claims_paused(at(4))
+        );
         assert!(
             credentials
                 .reserve_quota_sync(CREDENTIAL, at(5), at(20))
