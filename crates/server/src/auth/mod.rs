@@ -3,6 +3,9 @@
 //! Protect handlers with an extractor matching the route's `RouteAuth`:
 //! - [`Session`] for `session` and `read` routes: a valid session cookie, or the [`TokenPrincipal`] the token
 //!   check ([`access_tokens::check`], `read` routes only) admitted; else 401 `unauthenticated`;
+//! - `ScopedReadSession` to check a browser's optional CSRF header on a read;
+//! - `StreamSession` for personalized streams, checking the browser's single `reader` query value or,
+//!   when absent, its CSRF header;
 //! - [`SessionCsrf`] for `session_csrf` routes (every non-GET public route): a session cookie (never a token)
 //!   whose CSRF token the `X-CSRF-Token` header carries, else 403 `csrf_rejected`.
 //!
@@ -60,7 +63,7 @@ pub const SESSION_IDLE_TIMEOUT: SignedDuration = SignedDuration::from_hours(24);
 pub const SESSION_TOUCH_INTERVAL: SignedDuration = SignedDuration::from_secs(60);
 /// Lifetime of an OAuth login between redirect to GitHub and callback.
 pub const OAUTH_LOGIN_TTL: SignedDuration = SignedDuration::from_mins(10);
-/// Header carrying the CSRF token on mutating requests.
+/// Header binding a browser request to the session that opened the view.
 pub const CSRF_HEADER: &str = "x-csrf-token";
 
 /// Which sessions are live at `now`: unexpired, used within [`SESSION_IDLE_TIMEOUT`], and of a user the
@@ -452,8 +455,8 @@ pub enum AuthError {
     /// No valid session cookie.
     #[error("the request has no valid session")]
     Unauthenticated,
-    /// Missing or wrong `X-CSRF-Token`.
-    #[error("the request has a missing or wrong CSRF token")]
+    /// Missing or wrong CSRF token, or a mismatched or repeated stream reader.
+    #[error("the CSRF token or stream reader could not be verified")]
     CsrfRejected,
     /// The session store failed.
     #[error("the session could not be loaded")]

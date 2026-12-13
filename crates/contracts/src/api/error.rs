@@ -23,7 +23,7 @@ pub enum ApiErrorCode {
     Unauthenticated,
     /// The GitHub login is not allowed to sign in.
     LoginNotAllowed,
-    /// Missing or wrong CSRF token.
+    /// Missing or wrong CSRF token, or a mismatched or repeated stream reader.
     CsrfRejected,
     /// The resource does not exist or is not visible.
     NotFound,

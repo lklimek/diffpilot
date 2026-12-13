@@ -163,6 +163,7 @@ mod tests {
             "/api/v1/settings/repository-installations",
             "/api/v1/repos/acme/demo/settings",
             "/api/v1/prs/acme/demo/1/comments/assessment-comparison",
+            "/api/v1/prs/acme/demo/1/comments/sources",
             "/api/v1/prs/acme/demo/1/comments/items/1/context",
             "/api/v1/prs/acme/demo/1/comments/decide-rest",
             "/api/v1/prs/acme/demo/1/comments/log",
@@ -225,6 +226,15 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+            for query in [
+                "reader=other".to_owned(),
+                format!("reader={reader}&reader={reader}"),
+            ] {
+                let mut req = request(&format!("{path}?{query}"), &alice);
+                req.headers_mut()
+                    .insert(crate::auth::CSRF_HEADER, "csrf".parse().unwrap());
+                assert_eq!(status_of(app.clone(), req).await, StatusCode::FORBIDDEN);
             }
             if !path.contains("refreshes") {
                 assert_eq!(

@@ -1,6 +1,11 @@
 # Server-sent events
 
-For user, analysis and dashboard refresh streams, a browser reads the public `X-Stream-Reader` header from its signed-in `GET /api/v1/me` response and opens `?reader=<value>`. The server matches this value to the authenticated session on every connection before sending any events. The identifier grants no access. Cookie clients that can set headers may send their usual `X-CSRF-Token` instead. Read tokens authenticate through their usual Authorization header.
+For user, analysis and dashboard refresh streams, the browser opens `?reader=<value>` using the public
+`X-Stream-Reader` header from its signed-in `GET /api/v1/me` response. The identifier grants no access.
+The server checks it against the authenticated session before sending any events on each connection.
+A repeated or mismatched `reader` returns 403 `csrf_rejected` even with a valid CSRF header.
+Cookie clients omitting `reader` must send a matching `X-CSRF-Token`. Read tokens authenticate through
+their usual Authorization header.
 
 `GET /api/v1/analyses/{id}/events` (`read`). Type: `AnalysisEvent` (`crates/contracts/src/api/events.rs`).
 
@@ -63,7 +68,7 @@ For user, analysis and dashboard refresh streams, a browser reads the public `X-
 Question snapshots are queried by user. Live foreign question events are skipped, without closing the stream
 or emitting counts/author markers. The shared broadcast stays server-internal; no other user's Q&A leaves it.
 The browser uses a question event to refresh the private Ask history with the expected session header.
-The native EventSource reconnects using the current cookie and cannot attach that header. While a question
+The native EventSource reuses the original `reader` query with the current cookie on reconnect. While a question
 awaits its final answer, the visible review tab also polls its scoped history every three seconds so a failed
 event-triggered read can recover. Polling stops when all questions have settled.
 

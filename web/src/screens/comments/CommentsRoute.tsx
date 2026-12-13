@@ -311,7 +311,7 @@ function CommentsPage({
       />
       <main id="main" className="w-full px-3 py-3.5 sm:px-5">
         {!o && <h1 className="sr-only">Comments of {display}</h1>}
-        {(uncertain || retryingVisit) && (
+        {scope !== undefined && (uncertain || retryingVisit) && (
           <div className="mb-3">
             <Banner
               tone="warn"

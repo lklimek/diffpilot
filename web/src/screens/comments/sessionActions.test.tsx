@@ -306,3 +306,100 @@ it("hides the previous reader's comparison and quota while the new reader waits 
   expect(await screen.findByText("No assessment comparison yet.")).toBeVisible();
   expect(await screen.findByText(/12 of 80 daily passes/)).toBeVisible();
 });
+
+it("shows sign-in for all carry-overs and drops their data after sign-out", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const signIn = { name: "Sign in with GitHub" };
+  const table = { name: "Carry-overs per pull request" };
+  setScenario("signed-out");
+  renderRoute("/comments/carry-overs", client);
+  expect(await screen.findByRole("link", signIn)).toHaveAttribute("href", "/auth/github/login");
+  expect(screen.queryByText("Loading the carry-overs…")).toBeNull();
+
+  setScenario(null);
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  expect(await screen.findByRole("table", table)).toBeVisible();
+  setScenario("signed-out");
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  expect(await screen.findByRole("link", signIn)).toBeVisible();
+  expect(screen.queryByRole("table", table)).toBeNull();
+  expect(screen.queryByText("Loading the carry-overs…")).toBeNull();
+});
+
+it.each(["/comments/carry-overs", pr + "/comments?thread=PRRT_example"])(
+  "shows a failed session lookup on %s",
+  async (path) => {
+    server.use(
+      http.get("/api/v1/me", () =>
+        HttpResponse.json({ code: "internal", message: "Session lookup failed." }, { status: 500 }),
+      ),
+    );
+    renderRoute(path);
+    expect(await screen.findByText("Session lookup failed.")).toBeVisible();
+    expect(screen.queryByText("Loading the carry-overs…")).toBeNull();
+    expect(screen.queryByText(/Sign in with GitHub/)).toBeNull();
+  },
+);
+
+it("asks a signed-out reader to sign in for a GitHub conversation", async () => {
+  setScenario("signed-out");
+  renderRoute(pr + "/comments?thread=PRRT_example");
+  expect(await screen.findByText("Sign in with GitHub to read this conversation.")).toBeVisible();
+  expect(screen.queryByText("Reading the GitHub thread…")).toBeNull();
+});
+
+it("waits for the replacement reader before showing a GitHub conversation", async () => {
+  const reader = twoReaders();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  server.use(
+    http.get(comments + "/threads/PRRT_example", () =>
+      HttpResponse.json({
+        item_no: null,
+        title: "Retry RPC calls",
+        path: "src/rpc/client.rs",
+        complete: true,
+        comments: [
+          { author: "dev", body: reader.login() + " reply", url: null, created_at: "2026-11-27T10:00:00Z" },
+        ],
+      }),
+    ),
+  );
+  renderRoute(pr + "/comments?thread=PRRT_example", client);
+  await screen.findByText("alice reply");
+  reader.switchAccount();
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  server.use(
+    http.get("/api/v1/me", async () => {
+      if (++reads > 1) await waiting;
+      return HttpResponse.json({ user: { ...me.user, login: "bob" }, csrf_token: reader.token() });
+    }),
+  );
+  try {
+    await act(async () => {
+      await api.getBrowserSession();
+    });
+    await waitFor(() => expect(reads).toBeGreaterThan(1));
+    expect(screen.queryByText("alice reply")).toBeNull();
+    expect(screen.queryByText("Sign in with GitHub to read this conversation.")).toBeNull();
+    expect(screen.getByText("Reading the GitHub thread…")).toBeVisible();
+  } finally {
+    release();
+  }
+  expect(await screen.findByText("bob reply")).toBeVisible();
+});
+
+it("hides an unconfirmed Comments visit and Retry when the reader signs out", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  server.use(http.post(comments + "/visit", () => new HttpResponse(null, { status: 503 })));
+  renderRoute(pr + "/comments", client);
+  await screen.findByRole("button", { name: "Retry" });
+  setScenario("signed-out");
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  expect(await screen.findByText("Sign in to read comments.")).toBeVisible();
+  expect(screen.queryByText("Could not confirm this Comments visit.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});

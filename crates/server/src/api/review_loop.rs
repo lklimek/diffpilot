@@ -1,6 +1,7 @@
 //! Review-loop routes (ADR-023, `docs/contracts/http-api.md` "Review loop"): the PR page, Comments and its pages,
-//! decisions and the owner's item actions. Reads accept a session or a `read` access token. The PR page,
-//! comment overview and watch list validate a browser's `X-CSRF-Token` when supplied (`ScopedReadSession`).
+//! decisions and the owner's item actions. Reads accept a session or a `read` access token. PR, Comments
+//! and watch list reads check a supplied browser CSRF header (`ScopedReadSession`). The user's event stream
+//! requires a bound browser connection (`StreamSession`).
 //! Token reads serve stored data without reading GitHub, requesting assessments or marking plug-in presence.
 //! Owner actions take the session and CSRF (T22). Agent submissions use
 //! their separate bearer scope. The work lives in `review_loop`.

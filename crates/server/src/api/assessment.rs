@@ -244,7 +244,7 @@ fn complete_rows(report: &mut AssessmentComparison) {
 
 async fn sources(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> Result<Json<Vec<contracts::api::review_loop::CommentSource>>> {
     let handle = handle(&state, &session, path).await?;

@@ -334,6 +334,8 @@ describe("msw handlers of the screens", () => {
   it("me: nobody signed in in scenario signed-out", async () => {
     setScenario("signed-out");
     expect(await createApiClient(BASE).getMe()).toEqual({ user: null, csrf_token: null });
+    const response = await fetch(BASE + "/api/v1/me");
+    expect(response.headers.has("X-Stream-Reader")).toBe(false);
   });
 
   it(

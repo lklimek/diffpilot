@@ -1338,7 +1338,7 @@
           "const": "login_not_allowed"
         },
         {
-          "description": "Missing or wrong CSRF token.",
+          "description": "Missing or wrong CSRF token, or a mismatched or repeated stream reader.",
           "type": "string",
           "const": "csrf_rejected"
         },

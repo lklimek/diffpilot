@@ -50,9 +50,11 @@ export function GithubThreadRoute({ pr, id }: { pr: PrRef; id: string }) {
       ? "This GitHub thread was not found on this pull request."
       : thread.error
         ? `Could not read this GitHub thread. ${errorText(thread.error)}`
-        : me.isError || (me.isSuccess && !login)
-          ? "Sign in with GitHub to read this conversation."
-          : null;
+        : me.isError
+          ? errorText(me.error)
+          : me.isSuccess && !me.data.user
+            ? "Sign in with GitHub to read this conversation."
+            : null;
 
   return (
     <div className="flex min-h-screen flex-col">
