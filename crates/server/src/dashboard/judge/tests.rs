@@ -4512,7 +4512,7 @@ async fn rejected_shared_work_releases_a_waiting_reader_to_judge_the_pr() {
 async fn excluded_pages_restore_the_last_snoozed_override_independently() {
     use axum::http::Method;
     let h = harness().await;
-    let snap = snapshot(prs(201), vec![], vec![]);
+    let snap = snapshot(prs(401), vec![], vec![]);
     let id = h.stored("u1", &snap).await;
     let dashboard = h.db().dashboard();
     let alarms: Vec<_> = fingerprints(&snap).into_iter().map(|(item_key, input_fingerprint)| StoredJudgement {
@@ -4526,7 +4526,7 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
         .save_judgements(DEFAULT_TENANT, "u1", &alarms)
         .await
         .unwrap();
-    for number in 1..=201 {
+    for number in 1..=401 {
         let key = key(number);
         dashboard
             .set_p0_suppressed(DEFAULT_TENANT, "u1", &key, true)
@@ -4547,20 +4547,34 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
     let path = "/api/v1/dashboard?excluded=true";
     let (_, summary) = h.request("u1", Method::GET, path, None).await;
     let first = &summary["snapshot"]["exclusions"];
-    assert_eq!(first["total"], 201);
+    assert_eq!(first["total"], 401);
     assert_eq!(first["items"].as_array().unwrap().len(), 200);
-    let cursor = first["next_cursor"]
-        .as_str()
-        .expect("next page of exclusions");
-    let next = format!("/api/v1/dashboard?excluded_cursor={cursor}");
-    let (status, page) = h.request("u1", Method::GET, &next, None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(summary["revision"], page["revision"]);
-    let last = &page["snapshot"]["exclusions"];
-    assert_eq!(last["counts"], first["counts"]);
+    let next_page = async |previous: &Value| {
+        let cursor = previous["next_cursor"]
+            .as_str()
+            .expect("next page of exclusions");
+        let path = format!("/api/v1/dashboard?excluded_cursor={cursor}");
+        let (status, page) = h.request("u1", Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["revision"], page["revision"]);
+        assert_eq!(page["snapshot"]["exclusions"]["counts"], first["counts"]);
+        (path, page)
+    };
+    let (_, second) = next_page(first).await;
+    let middle = &second["snapshot"]["exclusions"];
+    assert_eq!(middle["items"].as_array().unwrap().len(), 200);
+    let (next, third) = next_page(middle).await;
+    let last = &third["snapshot"]["exclusions"];
     assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    let mut expected = (1..=401).map(key);
+    for page in [first, middle, last] {
+        for row in page["items"].as_array().unwrap() {
+            assert_eq!(row["key"], expected.next().unwrap().as_str());
+        }
+    }
+    assert!(expected.next().is_none());
     let row = &last["items"][0];
-    assert_eq!(row["key"], key(201).as_str());
+    assert_eq!(row["key"], key(401).as_str());
     assert_eq!(row["p0_suppressed"], true);
     assert!(last["next_cursor"].is_null());
     let restore = format!(
@@ -4578,16 +4592,16 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
         .request("u1", Method::GET, "/api/v1/dashboard/items?tier=p0", None)
         .await;
     assert_eq!(active["items"].as_array().unwrap().len(), 1);
-    assert_eq!(active["items"][0]["key"], key(201).as_str());
+    assert_eq!(active["items"][0]["key"], key(401).as_str());
     let kept = dashboard
         .p0_suppressions(DEFAULT_TENANT, "u1")
         .await
         .unwrap();
-    assert_eq!(kept.len(), 200);
-    assert!(!kept.contains(&key(201)));
+    assert_eq!(kept.len(), 400);
+    assert!(!kept.contains(&key(401)));
     assert_eq!(
         dashboard.snoozes(DEFAULT_TENANT, "u1").await.unwrap().len(),
-        201
+        401
     );
     assert!(h.jobs(id).await.is_empty());
 }

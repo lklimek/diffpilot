@@ -49,7 +49,9 @@ function PagedExclusions({ exclusions, ...options }: ExcludedItemsProps) {
               ? "Show more excluded and snoozed items."
               : current
                 ? "You are on the last page of exclusions."
-                : "The next page is unavailable until this page loads."
+                : page.isPending
+                  ? "The next page is unavailable until this page loads."
+                  : "This page could not load. Go back one page and try again."
           }
         >
           <button

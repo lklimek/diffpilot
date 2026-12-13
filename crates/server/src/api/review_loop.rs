@@ -1,7 +1,8 @@
 //! Review-loop routes (ADR-023, `docs/contracts/http-api.md` "Review loop"): the PR page, Comments and its pages,
-//! decisions and the owner's item actions. Reads take `Session` (a session or a `read` access token, which is served
-//! what is stored: it never reads GitHub, asks for an assessment pass or marks plug-in presence, so a token read
-//! leaves the database unchanged). Owner actions take the session and CSRF (T22). Agent submissions use
+//! decisions and the owner's item actions. Reads accept a session or a `read` access token. The PR page,
+//! comment overview and watch list validate a browser's `X-CSRF-Token` when supplied (`ScopedReadSession`).
+//! Token reads serve stored data without reading GitHub, requesting assessments or marking plug-in presence.
+//! Owner actions take the session and CSRF (T22). Agent submissions use
 //! their separate bearer scope. The work lives in `review_loop`.
 
 use std::borrow::Cow;

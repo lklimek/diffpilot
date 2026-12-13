@@ -1,5 +1,5 @@
-//! R1b paging (plan §E.5 E5-4, E5-5): filters, the opaque cursor bound to the snapshot revision, the revision
-//! itself and the weak `ETag` of a page.
+//! Snapshot revisions and opaque cursors for exclusions (R1) and ranked items (R1b).
+//! Ranked pages also support filters and weak `ETag` validation (plan §E.5 E5-4, E5-5).
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,7 +12,7 @@ use super::{Snapshot, View, ViewItem};
 /// Revision of a user without a readable snapshot.
 pub const NO_SNAPSHOT: &str = "none";
 
-/// A cursor R1b cannot use.
+/// An invalid or expired dashboard cursor (R1, R1b).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CursorError {
     /// Not a cursor of this server.

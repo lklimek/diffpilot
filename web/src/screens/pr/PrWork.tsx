@@ -45,6 +45,7 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
   const slackNames = useSlackNames(Boolean(snapshot?.awaiting.some((item) => matches(pr, item))));
   const hide = useHideMention();
   const p0Suppression = useP0Suppression();
+  const restoreP0 = (key: string) => p0Suppression.mutate({ key, suppressed: false, scope });
   const [withBots, setWithBots] = useMentionBots();
   const [mentionsExpanded, setMentionsExpanded] = useState(true);
   const [expanded, setExpanded] = useState(true);
@@ -104,7 +105,7 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
           items={awaiting}
           now={now}
           slackNames={slackNames.data}
-          onRestoreP0={(key) => p0Suppression.mutate({ key, suppressed: false, scope })}
+          onRestoreP0={restoreP0}
           p0PendingKeys={p0Suppression.pendingKeys}
         />
       )}
@@ -112,6 +113,8 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
       {excluded && (
         <ExcludedItems
           exclusions={{ total: 1, counts: [{ reason: excluded.reason, count: 1 }], items: [excluded] }}
+          onRestoreP0={restoreP0}
+          p0PendingKeys={p0Suppression.pendingKeys}
           guideOrigin={prPath(pr)}
           onNavigate={go}
         />

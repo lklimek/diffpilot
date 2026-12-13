@@ -1,6 +1,7 @@
 //! Dashboard summary, items, refreshes and their events (R1–R5, `docs/contracts/http-api.md` "Dashboard"). Every
-//! request reads the signed-in user's own data; another user's refresh id answers `not_found` (T16). Reads take
-//! `Session` (a session cookie or a `read` personal access token); writes take the session and CSRF.
+//! request reads the signed-in user's own data; another user's refresh id answers `not_found` (T16). Reads accept
+//! a session cookie or a `read` personal access token. R1 and R1b validate a browser's `X-CSRF-Token`
+//! when supplied (`ScopedReadSession`). Writes require a session and CSRF.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

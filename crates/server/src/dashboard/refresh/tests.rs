@@ -2742,6 +2742,21 @@ async fn unread_event_feed_is_not_reported_as_reaching_back_to_the_window_start(
 }
 
 #[tokio::test]
+async fn excluded_cursor_rejects_malformed_and_misaligned_offsets() {
+    let w = world().await;
+    let revision = w.summary(ALICE).await.revision;
+    let misaligned = URL_SAFE_NO_PAD.encode(format!("{revision}~201"));
+    for cursor in ["garbage!", &misaligned] {
+        let path = format!("/api/v1/dashboard?excluded_cursor={cursor}");
+        let (status, code) = w.error_code("GET", &path, ALICE).await;
+        assert_eq!(
+            (status, code),
+            (StatusCode::BAD_REQUEST, json!("invalid_request"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn dashboard_reads_validate_the_browser_session_when_supplied() {
     let world = world().await;
     for uri in ["/api/v1/dashboard", "/api/v1/dashboard/items"] {

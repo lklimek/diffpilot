@@ -793,7 +793,7 @@ HTTP type (the drift test covers them). Fixtures: `fixtures/dashboard/` (README 
 
 | ID | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|---|
-| R1 | GET | `/api/v1/dashboard` | read | `SummaryQuery` | `DashboardSummary` |
+| R1 | GET | `/api/v1/dashboard` | read | `SummaryQuery` | `DashboardSummary` (400 `invalid_request` or 409 `cursor_expired` for `excluded_cursor`) |
 | R1b | GET | `/api/v1/dashboard/items` | read | `ItemQuery` | `ItemPage`; weak `ETag`, `If-None-Match` → 304; 409 `cursor_expired` |
 | R2 | POST | `/api/v1/dashboard/refreshes` | session_csrf | optional `StartRefreshRequest` | 201 `RefreshStatus` (supersedes a ranking, Refresh states); 409 `refresh_running` while one scans; 429 `github_rate_limited` |
 | R2b | GET | `/api/v1/dashboard/refreshes/{id}` | read | – | `RefreshStatus` |
@@ -854,7 +854,8 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   number, URL, plain title, author, reason, `merged_into`, `snoozed_until` for `snoozed`). When the list exceeds the limit,
   the first page reserves places for items with a suppressed P0, regardless of exclusion reason. If more exclusions remain,
   pass `exclusions.next_cursor` as `?excluded_cursor=…` on R1 to read the next 200. The cursor is
-  opaque and implies `excluded=true`. Each page keeps the full counts. An older revision answers
+  opaque and implies `excluded=true`. Each page keeps the full counts. A malformed cursor or a cursor
+  outside a page boundary returns 400 `invalid_request`. An older revision answers
   409 `cursor_expired`; restart from the first page.
   The list omits LLM text. The reasons `judged_not_eligible` and `merged_into_another` are LLM decisions
   (the web says "by the LLM"). The other reasons come from deterministic rules. Without the flag the summary carries the

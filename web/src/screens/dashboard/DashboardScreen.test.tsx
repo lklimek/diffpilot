@@ -121,6 +121,36 @@ it("opens the next excluded page and restores its alarm independently", async ()
   await waitFor(() => expect(restored).toEqual(["acme~wallet-ui~pr~201"]));
 });
 
+it("explains how to retry a failed exclusions page", async () => {
+  let failed = false;
+  server.use(
+    http.get("/api/v1/dashboard", ({ request }) => {
+      const next = new URL(request.url).searchParams.has("excluded_cursor");
+      if (next && !failed) {
+        failed = true;
+        return HttpResponse.json(
+          { code: "internal", message: "Failed to fetch exclusions." },
+          { status: 500 },
+        );
+      }
+      const exclusions = { ...summary.snapshot.exclusions, next_cursor: next ? undefined : "next" };
+      return HttpResponse.json({ ...summary, snapshot: { ...summary.snapshot, exclusions } });
+    }),
+  );
+  renderRoute("/");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: /^Status:/ }));
+  await user.click(screen.getByRole("menuitemradio", { name: /^Excluded and snoozed/ }));
+  const next = screen.getByRole("button", { name: "Next exclusions" });
+  await user.click(next);
+  await screen.findByText("Failed to fetch exclusions.");
+  expect(next).toHaveAttribute("aria-disabled", "true");
+  expect(next).toHaveAccessibleDescription("This page could not load. Go back one page and try again.");
+  await user.click(screen.getByRole("button", { name: "Previous exclusions" }));
+  await user.click(next);
+  await waitFor(() => expect(next).toHaveAccessibleDescription("You are on the last page of exclusions."));
+});
+
 it("returns to the current exclusions when the next page's revision expires", async () => {
   let expired = false;
   server.use(

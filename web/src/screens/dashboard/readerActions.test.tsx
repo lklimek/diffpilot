@@ -32,6 +32,7 @@ it.each([
   ["Unwatch", "/", "delete", watch],
   ["Hide", "/", "post", hide],
   ["Hide", prPath, "post", hide],
+  ["Restore P0", prPath, "delete", `/api/v1/dashboard/items/${row.key}/p0-suppression`],
   ["Watch", prPath, "put", watch],
   ["Watch", `${prPath}/comments`, "put", watch],
   ["Unwatch", "/prs", "delete", watch],
@@ -52,7 +53,7 @@ it.each([
         snapshot: {
           ...summary.snapshot,
           exclusions: {
-            items: [{ ...row, reason: "snoozed" }],
+            items: [{ ...row, reason: "snoozed", p0_suppressed: action === "Restore P0" }],
             counts: [{ reason: "snoozed", count: 1 }],
             total: 1,
           },
@@ -60,7 +61,10 @@ it.each([
       }),
     ),
     http.get("/api/v1/dashboard/items", () =>
-      HttpResponse.json({ ...items, items: [{ ...row, watched: action === "Unwatch" }] }),
+      HttpResponse.json({
+        ...items,
+        items: action === "Restore P0" ? [] : [{ ...row, watched: action === "Unwatch" }],
+      }),
     ),
     http[method](url, ({ request }) => {
       const token = request.headers.get("X-CSRF-Token");
@@ -81,6 +85,7 @@ it.each([
       if (toggle.getAttribute("aria-expanded") === "false") await user.click(toggle);
       return screen.findByRole("button", hideButton);
     }
+    if (action === "Restore P0") return screen.findByRole("button", { name: `Restore P0 ${row.id}` });
     if (path === prPath || path === `${prPath}/comments`)
       return screen.findByRole("button", { name: path === prPath ? "Watch" : "Watch this PR" });
     if (path === "/prs") {

@@ -41,7 +41,7 @@ pub struct View {
     pub(crate) repository_counts: (u32, u32),
     /// Counts by kind and tier.
     pub item_counts: ItemCounts,
-    /// Items left out of the ranking: counts per rule and the capped list.
+    /// Full exclusion counts per rule and the requested page of items.
     pub exclusions: Exclusions,
     /// The user's pull requests waiting on others.
     pub awaiting: Vec<AwaitingItem>,
@@ -391,7 +391,7 @@ fn snoozed(mut item: Scored, snoozes: &[Snooze]) -> Scored {
     item
 }
 
-/// Counts per rule and a bounded preview in rule and display-id order (B4).
+/// Full counts and one page of exclusions in rule and display-id order (B4).
 fn exclusions(
     mut left_out: Vec<score::Excluded>,
     sources: &HashMap<ItemKey, Source<'_>>,
