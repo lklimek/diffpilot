@@ -381,6 +381,7 @@ pub(super) fn pr(
         created_at: detail.created_at,
         repository_id,
         denial_repository_id: None,
+        denial_repository_class: None,
         internal_repository_id,
         auto_judge_blocked: false,
         private_watermark: None,

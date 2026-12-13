@@ -222,7 +222,7 @@ pub(crate) async fn reread_items(
             verified_renames(&mut fetched.found, &items.pull_repo_ids, &names)
         };
         let (updated, closed, history_changed) =
-            reread::apply(&rules, &mut stored, &fetched.found, &renames, now);
+            reread::apply(&client, &rules, &mut stored, &fetched.found, &renames, now);
         dirty |= history_changed;
         if updated + closed > 0 {
             stored.prs_reread_at = Some(now);

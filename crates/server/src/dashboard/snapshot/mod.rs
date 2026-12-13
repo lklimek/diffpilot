@@ -116,6 +116,9 @@ pub struct StoredPr {
     /// Authenticated repository binding for denial checks on incomplete details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denial_repository_id: Option<i64>,
+    /// Last visibility verified for the denial-only identity. Older bindings have no class evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_repository_class: Option<String>,
     /// An INTERNAL repository identity preserves the reader's catalogue across Q2 rereads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_repository_id: Option<i64>,
@@ -147,6 +150,22 @@ pub struct StoredPr {
 }
 
 impl StoredPr {
+    pub(super) fn binding_class(&self) -> Option<&'static str> {
+        match (
+            self.repository_id,
+            self.internal_repository_id,
+            self.denial_repository_id,
+        ) {
+            (Some(_), _, _) if self.confirmed_public && !self.private => Some("PUBLIC"),
+            (Some(_), _, _) if self.private && !self.confirmed_public => Some("PRIVATE"),
+            (None, Some(_), _) => Some("INTERNAL"),
+            (None, None, Some(_)) => ["PRIVATE", "PUBLIC", "INTERNAL"]
+                .into_iter()
+                .find(|class| self.denial_repository_class.as_deref() == Some(*class)),
+            _ => None,
+        }
+    }
+
     pub(super) fn item_ref(&self) -> crate::github::work::ItemRef {
         crate::github::work::ItemRef {
             repo: self.facts.repo.clone(),

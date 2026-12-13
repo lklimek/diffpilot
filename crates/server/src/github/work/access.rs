@@ -96,6 +96,7 @@ fn repository_identity(value: &Value) -> Option<(i64, String, &'static str)> {
 pub(crate) struct PullBinding {
     pub repository_id: i64,
     pub q2_generation: Option<i64>,
+    pub visibility: Option<&'static str>,
 }
 
 struct NamedDenial {
@@ -145,6 +146,7 @@ impl Bindings {
                 PullBinding {
                     repository_id: id,
                     q2_generation,
+                    visibility,
                 },
             );
             self.names.insert(name, id);
@@ -555,11 +557,14 @@ impl ReaderAccess {
                     .get(&(name.clone(), number))
                     .is_some_and(|d| d.at >= start)
             });
-        let binding = bindings.pulls.get(key).copied().or_else(|| {
-            Some(PullBinding {
-                repository_id: *bindings.names.get(&name)?,
-                q2_generation: None,
-            })
+        let pull = bindings.pulls.get(key);
+        let id = pull
+            .map(|p| p.repository_id)
+            .or_else(|| bindings.names.get(&name).copied());
+        let binding = id.map(|id| PullBinding {
+            repository_id: id,
+            q2_generation: pull.and_then(|p| p.q2_generation),
+            visibility: bindings.identities.get(&id).and_then(|identity| identity.1),
         });
         (binding, denied)
     }

@@ -417,6 +417,10 @@ pub(super) async fn scan<T: TokenSource>(
             pr.repository_id = None;
             pr.confirmed_public = false;
         }
+        pr.denial_repository_class = binding
+            .filter(|b| Some(b.repository_id) == pr.denial_repository_id)
+            .and_then(|b| b.visibility)
+            .map(str::to_owned);
     }
     let issues: Vec<_> = candidates
         .issues

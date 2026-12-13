@@ -38,22 +38,6 @@ pub(crate) enum RereadError {
     Incomplete { missing: usize },
 }
 
-fn stored_repository_class(
-    confirmed_public: bool,
-    private: bool,
-    internal_repository_id: Option<i64>,
-) -> Option<&'static str> {
-    if confirmed_public {
-        Some("PUBLIC")
-    } else if internal_repository_id.is_some() {
-        Some("INTERNAL")
-    } else if private {
-        Some("PRIVATE")
-    } else {
-        None
-    }
-}
-
 /// Bind names only to verified snapshot identities. Signed lifecycle requests may use a renamed spelling.
 pub(super) fn reader_access(
     state: &AppState,
@@ -64,11 +48,7 @@ pub(super) fn reader_access(
     let tracked = stored
         .into_iter()
         .flat_map(|snap| snap.pull_requests.iter())
-        .filter_map(|pr| {
-            let class =
-                stored_repository_class(pr.confirmed_public, pr.private, pr.internal_repository_id);
-            Some((pr.item_ref(), pr.binding()?, class))
-        });
+        .filter_map(|pr| Some((pr.item_ref(), pr.binding()?, pr.binding_class())));
     state
         .dashboard
         .readers()
@@ -157,6 +137,7 @@ pub(crate) async fn assessment_sources(
     });
     let rules = ScoreRules::new(&current.own_login, &current.settings);
     apply(
+        &client,
         &rules,
         &mut current,
         &found,
@@ -265,6 +246,7 @@ async fn read_locked(
     }
     let rules = ScoreRules::new(&stored.own_login, &stored.settings);
     let (updated, closed, _) = apply(
+        &client,
         &rules,
         &mut stored,
         &fetched.found,
@@ -455,7 +437,8 @@ pub(super) type PullRenames = BTreeMap<ItemRef, PullRename>;
 /// (relations, stack relations, ownership verdict, milestone catalogue). From those same reads, drop closed
 /// entries from the ranking and reconcile the chart's lifecycle events, including unranked pull requests.
 /// Returns (updated ranked items, closed ranked items, history changed).
-pub(super) fn apply(
+pub(super) fn apply<T: TokenSource>(
+    client: &WorkClient<T>,
     rules: &ScoreRules,
     stored: &mut Snapshot,
     found: &BTreeMap<ItemRef, PullDetail>,
@@ -493,7 +476,19 @@ pub(super) fn apply(
         if renames.contains_key(read) && !renamed.insert(PrKey::new(&item.repo, item.number)) {
             return false;
         }
-        *pr = refreshed_pr(pr, item, detail, rules);
+        let mut new = refreshed_pr(pr, item, detail, rules);
+        if new.binding().is_none() {
+            let binding = read
+                .pr_key()
+                .and_then(|key| client.scan_evidence(read, &key).0);
+            let (id, class) = binding.map_or_else(
+                || (pr.binding(), pr.binding_class()),
+                |b| (Some(b.repository_id), b.visibility),
+            );
+            new.denial_repository_id = id;
+            new.denial_repository_class = class.map(str::to_owned);
+        }
+        *pr = new;
         updated += 1;
         true
     });
@@ -538,9 +533,6 @@ fn refreshed_pr(
             },
         },
     );
-    if new.repository_id.is_none() && new.internal_repository_id.is_none() {
-        new.denial_repository_id = pr.binding();
-    }
     new.auto_judge_blocked = pr.auto_judge_blocked
         && (detail.incomplete
             || (new.repository_id.is_none() && new.internal_repository_id.is_none()));
@@ -548,24 +540,4 @@ fn refreshed_pr(
     new.facts.dependents.clone_from(&old.dependents);
     new.facts.stacked_on.clone_from(&old.stacked_on);
     new
-}
-
-#[cfg(test)]
-mod unit {
-    use super::stored_repository_class;
-
-    #[test]
-    fn stored_repository_class_prefers_verified_visibility() {
-        assert_eq!(stored_repository_class(true, false, None), Some("PUBLIC"));
-        assert_eq!(stored_repository_class(false, true, None), Some("PRIVATE"));
-        assert_eq!(
-            stored_repository_class(false, true, Some(43)),
-            Some("INTERNAL")
-        );
-        assert_eq!(
-            stored_repository_class(false, false, Some(43)),
-            Some("INTERNAL")
-        );
-        assert_eq!(stored_repository_class(false, false, None), None);
-    }
 }
