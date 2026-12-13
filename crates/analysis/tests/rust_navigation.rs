@@ -710,37 +710,40 @@ fn rust_identifier_spellings_share_bindings_and_preserve_definition_spelling() {
     let (hits, complete) = lookup("src/lib.rs", source, "café();").unwrap().resolve([]);
     assert!(complete);
     assert_eq!(hits[0].label, "r#api::cafe\u{301}");
-    let source = "struct T; impl T {fn make(){}} fn inspect<r#T>() { T::make(); }";
+    let source = "struct T; impl T {fn make(){}} trait Make {fn make();} fn inspect<r#T: Make>() { T::make(); }";
     assert!(lookup("src/lib.rs", source, "make();").is_none());
 }
 
 #[test]
 fn pattern_bindings_start_after_the_initializer_and_end_before_else() {
+    let functions =
+        "fn run() -> Option<fn() -> bool> { None } fn inspect(value: Option<fn() -> bool>)";
     for body in [
         "if let Some(run) = run() {}",
         "if let Some(run) = value {} else { run(); }",
         "for run in run() {}",
         "while let Some(run) = run() {}",
-        "if run() && let Some(run) = value {}",
+        "if run().is_some() && let Some(run) = value {}",
     ] {
-        let source = format!("fn run() {{}} fn inspect() {{ {body} }}");
+        let source = format!("{functions} {{ {body} }}");
         let (found, complete) = lookup("src/lib.rs", &source, "run()").unwrap().resolve([]);
         assert!(complete);
         assert_eq!(found[0].label, "run");
     }
     for body in [
         "if let Some(run) = value && run() {}",
-        "for run in values {run();}",
+        "for run in value {run();}",
     ] {
-        let source = format!("fn run() {{}} fn inspect() {{ {body} }}");
+        let source = format!("{functions} {{ {body} }}");
         assert!(lookup("src/lib.rs", &source, "run()").is_none());
     }
     for body in [
         "for w in w.items() {}",
         "if let Some(w) = value {} else { w.items(); }",
     ] {
-        let source =
-            format!("struct W; impl W {{fn items(self){{}}}} fn inspect(w: W) {{ {body} }}");
+        let source = format!(
+            "struct W; impl W {{fn items(self) -> Option<W> {{None}}}} fn inspect(w: W, value: Option<W>) {{ {body} }}"
+        );
         let (found, complete) = lookup("src/lib.rs", &source, "items()")
             .unwrap()
             .resolve([]);
@@ -770,4 +773,12 @@ fn retained_definition_labels_fit_the_qualified_name_budget() {
             }
         }
     }
+    let long_trait = "T".repeat(1024);
+    let source = format!(
+        "struct W; trait {long_trait} {{fn run(self);}} impl {long_trait} for W {{fn run(self){{}}}} impl W {{fn run(self){{}}}} fn inspect(w: W){{w.run();}}"
+    );
+    let (hits, complete) = lookup("src/lib.rs", &source, "run();").unwrap().resolve([]);
+    assert!(!complete);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].label, "W::run");
 }
