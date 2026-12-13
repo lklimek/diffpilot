@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, it } from "vitest";
@@ -64,4 +64,77 @@ it("leaves known-private PRs in secondary lists linked only to GitHub", async ()
     "href",
     "/pr/acme/node-client/476",
   );
+});
+
+it("opens the next excluded page and restores its alarm independently", async () => {
+  const restored: string[] = [];
+  const row = (n: number) => ({
+    ...summary.snapshot.exclusions.items[0],
+    key: `acme~wallet-ui~pr~${n}`,
+    id: `WUI-${n}`,
+    number: n,
+    reason: "snoozed",
+    p0_suppressed: true,
+  });
+  const first = Array.from({ length: 200 }, (_, index) => row(index + 1));
+  server.use(
+    http.get("/api/v1/dashboard", ({ request }) => {
+      const cursor = new URL(request.url).searchParams.get("excluded_cursor");
+      const exclusions = {
+        total: 201,
+        counts: [{ reason: "snoozed", count: 201 }],
+        items: cursor === "next" ? [row(201)] : first,
+        next_cursor: cursor === "next" ? undefined : "next",
+      };
+      return HttpResponse.json({ ...summary, snapshot: { ...summary.snapshot, exclusions } });
+    }),
+    http.delete("/api/v1/dashboard/items/:key/p0-suppression", ({ params }) => {
+      restored.push(String(params.key));
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  renderRoute("/");
+  await screen.findByRole("region", { name: "Needs you" });
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: /^Status:/ }));
+  await user.click(screen.getByRole("menuitemradio", { name: /^Excluded and snoozed/ }));
+  expect(screen.queryByRole("button", { name: "Restore P0 WUI-201" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Next exclusions" }));
+  await screen.findByRole("button", { name: "Restore P0 WUI-201" });
+  expect(screen.queryByRole("button", { name: "Restore P0 WUI-1" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Next exclusions" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Previous exclusions" }));
+  expect(screen.getByRole("button", { name: "Restore P0 WUI-1" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Next exclusions" }));
+  await user.click(await screen.findByRole("button", { name: "Restore P0 WUI-201" }));
+  await waitFor(() => expect(restored).toEqual(["acme~wallet-ui~pr~201"]));
+});
+
+it("returns to the current exclusions when the next page's revision expires", async () => {
+  let expired = false;
+  server.use(
+    http.get("/api/v1/dashboard", ({ request }) => {
+      if (new URL(request.url).searchParams.has("excluded_cursor")) {
+        expired = true;
+        return HttpResponse.json({ code: "cursor_expired", message: "The list changed." }, { status: 409 });
+      }
+      const exclusions = {
+        ...summary.snapshot.exclusions,
+        next_cursor: expired ? undefined : "previous-revision",
+        items: summary.snapshot.exclusions.items.map((row) => ({
+          ...row,
+          title: expired ? `Current ${row.id}` : row.title,
+        })),
+      };
+      return HttpResponse.json({ ...summary, snapshot: { ...summary.snapshot, exclusions } });
+    }),
+  );
+  renderRoute("/");
+  await screen.findByRole("region", { name: "Needs you" });
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: /^Status:/ }));
+  await user.click(screen.getByRole("menuitemradio", { name: /^Excluded and snoozed/ }));
+  await user.click(screen.getByRole("button", { name: "Next exclusions" }));
+  expect(await screen.findByText("Current WUI-330")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Next exclusions" })).toBeNull();
 });

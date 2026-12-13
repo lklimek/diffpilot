@@ -220,6 +220,7 @@ pub(crate) fn mark_present(state: &AppState, session: &Session) {
 async fn current_view(
     state: &AppState,
     scope: &Scope,
+    excluded_offset: usize,
 ) -> Result<
     Option<(
         String,
@@ -245,12 +246,13 @@ async fn current_view(
             j.outdated_because == Some(contracts::api::dashboard::OutdatedBecause::PromptChanged)
         })
         .count();
-    let mut view = snapshot::build(
+    let mut view = snapshot::build_excluded_page(
         &snapshot,
         &judgements,
         state.config.memcan_ui_url.as_deref(),
         &state.plugins.overlay(state.dashboard.now()),
         Some(&record),
+        excluded_offset,
     );
     if record.state == contracts::api::dashboard::RefreshState::Ranking
         && let Some(targets) =
@@ -278,7 +280,21 @@ async fn summary(
     query: Result<Query<SummaryQuery>, QueryRejection>,
 ) -> DashboardResult<Json<DashboardSummary>> {
     let Query(query) = query?;
-    let list_excluded = query.excluded.unwrap_or(false);
+    let cursor = query
+        .excluded_cursor
+        .as_deref()
+        .map(snapshot::decode_cursor)
+        .transpose()?;
+    if cursor
+        .as_ref()
+        .is_some_and(|(_, at)| !at.is_multiple_of(contracts::api::dashboard::EXCLUDED_ITEMS_LIMIT))
+    {
+        return Err(CursorError::Malformed.into());
+    }
+    let excluded_offset = cursor
+        .as_ref()
+        .map(|(_, at)| *at)
+        .or(query.excluded.unwrap_or(false).then_some(0));
     let scope = scope(&session);
     mark_present(&state, &session);
     let dashboard = state.db.dashboard();
@@ -299,10 +315,10 @@ async fn summary(
         (live_repositories, not_live_repositories),
         last_event_at,
         status_counts,
-    ) = match current_view(&state, &scope).await? {
+    ) = match current_view(&state, &scope, excluded_offset.unwrap_or(0)).await? {
         Some((revision, snapshot, view, record, older)) => (
-            revision,
-            Some(view.meta(&snapshot, &record, list_excluded)),
+            revision.clone(),
+            Some(view.meta(&snapshot, &record, excluded_offset, &revision)),
             older,
             record.scanned_at,
             snapshot.mentions,
@@ -328,6 +344,9 @@ async fn summary(
             },
         ),
     };
+    if cursor.is_some_and(|(of, _)| of != revision) {
+        return Err(CursorError::Expired.into());
+    }
     let stored = dashboard.settings(&scope.tenant_id, &scope.user_id).await?;
     Ok(Json(DashboardSummary {
         status_counts,
@@ -386,7 +405,7 @@ async fn items(
     let scope = scope(&session);
     mark_present(&state, &session);
     let (revision, page, next_cursor, mentions, mention_coverage) =
-        match current_view(&state, &scope).await? {
+        match current_view(&state, &scope, 0).await? {
             Some((revision, snapshot, view, _, _)) => {
                 let (page, next) = snapshot::page(&view.items, &query, &revision)?;
                 (
@@ -602,7 +621,7 @@ async fn set_p0_suppression(
     let Path(key) = path?;
     let scope = scope(&session);
     let _writer = state.dashboard.readers().writer(&scope).await;
-    let (_, snapshot, view, _, _) = current_view(&state, &scope)
+    let (_, snapshot, view, _, _) = current_view(&state, &scope, 0)
         .await?
         .ok_or(DbError::NotFound)?;
     if !crate::dashboard::snooze::holds(&snapshot, &key) {

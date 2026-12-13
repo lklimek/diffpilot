@@ -1172,6 +1172,7 @@ async fn full_refresh_stores_the_expected_snapshot() {
                 count: 1
             }],
             items: None,
+            next_cursor: None,
         }),
         "counts only without ?excluded=true"
     );

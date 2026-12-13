@@ -126,16 +126,22 @@ impl View {
         counts
     }
 
-    /// `SnapshotMeta` of the snapshot held by `record`; the excluded items are listed only when `list_excluded`.
+    /// Snapshot metadata with a continuation for the requested exclusions page.
     pub fn meta(
         &self,
         snapshot: &Snapshot,
         record: &RefreshRecord,
-        list_excluded: bool,
+        excluded_offset: Option<usize>,
+        revision: &str,
     ) -> SnapshotMeta {
         let exclusions = Exclusions {
-            items: self.exclusions.items.clone().filter(|_| list_excluded),
-            ..self.exclusions.clone()
+            items: excluded_offset.and_then(|_| self.exclusions.items.clone()),
+            next_cursor: excluded_offset.and_then(|offset| {
+                let next = offset.saturating_add(EXCLUDED_ITEMS_LIMIT);
+                (next < self.exclusions.total as usize).then(|| super::page::cursor(revision, next))
+            }),
+            counts: self.exclusions.counts.clone(),
+            total: self.exclusions.total,
         };
         SnapshotMeta {
             refresh_id: record.id,
@@ -173,6 +179,18 @@ pub fn build(
     memcan_ui: Option<&str>,
     overlay: &Overlay,
     record: Option<&RefreshRecord>,
+) -> View {
+    build_excluded_page(snapshot, judgements, memcan_ui, overlay, record, 0)
+}
+
+/// Builds the ranked view and projects only the requested window of excluded rows.
+pub(crate) fn build_excluded_page(
+    snapshot: &Snapshot,
+    judgements: &HashMap<ItemKey, ItemJudgement>,
+    memcan_ui: Option<&str>,
+    overlay: &Overlay,
+    record: Option<&RefreshRecord>,
+    excluded_offset: usize,
 ) -> View {
     let ranking_live = record.is_some_and(|record| record.state == RefreshState::Ranking);
     let capped: HashSet<_> = record
@@ -299,7 +317,13 @@ pub fn build(
         items,
         repository_counts: (0, 0),
         item_counts: counts,
-        exclusions: exclusions(ranking.excluded, &sources, snapshot, memcan_ui),
+        exclusions: exclusions(
+            ranking.excluded,
+            &sources,
+            snapshot,
+            memcan_ui,
+            excluded_offset,
+        ),
         awaiting,
         ready_to_merge,
         merge_state_pending,
@@ -373,6 +397,7 @@ fn exclusions(
     sources: &HashMap<ItemKey, Source<'_>>,
     snapshot: &Snapshot,
     memcan_ui: Option<&str>,
+    offset: usize,
 ) -> Exclusions {
     left_out.sort_by_key(|e| e.rule);
     let restorable = |item: &score::Excluded| {
@@ -392,19 +417,30 @@ fn exclusions(
     }
     // Reserve room for Restore P0 without changing the order of the rows shown.
     let mut ordinary_slots = 0..EXCLUDED_ITEMS_LIMIT.saturating_sub(restore_count);
+    let mut restore_slots = 0..EXCLUDED_ITEMS_LIMIT;
+    let first_page = offset == 0;
     let items = left_out
         .into_iter()
-        .filter(|item| restorable(item) || ordinary_slots.next().is_some())
+        .filter(|item| {
+            let slots = if restorable(item) {
+                &mut restore_slots
+            } else {
+                &mut ordinary_slots
+            };
+            slots.next().is_some() == first_page
+        })
+        .skip(offset.saturating_sub(EXCLUDED_ITEMS_LIMIT))
+        .take(EXCLUDED_ITEMS_LIMIT)
         .filter_map(|e| {
             let source = sources.get(&e.key)?;
             Some(excluded_item(e, source, snapshot, memcan_ui))
         })
-        .take(EXCLUDED_ITEMS_LIMIT)
         .collect();
     Exclusions {
         total: counts.iter().map(|c| c.count).sum(),
         counts,
         items: Some(items),
+        next_cursor: None,
     }
 }
 

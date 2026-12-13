@@ -850,7 +850,10 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   `merged_into_another`, `snoozed`; clients treat an unknown value as "another rule"). `?excluded=true` adds `items`: at most
   200 (`EXCLUDED_ITEMS_LIMIT`) `ExcludedItem`s by reason, then display id (key, kind, display id, repository,
   number, URL, plain title, author, reason, `merged_into`, `snoozed_until` for `snoozed`). When the list exceeds the limit,
-  the server reserves places for snoozed items with a suppressed P0 so the reader can restore the alarm.
+  the first page reserves places for snoozed items with a suppressed P0. If more exclusions remain,
+  pass `exclusions.next_cursor` as `?excluded_cursor=…` on R1 to read the next 200. The cursor is
+  opaque and implies `excluded=true`. Each page keeps the full counts. An older revision answers
+  409 `cursor_expired`; restart from the first page.
   The list omits LLM text. The reasons `judged_not_eligible` and `merged_into_another` are LLM decisions
   (the web says "by the LLM"). The other reasons come from deterministic rules. Without the flag the summary carries the
   counts only (a few hundred bytes; the list can reach tens of KB). Same scope as the rest of the summary.

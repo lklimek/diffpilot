@@ -50,6 +50,7 @@ import {
   watchErrorText,
 } from "./state";
 import { useDashboardPage } from "./useDashboardPage";
+import { DashboardExclusions } from "./DashboardExclusions";
 import { WorkItemPathLinks } from "./WorkItemPathLinks";
 
 /** Why a snooze failed: the item left the list (404), the server's reason, or a retry hint. */
@@ -314,6 +315,7 @@ export function DashboardScreen() {
           statusCounts={summary.status_counts}
           statusDescriptions={ranking?.statusDescriptions}
           exclusions={snapshot.exclusions}
+          exclusionList={DashboardExclusions}
           onWake={(key) => page.wake.mutate({ key })}
           wakingKeys={page.wake.pendingKeys}
           onRejudge={(key, localize) => page.rejudge.mutate({ key, localize })}

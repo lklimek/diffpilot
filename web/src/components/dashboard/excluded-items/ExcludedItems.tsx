@@ -13,7 +13,7 @@ import { buttonClass, busyTip } from "../../button/button";
 import { dateTimeText } from "../../format/time";
 import { WorkTitleLink } from "../common/WorkTitleLink";
 
-interface ExcludedItemsProps {
+export interface ExcludedItemsProps {
   /** The snapshot's exclusions; absent when the snapshot did not record them. */
   exclusions: Exclusions | null | undefined;
   guideOrigin?: string;

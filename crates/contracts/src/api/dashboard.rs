@@ -455,7 +455,7 @@ pub struct SnapshotMeta {
     pub exclusions: Option<Exclusions>,
 }
 
-/// Most excluded items listed by `GET /api/v1/dashboard?excluded=true`; the counts cover all.
+/// Maximum number of excluded items per page of `GET /api/v1/dashboard?excluded=true`; the counts cover all.
 pub const EXCLUDED_ITEMS_LIMIT: usize = 200;
 
 /// The items left out of the ranking, counted per reason. No LLM text; `judged_not_eligible` and
@@ -466,10 +466,14 @@ pub struct Exclusions {
     pub total: u32,
     /// Non-zero counts, in the order of [`ExclusionReason`].
     pub counts: Vec<ExclusionCount>,
-    /// With `?excluded=true` only: the items by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].
+    /// When listing exclusions: one page by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub items: Option<Vec<ExcludedItem>>,
+    /// Opaque cursor for the next page of exclusions in this revision, when more items remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_cursor: Option<String>,
 }
 
 /// How many items one rule left out.
@@ -562,6 +566,10 @@ pub struct SummaryQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub excluded: Option<bool>,
+    /// Continue listing exclusions from the previous page's `next_cursor`. Implies `excluded=true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub excluded_cursor: Option<String>,
 }
 
 /// Ranked items by kind and tier.

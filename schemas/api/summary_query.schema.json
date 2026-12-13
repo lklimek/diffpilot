@@ -10,6 +10,13 @@
         "boolean",
         "null"
       ]
+    },
+    "excluded_cursor": {
+      "description": "Continue listing exclusions from the previous page's `next_cursor`. Implies `excluded=true`.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   }
 }

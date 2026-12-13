@@ -4509,6 +4509,90 @@ async fn rejected_shared_work_releases_a_waiting_reader_to_judge_the_pr() {
 }
 
 #[tokio::test]
+async fn excluded_pages_restore_the_last_snoozed_override_independently() {
+    use axum::http::Method;
+    let h = harness().await;
+    let snap = snapshot(prs(201), vec![], vec![]);
+    let id = h.stored("u1", &snap).await;
+    let dashboard = h.db().dashboard();
+    let alarms: Vec<_> = fingerprints(&snap).into_iter().map(|(item_key, input_fingerprint)| StoredJudgement {
+        item_key, input_fingerprint, input_version: JUDGE_INPUT_VERSION, prompt_version: JUDGE_PROMPT_VERSION,
+        body: json!({"parts": [], "eligibility": null, "also_keys": [], "alarm": "Active incident.",
+                    "why": "Production incident", "next": "Investigate"}),
+        refresh_id: None, job_id: None, model: "fixture".into(), judged_at: now(), last_seen_at: now(),
+        rejudge_requested_at: None,
+    }).collect();
+    dashboard
+        .save_judgements(DEFAULT_TENANT, "u1", &alarms)
+        .await
+        .unwrap();
+    for number in 1..=201 {
+        let key = key(number);
+        dashboard
+            .set_p0_suppressed(DEFAULT_TENANT, "u1", &key, true)
+            .await
+            .unwrap();
+        dashboard
+            .snooze(
+                DEFAULT_TENANT,
+                "u1",
+                &key,
+                now(),
+                now() + SignedDuration::from_hours(48),
+            )
+            .await
+            .unwrap();
+    }
+
+    let path = "/api/v1/dashboard?excluded=true";
+    let (_, summary) = h.request("u1", Method::GET, path, None).await;
+    let first = &summary["snapshot"]["exclusions"];
+    assert_eq!(first["total"], 201);
+    assert_eq!(first["items"].as_array().unwrap().len(), 200);
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("next page of exclusions");
+    let next = format!("/api/v1/dashboard?excluded_cursor={cursor}");
+    let (status, page) = h.request("u1", Method::GET, &next, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["revision"], page["revision"]);
+    let last = &page["snapshot"]["exclusions"];
+    assert_eq!(last["counts"], first["counts"]);
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    let row = &last["items"][0];
+    assert_eq!(row["key"], key(201).as_str());
+    assert_eq!(row["p0_suppressed"], true);
+    assert!(last["next_cursor"].is_null());
+    let restore = format!(
+        "/api/v1/dashboard/items/{}/p0-suppression",
+        row["key"].as_str().unwrap()
+    );
+    assert_eq!(
+        h.request("u1", Method::DELETE, &restore, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, error) = h.request("u1", Method::GET, &next, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["code"], "cursor_expired");
+    let (_, active) = h
+        .request("u1", Method::GET, "/api/v1/dashboard/items?tier=p0", None)
+        .await;
+    assert_eq!(active["items"].as_array().unwrap().len(), 1);
+    assert_eq!(active["items"][0]["key"], key(201).as_str());
+    let kept = dashboard
+        .p0_suppressions(DEFAULT_TENANT, "u1")
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 200);
+    assert!(!kept.contains(&key(201)));
+    assert_eq!(
+        dashboard.snoozes(DEFAULT_TENANT, "u1").await.unwrap().len(),
+        201
+    );
+    assert!(h.jobs(id).await.is_empty());
+}
+
+#[tokio::test]
 async fn remove_and_restore_p0_follow_the_current_judgement_with_no_send() {
     use axum::http::Method;
     let h = harness().await;

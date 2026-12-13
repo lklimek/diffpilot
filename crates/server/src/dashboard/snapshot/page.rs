@@ -104,17 +104,23 @@ pub fn revision(record: &RefreshRecord, snapshot: &Snapshot, view: &View) -> Str
     format!("r-{}", short_hash(source.as_bytes()))
 }
 
-fn cursor(revision: &str, offset: usize) -> String {
+pub(super) fn cursor(revision: &str, offset: usize) -> String {
     URL_SAFE_NO_PAD.encode(format!("{revision}~{offset}"))
 }
 
-fn offset(cursor: &str, revision: &str) -> Result<usize, CursorError> {
+/// Revision and offset requested by an opaque dashboard cursor.
+pub(crate) fn decode_cursor(cursor: &str) -> Result<(String, usize), CursorError> {
     let decoded = URL_SAFE_NO_PAD
         .decode(cursor)
         .map_err(|_| CursorError::Malformed)?;
     let text = String::from_utf8(decoded).map_err(|_| CursorError::Malformed)?;
     let (of, at) = text.rsplit_once('~').ok_or(CursorError::Malformed)?;
     let at = at.parse().map_err(|_| CursorError::Malformed)?;
+    Ok((of.to_owned(), at))
+}
+
+fn offset(cursor: &str, revision: &str) -> Result<usize, CursorError> {
+    let (of, at) = decode_cursor(cursor)?;
     if of == revision {
         Ok(at)
     } else {

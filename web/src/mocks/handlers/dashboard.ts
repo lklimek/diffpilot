@@ -632,12 +632,45 @@ function store(refresh: RefreshStatus): RefreshStatus {
 }
 
 /** `GET /api/v1/dashboard`. */
-export const getDashboard = route("getDashboard", () => {
+export const getDashboard = route("getDashboard", ({ request }) => {
   const { summary } = current();
+  const query = new URL(request.url).searchParams;
+  const limit = 200;
+  const cursor = query.get("excluded_cursor");
+  let offset = 0;
+  if (cursor !== null) {
+    const parts = /^(.*):(\d+)$/.exec(cursor);
+    if (!parts || Number(parts[2]) % limit !== 0)
+      return apiError(400, "invalid_request", "The cursor is not valid.");
+    if (parts[1] !== summary.revision)
+      return apiError(409, "cursor_expired", "The list changed; load it again from the start.");
+    offset = Number(parts[2]);
+  }
+  let snapshot = summary.snapshot;
+  if (snapshot?.exclusions) {
+    const exclusions = snapshot.exclusions;
+    const listed = exclusions.items ?? [];
+    const restoresAlarm = (row: ExcludedItem) => Number(row.reason === "snoozed" && !!row.p0_suppressed);
+    const priority = listed.toSorted((a, b) => restoresAlarm(b) - restoresAlarm(a));
+    const preview = new Set(priority.slice(0, limit));
+    const rows = listed.filter((row) => preview.has(row) === (offset === 0));
+    const start = Math.max(0, offset - limit);
+    const include = cursor !== null || query.get("excluded") === "true";
+    const next = offset + limit;
+    snapshot = {
+      ...snapshot,
+      exclusions: {
+        ...exclusions,
+        items: include ? rows.slice(start, start + limit) : undefined,
+        next_cursor: include && next < listed.length ? `${summary.revision}:${next}` : undefined,
+      },
+    };
+  }
   const time_zone = timeZone ?? summary.schedule.time_zone;
   const next_run_at = summary.schedule.next_run_at ?? (time_zone ? SUMMARY.schedule.next_run_at : null);
   return HttpResponse.json({
     ...summary,
+    snapshot,
     mentions: (summary.mentions ?? []).filter((m) => !hiddenMentions.has(m.id)),
     schedule: { ...summary.schedule, time_zone, next_run_at },
   });

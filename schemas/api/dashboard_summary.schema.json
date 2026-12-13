@@ -1369,7 +1369,7 @@
           }
         },
         "items": {
-          "description": "With `?excluded=true` only: the items by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].",
+          "description": "When listing exclusions: one page by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].",
           "type": [
             "array",
             "null"
@@ -1377,6 +1377,13 @@
           "items": {
             "$ref": "#/$defs/ExcludedItem"
           }
+        },
+        "next_cursor": {
+          "description": "Opaque cursor for the next page of exclusions in this revision, when more items remain.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

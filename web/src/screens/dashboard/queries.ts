@@ -98,6 +98,26 @@ export function useDashboardSummary(enabled: boolean) {
   });
 }
 
+/** Reads one more page of exclusions. An expired cursor refreshes the dashboard's first page. */
+export function useExcludedPage(cursor: string | undefined) {
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: ["dashboard-exclusions", cursor],
+    enabled: cursor !== undefined,
+    queryFn: async () => {
+      try {
+        const summary = await api.getDashboard(cursor);
+        return summary.snapshot?.exclusions ?? null;
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "cursor_expired")
+          await client.invalidateQueries({ queryKey: SUMMARY_KEY });
+        throw error;
+      }
+    },
+    retry: false,
+  });
+}
+
 /**
  * The refresh holding the shown snapshot when a newer refresh exists; provides the scan's counts.
  */
