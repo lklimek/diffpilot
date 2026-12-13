@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import items from "../../../../fixtures/dashboard/api/items.json";
 import summary from "../../../../fixtures/dashboard/api/summary.json";
+import { resolvedPr } from "../../mocks/handlers/resolve-pr";
 import { prPage, setWatched } from "../../mocks/review-loop";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
@@ -49,6 +50,11 @@ it.each([
   const applied: string[] = [];
   server.use(
     http.get("/api/v1/me", () => sessionResponse(login)),
+    http.post("/api/v1/pr/resolve", ({ request }) =>
+      request.headers.get("X-CSRF-Token") === login
+        ? HttpResponse.json(resolvedPr())
+        : HttpResponse.json({ code: "csrf_rejected", message: "Sign-in changed." }, { status: 403 }),
+    ),
     http.post(
       "/api/v1/prs/acme/node-client/482/comments/visit",
       () => new HttpResponse(null, { status: 204 }),

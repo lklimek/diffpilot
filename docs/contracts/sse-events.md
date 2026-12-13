@@ -2,7 +2,7 @@
 
 For user, analysis and dashboard refresh streams, a browser reads the public `X-Stream-Reader` header from its signed-in `GET /api/v1/me` response and opens `?reader=<value>`. The server matches this value to the authenticated session on every connection before sending any events. The identifier grants no access. Cookie clients that can set headers may send their usual `X-CSRF-Token` instead. Read tokens authenticate through their usual Authorization header.
 
-`GET /api/v1/analyses/{id}/events` (session). Type: `AnalysisEvent` (`crates/contracts/src/api/events.rs`).
+`GET /api/v1/analyses/{id}/events` (`read`). Type: `AnalysisEvent` (`crates/contracts/src/api/events.rs`).
 
 - A user holds at most 16 open event streams (this route and the dashboard's together, cookie sessions and access
   tokens alike, `MAX_STREAMS_PER_USER`); one more answers 429 `rate_limited` with `Retry-After` until one closes.

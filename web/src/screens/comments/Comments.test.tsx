@@ -61,6 +61,34 @@ describe("V0 PR page (US1, US19)", () => {
 });
 
 describe("V1 Questions (US3, US4, US11)", () => {
+  it("replaces the private queue with a sign-in prompt when another tab signs out", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoute(`${PR}/comments`, client);
+    await screen.findByRole("navigation", { name: "Queue" });
+    setScenario("signed-out");
+    await act(async () => client.refetchQueries({ queryKey: ["me"], exact: true }));
+    expect(await screen.findByText("Sign in to read comments.")).toBeVisible();
+    expect(screen.queryByRole("navigation", { name: "Queue" })).toBeNull();
+    expect(screen.queryByText("Reading the comments…")).toBeNull();
+  });
+
+  it("shows a failed session lookup before recording a Comments visit", async () => {
+    const visit = vi.fn();
+    server.use(
+      http.get("/api/v1/me", () =>
+        HttpResponse.json({ code: "internal", message: "Session lookup failed." }, { status: 500 }),
+      ),
+      http.post("/api/v1/prs/acme/node-client/482/comments/visit", () => {
+        visit();
+        return new HttpResponse(null, { status: 500 });
+      }),
+    );
+    renderRoute(`${PR}/comments`);
+    expect(await screen.findByText("Session lookup failed.")).toBeVisible();
+    expect(screen.queryByText("Reading the comments…")).toBeNull();
+    expect(visit).not.toHaveBeenCalled();
+  });
+
   it("does not turn a malformed thread link into a Comments refresh", async () => {
     const overviewRead = vi.fn();
     server.use(
