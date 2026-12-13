@@ -107,6 +107,90 @@ async fn migrations_apply_to_an_empty_file_and_reopen() {
     assert_eq!(applied, i64::try_from(MIGRATIONS.len()).expect("count"));
 }
 
+async fn recorded_p0_database(
+    sql: &'static str,
+    checksum: &str,
+    values: &[&str],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    testing::pre_container_database(&path).await.unwrap();
+    let pool = SqlitePoolOptions::new()
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    migrate(&pool, migration_count_through(51)).await.unwrap();
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations(version, description, success, checksum, execution_time)
+        VALUES(52,'dashboard_p0_suppressions',1,unhex(?),0)",
+    )
+    .bind(checksum)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for value in values {
+        sqlx::query("INSERT INTO dashboard_p0_suppressions VALUES('default','u1',?)")
+            .bind(value)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    dir
+}
+
+#[tokio::test]
+async fn opens_database_with_recorded_p0_locator_migration() {
+    let dir = recorded_p0_database(
+        include_str!("../../migrations/0052_dashboard_p0_suppressions.sql"),
+        "5a45567881f63cefb2b86f6de84cc440256a90f0edf2751b05d1702cd98c8722ca9dbea984fcc6bdef27c3093afc139b",
+        &["memcan~00000000-0000-0000-0000-000000000001", "acme~repo~issue~1", "memcan~broken", "github:unproven"],
+    ).await;
+    let db = Db::open(&dir.path().join("legacy.sqlite")).await.unwrap();
+    assert_eq!(
+        db.dashboard()
+            .p0_suppressions(DEFAULT_TENANT, "u1")
+            .await
+            .unwrap(),
+        [dashboard::AlarmIdentity::todo(uuid::Uuid::from_u128(1))].into()
+    );
+}
+
+#[tokio::test]
+async fn opens_database_with_recorded_p0_identity_migration() {
+    let dir = recorded_p0_database(
+        include_str!("../../legacy/0052_dashboard_p0_identities.sql"),
+        "485ba6b2085127b0d7dc40ba6f73bffc4ff0c806e11b67496aef9777503717e430d90b2d1c2fa815ce61e5c0594cfef3",
+        &["github:PR_original"],
+    ).await;
+    let path = dir.path().join("legacy.sqlite");
+    for _ in 0..2 {
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(
+            db.dashboard()
+                .p0_suppressions(DEFAULT_TENANT, "u1")
+                .await
+                .unwrap(),
+            [dashboard::AlarmIdentity::github("PR_original").unwrap()].into()
+        );
+    }
+    let dir = recorded_p0_database(
+        include_str!("../../legacy/0052_dashboard_p0_identities.sql"),
+        "00",
+        &[],
+    )
+    .await;
+    assert!(matches!(
+        Db::open(&dir.path().join("legacy.sqlite")).await,
+        Err(DbError::Storage(_))
+    ));
+}
+
 /// Migration 0024 came after 0025 and 0026: a database that already applied those gets it in place on the next start.
 #[tokio::test]
 async fn gone_items_migration_applies_after_later_migrations() {

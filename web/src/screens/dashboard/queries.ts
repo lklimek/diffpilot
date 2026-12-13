@@ -502,9 +502,14 @@ export function useP0Suppression(scope: number | undefined) {
   const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
     mutationKey,
-    mutationFn: async ({ key, suppressed, scope }: ScopedItem & { suppressed: boolean }) => {
+    mutationFn: async ({
+      key,
+      target,
+      suppressed,
+      scope,
+    }: ScopedItem & { target: string; suppressed: boolean }) => {
       try {
-        await api.setP0Suppressed(key, suppressed, api.requireSessionScope(scope));
+        await api.setP0Suppressed(key, target, suppressed, api.requireSessionScope(scope));
         setFailure((current) => (current?.key === key ? null : current));
       } catch (error) {
         setFailure({ key, error: error instanceof Error ? error : new Error(String(error)), suppressed });

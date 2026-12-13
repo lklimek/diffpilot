@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P0SuppressionQuery",
+  "description": "Query of PUT and DELETE on an item's P0 suppression.",
+  "type": "object",
+  "properties": {
+    "target": {
+      "description": "Opaque target copied from the row's `p0_target`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "target"
+  ]
+}

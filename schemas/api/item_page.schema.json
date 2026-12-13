@@ -192,6 +192,13 @@
           "description": "This reader has removed the P0 alarm for this item. Restore clears the preference.",
           "type": "boolean"
         },
+        "p0_target": {
+          "description": "Opaque immutable target to send when changing this row's P0 alarm preference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "judgement": {
           "description": "Judgement state when this item can be judged.",
           "anyOf": [

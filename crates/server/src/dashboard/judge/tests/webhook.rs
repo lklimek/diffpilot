@@ -996,12 +996,7 @@ async fn first_claim_obeys_public_pull_edit_and_closure() {
     for mode in [None, Some("public_closed")] {
         let (mut h, github) = setup("alice", 1, 4000).await;
         let at = Timestamp::now();
-        h.state.dashboard = DashboardHub::testing(
-            Clock::starting_at(at),
-            SCAN_LIMIT,
-            Arc::new(JudgeRanker),
-            Duration::ZERO,
-        );
+        h.state.dashboard = fresh_dashboard(at);
         let mut snap = snapshot(vec![pr(1, "Original")], vec![], vec![]);
         snap.scanned_at = at;
         let id = h.rank("u1", &snap).await;
@@ -1041,12 +1036,7 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
     ] {
         let (mut h, github) = setup("alice", 1, 4000).await;
         let at = Timestamp::now();
-        h.state.dashboard = DashboardHub::testing(
-            Clock::starting_at(at),
-            SCAN_LIMIT,
-            Arc::new(JudgeRanker),
-            Duration::ZERO,
-        );
+        h.state.dashboard = fresh_dashboard(at);
         let mut item = issue(1, "Original");
         if mode == Some("issue_missing_repo") {
             item.facts.title = "Changed issue".into();
@@ -1444,7 +1434,7 @@ async fn webhook_reread_keeps_removed_p0_until_restore() {
     .await;
     h.ranked("u1", id).await;
     let key = key(1);
-    let uri = format!("/api/v1/dashboard/items/{}/p0-suppression", key.as_str());
+    let uri = p0_path(key.as_str(), &h.p0_target(&key).await);
     assert_eq!(
         h.request("u1", Method::PUT, &uri, None).await.0,
         StatusCode::NO_CONTENT
@@ -1798,22 +1788,12 @@ async fn new_item_allowance_resets_at_local_midnight() {
     let id = seed(&h, "u1", &snap).await;
     let mut d = Dispatcher::default();
     let at = Instant::now();
-    h.state.dashboard = DashboardHub::testing(
-        Clock::starting_at(before_midnight),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    h.state.dashboard = fresh_dashboard(before_midnight);
     enqueue(&h, &mut d, at, candidate(21)).await;
     flush(&h, &mut d, at + WINDOW).await;
     assert!(github.queries.lock().unwrap().is_empty());
     let midnight = before_midnight + SignedDuration::from_mins(1);
-    h.state.dashboard = DashboardHub::testing(
-        Clock::starting_at(midnight),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    h.state.dashboard = fresh_dashboard(midnight);
     enqueue(&h, &mut d, at + WINDOW, candidate(21)).await;
     flush(&h, &mut d, at + WINDOW * 2).await;
     assert_eq!(read(&h, "u1").await.event_additions.len(), 1);
@@ -3877,12 +3857,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
                 .await
                 .unwrap();
             h.state.db = Db::open(&db_path).await.unwrap();
-            h.state.dashboard = DashboardHub::testing(
-                Clock::starting_at(h.state.dashboard.now()),
-                SCAN_LIMIT,
-                Arc::new(JudgeRanker),
-                Duration::ZERO,
-            );
+            h.state.dashboard = fresh_dashboard(h.state.dashboard.now());
             *github.private_mode.lock().unwrap() = Some(if mode.ends_with("_visibility") {
                 "internal_private_flag"
             } else if mode == "lost_unknown" {
@@ -3901,12 +3876,7 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
             }
         }
         h.state.db = Db::open(&db_path).await.unwrap();
-        h.state.dashboard = DashboardHub::testing(
-            Clock::starting_at(h.state.dashboard.now()),
-            SCAN_LIMIT,
-            Arc::new(JudgeRanker),
-            Duration::ZERO,
-        );
+        h.state.dashboard = fresh_dashboard(h.state.dashboard.now());
         h.rank_stored("u2", run, RankMode::Scan);
         let (_, keys) = paid_ranking(&h, run).await;
         let admitted = (expected == StatusCode::ACCEPTED
@@ -4161,12 +4131,7 @@ async fn live_paid_partial_pull_survives_restart_and_renews_without_another_char
     assert_eq!(paid_ranking(&h, run).await.1, [key(201)]);
     let at = h.state.dashboard.now();
     h.state.db = Db::open(&path).await.unwrap();
-    h.state.dashboard = DashboardHub::testing(
-        Clock::starting_at(at),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    h.state.dashboard = fresh_dashboard(at);
     assert!(h.judgements("u2", &snap).await.contains_key(&key(201)));
     let mut changed = snap.clone();
     changed.pull_requests[0].facts.title.push('!');
@@ -4179,23 +4144,13 @@ async fn live_paid_partial_pull_survives_restart_and_renews_without_another_char
     changed.pull_requests[0].auto_judge_blocked = true;
     assert!(h.judgements("u2", &changed).await.is_empty());
 
-    h.state.dashboard = DashboardHub::testing(
-        Clock::starting_at(at + SignedDuration::from_secs(605)),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    h.state.dashboard = fresh_dashboard(at + SignedDuration::from_secs(605));
     assert!(h.judgements("u2", &snap).await.is_empty());
     snap.scanned_at = h.state.dashboard.now();
     let rerun = h.rank_private("u2", &snap).await;
     assert!(paid_ranking(&h, rerun).await.1.is_empty());
     assert!(h.judgements("u2", &snap).await.contains_key(&key(201)));
-    h.state.dashboard = DashboardHub::testing(
-        Clock::starting_at(snap.scanned_at + SignedDuration::from_secs(605)),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    h.state.dashboard = fresh_dashboard(snap.scanned_at + SignedDuration::from_secs(605));
     assert!(h.judgements("u2", &snap).await.is_empty());
     assert!(
         !request_rejudge(&h.state, &scope("u2"), &key(201), true)

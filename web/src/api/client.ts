@@ -102,6 +102,7 @@ import type {
   SetPrViewedRequest,
   Settings,
   SnoozeRequest,
+  P0SuppressionQuery,
   StepId,
   Tour,
   TranslateCommentRequest,
@@ -696,9 +697,10 @@ export function createApiClient(baseUrl = "") {
       conditional<ItemPage>("listDashboardItems", { query: itemQueryParams(query), sessionScope }, etag),
     hideDashboardMention: (id: string, sessionScope: number) =>
       call<void>("hideDashboardMention", { params: { id }, sessionScope }),
-    setP0Suppressed: (key: string, suppressed: boolean, sessionScope: number) =>
+    setP0Suppressed: (key: string, target: string, suppressed: boolean, sessionScope: number) =>
       call<void>(suppressed ? "suppressDashboardP0" : "restoreDashboardP0", {
         params: { key },
+        query: { target } satisfies P0SuppressionQuery,
         sessionScope,
       }),
     /** Snoozes one ranked item for `days` (1–365, R12); a later snooze replaces it. */

@@ -510,6 +510,11 @@ impl StoredJudgement {
 pub struct AlarmIdentity(String);
 
 impl AlarmIdentity {
+    /// Namespaced identity of the upstream item.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// GitHub's global item node from the reader's snapshot.
     pub fn github(node: &str) -> Option<Self> {
         (!node.trim().is_empty()).then(|| Self(format!("github:{node}")))

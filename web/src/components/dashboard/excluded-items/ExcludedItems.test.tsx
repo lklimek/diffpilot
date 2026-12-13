@@ -123,7 +123,7 @@ describe("ExcludedItems", () => {
   });
 
   it("restores a snoozed item's P0 by keyboard without waking it and guards a pending restore", async () => {
-    const row = item(8, "snoozed", { p0_suppressed: true });
+    const row = item(8, "snoozed", { p0_suppressed: true, p0_target: "target-8" });
     const exclusions: Exclusions = { total: 1, counts: [{ reason: "snoozed", count: 1 }], items: [row] };
     const onWake = vi.fn();
     const onRestoreP0 = vi.fn();
@@ -134,7 +134,7 @@ describe("ExcludedItems", () => {
     await userEvent.tab();
     expect(restore).toHaveFocus();
     await userEvent.keyboard("{Enter}");
-    expect(onRestoreP0).toHaveBeenCalledWith(row.key);
+    expect(onRestoreP0).toHaveBeenCalledWith("target-8", row.key);
     rerender(<ExcludedItems {...props} p0PendingKeys={[row.key]} />);
     expect(restore).toHaveAttribute("aria-disabled", "true");
     await userEvent.keyboard(" ");
@@ -149,7 +149,7 @@ describe("ExcludedItems", () => {
     ["excluded_author", "Excluded authors"],
     ["outside_owned_areas", "Outside your areas"],
   ] as const)("restores a suppressed alarm while retaining the %s exclusion", async (reason, title) => {
-    const row = item(8, reason, { p0_suppressed: true });
+    const row = item(8, reason, { p0_suppressed: true, p0_target: "target-8" });
     const exclusions = { total: 1, counts: [{ reason, count: 1 }], items: [row] };
     const restore = vi.fn();
     render(<ExcludedItems exclusions={exclusions} onWake={vi.fn()} onRestoreP0={restore} />);
@@ -158,7 +158,7 @@ describe("ExcludedItems", () => {
     const action = group.getByRole("button", { name: "Restore P0 PLAT-8" });
     expect(action).not.toHaveAccessibleDescription(/snooze/i);
     await userEvent.click(action);
-    expect(restore).toHaveBeenCalledWith(row.key);
+    expect(restore).toHaveBeenCalledWith("target-8", row.key);
   });
 
   it("a snapshot without the record says so instead of 0; none excluded is a fact too", () => {

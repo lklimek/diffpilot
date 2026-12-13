@@ -19,8 +19,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use contracts::api::dashboard::{
     CommentTally, DashboardEvent, DashboardSummary, ItemKey, ItemKind, ItemPage, ItemQuery,
-    RefreshStatus, RefreshTrigger, ReviewLink, ScheduleStatus, ScheduledRun, StartRefreshRequest,
-    StatusCounts, SummaryQuery, WorkItem,
+    P0SuppressionQuery, RefreshStatus, RefreshTrigger, ReviewLink, ScheduleStatus, ScheduledRun,
+    StartRefreshRequest, StatusCounts, SummaryQuery, WorkItem,
 };
 use contracts::api::error::ApiErrorCode;
 use contracts::common::PrRef;
@@ -84,7 +84,7 @@ pub enum DashboardError {
     /// An issue needs a fresh authenticated observation before it can be rejudged.
     #[error("refresh the dashboard to confirm access to this issue")]
     RefreshIssue,
-    /// An older snapshot lacks the immutable item identity needed for an alarm preference.
+    /// The row no longer matches an immutable identity in this snapshot.
     #[error("refresh the dashboard to confirm this item’s identity")]
     UnverifiedAlarmTarget,
     /// Only a currently ranked P0 alarm can be removed.
@@ -625,8 +625,10 @@ async fn set_p0_suppression(
     SessionCsrf(session): SessionCsrf,
     path: Result<Path<ItemKey>, PathRejection>,
     method: axum::http::Method,
+    query: Result<Query<P0SuppressionQuery>, QueryRejection>,
 ) -> DashboardResult<StatusCode> {
     let Path(key) = path?;
+    let Query(expected) = query?;
     let scope = scope(&session);
     let _writer = state.dashboard.readers().writer(&scope).await;
     let (_, snapshot, view, _, _) = current_view(&state, &scope, 0)
@@ -637,6 +639,9 @@ async fn set_p0_suppression(
         .find(|(locator, _)| locator == &key)
         .ok_or(DbError::NotFound)?;
     let identity = identity.ok_or(DashboardError::UnverifiedAlarmTarget)?;
+    if snapshot::alarm_token(&identity) != expected.target {
+        return Err(DashboardError::UnverifiedAlarmTarget);
+    }
     let suppressed = method == axum::http::Method::PUT;
     if suppressed
         && !snapshot.p0_suppressions.contains(&key)

@@ -117,7 +117,10 @@ test.describe("My work (msw)", () => {
     await page.evaluate(() => {
       const originalFetch = window.fetch;
       window.fetch = async (input, init) => {
-        if (init?.method !== "DELETE" || !String(input).endsWith("/p0-suppression")) {
+        if (
+          init?.method !== "DELETE" ||
+          !new URL(String(input), location.href).pathname.endsWith("/p0-suppression")
+        ) {
           return originalFetch(input, init);
         }
         window.fetch = originalFetch;

@@ -48,6 +48,19 @@ fn now() -> Timestamp {
     "2026-11-18T09:00:00Z".parse::<Timestamp>().expect("now")
 }
 
+fn fresh_dashboard(at: Timestamp) -> DashboardHub {
+    DashboardHub::testing(
+        Clock::starting_at(at),
+        SCAN_LIMIT,
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    )
+}
+
+fn p0_path(key: &str, target: &str) -> String {
+    format!("/api/v1/dashboard/items/{key}/p0-suppression?target={target}")
+}
+
 fn repo(name: &str) -> RepoRef {
     RepoRef {
         owner: "acme".to_owned(),
@@ -306,12 +319,7 @@ async fn harness_with_db(url: &str, db: Db) -> Harness {
         .await
         .expect("credential");
     let mut state = AppState::with_queue(config, db);
-    state.dashboard = DashboardHub::testing(
-        Clock::starting_at(now()),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    state.dashboard = fresh_dashboard(now());
     Harness { state }
 }
 
@@ -516,6 +524,26 @@ impl Harness {
                 serde_json::from_slice(&body).expect("JSON")
             },
         )
+    }
+
+    async fn p0_target(&self, key: &ItemKey) -> String {
+        let (_, alarms) = self
+            .request(
+                "u1",
+                axum::http::Method::GET,
+                "/api/v1/dashboard/items?tier=p0",
+                None,
+            )
+            .await;
+        alarms["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == key.as_str())
+            .unwrap()["p0_target"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     async fn click(&self, user: &str, key: ItemKey) -> (axum::http::StatusCode, Value) {
@@ -3294,12 +3322,7 @@ async fn private_issue_reservation_checks_the_reader_again_at_first_claim() {
     for marker in [PrivateSource::SignIn, PrivateSource::Repository(42)] {
         let mut h = harness().await;
         let at = Timestamp::now();
-        h.state.dashboard = DashboardHub::testing(
-            Clock::starting_at(at),
-            SCAN_LIMIT,
-            Arc::new(JudgeRanker),
-            Duration::ZERO,
-        );
+        h.state.dashboard = fresh_dashboard(at);
         let mut item = issue(7, "Private issue");
         item.access = Some(crate::dashboard::score::SourceObservation {
             repository_id: 42,
@@ -3876,12 +3899,7 @@ async fn reset_counts_from_reset_time_and_logs() {
 async fn usage_resets_at_local_midnight() {
     let mut h = harness().await;
     let at = "2026-03-29T00:10:00Z".parse().expect("time");
-    h.state.dashboard = DashboardHub::testing(
-        Clock::starting_at(at),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    h.state.dashboard = fresh_dashboard(at);
     let usage = ranking_usage_body(ranking_usage_request(&h, "u1", false, false).await).await;
     assert_eq!(
         usage,
@@ -4570,9 +4588,9 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
     assert_eq!(row["key"], key(401).as_str());
     assert_eq!(row["p0_suppressed"], true);
     assert!(last["next_cursor"].is_null());
-    let restore = format!(
-        "/api/v1/dashboard/items/{}/p0-suppression",
-        row["key"].as_str().unwrap()
+    let restore = p0_path(
+        row["key"].as_str().unwrap(),
+        row["p0_target"].as_str().unwrap(),
     );
     assert_eq!(
         h.request("u1", Method::DELETE, &restore, None).await.0,
@@ -4613,7 +4631,8 @@ async fn suppressed_alarm_can_be_restored_while_waiting_and_returns_when_work_re
     .await;
     h.ranked("u1", first).await;
     let key = key(1);
-    let path = format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    let target = h.p0_target(&key).await;
+    let path = p0_path(key.as_str(), &target);
     assert_eq!(
         h.request("u1", Method::PUT, &path, None).await.0,
         StatusCode::NO_CONTENT
@@ -4637,6 +4656,7 @@ async fn suppressed_alarm_can_be_restored_while_waiting_and_returns_when_work_re
     assert_eq!(row["reason"]["kind"], "review_requested");
     assert_eq!(row["waiting_on"], json!(["ana"]));
     assert_eq!(row["p0_restore_key"], key.as_str());
+    assert_eq!(row["p0_target"], target);
     assert!(summary("u2").await["snapshot"]["awaiting"][0]["p0_restore_key"].is_null());
     assert_eq!(
         h.request("u2", Method::DELETE, &path, None).await.0,
@@ -4654,6 +4674,10 @@ async fn suppressed_alarm_can_be_restored_while_waiting_and_returns_when_work_re
         .as_object_mut()
         .unwrap()
         .remove("p0_restore_key");
+    expected["awaiting"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("p0_target");
     assert_eq!(after["snapshot"], expected);
     assert!(h.jobs(waiting_id).await.is_empty());
 
@@ -4686,7 +4710,8 @@ async fn suppressed_alarm_can_be_restored_after_the_pr_becomes_an_excluded_draft
     let second = h.rank("u2", &snap).await;
     h.ranked("u2", second).await;
     let key = key(501);
-    let path = format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    let target = h.p0_target(&key).await;
+    let path = p0_path(key.as_str(), &target);
     for reader in ["u1", "u2"] {
         assert_eq!(
             h.request(reader, Method::PUT, &path, None).await.0,
@@ -4720,6 +4745,7 @@ async fn suppressed_alarm_can_be_restored_after_the_pr_becomes_an_excluded_draft
     assert_eq!(draft["reason"], "draft");
     assert!(draft["snoozed_until"].is_null());
     assert_eq!(draft["p0_suppressed"], true);
+    assert_eq!(draft["p0_target"], target);
     assert_eq!(
         h.request("u1", Method::DELETE, &path, None).await.0,
         StatusCode::NO_CONTENT
@@ -4765,7 +4791,8 @@ async fn p0_suppression_follows_the_github_node_across_rename_and_transfer() {
     })
     .await;
     h.ranked("u1", id).await;
-    let alarm_path = |key: &str| format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    let target = h.p0_target(&key(1)).await;
+    let alarm_path = |key: &str| p0_path(key, &target);
     let old = alarm_path(key(1).as_str());
     assert_eq!(
         h.request("u1", Method::PUT, &old, None).await.0,
@@ -4805,7 +4832,7 @@ async fn p0_suppression_follows_the_github_node_across_rename_and_transfer() {
         assert!(locate(key(1).as_str())["p0_suppressed"].is_null());
         assert_eq!(
             h.request("u1", Method::DELETE, &old, None).await.0,
-            StatusCode::NO_CONTENT
+            StatusCode::CONFLICT
         );
     }
 
@@ -4874,7 +4901,7 @@ async fn remove_and_restore_p0_follow_the_current_judgement_with_no_send() {
     let before = p0("u1").await;
     let alarm = &before["items"][0];
     let key = alarm["key"].as_str().unwrap();
-    let uri = format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    let uri = p0_path(key, alarm["p0_target"].as_str().unwrap());
     let request = async |user: &str, method| h.request(user, method, &uri, None).await.0;
     let points = &alarm["score"]["total_tenths"];
     let tier = crate::dashboard::score::tier(f64::from(points.as_i64().unwrap() as i32) / 10.0);
@@ -5053,12 +5080,7 @@ async fn passive_reader_copy_expires_while_own_judgement_remains() {
         .await
         .unwrap();
     assert!(!h.judgements("u2", &pair).await.contains_key(&key(202)));
-    h.state.dashboard = DashboardHub::testing(
-        Clock::starting_at(pair.scanned_at + SignedDuration::from_secs(600)),
-        SCAN_LIMIT,
-        Arc::new(JudgeRanker),
-        Duration::ZERO,
-    );
+    h.state.dashboard = fresh_dashboard(pair.scanned_at + SignedDuration::from_secs(600));
     assert!(!h.judgements("u2", &pair).await.contains_key(&key(201)));
     assert!(h.judgements("u1", &pair).await.contains_key(&key(201)));
 }
@@ -5129,12 +5151,7 @@ async fn expired_issue_rejudge_requests_a_dashboard_refresh() {
         dash.save_judgements(DEFAULT_TENANT, "u1", &rows)
             .await
             .unwrap();
-        h.state.dashboard = DashboardHub::testing(
-            Clock::starting_at(snap.scanned_at + SignedDuration::from_secs(660)),
-            SCAN_LIMIT,
-            Arc::new(JudgeRanker),
-            Duration::ZERO,
-        );
+        h.state.dashboard = fresh_dashboard(snap.scanned_at + SignedDuration::from_secs(660));
         let (status, body) = h.click("u1", key).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.to_string().to_lowercase().contains("refresh"));
@@ -6113,6 +6130,90 @@ async fn replacement_issue_starts_without_a_personal_judgement() {
     assert!(input.items[0].previous.is_none());
     h.complete(&job, succeeded(neutral(&input))).await;
     assert_eq!(h.ranked("u1", run).await.reused, 0);
+}
+
+#[tokio::test]
+async fn filtered_cursor_expires_when_catalogue_expiry_changes_a_tier() {
+    use axum::http::Method;
+    let mut h = harness().await;
+    let mut target = issue(1, "Release");
+    target.facts.milestone = crate::dashboard::score::Milestone::Assigned("v1.0".into());
+    target.facts.milestone_context.release_tags = Some(vec!["v3.2.1".into()]);
+    target.facts.milestone_context.reader_access = Some(catalogue_observed(now()));
+    let mut second = issue(2, "Second");
+    second.facts.updated_at = now() - SignedDuration::from_hours(48);
+    let mut third = issue(3, "Third");
+    third.facts.updated_at = now() - SignedDuration::from_hours(72);
+    h.stored("u1", &snapshot(vec![], vec![target, second, third], vec![]))
+        .await;
+    let path = "/api/v1/dashboard/items?tier=p3&limit=1";
+    let (_, first) = h.request("u1", Method::GET, path, None).await;
+    assert_eq!(first["items"][0]["number"], 2);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    h.state.dashboard = fresh_dashboard(now() + SignedDuration::from_secs(605));
+    let (_, fresh) = h.request("u1", Method::GET, path, None).await;
+    assert_eq!(fresh["items"][0]["number"], 1);
+    let (status, error) = h
+        .request("u1", Method::GET, &format!("{path}&cursor={cursor}"), None)
+        .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (StatusCode::CONFLICT, &json!("cursor_expired"))
+    );
+}
+
+#[tokio::test]
+async fn stale_p0_controls_cannot_change_a_replacement_items_preferences() {
+    use axum::http::Method;
+    let h = harness().await;
+    let mut snap = snapshot(prs(1), vec![], vec![]);
+    let alarm = async |snap: &Snapshot| {
+        let run = h.rank("u1", snap).await;
+        h.serve(|i| {
+            let mut answer = neutral(i);
+            answer["items"][0]["alarm"] = json!("Active incident.");
+            succeeded(answer)
+        })
+        .await;
+        h.ranked("u1", run).await;
+        p0_path(key(1).as_str(), &h.p0_target(&key(1)).await)
+    };
+    let old = alarm(&snap).await;
+    assert_eq!(
+        h.request("u1", Method::PUT, &old, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    snap.pull_requests[0].node_id = Some("PR_replacement".into());
+    let current = alarm(&snap).await;
+    assert_ne!(old, current);
+    let preferences = async || {
+        h.db()
+            .dashboard()
+            .p0_suppressions(DEFAULT_TENANT, "u1")
+            .await
+            .unwrap()
+    };
+    let original = db::repo::dashboard::AlarmIdentity::github("PR_1").unwrap();
+    let replacement = db::repo::dashboard::AlarmIdentity::github("PR_replacement").unwrap();
+    assert_eq!(
+        h.request("u1", Method::PUT, &old, None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(preferences().await, [original.clone()].into());
+    assert_eq!(
+        h.request("u1", Method::PUT, &current, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.request("u1", Method::DELETE, &old, None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(preferences().await, [original.clone(), replacement].into());
+    assert_eq!(
+        h.request("u1", Method::DELETE, &current, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(preferences().await, [original].into());
 }
 
 #[tokio::test]

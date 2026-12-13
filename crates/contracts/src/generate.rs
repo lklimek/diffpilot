@@ -20,8 +20,8 @@ use crate::api::comments::{
 };
 use crate::api::dashboard::{
     DashboardEvent, DashboardSettings, DashboardSettingsView, DashboardSummary, ItemPage,
-    ItemQuery, RefreshStatus, RejudgeQuery, SetDashboardSettingsQuery, SetTimeZoneRequest,
-    SnoozeRequest, StartRefreshRequest, SummaryQuery,
+    ItemQuery, P0SuppressionQuery, RefreshStatus, RejudgeQuery, SetDashboardSettingsQuery,
+    SetTimeZoneRequest, SnoozeRequest, StartRefreshRequest, SummaryQuery,
 };
 use crate::api::deps::DependencyView;
 use crate::api::error::{ApiError, LoginError};
@@ -126,6 +126,7 @@ pub const API_SCHEMAS: &[ApiSchema] = &[
     api_schema::<PrHistory>("pr_history", &[routes::LIST_MY_PRS]),
     api_schema::<PrHistoryQuery>("pr_history_query", &[]),
     api_schema::<ItemQuery>("item_query", &[]),
+    api_schema::<P0SuppressionQuery>("p0_suppression_query", &[]),
     api_schema::<RejudgeQuery>("rejudge_query", &[]),
     api_schema::<SummaryQuery>("summary_query", &[]),
     api_schema::<ItemPage>("item_page", &[routes::LIST_DASHBOARD_ITEMS]),
@@ -442,6 +443,7 @@ fn typescript_types() -> Result<String, GenerateError> {
     collector.visit::<PrHistory>();
     collector.visit::<PrHistoryQuery>();
     collector.visit::<ItemQuery>();
+    collector.visit::<P0SuppressionQuery>();
     collector.visit::<RejudgeQuery>();
     collector.visit::<SummaryQuery>();
     collector.visit::<ItemPage>();

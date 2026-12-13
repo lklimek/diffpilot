@@ -43,7 +43,8 @@ export function PrWork({ pr, now, scope }: { pr: PrRef; now: Date; scope: number
   const slackNames = useSlackNames(Boolean(snapshot?.awaiting.some((item) => matches(pr, item))));
   const hide = useHideMention(scope);
   const p0Suppression = useP0Suppression(scope);
-  const restoreP0 = (key: string) => p0Suppression.mutate({ key, suppressed: false, scope });
+  const restoreP0 = (target: string, key: string) =>
+    p0Suppression.mutate({ key, target, suppressed: false, scope });
   const [withBots, setWithBots] = useMentionBots();
   const [mentionsExpanded, setMentionsExpanded] = useState(true);
   const [expanded, setExpanded] = useState(true);

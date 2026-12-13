@@ -828,7 +828,7 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   and settings are keyed by user; another user's refresh id answers `not_found` (threat model T16). Private
   repository items appear only for the user whose token read them.
 - **Revision and polling.** `DashboardSummary.revision` is opaque and changes whenever the stored snapshot or its
-  ranking changes; `ItemPage.revision` names the revision a page belongs to. Reader access and review counts can change
+  ranking changes, including when a release catalogue expires and changes a tier. `ItemPage.revision` names the revision a page belongs to. Reader access and review counts can change
   a projected row within one revision. Clients polling R1b validate each page with its own weak `ETag` (hash of
   the response body). A 304 validates only the requested page.
   `Cache-Control: no-store` stays on every API response.
@@ -848,7 +848,7 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   item: it is listed in `SnapshotMeta.awaiting` only (`AwaitingItem.total_tenths` is null), never ranked, counted
   or excluded, so no tier filter hands it out as work; `waiting_on` names whom to ping and `reason` why
   (`ready_label`, `plugin` with the source's reason and evidence, `review_requested`). When the reader has suppressed P0 for this PR,
-  `p0_restore_key` is the key for restoring future alarms while it waits. `SnapshotMeta.ready_to_merge`
+  `p0_restore_key` and `p0_target` identify the control for restoring future alarms while it waits. `SnapshotMeta.ready_to_merge`
   lists, by display id, the user's pull requests ready to merge at the scan (plan §C.2 K17: into the default branch
   or a release branch, every check passed except ignored ones, nothing left to answer, no ready label, not held by a
   current plug-in); they are ranked. `merge_state_pending` counts those of the user's pull requests Ready to merge
@@ -1169,8 +1169,8 @@ Cards show only the frozen primary; secondary results are comparison-only.
 |---|---|---|---|---|
 | POST | `/webhooks/github` | github_signature | GitHub delivery | 202 when accepted, including deliveries dropped for untracked repositories, and 200 for ping or a duplicate |
 | POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | `RejudgeQuery` | 202 for an accepted click, an exact language hit or an item already judging, 404 outside the current snapshot, 409 `conflict` for a current item, an exhausted daily allowance or an issue requiring a fresh access check |
-| PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204 when suppressed, 404 outside the reader's snapshot, 409 if the current item has no active alarm or its identity needs a fresh scan |
-| DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204, including an already restored item, 404 outside the reader's snapshot, 409 if its identity needs a fresh scan |
+| PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | `P0SuppressionQuery` | 204 when suppressed, 404 outside the reader's snapshot, 409 if the current item has no active alarm or its identity needs a fresh scan |
+| DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | `P0SuppressionQuery` | 204, including an already restored item, 404 outside the reader's snapshot, 409 if its identity changed or needs a fresh scan |
 | GET | `/api/v1/settings/repository-installations` | read | – | `RepositoryInstallations` |
 | GET | `/api/v1/settings/github-webhook` | read | – | `GithubWebhook` |
 | GET | `/api/v1/llm/activity` | read | – | `LlmActivity` |
@@ -1178,6 +1178,9 @@ Cards show only the frozen primary; secondary results are comparison-only.
 | POST | `/api/v1/settings/ranking-usage/reset` | session_csrf | – | `RankingUsage` |
 | GET | `/api/v1/me/prs` | read | `PrHistoryQuery` | `PrHistory` |
 
+- A ranked, waiting or excluded row with a P0 control carries an opaque `p0_target`. Send that value as
+  the `target` query parameter for both Remove and Restore. If the locator now belongs to another item,
+  the server returns 409 and preserves both preferences. Reload the dashboard before retrying.
 - `WorkItem.judgement` has eight wire states: `current`, `needs_assessment`, `localizing`, `outdated`, `queued`, `judging`, `not_judged` and `capped`.
   An outdated judgement can name changed facts or a changed prompt. `DashboardSummary.status_counts` counts outdated
   (including judging), awaiting an initial or localized assessment (including queued, capped and localizing), not live and excluded

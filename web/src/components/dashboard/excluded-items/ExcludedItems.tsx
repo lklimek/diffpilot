@@ -22,7 +22,7 @@ export interface ExcludedItemsProps {
   onWake?: (key: string) => void;
   /** Keys of the snoozed items being woken. */
   wakingKeys?: string[];
-  onRestoreP0?: (key: string) => void;
+  onRestoreP0?: (target: string, key: string) => void;
   p0PendingKeys?: string[];
 }
 
@@ -203,7 +203,7 @@ function Group({
                       : "Allow P0 alarms when this item is eligible again."
                   }
                   pendingKeys={p0PendingKeys}
-                  onAction={onRestoreP0}
+                  onAction={item.p0_target ? onRestoreP0?.bind(null, item.p0_target) : undefined}
                 />
               )}
             </li>

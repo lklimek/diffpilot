@@ -66,7 +66,14 @@ it.each([
         snapshot: {
           ...summary.snapshot,
           exclusions: {
-            items: [{ ...row, reason: "snoozed", p0_suppressed: action === "Restore P0" }],
+            items: [
+              {
+                ...row,
+                reason: "snoozed",
+                p0_suppressed: action === "Restore P0",
+                p0_target: "fixture-pr-482",
+              },
+            ],
             counts: [{ reason: "snoozed", count: 1 }],
             total: 1,
           },
@@ -80,6 +87,8 @@ it.each([
       }),
     ),
     http[method](url, ({ request }) => {
+      if (action === "Restore P0")
+        expect(new URL(request.url).searchParams.get("target")).toBe("fixture-pr-482");
       const token = request.headers.get("X-CSRF-Token");
       tokens.push(token);
       if (token !== login)

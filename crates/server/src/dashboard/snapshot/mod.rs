@@ -91,6 +91,11 @@ pub struct Snapshot {
     pub p0_suppressions: std::collections::BTreeSet<ItemKey>,
 }
 
+/// Opaque identifier shared by an alarm control and its mutation precondition.
+pub(crate) fn alarm_token(identity: &AlarmIdentity) -> String {
+    hex::encode(crate::secrets::sha256(identity.as_str().as_bytes()))
+}
+
 impl Snapshot {
     /// Map current locators to the immutable item identities observed by this reader.
     pub(crate) fn alarm_targets(&self) -> impl Iterator<Item = (ItemKey, Option<AlarmIdentity>)> {

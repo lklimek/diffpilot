@@ -534,6 +534,10 @@ pub struct ExcludedItem {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub p0_suppressed: bool,
+    /// Opaque immutable target to send when changing this row's P0 alarm preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub p0_target: Option<String>,
     /// When the snooze ends (`snoozed` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -548,6 +552,13 @@ pub const MAX_SNOOZE_DAYS: u32 = 365;
 pub struct SnoozeRequest {
     /// Days from now, 1 to [`MAX_SNOOZE_DAYS`].
     pub days: u32,
+}
+
+/// Query of PUT and DELETE on an item's P0 suppression.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct P0SuppressionQuery {
+    /// Opaque target copied from the row's `p0_target`.
+    pub target: String,
 }
 
 /// Query of `POST /api/v1/dashboard/items/{key}/rejudge`.
@@ -626,6 +637,10 @@ pub struct AwaitingItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub p0_restore_key: Option<ItemKey>,
+    /// Opaque immutable target to send when changing this row's P0 alarm preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub p0_target: Option<String>,
     /// Why it waits on others.
     pub reason: AwaitingReason,
     /// Since when it waits (the oldest open request; else when the pull request was opened).
@@ -836,6 +851,10 @@ pub struct WorkItem {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub p0_suppressed: bool,
+    /// Opaque immutable target to send when changing this row's P0 alarm preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub p0_target: Option<String>,
     /// Judgement state when this item can be judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

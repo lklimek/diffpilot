@@ -1236,6 +1236,7 @@ async fn full_refresh_stores_the_expected_snapshot() {
             merged_into: None,
             snoozed_until: None,
             p0_suppressed: false,
+            p0_target: None,
         }]
     );
     assert_eq!(summary.latest_refresh.as_ref().map(|r| r.id), Some(done.id));

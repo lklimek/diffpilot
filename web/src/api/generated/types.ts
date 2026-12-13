@@ -1146,6 +1146,10 @@ waiting_on: Array<string>,
  */
 p0_restore_key?: ItemKey,
 /**
+ * Opaque immutable target to send when changing this row's P0 alarm preference.
+ */
+p0_target?: string,
+/**
  * Why it waits on others.
  */
 reason: AwaitingReason,
@@ -3533,6 +3537,10 @@ merged_into: string | null,
  * The reader suppressed this item's P0 alarm, independently of its exclusion reason.
  */
 p0_suppressed?: boolean,
+/**
+ * Opaque immutable target to send when changing this row's P0 alarm preference.
+ */
+p0_target?: string,
 /**
  * When the snooze ends (`snoozed` only).
  */
@@ -6163,6 +6171,15 @@ export type Override = { "type": "necessity_gate" } | { "type": "blocker_gate",
  * The gate.
  */
 gate: Gate, };
+
+/**
+ * Query of PUT and DELETE on an item's P0 suppression.
+ */
+export type P0SuppressionQuery = {
+/**
+ * Opaque target copied from the row's `p0_target`.
+ */
+target: string, };
 
 /**
  * Where changed lines are explained, decided by the server from the same coverage that yields Unexplained.
@@ -9294,6 +9311,10 @@ export type WorkItem = {
  * This reader has removed the P0 alarm for this item. Restore clears the preference.
  */
 p0_suppressed?: boolean,
+/**
+ * Opaque immutable target to send when changing this row's P0 alarm preference.
+ */
+p0_target?: string,
 /**
  * Judgement state when this item can be judged.
  */

@@ -331,6 +331,10 @@ const hiddenMentions = new Set<string>();
 /** Snoozed item keys with the time they wake (R12); they persist across mock refreshes. */
 const snoozed = new Map<string, string>();
 const suppressedAlarms = new Set<string>();
+const fixtureAlarmTargets = new Map([
+  ...ITEMS.items.filter((row) => row.p0_target).map((row) => [row.key, row.p0_target!] as const),
+  ["acme~platform~pr~1176", "fixture-waiting-PR"] as const,
+]);
 /** Pull requests watched from My work (RW1, keys); their rows count the comments the watch read (none). */
 const watchedPrs = new Map<string, boolean>();
 const rejudgedAt = new Map<string, number>();
@@ -507,7 +511,9 @@ function withP0Suppressions(view: Base): Base {
   );
   const awaiting = snapshot.awaiting.map((pr) => {
     const key = prKey(pr);
-    return suppressedAlarms.has(key) ? { ...pr, p0_restore_key: key } : pr;
+    return suppressedAlarms.has(key)
+      ? { ...pr, p0_restore_key: key, p0_target: fixtureAlarmTargets.get(key) }
+      : pr;
   });
   const revision = `${view.items.revision}-p0${hashOf([...suppressedAlarms].sort())}`;
   return {
@@ -540,6 +546,7 @@ function current(): Base {
     merged_into: null,
     snoozed_until: snoozed.get(item.key)!,
     p0_suppressed: item.p0_suppressed,
+    p0_target: item.p0_target,
   }));
   const items = view.items.items.filter((item) => !asleep.includes(item));
   const itemCounts = { ...snapshot.item_counts };
@@ -661,7 +668,9 @@ export const getDashboard = route("getDashboard", ({ request }) => {
   if (snapshot?.exclusions) {
     const exclusions = snapshot.exclusions;
     const listed = (exclusions.items ?? []).map((row) =>
-      suppressedAlarms.has(row.key) ? { ...row, p0_suppressed: true } : row,
+      suppressedAlarms.has(row.key)
+        ? { ...row, p0_suppressed: true, p0_target: fixtureAlarmTargets.get(row.key) }
+        : row,
     );
     const restoresAlarm = (row: ExcludedItem) => Number(!!row.p0_suppressed);
     const priority = listed.toSorted((a, b) => restoresAlarm(b) - restoresAlarm(a));
@@ -952,10 +961,12 @@ function p0SnapshotRows(key: string) {
   };
 }
 
-function setP0Suppressed(key: string, suppressed: boolean) {
+function setP0Suppressed(key: string, suppressed: boolean, request: Request) {
   const { ranked, excluded, awaiting } = p0SnapshotRows(key);
   if (!ranked && !excluded && !awaiting)
     return apiError(404, "not_found", "The requested item was not found.");
+  if (new URL(request.url).searchParams.get("target") !== fixtureAlarmTargets.get(key))
+    return apiError(409, "conflict", "Refresh the dashboard to confirm this item’s identity.");
   if (suppressed) {
     const alreadySuppressed = suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
     if (!alreadySuppressed && ranked?.score.tier !== "p0")
@@ -967,10 +978,10 @@ function setP0Suppressed(key: string, suppressed: boolean) {
   return new HttpResponse(null, { status: 204 });
 }
 
-export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) =>
-  setP0Suppressed(String(params.key), true),
+export const suppressDashboardP0 = route("suppressDashboardP0", ({ params, request }) =>
+  setP0Suppressed(String(params.key), true, request),
 );
 
-export const restoreDashboardP0 = route("restoreDashboardP0", ({ params }) =>
-  setP0Suppressed(String(params.key), false),
+export const restoreDashboardP0 = route("restoreDashboardP0", ({ params, request }) =>
+  setP0Suppressed(String(params.key), false, request),
 );

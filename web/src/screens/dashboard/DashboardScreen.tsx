@@ -362,8 +362,8 @@ function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSess
               />
             )
           }
-          onSetP0Suppressed={(key, suppressed) =>
-            page.p0Suppression.mutate({ key, suppressed, scope: page.scope })
+          onSetP0Suppressed={(target, key, suppressed) =>
+            page.p0Suppression.mutate({ key, target, suppressed, scope: page.scope })
           }
           p0PendingKeys={page.p0Suppression.pendingKeys}
           onSnooze={(item, days) => page.snooze.mutate({ key: item.key, days, scope: page.scope })}
@@ -413,7 +413,9 @@ function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSess
           <SidePanel main={main} railText={railText(snapshot)}>
             <WaitingOnOthers
               items={snapshot.awaiting}
-              onRestoreP0={(key) => page.p0Suppression.mutate({ key, suppressed: false, scope: page.scope })}
+              onRestoreP0={(target, key) =>
+                page.p0Suppression.mutate({ key, target, suppressed: false, scope: page.scope })
+              }
               p0PendingKeys={page.p0Suppression.pendingKeys}
               now={now}
               slackNames={page.slackNames}
