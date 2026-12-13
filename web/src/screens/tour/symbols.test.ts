@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { symbolLinks } from "./symbols";
+import { expect, it, vi } from "vitest";
+import { lookupDefinition, symbolLinks } from "./symbols";
 import type { SymbolResponse } from "../../api/generated/types";
 
 const pr = {
@@ -53,4 +53,29 @@ it("pins manual Files to both commits and drops an invalid destination", () => {
     symbolLinks(pr, "a", "head", { ...reply, candidates: [{ ...candidate, path: "../other" }] }).candidates[0]
       ?.href,
   ).toBeNull();
+});
+
+it("reserves the tab synchronously and navigates only to a single precise destination", async () => {
+  const tab = { opener: {}, location: { replace: vi.fn() }, close: vi.fn() };
+  const open = vi.spyOn(window, "open").mockImplementation(() => tab as unknown as Window);
+  try {
+    const result = symbolLinks(pr, "a", "head", reply);
+    const fetch = vi.fn(async () => {
+      expect(open).toHaveBeenCalledWith("about:blank", "_blank");
+      expect(tab.opener).toBeNull();
+      return result;
+    });
+    await lookupDefinition(true, fetch);
+    expect(tab.location.replace).toHaveBeenCalledWith(result.candidates[0]!.href);
+    await lookupDefinition(true, async () => ({ ...result, precise: false }));
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    await expect(
+      lookupDefinition(true, async () => {
+        throw Error("offline");
+      }),
+    ).rejects.toThrow("offline");
+    expect(tab.close).toHaveBeenCalledTimes(2);
+  } finally {
+    open.mockRestore();
+  }
 });

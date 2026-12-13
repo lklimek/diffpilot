@@ -45,6 +45,7 @@ pub(crate) struct Review {
     pub(crate) repo_github_id: i64,
     base_tip: contracts::ids::CommitSha,
     mirror: PathBuf,
+    pub(crate) visibility: crate::pipeline::navigation::Visibility,
     pub(crate) files: Vec<FileDiff>,
     pub(crate) prepass: Prepass,
 }
@@ -113,7 +114,7 @@ type Entry = Arc<OnceCell<Cached>>;
 
 struct Inner {
     entries: Mutex<HashMap<ReaderPr, Entry>>,
-    preparations: Semaphore,
+    preparations: Arc<Semaphore>,
 }
 
 /// Coalesces range and list requests for the same reader and bounds prepared diff memory.
@@ -132,7 +133,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self(Arc::new(Inner {
             entries: Mutex::default(),
-            preparations: Semaphore::new(2),
+            preparations: Arc::new(Semaphore::new(2)),
         }))
     }
 }
@@ -192,37 +193,54 @@ impl Cache {
         pr: &PrRef,
     ) -> Result<Arc<Review>, LoadError> {
         let entry = self.entry(session, pr)?;
-        let cached = entry
-            .get_or_try_init(|| async {
-                let _permit = self
-                    .0
-                    .preparations
-                    .acquire()
-                    .await
-                    .map_err(|_| LoadError::Busy)?;
-                let (pull, pr_id) = ingest::fetch_pull(state, session, pr).await?;
-                let mut pr = pull.summary;
-                let base_tip = pr.base_sha.clone();
-                let mirror =
-                    mirror::ensure_commits(&state.config, &pr.repo, &[&pr.base_sha, &pr.head_sha])
-                        .await?;
-                pr.base_sha = mirror::merge_base(&mirror, &pr.base_sha, &pr.head_sha).await?;
-                let files = diff_files(mirror.clone(), &pr).await?;
-                let prepass = prepass::compute(&pr, &mirror, &files).await?;
-                Ok::<_, LoadError>(Cached {
-                    prepared_at: Instant::now(),
-                    review: Arc::new(Review {
-                        pr,
-                        pr_id,
-                        repo_github_id: pull.repo_github_id,
-                        base_tip,
-                        mirror,
-                        files,
-                        prepass,
-                    }),
+        if let Some(cached) = entry.get() {
+            return Ok(Arc::clone(&cached.review));
+        }
+        let permit = self
+            .0
+            .preparations
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| LoadError::Busy)?;
+        let (state, session, pr) = (state.clone(), session.clone(), pr.clone());
+        // Keep both the slot and the revision cell until a disconnected reader's preparation finishes.
+        tokio::spawn(async move {
+            let _hold = permit;
+            let cached = entry
+                .get_or_try_init(|| async {
+                    let (pull, pr_id) = ingest::fetch_pull(&state, &session, &pr).await?;
+                    let mut pr = pull.summary;
+                    let base_tip = pr.base_sha.clone();
+                    let mirror = mirror::ensure_commits(
+                        &state.config,
+                        &pr.repo,
+                        &[&pr.base_sha, &pr.head_sha],
+                    )
+                    .await?;
+                    pr.base_sha = mirror::merge_base(&mirror, &pr.base_sha, &pr.head_sha).await?;
+                    let files = diff_files(mirror.clone(), &pr).await?;
+                    let prepass = prepass::compute(&pr, &mirror, &files).await?;
+                    Ok::<_, LoadError>(Cached {
+                        prepared_at: Instant::now(),
+                        review: Arc::new(Review {
+                            pr,
+                            pr_id,
+                            repo_github_id: pull.repo_github_id,
+                            base_tip,
+                            mirror,
+                            visibility: crate::pipeline::navigation::Visibility::from_diff(
+                                &files, &prepass,
+                            ),
+                            files,
+                            prepass,
+                        }),
+                    })
                 })
-            })
-            .await?;
-        Ok(Arc::clone(&cached.review))
+                .await?;
+            Ok(Arc::clone(&cached.review))
+        })
+        .await
+        .map_err(MirrorError::Task)?
     }
 }

@@ -28,6 +28,41 @@ impl Db {
 }
 
 impl PullRequests<'_> {
+    /// Record the verified source repository for this exact PR head.
+    pub async fn record_head_source(
+        &self,
+        tenant: &str,
+        id: i64,
+        sha: &CommitSha,
+        repo: Option<&RepoRef>,
+    ) -> Result<(), DbError> {
+        let Some(repo) = repo else {
+            // GitHub reports null for a deleted fork; earlier proof for this immutable head still applies.
+            return Ok(());
+        };
+        sqlx::query("INSERT INTO pr_head_sources(tenant_id, pull_request_id, head_sha, owner, name) VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(tenant_id, pull_request_id, head_sha) DO UPDATE SET owner=excluded.owner, name=excluded.name")
+            .bind(tenant).bind(id).bind(&sha.0).bind(&repo.owner).bind(&repo.name).execute(self.pool).await?;
+        Ok(())
+    }
+
+    /// The observed repository for this PR and commit; older snapshots may have none.
+    pub async fn head_source(
+        &self,
+        tenant: &str,
+        id: i64,
+        sha: &CommitSha,
+    ) -> Result<Option<RepoRef>, DbError> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT owner, name FROM pr_head_sources WHERE tenant_id=? AND pull_request_id=? AND head_sha=?",
+        )
+        .bind(tenant).bind(id)
+        .bind(&sha.0)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row.map(|(owner, name)| RepoRef { owner, name }))
+    }
+
     /// Stores the pull request as GitHub reports it now (title, author, base and head); returns its row id.
     pub async fn upsert(
         &self,
@@ -486,6 +521,66 @@ mod tests {
             .await
             .expect("update");
         assert_eq!(first, second);
+        crate::repo::analyses::testing::seed_tenant(&db, "other")
+            .await
+            .unwrap();
+        let strict: i64 =
+            sqlx::query_scalar("SELECT strict FROM pragma_table_list WHERE name='pr_head_sources'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(strict, 1);
+        let fork = RepoRef {
+            owner: "ana".into(),
+            name: "fork".into(),
+        };
+        let requests = db.pull_requests();
+        requests
+            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, Some(&fork))
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source("other", first, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            requests
+                .record_head_source("other", first, &pr("a").head_sha, Some(&fork))
+                .await
+                .is_err()
+        );
+        requests
+            .record_head_source("other", first, &pr("a").head_sha, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, second, &pr("b").head_sha)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            Some(fork.clone())
+        );
+        requests
+            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            Some(fork)
+        );
     }
 
     #[tokio::test]

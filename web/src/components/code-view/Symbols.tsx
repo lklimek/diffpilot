@@ -8,7 +8,12 @@ export type SymbolResult = {
   precise: boolean;
   candidates: (SymbolCandidate & { href: string | null; viaBase?: boolean })[];
 };
-export type SymbolLookup = (side: LineSide, line: number, column: number) => Promise<SymbolResult>;
+export type SymbolLookup = (
+  side: LineSide,
+  line: number,
+  column: number,
+  open?: boolean,
+) => Promise<SymbolResult>;
 
 // Rustdoc is repository content. Emit only React text and these formatting elements.
 function inline(text: string) {
@@ -127,20 +132,12 @@ export function SymbolText({
   const inspect = async (anchor: HTMLElement, column: number, open = false) => {
     clear();
     const id = ++seq.current;
-    const pending = open ? window.open("about:blank", "_blank") : null;
-    if (pending) pending.opener = null;
     const position = { lookup, source: text, line, side, anchor, column };
     setActive(position);
     try {
-      const result = await lookup(side, line, column);
-      const href = result.precise && result.candidates.length === 1 && result.candidates[0]?.href;
-      if (pending) {
-        if (href) pending.location.replace(href);
-        else pending.close();
-      }
+      const result = await lookup(side, line, column, open);
       if (id === seq.current) setActive({ ...position, result });
     } catch {
-      pending?.close();
       if (id === seq.current) setActive({ ...position, failed: true });
     }
   };
@@ -162,7 +159,8 @@ export function SymbolText({
       <span
         key={at}
         role="button"
-        tabIndex={0}
+        data-rust-symbol=""
+        tabIndex={-1}
         aria-label={`Inspect ${name}`}
         aria-haspopup="dialog"
         className="cursor-help rounded-sm hover:underline focus-visible:outline"
@@ -172,13 +170,15 @@ export function SymbolText({
           timer.current = setTimeout(() => void inspect(el, column()), 180);
         }}
         onMouseLeave={leave}
-        onFocus={(e) => void inspect(e.currentTarget, column())}
         onBlur={leave}
         onClick={(e) => {
           if (e.ctrlKey || e.metaKey) {
             e.preventDefault();
             e.stopPropagation();
             void inspect(e.currentTarget, column(), true);
+          } else if (e.detail === 0) {
+            // Assistive technology may activate a button with a click and no pointer gesture.
+            void inspect(e.currentTarget, column());
           }
         }}
         onKeyDown={(e) => {
@@ -188,7 +188,8 @@ export function SymbolText({
           } else if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             e.stopPropagation();
-            if (active?.result && !(e.ctrlKey || e.metaKey)) panel.current?.querySelector("a")?.focus();
+            if (active?.anchor === e.currentTarget && active.result && !(e.ctrlKey || e.metaKey))
+              panel.current?.querySelector("a")?.focus();
             else void inspect(e.currentTarget, column(), e.ctrlKey || e.metaKey);
           }
         }}

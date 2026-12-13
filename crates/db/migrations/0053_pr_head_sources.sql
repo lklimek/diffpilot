@@ -1,0 +1,10 @@
+-- A PR can be reviewed after its head has moved or its fork has been deleted.
+CREATE TABLE pr_head_sources (
+    tenant_id TEXT NOT NULL,
+    pull_request_id INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, pull_request_id, head_sha),
+    FOREIGN KEY (pull_request_id, tenant_id) REFERENCES pull_requests(id, tenant_id) ON DELETE CASCADE
+) STRICT;

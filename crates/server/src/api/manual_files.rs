@@ -567,20 +567,32 @@ async fn symbol(
     let permit = crate::pipeline::navigation::reserve()
         .await
         .map_err(|e| failure(AnalysisApiError::from(e)))?;
-    let review = state
-        .manual_reviews
-        .load(&state, &session, &pr)
-        .await
-        .map_err(failure)?;
-    if review.pr.base_sha != query.base_sha || review.pr.head_sha != query.head_sha {
-        return Err(failure(ManualError::RevisionChanged));
-    }
-    let repo =
-        super::lines::symbol_repo(&state, &session.tenant_id, review.pr_id, &review.pr, q.side)
+    crate::pipeline::navigation::finish(permit.clone(), async move {
+        let review = state
+            .manual_reviews
+            .load(&state, &session, &pr)
             .await
             .map_err(failure)?;
-    crate::pipeline::navigation::read(review.source(), q, repo, true, permit)
+        if review.pr.base_sha != query.base_sha || review.pr.head_sha != query.head_sha {
+            return Err(failure(ManualError::RevisionChanged));
+        }
+        let repo =
+            super::lines::symbol_repo(&state, &session.tenant_id, review.pr_id, &review.pr, q.side)
+                .await
+                .map_err(failure)?;
+        crate::pipeline::navigation::read(
+            review.source().mirror,
+            &review.pr,
+            &review.visibility,
+            q,
+            repo,
+            true,
+            permit,
+        )
         .await
         .map(Json)
         .map_err(|e| failure(AnalysisApiError::from(e)))
+    })
+    .await
+    .map_err(|e| failure(AnalysisApiError::from(e)))?
 }

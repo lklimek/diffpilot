@@ -12,13 +12,16 @@ use contracts::ids::CommitSha;
 use tokio::sync::Semaphore;
 
 use crate::github::mirror::{self, MirrorError};
-use crate::pipeline::lines::{LinesError, Source};
+use crate::pipeline::lines::LinesError;
 
 const MIB: u64 = 1 << 20;
 const WAIT: Duration = Duration::from_secs(3);
 const MAX_HITS: usize = 12;
 const MAX_ENTRIES: usize = 24;
 static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
+
+// Construct one syntax tree at a time; blob reads and cached positions remain concurrent.
+static PARSER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
@@ -58,6 +61,23 @@ pub(crate) async fn reserve() -> Result<LookupPermit, MirrorError> {
     ))
 }
 
+async fn parse_in_slot<T: Send + 'static>(
+    permit: LookupPermit,
+    parse: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, MirrorError> {
+    let parser = tokio::time::timeout(WAIT, PARSER.lock())
+        .await
+        .map_err(|_| MirrorError::Timeout {
+            operation: "Rust parser",
+            timeout: WAIT,
+        })?;
+    mirror::in_read_slot(move || {
+        let _hold = (permit, parser);
+        parse()
+    })
+    .await
+}
+
 async fn resolve(
     dir: &Path,
     sha: &CommitSha,
@@ -85,9 +105,7 @@ async fn resolve(
         return Ok(Found::default());
     };
     let (path, line, column) = (position.path.clone(), position.line, position.column);
-    let parsing = permit.clone();
-    let plan = mirror::in_read_slot(move || {
-        let _hold = parsing;
+    let plan = parse_in_slot(permit.clone(), move || {
         plugin_for(&path).symbol_lookup(&path, std::str::from_utf8(&bytes).ok()?, line, column)
     })
     .await?;
@@ -101,8 +119,8 @@ async fn resolve(
     } else {
         mirror::read_blobs(dir, requests, limits(2 * MIB)).await?
     };
-    let found = mirror::in_read_slot(move || {
-        let _hold = permit;
+    let needs_tree = blobs.iter().any(|blob| matches!(blob, Blob::Content(_)));
+    let collect = move || {
         plan.paths = paths;
         let mut complete = true;
         let mut files = Vec::new();
@@ -124,8 +142,14 @@ async fn resolve(
             precise,
             definitions,
         }
-    })
-    .await?;
+    };
+    let found = if needs_tree {
+        parse_in_slot(permit, collect).await?
+    } else {
+        // Only a bounded set of already-resolved declarations remains. The other lookup may parse now.
+        collect()
+    };
+
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() == MAX_ENTRIES {
         cache.pop_front();
@@ -134,39 +158,148 @@ async fn resolve(
     Ok(found)
 }
 
+/// The only revision metadata a Rust hover needs. Missing paths are outside Files, false entries are hidden.
+#[derive(Debug, Default)]
+pub(crate) struct Visibility {
+    head: std::collections::BTreeMap<String, bool>,
+    base: std::collections::BTreeMap<String, bool>,
+}
+impl Visibility {
+    fn side(&self, side: LineSide) -> &std::collections::BTreeMap<String, bool> {
+        match side {
+            LineSide::Head => &self.head,
+            LineSide::Base => &self.base,
+        }
+    }
+    fn side_mut(&mut self, side: LineSide) -> &mut std::collections::BTreeMap<String, bool> {
+        match side {
+            LineSide::Head => &mut self.head,
+            LineSide::Base => &mut self.base,
+        }
+    }
+    pub(crate) fn from_diff(
+        files: &[analysis::diff::FileDiff],
+        prepass: &analysis::prepass::Prepass,
+    ) -> Self {
+        let mut out = Self::default();
+        for file in files {
+            for side in [LineSide::Head, LineSide::Base] {
+                if let Some(path) = file.path_on(side).filter(|p| p.ends_with(".rs")) {
+                    out.side_mut(side).insert(path.to_owned(), true);
+                }
+            }
+        }
+        for item in &prepass.not_rendered {
+            if item.file.ends_with(".rs") {
+                out.side_mut(item.side).insert(item.file.clone(), false);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    pub(crate) mirror: PathBuf,
+    pub(crate) visibility: Visibility,
+}
+
+type Revision = (contracts::ids::AnalysisId, CommitSha, CommitSha);
+type PreparedCell = Arc<tokio::sync::OnceCell<Arc<Prepared>>>;
+
+/// Four immutable analysis revisions per application. Cached data excludes hunks, blobs and ASTs.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Views(Arc<Mutex<VecDeque<(Revision, PreparedCell)>>>);
+impl Views {
+    pub(crate) async fn get(
+        &self,
+        state: &crate::state::AppState,
+        summary: &contracts::api::analyses::AnalysisSummary,
+    ) -> Result<Arc<Prepared>, LinesError> {
+        let key = (
+            summary.id,
+            summary.pr.base_sha.clone(),
+            summary.pr.head_sha.clone(),
+        );
+        let cell = {
+            let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, entry)) = entries.iter().find(|(k, _)| k == &key) {
+                entry.clone()
+            } else {
+                if entries.len() >= 4 {
+                    // There are at most two admitted requests, so an idle or completed entry exists.
+                    if let Some(at) = entries
+                        .iter()
+                        .position(|(_, e)| Arc::strong_count(e) == 1 || e.get().is_some())
+                    {
+                        entries.remove(at);
+                    }
+                }
+                let cell = PreparedCell::default();
+                entries.push_back((key, cell.clone()));
+                cell
+            }
+        };
+        cell.get_or_try_init(|| async {
+            let (mirror, files) = super::pr_diff(state, summary).await?;
+            let prepass = super::prepass::ensure_for_read(state, summary, &mirror, &files).await?;
+            Ok::<_, LinesError>(Arc::new(Prepared {
+                mirror,
+                visibility: Visibility::from_diff(&files, &prepass),
+            }))
+        })
+        .await
+        .cloned()
+    }
+}
+
+/// A dropped HTTP future detaches the admitted operation. Its permit stays with preparation and blocking workers.
+pub(crate) async fn finish<T: Send + 'static>(
+    permit: LookupPermit,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, MirrorError> {
+    use tracing::instrument::WithSubscriber;
+    tokio::spawn(
+        async move {
+            let _hold = permit;
+            work.await
+        }
+        .with_current_subscriber(),
+    )
+    .await
+    .map_err(MirrorError::Task)
+}
+
 pub(crate) async fn read(
-    source: Source<'_>,
+    mirror: &Path,
+    pr: &contracts::api::pr::PrSummary,
+    visibility: &Visibility,
     query: SymbolQuery,
     repository: Option<RepoRef>,
     manual: bool,
     permit: LookupPermit,
 ) -> Result<SymbolResponse, LinesError> {
-    if source.prepass.is_not_rendered(query.side, &query.path) {
-        return Err(LinesError::NotRendered);
-    }
-    if manual
-        && !source
-            .files
-            .iter()
-            .any(|f| f.path_on(query.side) == Some(query.path.as_str()))
-    {
-        return Err(LinesError::FileNotFound);
+    let membership = visibility.side(query.side);
+    match membership.get(&query.path) {
+        Some(false) => return Err(LinesError::NotRendered),
+        None if manual => return Err(LinesError::FileNotFound),
+        _ => {}
     }
     let sha = match query.side {
-        LineSide::Head => &source.pr.head_sha,
-        LineSide::Base => &source.pr.base_sha,
+        LineSide::Head => &pr.head_sha,
+        LineSide::Base => &pr.base_sha,
     };
-    let found = resolve(source.mirror, sha, &query, permit).await?;
-    let candidates = found
+    let found = resolve(mirror, sha, &query, permit).await?;
+    let candidates: Vec<_> = found
         .definitions
         .into_iter()
-        .map(|d| {
-            let in_files = source
-                .files
-                .iter()
-                .any(|f| f.path_on(query.side) == Some(d.path.as_str()))
-                && !source.prepass.is_not_rendered(query.side, &d.path);
-            SymbolCandidate {
+        .filter_map(|d| {
+            let in_files = match membership.get(&d.path) {
+                Some(false) => return None,
+                Some(true) => true,
+                None => false,
+            };
+            Some(SymbolCandidate {
                 path: d.path,
                 line: d.line,
                 column: d.column,
@@ -174,13 +307,13 @@ pub(crate) async fn read(
                 signature: d.signature,
                 documentation: d.documentation,
                 in_files,
-            }
+            })
         })
         .collect();
     Ok(SymbolResponse {
         commit: sha.clone(),
         repository,
-        precise: found.precise,
+        precise: found.precise && candidates.len() == 1,
         candidates,
     })
 }
@@ -190,6 +323,26 @@ mod tests {
     use super::*;
     use std::{fs, process::Command};
 
+    #[tokio::test]
+    async fn cancellation_keeps_the_permit_until_the_admitted_operation_finishes() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(semaphore.clone().acquire_owned().await.unwrap());
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(finish(permit, async move {
+            started.send(()).unwrap();
+            gate.await.unwrap();
+        }));
+        waiting.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(semaphore.try_acquire().is_err());
+        release.send(()).unwrap();
+        let _free = tokio::time::timeout(WAIT, semaphore.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
     #[tokio::test]
     async fn pinned_git_lookups_separate_base_and_head_and_return_exact_out_of_diff_definition() {
         let dir = tempfile::tempdir().unwrap();
@@ -247,6 +400,57 @@ mod tests {
             assert_eq!(found.definitions[0].line, line);
             assert_eq!(found.definitions[0].documentation, doc);
         }
+        let pr = contracts::api::pr::PrSummary {
+            repo: RepoRef {
+                owner: "test".into(),
+                name: "fixture".into(),
+            },
+            number: 1,
+            title: "Test".into(),
+            author: "test".into(),
+            html_url: String::new(),
+            base_sha: base,
+            head_sha: head,
+        };
+        let mut visibility = Visibility::default();
+        visibility.head.insert("src/user.rs".into(), true);
+        visibility.head.insert("src/api.rs".into(), false);
+        let query = SymbolQuery {
+            path: "src/user.rs".into(),
+            side: LineSide::Head,
+            line: 2,
+            column: 10,
+        };
+        let response = read(
+            dir.path(),
+            &pr,
+            &visibility,
+            query.clone(),
+            None,
+            true,
+            reserve().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!response.precise);
+        assert!(
+            response.candidates.is_empty(),
+            "a hidden target must expose neither its signature nor its Rustdoc"
+        );
+        visibility.head.insert("src/user.rs".into(), false);
+        assert!(matches!(
+            read(
+                dir.path(),
+                &pr,
+                &visibility,
+                query,
+                None,
+                true,
+                reserve().await.unwrap()
+            )
+            .await,
+            Err(LinesError::NotRendered)
+        ));
     }
 }
 
@@ -273,24 +477,33 @@ async fn platform_navigation_budget() {
         assert_eq!(found.definitions[0].line, expected);
         start.elapsed().as_micros()
     };
+    let memory = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let kib = |key: &str| {
+            status
+                .lines()
+                .find(|line| line.starts_with(key))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        (kib("VmRSS:"), kib("VmHWM:"))
+    };
+    let initial = memory();
     let cold = read(&base, query(5223, 28), 5275).await;
+    let after_cold = memory();
     let warm = read(&base, query(5223, 28), 5275).await;
     let (a, b) = tokio::join!(
         read(&base, query(2649, 26), 5559),
         read(&head, query(2649, 26), 5558)
     );
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let peak = status
-        .lines()
-        .find(|line| line.starts_with("VmHWM:"))
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse::<usize>()
-        .unwrap();
+    let after_pair = memory();
+    let peak = after_pair.1;
     println!(
-        "lookup cold_us={cold} warm_us={warm} concurrent_us=[{a},{b}] process_peak_kib={peak}"
+        "lookup cold_us={cold} warm_us={warm} concurrent_us=[{a},{b}] process_rss_hwm_kib initial={initial:?} after_cold={after_cold:?} after_pair={after_pair:?}"
     );
     assert!(
         peak < 64 * 1024,

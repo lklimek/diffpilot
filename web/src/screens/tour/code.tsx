@@ -31,7 +31,7 @@ import { StatusMessage } from "../../components/status/StatusMessage";
 import { pathOn } from "../../components/files/model";
 import { githubLineUrls, type PrLinkBase } from "../../components/github/links";
 import type { LineGithubLink } from "../../components/code-view/LineGithub";
-import { symbolLinks } from "./symbols";
+import { lookupDefinition, symbolLinks } from "./symbols";
 import type { SymbolLookup } from "../../components/code-view/Symbols";
 import { Tooltip } from "../../components/tooltip/Tooltip";
 import type { AskLineStatusLookup, AskStatusAtLine } from "../../components/ask/lineStatus";
@@ -163,15 +163,20 @@ export function LinesCode({ ctx, revision, lines, ...view }: LinesCodeProps) {
     const pr = ctx.pr;
     if (!pr || !positionPath || !positionSide || !positionPath.endsWith(".rs")) return;
     const displayed = ctx.files?.find((f) => pathOn(f, positionSide) === positionPath);
-    return async (side, line, column) => {
-      const path = displayed ? pathOn(displayed, side) : positionPath;
-      const position = { path, side, line, column };
-      const response =
-        typeof revision === "string"
-          ? await api.getSymbol(revision, position)
-          : await api.getPrSymbol(revision.pr, { ...position, ...revision.revision }, revision.sessionScope);
-      return symbolLinks(pr, revision, side, response);
-    };
+    return (side, line, column, open) =>
+      lookupDefinition(open, async () => {
+        const path = displayed ? pathOn(displayed, side) : positionPath;
+        const position = { path, side, line, column };
+        const response =
+          typeof revision === "string"
+            ? await api.getSymbol(revision, position)
+            : await api.getPrSymbol(
+                revision.pr,
+                { ...position, ...revision.revision },
+                revision.sessionScope,
+              );
+        return symbolLinks(pr, revision, side, response);
+      });
   }, [ctx.pr, ctx.files, positionPath, positionSide, revision]);
   if (lines.isPending) return <StatusMessage kind="loading">Loading the code…</StatusMessage>;
   if (lines.isError) {

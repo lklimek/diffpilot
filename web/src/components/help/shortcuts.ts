@@ -1,5 +1,8 @@
 // The keyboard map of the review screen (brief §4.3): the help rows and the screen's key handler both read it.
 
+export const RUST_SYMBOL_KEYS =
+  "In Rust code, press F2 to focus a symbol. Use Left and Right to move, Enter to inspect, and Enter again to focus a definition link.";
+
 /** What a shortcut does. */
 export type ShortcutAction =
   | "next_block"

@@ -1126,3 +1126,19 @@ describe("CodeView: gutter markers (owner: explained, large enough, the icon's o
     await waitFor(() => expect(row).toHaveAttribute("data-flash"));
   });
 });
+
+it("moves between Rust symbols without adding tab stops or fetching until activation", async () => {
+  const lookup = vi.fn(async () => ({ precise: false, candidates: [] }));
+  render(<CodeView lines={plain(17, ["first(); second();", "third();"])} symbolLookup={lookup} />);
+  const region = screen.getByRole("region");
+  const words = screen.getAllByRole("button", { name: /^Inspect (first|second|third)$/ });
+  expect(words).toHaveLength(3);
+  expect(words.every((word) => word.tabIndex === -1)).toBe(true);
+  region.focus();
+  await userEvent.keyboard("{F2}{ArrowRight}{ArrowRight}{ArrowLeft}");
+  expect(words[1]).toHaveFocus();
+  expect(lookup).not.toHaveBeenCalled();
+  await userEvent.keyboard("{Enter}");
+  expect(lookup).toHaveBeenCalledOnce();
+  expect(lookup).toHaveBeenCalledWith("head", 17, 9, false);
+});

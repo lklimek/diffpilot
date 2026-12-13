@@ -11,7 +11,13 @@ for (const [view, url] of [
       .getByRole("main")
       .locator('[data-side="head"][data-line="95"]')
       .getByRole("button", { name: "Inspect build_request" });
-    await word.focus();
+    const line = word.locator("xpath=ancestor::*[@data-line][1]");
+    await expect(word).toHaveAttribute("tabindex", "-1");
+    await line.locator("[data-line-action]").focus();
+    await page.keyboard.press("F2");
+    await expect(word).toBeFocused();
+    await expect(page.getByRole("dialog", { name: "Rust definition" })).toHaveCount(0);
+    await page.keyboard.press("Enter");
     await expect(page.getByRole("dialog", { name: "Rust definition" })).toContainText(
       "Builds the HTTP request for",
     );

@@ -143,3 +143,30 @@ fn a_generic_receiver_cannot_resolve_to_an_unrelated_concrete_type() {
     let src = "struct T; impl T {fn run(&self){}}\nfn caller<T>(value:T){ value.run(); }";
     assert!(lookup("src/lib.rs", src, "run();").is_none());
 }
+
+#[test]
+fn block_local_callable_items_shadow_the_module_function() {
+    for kind in ["const", "static"] {
+        let source = format!(
+            "fn target() -> u8 {{ 1 }} fn different() -> u8 {{ 2 }} fn inspect() -> u8 {{ {kind} target: fn() -> u8 = different; target() }}"
+        );
+        assert!(lookup("src/lib.rs", &source, "target() }").is_none());
+    }
+}
+
+#[test]
+fn a_receivers_type_uses_imports_at_its_declaration() {
+    let source = r#"
+mod a { pub struct Wallet; impl Wallet { /// From a.
+pub fn open(&self) -> u8 { 1 } } }
+mod b { pub struct Wallet; impl Wallet { /// From b.
+pub fn open(&self) -> u8 { 2 } } }
+use crate::a::Wallet;
+fn inspect(w: Wallet) -> u8 { use crate::b::Wallet; let _ = Wallet; w.open() }
+"#;
+    let q = lookup("src/lib.rs", source, "open() }").unwrap();
+    let (hits, complete) = q.resolve([]);
+    assert!(complete);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].documentation, "From a.");
+}

@@ -133,11 +133,22 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   direct navigation only when `precise` is true. Source Markdown is untrusted. Legacy or deleted head
   repositories may be absent, in which case the UI links through the base repository at the same commit.
   An authenticated lookup reads at most 1 MiB per file plus 2 MiB of related modules. Two lookups may run
-  concurrently. A bounded in-memory cache retains results for exact mirror, commit and position.
+  concurrently. The resolver builds one Rust syntax tree at a time. An admitted operation holds its
+  slot through completion if its reader disconnects.
+  Concurrent requests for the same analysis revision share preparation. The application retains the
+  changed Rust paths and their visibility for four analysis revisions so further positions on a warm
+  revision can skip the full PR diff. Cold preparation uses the normal diff limits (64 MiB output and
+  120 seconds) and up to 128 MiB of blob reads when the prepass is missing. Manual Files uses its
+  existing reader-scoped review cache.
+  The resolver caches results by mirror, commit and position. Both routes omit hidden definitions,
+  including their signatures and Rustdoc. Parsing and semantic traversal share a deadline across
+  source files (two seconds), with at most 240,000 work units for parser progress and node visits
+  together and a semantic depth limit of 48.
   Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
   supported. A macro, external crate, custom module path or unknown type can leave the result unresolved.
-  Hover or focus a callable in Files or Flows for its signature and documentation. Ctrl/Cmd-click opens its
-  definition in a new tab. Keyboard users can focus a callable and press Enter to select a candidate link.
+  Hover over a callable in Files or Flows for its signature and documentation. Ctrl/Cmd-click opens its
+  definition in a new tab. From the code region or a line action, F2 focuses its first symbol. Left and
+  Right move between symbols. Enter requests details, and Enter again focuses the first candidate link.
 - **Ranges** (`lines`, `diff`): query `path`, `side` (`head` | `base`), `from`, `to`; `1 ≤ from ≤ to`,
   `to − from + 1 ≤ RangeQuery::MAX_LINES` (2000) else `range_too_large`; `to` is clamped to the file. The API
   never serves whole files (brief §7). `side=base` serves the base commit (deleted or emptied files, removed

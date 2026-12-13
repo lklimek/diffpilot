@@ -49,3 +49,21 @@ export function symbolLinks(
     }),
   };
 }
+
+/** A cold modified click reserves its tab during the browser gesture. */
+export async function lookupDefinition(open: boolean | undefined, fetch: () => Promise<SymbolResult>) {
+  const tab = open ? window.open("about:blank", "_blank") : null;
+  if (tab) tab.opener = null;
+  try {
+    const result = await fetch();
+    const href = result.precise && result.candidates.length === 1 && result.candidates[0]?.href;
+    if (tab) {
+      if (href) tab.location.replace(href);
+      else tab.close();
+    }
+    return result;
+  } catch (error) {
+    tab?.close();
+    throw error;
+  }
+}

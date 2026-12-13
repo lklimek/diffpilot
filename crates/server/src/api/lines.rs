@@ -94,33 +94,35 @@ async fn symbol(
     check_position(&query).map_err(failure)?;
     let summary = visible_analysis(&state, &session, id).await?;
     let permit = pipeline::navigation::reserve().await.map_err(failure)?;
-    let (mirror, files) = pipeline::pr_diff(&state, &summary).await.map_err(failure)?;
-    let prepass = pipeline::prepass::ensure_for_read(&state, &summary, &mirror, &files)
+    pipeline::navigation::finish(permit.clone(), async move {
+        let view = state
+            .navigation_views
+            .get(&state, &summary)
+            .await
+            .map_err(failure)?;
+        let record = state.db.analyses().get(id).await.map_err(failure)?;
+        let repo = symbol_repo(
+            &state,
+            &session.tenant_id,
+            record.pull_request_id,
+            &summary.pr,
+            query.side,
+        )
         .await
-        .map_err(|e| failure(AnalysisApiError::Prepass(e)))?;
-    let record = state.db.analyses().get(id).await.map_err(failure)?;
-    let repo = symbol_repo(
-        &state,
-        &session.tenant_id,
-        record.pull_request_id,
-        &summary.pr,
-        query.side,
-    )
+        .map_err(failure)?;
+        pipeline::navigation::read(
+            &view.mirror,
+            &summary.pr,
+            &view.visibility,
+            query,
+            repo,
+            false,
+            permit,
+        )
+        .await
+        .map(Json)
+        .map_err(failure)
+    })
     .await
-    .map_err(failure)?;
-    pipeline::navigation::read(
-        pipeline::lines::Source {
-            pr: &summary.pr,
-            mirror: &mirror,
-            files: &files,
-            prepass: &prepass,
-        },
-        query,
-        repo,
-        false,
-        permit,
-    )
-    .await
-    .map(Json)
-    .map_err(failure)
+    .map_err(failure)?
 }

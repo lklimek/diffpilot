@@ -32,6 +32,7 @@ import { FLAG_LOOK, strongestFlag } from "../flag/flags";
 import { CHANGE_LOOK, changeLineText, flagBar, REMARK_LOOK } from "./changeLook";
 import { foldRuns, type Piece } from "./fold";
 import { buildSegments, type Segment, type Row } from "./rows";
+import { RUST_SYMBOL_KEYS } from "../help/shortcuts";
 import { SymbolText, type SymbolLookup } from "./Symbols";
 import { CodeText, useTokens } from "./tokens";
 import { hiddenLines } from "./visibility";
@@ -730,6 +731,27 @@ export function AskLineButton({
 // Arrow keys, Home and End move between line actions (comment, or Ask): one tab stop for all lines.
 export function moveLineFocus(event: KeyboardEvent<HTMLElement>) {
   const target = event.target as HTMLElement;
+  const view = event.currentTarget;
+  if (
+    event.key === "F2" &&
+    view.contains(target) &&
+    !target.closest("input,textarea,[contenteditable=true]")
+  ) {
+    const scope = target.closest("[data-line]") ?? view;
+    const first = scope.querySelector<HTMLElement>("[data-rust-symbol]");
+    if (first) {
+      event.preventDefault();
+      first.focus();
+    }
+    return;
+  }
+  if (target.hasAttribute("data-rust-symbol") && ["ArrowRight", "ArrowLeft"].includes(event.key)) {
+    const symbols = [...view.querySelectorAll<HTMLElement>("[data-rust-symbol]")];
+    const next = symbols.indexOf(target) + (event.key === "ArrowRight" ? 1 : -1);
+    event.preventDefault();
+    symbols[next]?.focus();
+    return;
+  }
   const kind =
     "lineAction" in target.dataset
       ? "[data-line-action]"
@@ -1121,6 +1143,8 @@ export function CodeView({
       ref={view}
       role="region"
       aria-label={label}
+      aria-description={symbolLookup ? RUST_SYMBOL_KEYS : undefined}
+      aria-keyshortcuts={symbolLookup ? "F2" : undefined}
       tabIndex={0}
       data-kind={kind}
       onKeyDown={moveLineFocus}

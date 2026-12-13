@@ -2221,7 +2221,54 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
     let id = h.seed_analysis().await;
     let url =
         format!("/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28");
-    let (status, symbol) = h.get(&url).await;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::prelude::*;
+    struct Preparations(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Preparations {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "diffpilot::pr_diff" {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Preparations(count.clone()));
+    let _capture = tracing::subscriber::set_default(subscriber);
+    let next = url.replace("line=95&column=28", "line=113&column=7");
+    let report_memory = |phase: &str| {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for field in status
+                .lines()
+                .filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:"))
+            {
+                println!("authenticated symbol endpoint {phase} {field}");
+            }
+        }
+    };
+    report_memory("seeded");
+    let start = std::time::Instant::now();
+    let ((status, symbol), (second, other)) = tokio::join!(h.get(&url), h.get(&next));
+    let cold_pair = start.elapsed();
+    report_memory("after_cold_pair");
+    assert_eq!(second, StatusCode::OK, "{other}");
+    let start = std::time::Instant::now();
+    assert_eq!(h.get(&url).await.1, symbol);
+    println!(
+        "authenticated symbol endpoint cold_pair_us={} warm_us={} diff_reads={}",
+        cold_pair.as_micros(),
+        start.elapsed().as_micros(),
+        count.load(Ordering::Relaxed)
+    );
+    report_memory("after_warm");
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "two cold positions and a warm repeat share one PR diff preparation"
+    );
     assert_eq!(status, StatusCode::OK, "{symbol}");
     assert_eq!(
         symbol["candidates"][0]["label"],
@@ -2487,7 +2534,11 @@ async fn other_tenants_analysis_is_not_found() {
         )
         .await
         .expect("session");
+    let symbol =
+        format!("/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28");
+    assert_eq!(h.get(&symbol).await.0, StatusCode::OK);
     for (method, uri) in [
+        ("GET", symbol),
         ("GET", format!("/api/v1/analyses/{id}")),
         ("GET", format!("/api/v1/analyses/{id}/tour")),
         (

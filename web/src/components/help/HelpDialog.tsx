@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from "re
 import { SpeechBubble } from "../comment/LineComments";
 import { CHANGE_LOOK, flagBar, REMARK_LOOK } from "../code-view/changeLook";
 import { FLAG_LOOK } from "../flag/flags";
-import { SHORTCUTS } from "./shortcuts";
+import { RUST_SYMBOL_KEYS, SHORTCUTS } from "./shortcuts";
 
 interface HelpDialogProps {
   /** Whether the dialog is shown. */
@@ -171,6 +171,7 @@ export function HelpDialog({ open, onClose, shortcuts = SHORTCUTS }: HelpDialogP
             ))}
           </tbody>
         </table>
+        <p className="mt-2 text-sm">{RUST_SYMBOL_KEYS}</p>
         <h3 id={legendId} className="mt-4 mb-1 font-bold">
           How code is drawn
         </h3>

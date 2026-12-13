@@ -414,6 +414,7 @@ pub(crate) async fn diff_files(
     pr: &contracts::api::pr::PrSummary,
 ) -> Result<Vec<FileDiff>, PrDiffError> {
     let (base, head) = (pr.base_sha.clone(), pr.head_sha.clone());
+    tracing::debug!(target: "diffpilot::pr_diff", %base, %head, "reading the pull request diff");
     tokio::task::spawn_blocking(move || diff::diff(&mirror, &base, &head))
         .await
         .map_err(PrDiffError::Task)?
