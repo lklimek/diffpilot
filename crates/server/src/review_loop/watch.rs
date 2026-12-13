@@ -633,7 +633,7 @@ fn watch_client<'a>(
                     repo: pr.repo.clone(),
                     number: pr.number,
                 },
-                id,
+                Some(id),
                 Some("PUBLIC"),
             )
         }),
