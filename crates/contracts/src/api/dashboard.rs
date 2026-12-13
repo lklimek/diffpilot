@@ -602,7 +602,7 @@ pub struct ItemCounts {
     pub p2: u32,
     /// Tier P3.
     pub p3: u32,
-    /// Items in the group "Not judged yet" (score state `unjudged`; also counted in their tier).
+    /// Items with score state `unjudged`, also counted in their tier. Use `StatusCounts.not_judged` for the group including language requests.
     pub not_judged: u32,
 }
 
