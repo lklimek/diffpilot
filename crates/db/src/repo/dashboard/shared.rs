@@ -221,13 +221,13 @@ struct PublicAnswer {
 }
 
 impl PublicAnswer {
-    /// An unobserved sibling can contribute public prose only in the absence of a reader denial.
+    /// Every original public source needs a matching observation from this reader.
     fn admission(
         &self,
         target: &ItemKey,
-        observed: impl Fn(&ItemKey) -> Option<Option<PublicProof>>,
+        observed: impl Fn(&ItemKey) -> Option<PublicProof>,
     ) -> Option<(BTreeMap<ItemKey, PublicProof>, SourceGroups)> {
-        let target_proof = observed(target).flatten()?;
+        let target_proof = observed(target)?;
         if self.public_sources.is_empty()
             || self.public_sources.len() > contracts::agent::judge_work::MAX_ITEMS
             || self.public_sources.get(target) != Some(&target_proof.source)
@@ -245,14 +245,9 @@ impl PublicAnswer {
             {
                 return None;
             }
-            let generation = match observed(key) {
-                Some(Some(p)) if p.source == source && p.generation >= 0 => p.generation,
-                Some(_) => return None,
-                None => 0,
-            };
-            let proof = PublicProof { source, generation };
+            let proof = observed(key).filter(|p| p.source == source && p.generation >= 0)?;
             groups
-                .entry(generation)
+                .entry(proof.generation)
                 .or_default()
                 .extend(proof.markers(key));
             proofs.insert(key.clone(), proof);
@@ -434,9 +429,7 @@ impl Dashboard<'_> {
             let public = if family.starts_with("public-") {
                 let Some((proofs, groups)) = serde_json::from_str::<PublicAnswer>(&body)
                     .ok()
-                    .and_then(|a| {
-                        a.admission(&row.item_key, |k| Some(version.public.get(k).copied()))
-                    })
+                    .and_then(|a| a.admission(&row.item_key, |k| version.public.get(k).copied()))
                 else {
                     continue;
                 };
@@ -523,7 +516,8 @@ impl Dashboard<'_> {
                 let Ok(answer) = PublicAnswer::deserialize(&body) else {
                     continue;
                 };
-                let Some(admission) = answer.admission(&item_key, |k| observed.get(k).copied())
+                let Some(admission) =
+                    answer.admission(&item_key, |k| observed.get(k).copied().flatten())
                 else {
                     continue;
                 };
@@ -697,6 +691,34 @@ pub(super) async fn groups_current(
     Ok(!revoked && groups.values().flatten().all(|k| !waiting.contains(k)))
 }
 
+impl SendSources {
+    pub(super) async fn current(
+        &self,
+        tx: &mut Transaction<'static, Sqlite>,
+        pending: &PendingDenials,
+        tenant: &str,
+        user: &str,
+        now: impl Fn() -> Timestamp,
+    ) -> Result<bool, DbError> {
+        if !self.todos.is_empty() {
+            let eligible: bool = sqlx::query_scalar(concat!(
+                "SELECT COALESCE((SELECT include_todos FROM dashboard_settings WHERE tenant_id=?1 AND user_id=?2), 1)
+                 AND NOT EXISTS (SELECT value->>'$.id', value->>'$.project', value->>'$.change_key' FROM json_each(?3)
+                     EXCEPT SELECT task.value->>'$.facts.id', task.value->>'$.project', task.value->>'$.change_key'
+                     FROM dashboard_refreshes r, json_each(r.snapshot, '$.todos') task WHERE r.id = (",
+                current_snapshot_id!(), "))"
+            )).bind(tenant).bind(user).bind(serde_json::to_string(&self.todos)?).fetch_one(&mut **tx).await?;
+            if !eligible {
+                return Ok(false);
+            }
+        }
+        Ok(
+            groups_current(tx, pending, tenant, user, &self.groups).await?
+                && self.expires_at.is_none_or(|at| now() < at),
+        )
+    }
+}
+
 /// Evidence captured at reservation, rechecked before releasing a prompt or publishing its result.
 pub(in crate::repo) async fn reserved_sources_current(
     tx: &mut Transaction<'static, Sqlite>,
@@ -722,19 +744,22 @@ pub(in crate::repo) async fn reserved_sources_current(
     let Some(raw) = row.try_get::<Option<String>, _>("source_proof")? else {
         return Ok(false);
     };
-    type Manifest = (BTreeMap<i64, Vec<String>>, Option<Timestamp>);
-    let Some((groups, expiry)) = serde_json::from_str::<Option<Manifest>>(&raw)? else {
+    if raw == "null" {
         return Ok(!require_reservation);
+    }
+    // Older reservations cannot identify all tasks in the paid prompt.
+    let Ok(sources) = serde_json::from_str::<SendSources>(&raw) else {
+        return Ok(false);
     };
-    Ok(groups_current(
-        tx,
-        pending,
-        row.try_get("tenant_id")?,
-        row.try_get("user_id")?,
-        &groups,
-    )
-    .await?
-        && expiry.is_none_or(|at| now() < at))
+    sources
+        .current(
+            tx,
+            pending,
+            row.try_get("tenant_id")?,
+            row.try_get("user_id")?,
+            now,
+        )
+        .await
 }
 
 pub(super) async fn save(

@@ -22,7 +22,6 @@ use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transaction};
 
-mod shared;
 pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 pub use shared::{
     PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof, PublicSource,
@@ -94,6 +93,8 @@ macro_rules! current_snapshot_id {
          ORDER BY started_at DESC, rowid DESC LIMIT 1"
     };
 }
+
+mod shared;
 
 /// Why a snooze ended (owner SN1); an ended snooze is kept, marked with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -325,18 +326,38 @@ pub struct SendCaps {
     pub per_day: u32,
 }
 
-/// Reader generation, target markers, and proof deadline check at write admission.
-pub type SendProof<'a> = (
-    &'a std::collections::BTreeMap<i64, Vec<String>>,
-    Option<Timestamp>,
-    &'a (dyn Fn() -> bool + Sync),
-);
+/// Reader-scoped denial marker for disabling MemCan tasks.
+pub const TODO_OPT_OUT: &str = "memcan:opt-out";
+
+/// A selected MemCan task and the version of its facts read by the dashboard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoSource {
+    /// Immutable task ID.
+    pub id: uuid::Uuid,
+    /// Project under which this reader observed the task.
+    pub project: String,
+    /// MemCan digest covering the selected task content.
+    pub change_key: String,
+    /// Setting generation when the task was selected.
+    pub generation: i64,
+}
+
+/// A paid prompt's sources, checked at reservation, claim and publication.
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub struct SendSources {
+    /// Denial markers grouped by the generation of their observation.
+    pub groups: std::collections::BTreeMap<i64, Vec<String>>,
+    /// First source to expire.
+    pub expires_at: Option<Timestamp>,
+    /// Tasks whose facts or keys appear in the prompt.
+    pub todos: Vec<TodoSource>,
+}
 
 /// A batch about to be sent to the judge.
 #[derive(Clone, Copy)]
 pub struct JudgeSend<'a> {
     /// Source markers for private inputs and the snapshot generation that authorized them.
-    pub private_sources: Option<SendProof<'a>>,
+    pub private_sources: Option<(&'a SendSources, &'a (dyn Fn() -> bool + Sync))>,
     /// Job id to reserve for.
     pub job_id: JobId,
     /// Number of items in the batch.
@@ -655,6 +676,19 @@ impl Dashboard<'_> {
         settings: &DashboardSettings,
         now: Timestamp,
     ) -> Result<(), DbError> {
+        if !settings.include_todos {
+            sqlx::query(
+                "INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id, user_id, item_key)
+                 SELECT ?1, ?2, ?3 FROM memberships WHERE tenant_id=?1 AND user_id=?2
+                 AND COALESCE((SELECT include_todos FROM dashboard_settings
+                                                      WHERE tenant_id=?1 AND user_id=?2), 1)",
+            )
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(TODO_OPT_OUT)
+            .execute(&mut *tx)
+            .await?;
+        }
         let saved = sqlx::query(
             "INSERT INTO dashboard_settings (user_id, tenant_id, linked_logins, enumerate_owners, repositories,
                  lookback_days, ready_label, skip_authors, known_bots, include_todos, memcan_extra_projects,
@@ -1357,8 +1391,10 @@ impl Dashboard<'_> {
         let Some(sent) = current else {
             return Ok(SendReservation::Stale);
         };
-        if let Some((groups, _, unexpired)) = send.private_sources
-            && (!shared::groups_current(&mut tx, self.pending, tenant_id, user_id, groups).await?
+        if let Some((sources, unexpired)) = send.private_sources
+            && (!sources
+                .current(&mut tx, self.pending, tenant_id, user_id, || send.sent_at)
+                .await?
                 || !unexpired())
         {
             return Ok(SendReservation::SourcesChanged);
@@ -1385,7 +1421,7 @@ impl Dashboard<'_> {
         .bind(items)
         .bind(send.job_id.to_string())
         .bind(ts(send.sent_at))
-        .bind(serde_json::to_string(&send.private_sources.map(|(groups, expiry, _)| (groups, expiry)))?)
+        .bind(serde_json::to_string(&send.private_sources.map(|(sources, _)| sources))?)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -4180,14 +4216,18 @@ mod tests {
             source: public,
         };
         let keys = [(&source.item_key, source.family.as_str())];
-        let observed = [(source.item_key.clone(), Some(proof))].into();
+        let sibling = ItemKey::parse("acme~pr~pr~2").unwrap();
+        let observed = [
+            (source.item_key.clone(), Some(proof)),
+            (sibling.clone(), Some(proof)),
+        ]
+        .into();
         let version = dash
             .shared_pr_assessments(T, "u2", &keys, &observed)
             .await
             .unwrap()[0]
             .version
             .clone();
-        let sibling = ItemKey::parse("acme~pr~pr~2").unwrap();
         let mut missing = version.clone();
         missing.public.remove(&sibling);
         let mut extra = version.clone();
@@ -4308,8 +4348,12 @@ mod tests {
         let valid = std::sync::atomic::AtomicBool::new(true);
         let unexpired = || valid.load(std::sync::atomic::Ordering::SeqCst);
         let markers = [(0, vec![PrivateSource::Pull(42, 1).marker()])].into();
+        let send_sources = SendSources {
+            groups: markers,
+            ..Default::default()
+        };
         let guarded = JudgeSend {
-            private_sources: Some((&markers, None, &unexpired)),
+            private_sources: Some((&send_sources, &unexpired)),
             ..send(1, at(9), at(0))
         };
         let held = write_tx(&db.pool).await.unwrap();
@@ -4359,8 +4403,12 @@ mod tests {
         let marker = PrivateSource::Pull(42, 2).marker();
         let independent = PrivateSource::Pull(99, 1).marker();
         let groups = [(floor, vec![marker.clone()]), (0, vec![independent])].into();
+        let send_sources = SendSources {
+            groups,
+            ..Default::default()
+        };
         let grant = JudgeSend {
-            private_sources: Some((&groups, None, &|| true)),
+            private_sources: Some((&send_sources, &|| true)),
             ..send(2, at(9), at(0))
         };
         let held = write_tx(&db.pool).await.unwrap();

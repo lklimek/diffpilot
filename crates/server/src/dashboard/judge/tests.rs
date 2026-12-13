@@ -2999,6 +2999,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
     let candidates = candidates(&snap, LlmLanguage::En);
     let queued = Queued {
         source: (0, vec![]),
+        todos: Vec::new(),
         scan_expires_at: None,
         neutral: None,
         force: false,
@@ -3302,8 +3303,13 @@ async fn another_users_items_never_enter_a_batch() {
 fn private_issue_paid_source_requires_reader_and_repository() {
     let snap = snapshot(vec![], vec![issue(7, "Private issue")], vec![]);
     let items = candidates(&snap, LlmLanguage::En);
-    let access =
-        shared::PrivateAccess::from_scan(&items, Some((now(), now())), 0, Default::default());
+    let access = shared::PrivateAccess::from_scan(
+        &items,
+        Some((now(), now())),
+        Some(now()),
+        0,
+        Default::default(),
+    );
     let key = &items[0].item.key;
     assert!(access.requires_reader(key));
     let markers = access.paid_markers(key, None);
@@ -3733,13 +3739,11 @@ async fn failed_submit_releases_its_reservation() {
         provisional: None,
         left_provisional_by: None,
     };
-    let (queued, _) = ranking.queue(
-        &snap,
-        &candidates(&snap, LlmLanguage::En),
-        &HashMap::new(),
-        &HashSet::new(),
-        false,
-    );
+    let items = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
+        .await
+        .unwrap();
+    ranking.reload_private_access().await.unwrap();
+    let (queued, _) = ranking.queue(&snap, &items, &HashMap::new(), &HashSet::new(), false);
     assert!(matches!(
         ranking
             .batch(1, &queued, Some(REFRESH_CAP), &mut Claims::new())
@@ -4270,8 +4274,10 @@ async fn overlapping_neutral_batches_share_only_the_common_pr_and_reserve_only_m
         vec![],
         vec![],
     );
+    let mut observed = first.pull_requests[0].clone();
+    observed.facts.review_requested_from_others = vec!["mira".into()];
     let second = snapshot(
-        vec![pr(3, "fix: new"), pr(2, "fix: shared")],
+        vec![pr(3, "fix: new"), pr(2, "fix: shared"), observed],
         vec![],
         vec![],
     );
@@ -4304,7 +4310,7 @@ async fn overlapping_neutral_batches_share_only_the_common_pr_and_reserve_only_m
         .unwrap();
     assert_eq!(sent.refresh, 1);
     assert_eq!(h.judgements("u2", &second).await.len(), 2);
-    assert_eq!(h.click("u2", key(1)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(h.click("u2", key(4)).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -5812,5 +5818,159 @@ async fn source_access_logout_fences_private_pr_before_first_claim_but_rotation_
             assert_eq!(claimed.unwrap().id, queued);
             assert_eq!(h.sent_since(pair.scanned_at).await, 2);
         }
+    }
+}
+
+#[tokio::test]
+async fn prompt_source_contract_requires_every_public_sibling_for_cold_and_warm_reads() {
+    let h = harness().await;
+    h.link_payer("u2").await;
+    let full = snapshot(prs(2), vec![], vec![]);
+    let mut partial = full.clone();
+    partial.pull_requests.truncate(1);
+    h.rank_all("u1", &full).await;
+    assert!(!h.judgements("u2", &partial).await.contains_key(&key(1)));
+    let imported = h.rank("u2", &full).await;
+    assert_eq!(h.ranked("u2", imported).await.reused, 2);
+    assert!(!h.judgements("u2", &partial).await.contains_key(&key(1)));
+    h.stored("u2", &partial).await;
+    assert_eq!(h.localize("u2", key(1)).await, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn prompt_source_contract_todo_setting_at_claim() {
+    check_prompt_source_at_claim("opt-out").await;
+    check_prompt_source_at_claim("opt-in-again").await;
+}
+
+#[tokio::test]
+async fn prompt_source_contract_todo_snapshot_at_claim() {
+    check_prompt_source_at_claim("task").await;
+    check_prompt_source_at_claim("edited-task").await;
+}
+
+#[tokio::test]
+async fn prompt_source_contract_catalogue_sign_in_at_claim() {
+    check_prompt_source_at_claim("sign-in").await;
+}
+
+#[tokio::test]
+async fn prompt_source_contract_catalogue_expiry_at_claim() {
+    check_prompt_source_at_claim("expiry").await;
+}
+
+async fn check_prompt_source_at_claim(case: &str) {
+    let h = harness().await;
+    let mut target = pr(1, "Release");
+    target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+    target.facts.milestone_context.release_tags = Some(vec!["v1".into()]);
+    let mut snap = if matches!(case, "sign-in" | "expiry") {
+        snapshot(vec![target], vec![], vec![])
+    } else {
+        snapshot(vec![], vec![], vec![todo("Confirm release")])
+    };
+    let refresh = h.rank("u1", &snap).await;
+    tokio::time::timeout(WAIT, async {
+        while h.jobs(refresh).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let db = h.db();
+    let mut at = now();
+    match case {
+        "opt-out" | "opt-in-again" => {
+            let settings = DashboardSettings {
+                include_todos: false,
+                ..Default::default()
+            };
+            db.dashboard()
+                .save_settings(DEFAULT_TENANT, "u1", &settings, at)
+                .await
+                .unwrap();
+            if case == "opt-in-again" {
+                db.dashboard()
+                    .save_settings(DEFAULT_TENANT, "u1", &DashboardSettings::default(), at)
+                    .await
+                    .unwrap();
+            }
+        }
+        "task" | "edited-task" => {
+            if case == "task" {
+                snap.todos.clear();
+            } else {
+                snap.todos[0].change_key = "subsequent version".into();
+                snap.todos[0].description = Some("Updated release checklist".into());
+            }
+            db.dashboard()
+                .replace_current_snapshot(DEFAULT_TENANT, "u1", refresh, &snap)
+                .await
+                .unwrap();
+        }
+        "sign-in" => db
+            .queue_sign_in_denial(DEFAULT_TENANT, "u1")
+            .await
+            .unwrap()
+            .unwrap(),
+        _ => at += SignedDuration::from_secs(600),
+    }
+    let job = db
+        .jobs()
+        .claim(ClaimParams {
+            payer_ids: &["u1".into()],
+            job_token_hash: b"test",
+            now: at,
+            lease_until: at + SignedDuration::from_secs(60),
+        })
+        .await
+        .unwrap();
+    assert!(job.is_none(), "{case}");
+    assert_eq!(h.sent_since(now()).await, 0, "{case}");
+}
+
+#[tokio::test]
+async fn prompt_source_contract_mixed_history_is_omitted_from_a_personal_rejudgement() {
+    let h = harness().await;
+    let mut snap = snapshot(
+        vec![],
+        vec![issue(1, "Assigned issue")],
+        vec![todo("Prepare release")],
+    );
+    let first = h.rank("u1", &snap).await;
+    let (job, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    h.complete(&job, succeeded(neutral(&input))).await;
+    h.ranked("u1", first).await;
+    snap.todos.clear();
+    snap.issues[0].facts.title.push_str(" (updated)");
+    let second = h.rank_mode("u1", &snap, RankMode::ScanWithRejudge).await;
+    let (job, input) = h.claim_input("u1").await;
+    assert!(input.items[0].previous.is_none());
+    h.complete(&job, succeeded(neutral(&input))).await;
+    h.ranked("u1", second).await;
+}
+
+#[tokio::test]
+async fn prompt_source_contract_only_a_verified_singleton_task_supplies_personal_history() {
+    for legacy in [false, true] {
+        let h = harness().await;
+        let snap = snapshot(vec![], vec![], vec![todo("Confirm release")]);
+        h.rank_all("u1", &snap).await;
+        let key = ItemKey::new(&ItemTarget::Todo(snap.todos[0].facts.id)).unwrap();
+        let db = h.db().dashboard();
+        let mut rows = db.judgements(DEFAULT_TENANT, "u1", &[key]).await.unwrap();
+        rows[0].prompt_version -= 1;
+        if legacy {
+            rows[0].body.as_object_mut().unwrap().remove("todo_source");
+        }
+        db.save_judgements(DEFAULT_TENANT, "u1", &rows)
+            .await
+            .unwrap();
+        let refresh = h.rank_mode("u1", &snap, RankMode::ScanWithRejudge).await;
+        let (job, input) = h.claim_input("u1").await;
+        assert_eq!(input.items[0].previous.is_some(), !legacy);
+        h.complete(&job, succeeded(neutral(&input))).await;
+        h.ranked("u1", refresh).await;
     }
 }

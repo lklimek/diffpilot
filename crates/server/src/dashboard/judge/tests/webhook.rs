@@ -3230,7 +3230,10 @@ async fn newer_denied_source_excludes_older_exact_and_sibling_private_answers() 
                 "both earlier authorized answers survive an inconclusive recheck of the newer variant"
             );
             assert!(h.jobs(b).await.is_empty());
-            assert!(denials(h.db(), "u2").await.is_empty());
+            assert_eq!(
+                denials(h.db(), "u2").await,
+                [db::repo::dashboard::TODO_OPT_OUT.to_owned()].into()
+            );
             continue;
         }
         let (status, keys) = paid_ranking(&h, b).await;
@@ -3242,7 +3245,10 @@ async fn newer_denied_source_excludes_older_exact_and_sibling_private_answers() 
         assert_eq!(keys, expected, "{mode}");
         assert_eq!(status.reused, 0);
         if mode == "expire" {
-            assert!(denials(h.db(), "u2").await.is_empty());
+            assert_eq!(
+                denials(h.db(), "u2").await,
+                [db::repo::dashboard::TODO_OPT_OUT.to_owned()].into()
+            );
         }
         check_retained_todos(&h, &snap).await;
         assert_eq!(publication(&h).await, published);
@@ -3306,6 +3312,12 @@ async fn missing_private_sibling(h: &Harness, user: &str, path: &str) {
     use crate::dashboard::plugin::PrKey;
     use crate::github::work::{ItemRef, WorkError};
     use refresh::event::{EventItems, EventReadError, reread_items};
+    let floor = h
+        .db()
+        .dashboard()
+        .reader_generation(DEFAULT_TENANT, user)
+        .await
+        .unwrap();
     let reader = scope(user);
     let item = ItemRef::new("acme", "wallet-ui", 202).unwrap();
     let pr = PrKey::new(&item.repo, item.number);
@@ -3355,7 +3367,12 @@ async fn missing_private_sibling(h: &Harness, user: &str, path: &str) {
             Err(EventReadError::Github(WorkError::ExecutionFailed))
         ));
     }
-    let denied = denials(h.db(), user).await;
+    let denied = h
+        .db()
+        .dashboard()
+        .denied_since(DEFAULT_TENANT, user, floor)
+        .await
+        .unwrap();
     assert_eq!(
         denied,
         [key(202).as_str().to_owned(), "github:42#202".into()].into()

@@ -420,7 +420,10 @@ pub(super) async fn scan<T: TokenSource>(
             .or_else(|| binding.map(|b| b.repository_id));
         pr.denial_repository_id = id.filter(|_| pr.repository_id.is_none());
         if denied_by_name
-            || (!pr.confirmed_public
+            || ((!pr.confirmed_public
+                || (pr.facts.milestone_context.public_repository_id != pr.repository_id
+                    && (pr.facts.milestone_context.release_tags.is_some()
+                        || pr.facts.milestone_context.milestone_titles.is_some())))
                 && denied(&db::repo::dashboard::PrivateSource::SignIn.marker()))
             || denied(key.as_str())
             || id.is_some_and(|id| {

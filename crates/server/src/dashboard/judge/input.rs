@@ -349,7 +349,9 @@ pub(super) fn release_context(
     scored: &Scored,
     context: &score::MilestoneContext,
 ) -> Option<String> {
-    if !scored.asks.contains(&ScoreComponent::MilestoneBonus) {
+    if !scored.asks.contains(&ScoreComponent::MilestoneBonus)
+        || (context.release_tags.is_none() && context.milestone_titles.is_none())
+    {
         return None;
     }
     let list = |values: &Option<Vec<String>>| match values {

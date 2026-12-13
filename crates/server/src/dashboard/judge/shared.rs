@@ -19,7 +19,7 @@ use db::{
     error::DbError,
     repo::dashboard::{
         PrivateProof, PublicObservations, PublicProof, PublicSource, Publication,
-        SharedPrAssessment, StoredJudgement, TargetProof,
+        SharedPrAssessment, StoredJudgement, TargetProof, TodoSource,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,12 @@ impl Neutral {
         self.private_repository.is_some()
     }
 
+    pub fn reader_catalogue(&self) -> bool {
+        !self.confirmed_public
+            && self.public_source.is_some()
+            && self.item.facts.release_context.is_some()
+    }
+
     pub fn compatible(&self, record: &StoredJudgement) -> bool {
         record
             .input_fingerprint
@@ -148,7 +154,8 @@ pub(super) fn prepare(
                 pr.repository_id.filter(|_| {
                     pr.private && !pr.confirmed_public && c.item.facts.release_context.is_none()
                 }),
-                pr.binding(),
+                pr.repository_id
+                    .filter(|id| *id > 0 && pr.confirmed_public && !pr.private),
             )?);
         }
     }
@@ -230,7 +237,7 @@ pub(super) fn matches_public_sources(
     sources.iter().all(|(key, proof)| {
         observed
             .get(key)
-            .is_none_or(|p| p.is_some_and(|p| p.source == proof.source))
+            .is_some_and(|p| p.is_some_and(|p| p.source == proof.source))
     })
 }
 
@@ -375,6 +382,7 @@ pub(super) struct PrivateAccess {
     pub generation: i64,
     pub denied_targets: HashSet<ItemKey>,
     targets: HashMap<ItemKey, PaidTarget>,
+    todos: HashMap<uuid::Uuid, (TodoSource, String)>,
     previous: HashMap<ItemKey, TargetProof>,
     versions: BTreeMap<String, i64>,
     sources: HashMap<ItemKey, (String, Timestamp, i64)>,
@@ -392,6 +400,7 @@ struct PaidTarget {
 #[derive(PartialEq)]
 enum Evidence {
     Public,
+    Catalogue,
     Reader,
     Unverified,
 }
@@ -443,6 +452,7 @@ impl PrivateAccess {
     pub fn from_scan(
         candidates: &[Candidate<'_>],
         window: Option<(Timestamp, Timestamp)>,
+        catalogue_started_at: Option<Timestamp>,
         generation: i64,
         versions: BTreeMap<String, i64>,
     ) -> Self {
@@ -453,6 +463,24 @@ impl PrivateAccess {
         let started = window.map(|(start, end)| start.min(end));
         for c in candidates {
             let key = &c.item.key;
+            if let Source::Todo(todo) = c.source {
+                access.todos.insert(
+                    todo.facts.id,
+                    (
+                        TodoSource {
+                            id: todo.facts.id,
+                            project: todo.project.clone(),
+                            change_key: todo.change_key.clone(),
+                            generation: versions
+                                .get(db::repo::dashboard::TODO_OPT_OUT)
+                                .copied()
+                                .unwrap_or(generation),
+                        },
+                        c.fingerprint.clone(),
+                    ),
+                );
+                continue;
+            }
             if let Source::Issue(issue) = c.source {
                 let proof = issue.access.filter(|p| p.repository_id > 0);
                 access.targets.insert(
@@ -476,7 +504,12 @@ impl PrivateAccess {
             let Some(n) = &c.neutral else { continue };
             let facts = fact_digest(&n.family).to_owned();
             let id = pr.binding();
-            let at = pr.private_observed_at.or(started);
+            // A PR-only reread can retain the catalogue without fetching its release data again.
+            let at = if n.reader_catalogue() {
+                catalogue_started_at
+            } else {
+                pr.private_observed_at.or(started)
+            };
             let visibility = pr
                 .confirmed_public
                 .then_some("PUBLIC")
@@ -484,6 +517,8 @@ impl PrivateAccess {
             let bound_public = pr.bound_public();
             let evidence = if bound_public && n.confirmed_public {
                 Evidence::Public
+            } else if bound_public && n.reader_catalogue() {
+                Evidence::Catalogue
             } else if (pr.confirmed_public && !bound_public)
                 || at.is_none()
                 || id.is_none()
@@ -501,7 +536,9 @@ impl PrivateAccess {
                     family: n.family.clone(),
                     binding: id,
                     visibility,
-                    expires_at: at.filter(|_| evidence == Evidence::Reader).map(expires_at),
+                    expires_at: at
+                        .filter(|_| matches!(evidence, Evidence::Reader | Evidence::Catalogue))
+                        .map(expires_at),
                     evidence,
                 },
             );
@@ -550,6 +587,14 @@ impl PrivateAccess {
         self.targets.get(key)?.expires_at
     }
 
+    pub fn catalogue_withheld(&self, key: &ItemKey, now: Timestamp) -> bool {
+        self.targets.get(key).is_some_and(|target| {
+            target.evidence == Evidence::Catalogue
+                && (target.expires_at.is_none_or(|at| at <= now)
+                    || self.denied_targets.contains(key))
+        })
+    }
+
     pub fn requires_reader(&self, key: &ItemKey) -> bool {
         self.targets
             .get(key)
@@ -595,10 +640,25 @@ impl PrivateAccess {
             .all(|m| versions.get(m).is_none_or(|v| *v <= proof.generation))
     }
 
+    pub fn todo(&self, key: &ItemKey) -> Option<&TodoSource> {
+        let contracts::api::dashboard::ItemTarget::Todo(id) = key.target() else {
+            return None;
+        };
+        self.todos.get(&id).map(|(task, _)| task)
+    }
+
     pub fn matches(&self, queued: &super::Queued) -> bool {
         let key = &queued.item.key;
+        if !queued.todos.iter().all(|task| {
+            self.todos
+                .get(&task.id)
+                .is_some_and(|(current, _)| current == task)
+        }) {
+            return false;
+        }
         let Some(target) = self.targets.get(key) else {
-            return queued.source.1.is_empty();
+            return matches!(key.target(), contracts::api::dashboard::ItemTarget::Todo(id)
+                if self.todos.get(&id).is_some_and(|(_, fingerprint)| fingerprint == &queued.fingerprint));
         };
         let markers = self.paid_markers(key, None);
         !queued.source.1.is_empty()
@@ -673,7 +733,7 @@ impl PrivateAccess {
         pending: Option<(&ItemKey, &TargetProof)>,
     ) -> Self {
         let current = versions.values().copied().fold(generation, i64::max);
-        let mut access = Self::from_scan(candidates, None, generation, versions);
+        let mut access = Self::from_scan(candidates, None, None, generation, versions);
         if let Some((key, proof)) = pending
             && access.current(key, proof, now)
             && access.previous.get(key).is_none_or(|old| {

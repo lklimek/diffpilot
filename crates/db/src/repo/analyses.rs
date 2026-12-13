@@ -1101,7 +1101,7 @@ pub mod testing {
                 refresh,
                 0,
                 JudgeSend {
-                    private_sources: Some((&Default::default(), None, &|| true)),
+                    private_sources: Some((&Default::default(), &|| true)),
                     job_id: spec.job_id,
                     items: 1,
                     sent_at: now,

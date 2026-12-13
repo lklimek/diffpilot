@@ -27,6 +27,9 @@ pub(super) struct Body {
     /// Language of the texts; absent in judgements stored before it was recorded.
     #[serde(default)]
     pub language: Option<LlmLanguage>,
+    /// Complete provenance for a personal answer produced by a singleton TODO prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_source: Option<db::repo::dashboard::TodoSource>,
 }
 
 /// One judged part.
@@ -86,6 +89,7 @@ impl Body {
             why: answer.why,
             next: answer.next,
             language: Some(language),
+            todo_source: None,
         }
     }
 

@@ -195,6 +195,7 @@ struct Queued {
     /// Snapshot floor and denial markers that belong to this exact queued payload.
     source: (i64, Vec<String>),
     scan_expires_at: Option<Timestamp>,
+    todos: Vec<db::repo::dashboard::TodoSource>,
     neutral: Option<shared::Neutral>,
     force: bool,
     item: JudgeItem,
@@ -215,6 +216,12 @@ enum BatchScope {
 }
 
 impl Queued {
+    fn reader_catalogue(&self) -> bool {
+        self.neutral
+            .as_ref()
+            .is_some_and(shared::Neutral::reader_catalogue)
+    }
+
     fn batch_scope(&self) -> BatchScope {
         match &self.neutral {
             Some(n) if n.confirmed_public => BatchScope::Public,
@@ -640,7 +647,7 @@ impl<'a> Ranking<'a> {
             && snapshot
                 .last_event_at
                 .is_none_or(|at| at <= holder.started_at);
-        if snapshot.pull_requests.is_empty() && snapshot.issues.is_empty() {
+        if candidates.is_empty() {
             return Ok(Default::default());
         }
         let (tenant, user) = self.scope();
@@ -665,6 +672,9 @@ impl<'a> Ranking<'a> {
         let mut access = shared::PrivateAccess::from_scan(
             candidates,
             fresh.then_some((holder.started_at, snapshot.scanned_at)),
+            snapshot
+                .private_generation
+                .map(|_| holder.started_at.min(snapshot.scanned_at)),
             generation,
             denied,
         );
@@ -697,6 +707,9 @@ impl<'a> Ranking<'a> {
 
     fn withheld(&self, key: &ItemKey) -> bool {
         let now = self.state.dashboard.now();
+        if self.private_access.catalogue_withheld(key, now) {
+            return true;
+        }
         match self.reader_only.get(key) {
             Some(proof) => proof
                 .as_ref()
@@ -966,17 +979,37 @@ impl<'a> Ranking<'a> {
             let points = candidate
                 .score(&rules, inherited.as_ref(), snapshot.scanned_at)
                 .map_or(candidate.scored.points, |scored| scored.points);
-            let mut item = candidate.item.clone();
-            item.previous = body
+            let mut item = candidate
+                .neutral
                 .as_ref()
-                .map(|body| input::previous(body, self.language));
+                .map_or_else(|| candidate.item.clone(), |n| n.item.clone());
+            let todo_source = self.private_access.todo(&item.key);
+            // Personal issue and mixed-batch answers lack immutable whole-prompt provenance.
+            if let Some(task) = todo_source
+                && record.is_some_and(|row| row.input_fingerprint == candidate.fingerprint)
+                && let Some(previous) = body
+                    .as_ref()
+                    .filter(|b| b.todo_source.as_ref() == Some(task))
+            {
+                item.previous = Some(input::previous(previous, self.language));
+            }
+            let todos = todo_source
+                .into_iter()
+                .chain(
+                    item.suggested_merges
+                        .iter()
+                        .filter_map(|key| self.private_access.todo(key)),
+                )
+                .cloned()
+                .collect();
             queue.push(Queued {
                 scan_expires_at: self.private_access.scan_expiry(&item.key),
                 source: (
                     self.private_access.floor(&item.key),
                     self.private_access.paid_markers(&item.key, None),
                 ),
-                item: candidate.neutral.as_ref().map_or(item, |n| n.item.clone()),
+                todos,
+                item,
                 fingerprint: candidate
                     .neutral
                     .as_ref()
@@ -1075,15 +1108,17 @@ impl<'a> Ranking<'a> {
     ) -> Result<SendReservation, RankError> {
         let (tenant, user) = self.scope();
         let _writer = self.state.dashboard.readers().writer(&self.run.scope).await;
-        if items.iter().any(|q| !q.source.1.is_empty()) {
-            self.reload_private_access().await?;
-        }
+        self.reload_private_access().await?;
         let sent_at = self.state.dashboard.now();
         let mut markers = std::collections::BTreeMap::new();
         let mut expires_at = None;
         for q in items {
             let key = &q.item.key;
-            let grant = self.reader_only.get(key).and_then(Option::as_ref);
+            let grant = self
+                .reader_only
+                .get(key)
+                .and_then(Option::as_ref)
+                .filter(|_| !q.reader_catalogue());
             let expiry = grant.map(|p| p.expires_at).or_else(|| {
                 self.private_access
                     .scan_expiry(key)
@@ -1098,6 +1133,27 @@ impl<'a> Ranking<'a> {
                 markers.entry(floor).or_insert_with(Vec::new).extend(keys);
             }
         }
+        let mut todos = items
+            .iter()
+            .flat_map(|q| q.todos.iter().cloned())
+            .collect::<Vec<_>>();
+        todos.sort_unstable_by_key(|task| task.id);
+        todos.dedup();
+        for floor in todos
+            .iter()
+            .map(|task| task.generation)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            markers
+                .entry(floor)
+                .or_default()
+                .push(db::repo::dashboard::TODO_OPT_OUT.to_owned());
+        }
+        let sources = db::repo::dashboard::SendSources {
+            groups: markers,
+            expires_at,
+            todos,
+        };
         let reserved = self
             .state
             .db
@@ -1108,9 +1164,7 @@ impl<'a> Ranking<'a> {
                 self.run.refresh_id,
                 self.run.attempt,
                 JudgeSend {
-                    private_sources: Some((&markers, expires_at, &|| {
-                        items.iter().all(|q| self.can_send(q))
-                    })),
+                    private_sources: Some((&sources, &|| items.iter().all(|q| self.can_send(q)))),
                     job_id,
                     items: count(items.len()),
                     sent_at,
@@ -1127,7 +1181,11 @@ impl<'a> Ranking<'a> {
                 .state
                 .db
                 .dashboard()
-                .denial_versions(tenant, user, markers.keys().next().copied().unwrap_or(0))
+                .denial_versions(
+                    tenant,
+                    user,
+                    sources.groups.keys().next().copied().unwrap_or(0),
+                )
                 .await?;
             self.private_access.renew_versions(denied);
         } else if reserved == SendReservation::Reserved {
@@ -1373,6 +1431,10 @@ impl<'a> Ranking<'a> {
             .private_access
             .batch_sources(&pending, self.state.dashboard.now())
             .filter(|sources| !sources.keys().any(|key| self.personal(key)));
+        let singleton_todo = match pending.as_slice() {
+            [q] if matches!(q.item.key.target(), ItemTarget::Todo(_)) => q.todos.first().cloned(),
+            _ => None,
+        };
         let validated = answer.validate(input);
         if validated.unknown_answers > 0 {
             tracing::info!(%job, unknown = validated.unknown_answers,
@@ -1402,13 +1464,18 @@ impl<'a> Ranking<'a> {
         {
             return Err(RankError::DifferentJob);
         }
+        if singleton_todo.is_some() && spec.prompt != prompt::render(input, self.language)? {
+            return Err(RankError::DifferentJob);
+        }
         let model = spec.model.model;
         let now = self.state.dashboard.now();
         let mut shared_answers = Vec::new();
         let judgements = valid
             .into_iter()
             .map(|(queued, answer)| {
-                let body = serde_json::to_value(Body::of(answer, &queued.item, self.language))?;
+                let mut body = Body::of(answer, &queued.item, self.language);
+                body.todo_source.clone_from(&singleton_todo);
+                let body = serde_json::to_value(body)?;
                 if (public_sources.is_some() || private_sources.is_some())
                     && let Some(n) = &queued.neutral
                 {

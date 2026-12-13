@@ -244,7 +244,8 @@ impl Bindings {
                 if let Some(read) = self.reads.get_mut(&key) {
                     read.terminal_at = read.terminal_at.max(Some(at));
                 }
-                if self.reads.contains_key(&key)
+                if number.is_some()
+                    || self.reads.contains_key(&key)
                     || self.keys.get(&id).is_some_and(|prs| prs.contains_key(&n))
                     || receipt.scope.as_deref().is_some_and(|scope| {
                         scope
@@ -853,7 +854,7 @@ impl ReaderAccess {
                 if parent_failed && !matches!(evidence, Evidence::Denied(_)) {
                     continue;
                 }
-                if !parent_failed && (field.projection == Projection::History || details) {
+                if !parent_failed && (number.is_some() || field.projection == Projection::History) {
                     bindings.terminal_pull(
                         repo,
                         *number,
@@ -989,6 +990,63 @@ impl QueryData {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn prompt_source_contract_numbered_terminal_receipt_revokes_the_pull() {
+        let db = Db::in_memory().await.unwrap();
+        let tenant = db::repo::DEFAULT_TENANT;
+        db::repo::tenants::testing::allow_login(&db, tenant, "alice", 7)
+            .await
+            .unwrap();
+        db.users()
+            .upsert_member(
+                tenant,
+                "u1",
+                &db::repo::users::GithubProfile {
+                    github_id: 7,
+                    login: "alice".into(),
+                    name: None,
+                    avatar_url: None,
+                },
+                contracts::time::Timestamp::now(),
+            )
+            .await
+            .unwrap();
+        let pr = ItemRef::new("acme", "wallet", 2).unwrap();
+        let reader = ReaderAccess::new(
+            db.clone(),
+            tenant,
+            "u1",
+            [(pr.clone(), 42, Some("PUBLIC"))].into_iter(),
+            std::iter::empty(),
+        );
+        for state in ["CLOSED", "MERGED"] {
+            let field = Field::pull_with_parent(
+                &pr.repo,
+                pr.number,
+                "nameWithOwner fullDatabaseId visibility isPrivate ",
+                "number state createdAt",
+            );
+            let data = QueryData { fields: [("a0".into(), json!({
+                "nameWithOwner":"acme/wallet","fullDatabaseId":42,"visibility":"PUBLIC","isPrivate":false,
+                "pullRequest":{"number":2,"state":state,"createdAt":"2026-01-01T00:00:00Z"}
+            }))].into_iter().collect(), errors: vec![] };
+            let floor = reader.generation().await.unwrap();
+            reader
+                .received(reader.tick(), None, &[field], &data)
+                .expect("terminal numbered projection")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                db.dashboard()
+                    .denied_since(tenant, "u1", floor)
+                    .await
+                    .unwrap()
+                    .contains("github:42#2")
+            );
+        }
+    }
 
     #[test]
     fn complete_q2_repository_transition_fences_unqueried_old_siblings() {

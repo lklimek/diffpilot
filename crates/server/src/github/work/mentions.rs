@@ -129,7 +129,12 @@ impl<T: TokenSource> WorkClient<T> {
     ) -> Result<Fetched<PullDiscussion>, WorkError> {
         let answers = self
             .batched(items, 1, "", |item| {
-                Field::pull(item, format!("isDraft {DISCUSSION} {REVIEWS}"))
+                Field::pull_with_parent(
+                    &item.repo,
+                    item.number,
+                    "nameWithOwner fullDatabaseId isPrivate visibility ",
+                    &format!("number isDraft {DISCUSSION} {REVIEWS}"),
+                )
             })
             .await?;
         let mut result = Fetched::default();
