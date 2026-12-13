@@ -462,10 +462,11 @@ export function createApiClient(baseUrl = "") {
     },
     listMyPrs: (query: PrHistoryQuery, sessionScope: number, signal?: AbortSignal) =>
       optional<PrHistory>("listMyPrs", { query: definedParams(query), signal, sessionScope }),
-    /** Ends the session (`POST /auth/logout`); the CSRF token of the old session is dropped. */
-    logout: async (body: LogoutRequest, sessionScope: number) => {
+    /** Retires this reader on confirmed logout, before checking who is signed in next. */
+    logout: async (body: LogoutRequest, sessionScope: number, onRevoked: () => void) => {
       await call<void>("authLogout", { body, sessionScope });
       requireSessionScope(sessionScope);
+      onRevoked();
       lastSessionRead = ++sessionRead;
       changeSession(undefined);
       await getBrowserSession();

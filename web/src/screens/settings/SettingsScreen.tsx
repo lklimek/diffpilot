@@ -48,6 +48,36 @@ const PAGES = {
 export function SettingsScreen({ page }: { page: SettingsPage }) {
   const { me, reader } = useReviewSession();
   const { signOut } = useShellSlots();
+  const { search, hash } = useLocation();
+  const current = SETTINGS_PAGES.find(({ id }) => id === page)!;
+  const origin = current.href + search + hash;
+  return (
+    <div className="@container/settings grid w-full max-w-[1280px] content-start gap-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h1 className="text-[22px] font-bold">{current.label}</h1>
+        <Link to={settingsGuideHref(origin)} className="text-sm text-accent underline">
+          Settings help
+        </Link>
+      </div>
+      {me.isPending && <StatusMessage kind="loading">Loading…</StatusMessage>}
+      {me.isError && <StatusMessage kind="error">{errorText(me.error)}</StatusMessage>}
+      {me.isSuccess && !me.data.user && (
+        <>
+          {signOut.everywhere && signOut.error && <p role="alert">Not signed out: {signOut.error}</p>}
+          <SignInCard loginHref="/auth/github/login" />
+        </>
+      )}
+      {reader && (
+        <SettingsHelpOrigin value={origin}>
+          <EditableSettings key={reader.sessionScope} page={page} scope={reader.sessionScope} />
+        </SettingsHelpOrigin>
+      )}
+    </div>
+  );
+}
+
+function EditableSettings({ page, scope }: { page: SettingsPage; scope: number }) {
+  const { signOut } = useShellSlots();
   const [dirty, setDirty] = useState(false);
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
@@ -60,33 +90,12 @@ export function SettingsScreen({ page }: { page: SettingsPage }) {
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
   const Page = PAGES[page];
-  const { search, hash } = useLocation();
-  const current = SETTINGS_PAGES.find(({ id }) => id === page)!;
-  const origin = current.href + search + hash;
   return (
-    <div className="@container/settings grid w-full max-w-[1280px] content-start gap-4">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h1 className="text-[22px] font-bold">{current.label}</h1>
-        <Link to={settingsGuideHref(origin)} className="text-sm text-accent underline">
-          Settings help
-        </Link>
-      </div>
+    <>
       {blocker.state === "blocked" && (
         <UnsavedChangesPrompt onStay={blocker.reset} onLeave={blocker.proceed} />
       )}
-      {me.isPending && <StatusMessage kind="loading">Loading…</StatusMessage>}
-      {me.isError && <StatusMessage kind="error">{errorText(me.error)}</StatusMessage>}
-      {me.isSuccess && !me.data.user && (
-        <>
-          {signOut.everywhere && signOut.error && <p role="alert">Not signed out: {signOut.error}</p>}
-          <SignInCard loginHref="/auth/github/login" />
-        </>
-      )}
-      {reader && (
-        <SettingsHelpOrigin value={origin}>
-          <Page key={reader.sessionScope} scope={reader.sessionScope} onDirtyChange={setDirty} />
-        </SettingsHelpOrigin>
-      )}
-    </div>
+      <Page scope={scope} onDirtyChange={setDirty} />
+    </>
   );
 }

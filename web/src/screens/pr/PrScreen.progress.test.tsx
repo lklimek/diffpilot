@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -7,6 +8,7 @@ import { renderRoute, startMockServer } from "../../__tests__/screen";
 import { expectTrustWording } from "../../__tests__/wording";
 import type { AnalysisState, AnalysisSummary } from "../../api/generated/types";
 import { seedFor } from "../../mocks/fixtures";
+import { resolvedPr } from "../../mocks/handlers/resolve-pr";
 import { liveAnalysis } from "../../mocks/live-analysis";
 import { setScenario } from "../../mocks/scenarios";
 
@@ -56,6 +58,28 @@ describe("Analysis progress on the PR page (brief §4.2, review-workflow-plan §
         `/api/v1/analyses/${ID}/events?reader=fixture-stream`,
       ),
     );
+  });
+
+  it("does not reopen the preceding reader's legacy progress destination on the shared PR page", async () => {
+    let login = "alice";
+    const old = "00000000-0000-4000-8000-000000000057";
+    server.use(
+      http.get("/api/v1/me", () =>
+        HttpResponse.json({ user: { login }, csrf_token: login }, { headers: { "X-Stream-Reader": login } }),
+      ),
+      http.get(`/api/v1/analyses/${old}`, () => HttpResponse.json({ ...analysis, id: old })),
+      http.post("/api/v1/pr/resolve", () => HttpResponse.json({ ...resolvedPr(), analysis: null })),
+    );
+    const client = new QueryClient();
+    const router = renderRoute(`/analyses/${old}/progress`, client);
+    const stream = `/api/v1/analyses/${old}/events?reader=`;
+    await waitFor(() => expect(FakeEventSource.latest(stream + "alice")).toBeDefined());
+    login = "bob";
+    await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+    await screen.findByRole("button", { name: /^bob/ });
+    expect(await screen.findByRole("button", { name: "Start analysis" })).toBeVisible();
+    expect(router.state.location.pathname).toBe("/pr/acme/node-client/482");
+    expect(FakeEventSource.instances.some(({ url }) => url === stream + "bob")).toBe(false);
   });
 
   it("planning → running k of n → finished with Open; the PR is in the top bar", async () => {

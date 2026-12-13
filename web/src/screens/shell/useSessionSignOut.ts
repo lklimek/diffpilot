@@ -8,7 +8,9 @@ import { MY_WORK_PATH } from "./paths";
 
 /** The shared logout action for the user menu and Settings. */
 export function useSessionSignOut(login: string | null) {
-  const { mutateAsync, isPending, error, variables } = useSignOut();
+  const { mutateAsync, isPending, error, variables } = useSignOut(() => {
+    if (login) clearCommentDrafts(login);
+  });
   const { reader } = useReviewSession();
   const scope = reader?.login === login ? reader?.sessionScope : undefined;
   const client = useQueryClient();
@@ -25,17 +27,20 @@ export function useSessionSignOut(login: string | null) {
   const leave = useCallback(
     (everywhere: boolean) => {
       if (!login || scope === undefined || pending) return;
-      const signedOut = () => {
+      const signedOut = (alreadyEnded: boolean) => {
         if (!api.sessionEndedFrom(scope)) return;
         leavingScope.current = scope;
-        clearCommentDrafts(login);
+        if (alreadyEnded) clearCommentDrafts(login);
         client.clear();
         void navigate(MY_WORK_PATH, { replace: true });
       };
       // Confirmed sign-out still completes when its reader-keyed review screen unmounts.
-      void mutateAsync({ everywhere, scope }).then(signedOut, (error: unknown) => {
-        if (!everywhere && error instanceof ApiError && error.status === 401) signedOut();
-      });
+      void mutateAsync({ everywhere, scope }).then(
+        () => signedOut(false),
+        (error: unknown) => {
+          if (!everywhere && error instanceof ApiError && error.status === 401) signedOut(true);
+        },
+      );
     },
     [client, pending, login, mutateAsync, navigate, scope],
   );

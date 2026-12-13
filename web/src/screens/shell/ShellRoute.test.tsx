@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { expect, it, vi } from "vitest";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
+import { api } from "../../api/client";
 import { unlinkedCodex } from "../../mocks/assessment";
 import dashboardItems from "../../../../fixtures/dashboard/api/items.json";
 import type { ItemPage } from "../../api/generated/types";
@@ -145,6 +146,145 @@ it.each(["recovery", "before response"])(
       await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
       expect(await screen.findByRole("alertdialog", { name: "Unsaved settings" })).toBeVisible();
     }
+  },
+);
+
+it("keeps a new session's drafts and location when its earlier same-login logout returns 204", async () => {
+  let token = "old";
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.get("/api/v1/me", () => HttpResponse.json({ user: { login: "alice" }, csrf_token: token })),
+    http.post("/auth/logout", async () => {
+      await pending;
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  const client = new QueryClient();
+  const router = renderRoute("/settings/memcan", client);
+  await userEvent.click(await accountButton());
+  await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  await waitFor(() => expect(client.isMutating()).toBe(1));
+  token = "new";
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  const key = "diffpilot.comment-drafts.alice.replacement";
+  sessionStorage.setItem(key, "new draft");
+  client.setQueryData(["preserved"], true);
+  try {
+    release();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(sessionStorage.getItem(key)).toBe("new draft");
+    expect(client.getQueryData(["preserved"])).toBe(true);
+    expect(router.state.location.pathname).toBe("/settings/memcan");
+    expect(await accountButton()).toBeEnabled();
+  } finally {
+    sessionStorage.removeItem(key);
+  }
+});
+
+it("retires the signed-out reader's drafts even if the following profile read fails", async () => {
+  let profile: "alice" | "offline" | "anonymous" | "bob" = "alice";
+  server.use(
+    http.post("/auth/logout", () => {
+      profile = "offline";
+      return new HttpResponse(null, { status: 204 });
+    }),
+    http.get("/api/v1/me", () =>
+      profile === "offline"
+        ? HttpResponse.error()
+        : HttpResponse.json({
+            user: profile === "anonymous" ? null : { login: profile },
+            csrf_token: profile === "anonymous" ? null : profile,
+          }),
+    ),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = renderRoute("/settings/memcan", client);
+  await userEvent.click(await accountButton());
+  const keys = ["comment-drafts", "comment-posts"].map((kind) => `diffpilot.${kind}.alice.logout`);
+  for (const key of keys) sessionStorage.setItem(key, '{"entry":"alice"}');
+  const bobKey = "diffpilot.comment-drafts.bob.logout";
+  sessionStorage.setItem(bobKey, '{"entry":"bob"}');
+  try {
+    client.setQueryData(["preserved"], true);
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(client.getQueryState(["me"])?.status).toBe("error"));
+    for (const key of keys) expect(sessionStorage.getItem(key)).toBeNull();
+    expect(router.state.location.pathname).toBe("/settings/memcan");
+    expect(client.getQueryData(["preserved"])).toBe(true);
+    for (profile of ["anonymous", "bob", "alice"] as const) {
+      await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+      if (profile === "anonymous") await screen.findByRole("link", { name: "Sign in with GitHub" });
+      else await screen.findByRole("button", { name: new RegExp("^" + profile) });
+    }
+    for (const key of keys) expect(sessionStorage.getItem(key)).toBeNull();
+    expect(sessionStorage.getItem(bobKey)).toContain("bob");
+  } finally {
+    for (const key of [...keys, bobKey]) sessionStorage.removeItem(key);
+  }
+});
+
+it("discards the previous Settings reader's open navigation prompt and destination", async () => {
+  let login = "alice";
+  server.use(http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })));
+  const client = new QueryClient();
+  const router = renderRoute("/settings/memcan", client);
+  await userEvent.click(await screen.findByRole("checkbox", { name: "Show my MemCan TODOs" }));
+  await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
+  expect(await screen.findByRole("alertdialog", { name: "Unsaved settings" })).toBeVisible();
+  login = "bob";
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  await screen.findByRole("button", { name: /^bob/ });
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect([...router.state.blockers.values()].some((b) => b.state === "blocked")).toBe(false);
+  expect(router.state.location.pathname).toBe("/settings/memcan");
+  await userEvent.click(await screen.findByRole("checkbox", { name: "Show my MemCan TODOs" }));
+  await userEvent.click(screen.getByRole("link", { name: "Account" }));
+  await userEvent.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }),
+  );
+  expect(router.state.location.pathname).toBe("/settings/account");
+});
+
+it.each(["/pr/acme/node-client/482", "/pr/acme/node-client/482/comments"])(
+  "hides the open account menu on %s while the replacement reader cannot be verified",
+  async (path) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoute(path, client);
+    await screen.findByRole("button", { name: "Questions waiting" });
+    await userEvent.click(await accountButton());
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
+    let first = true;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("/api/v1/me", async () => {
+        if (first) {
+          first = false;
+          return HttpResponse.json({ user: { login: "bob" }, csrf_token: "bob" });
+        }
+        await pending;
+        return HttpResponse.error();
+      }),
+    );
+    try {
+      await act(() => api.getBrowserSession());
+      expect(screen.queryByRole("button", { name: /^alice/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+    } finally {
+      release();
+    }
+    await waitFor(() => expect(client.getQueryState(["me"])?.status).toBe("error"));
+    expect(screen.queryByRole("button", { name: /^alice/ })).toBeNull();
+    server.use(
+      http.get("/api/v1/me", () => HttpResponse.json({ user: { login: "bob" }, csrf_token: "bob" })),
+    );
+    await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+    expect(await screen.findByRole("button", { name: /^bob/ })).toBeVisible();
   },
 );
 

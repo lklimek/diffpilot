@@ -67,6 +67,7 @@ import { HelpDialog } from "../../components/help/HelpDialog";
 import { FILES_SHORTCUTS, shortcutAction } from "../../components/help/shortcuts";
 import { useSectionState } from "../../components/inspector/sectionState";
 import { StatusMessage } from "../../components/status/StatusMessage";
+import { reviewLocationState } from "../review/locationState";
 import { ReviewTopBar } from "../shell/ReviewTopBar";
 import { DiffCode, MAX_RANGE_LINES, useHideContextChanges, type CodeContext } from "../tour/code";
 import { flagComment } from "../../components/comment/prefill";
@@ -317,7 +318,7 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
   useEffect(() => {
     openPath.current = file.path;
   });
-  const locationNotice = (location.state as { notice?: string } | null)?.notice ?? null;
+  const locationNotice = reviewLocationState(location.state, login, scope)?.notice;
   // A link past the end of the file: say so and open the file; a range running past it ends at the last line.
   const total = totals[`${file.path}:${displaySide(file)}`];
   useEffect(() => {
@@ -327,13 +328,13 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
       const notice = `Line ${subject.from} is outside ${file.path} at this analysis (${total} ${total === 1 ? "line" : "lines"}).`;
       void navigate(
         { ...location, hash: filesHash({ file: file.path, side: subject.side }) },
-        { replace: true, state: { notice } },
+        { replace: true, state: { notice, login, sessionScope: scope } },
       );
     } else if (subject.to > total) {
       const link = { file: file.path, side: subject.side, line: subject.from, end: total };
       void navigate({ ...location, hash: filesHash(link) }, { replace: true });
     }
-  }, [total, subject, file, location, navigate]);
+  }, [total, subject, file, location, navigate, login, scope]);
   useNoPageScroll();
   useEffect(() => {
     const field =
