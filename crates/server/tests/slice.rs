@@ -491,7 +491,8 @@ async fn harness_with_storage(app: bool, file_backed: bool) -> Harness {
         config(dir.path(), &github, app_key.as_deref()),
         db,
         executor.clone(),
-    );
+    )
+    .with_source_only_navigation();
     let now = Timestamp::now();
     // The fixture user `alice` is not in the seeded allowlist: allow her and sign her in directly.
     db::repo::tenants::testing::allow_login(&state.db, DEFAULT_TENANT, "alice", 3001)
@@ -650,7 +651,8 @@ impl Harness {
         let state = AppState::with_queue(
             config(self._dir.path(), &self.github, None),
             self.state.db.clone(),
-        );
+        )
+        .with_source_only_navigation();
         Self { state, ..self }
     }
 

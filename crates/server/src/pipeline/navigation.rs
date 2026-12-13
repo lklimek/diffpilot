@@ -42,7 +42,27 @@ struct Found {
     precise: bool,
     definitions: Vec<SymbolDefinition>,
 }
-static CACHE: Mutex<VecDeque<(Key, Found)>> = Mutex::new(VecDeque::new());
+/// A position cache belongs to one application and its declaration discovery backend.
+#[derive(Clone, Debug)]
+pub(crate) struct Resolver {
+    bin: Option<PathBuf>,
+    cache: Arc<tokio::sync::Mutex<VecDeque<(Key, Found)>>>,
+}
+
+impl Default for Resolver {
+    fn default() -> Self {
+        Self::new(Some("/usr/bin/ctags-universal".into()))
+    }
+}
+
+impl Resolver {
+    pub(crate) fn new(bin: Option<PathBuf>) -> Self {
+        Self {
+            bin,
+            cache: Default::default(),
+        }
+    }
+}
 
 fn limits(total: u64) -> Limits {
     Limits {
@@ -106,88 +126,69 @@ async fn parse_in_slot<T: Send + 'static>(
     .await
 }
 
-async fn resolve(
-    dir: &Path,
-    sha: &CommitSha,
-    position: &SymbolQuery,
-    permit: LookupPermit,
-) -> Result<Found, LinesError> {
-    let bin = Path::new("/usr/bin/ctags-universal");
-    #[cfg(test)]
-    let override_bin = std::env::var_os("DIFFPILOT_CTAGS_BIN").map(PathBuf::from);
-    #[cfg(test)]
-    let bin = override_bin.as_deref().unwrap_or(bin);
-    let work = resolve_using(dir, sha, position, permit, bin);
-    if let Ok(mut reader) = READER.try_with(Clone::clone) {
-        tokio::select! {
-            biased;
-            _ = reader.changed() => Err(LinesError::SymbolBudget),
-            found = work => found,
-        }
-    } else {
-        work.await
-    }
-}
-
-async fn resolve_using(
-    dir: &Path,
-    sha: &CommitSha,
-    position: &SymbolQuery,
-    permit: LookupPermit,
-    bin: &Path,
-) -> Result<Found, LinesError> {
-    let key = Key {
-        mirror: dir.to_owned(),
-        sha: sha.clone(),
-        path: position.path.clone(),
-        line: position.line,
-        column: position.column,
-    };
-    {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = cache.iter().position(|(existing, _)| existing == &key)
-            && let Some(entry) = cache.remove(at)
+impl Resolver {
+    async fn resolve(
+        &self,
+        dir: &Path,
+        sha: &CommitSha,
+        position: &SymbolQuery,
+        permit: LookupPermit,
+    ) -> Result<Found, LinesError> {
+        let key = Key {
+            mirror: dir.to_owned(),
+            sha: sha.clone(),
+            path: position.path.clone(),
+            line: position.line,
+            column: position.column,
+        };
         {
-            let hit = entry.1.clone();
-            cache.push_back(entry);
-            return Ok(hit);
+            let mut cache = self.cache.lock().await;
+            if let Some(at) = cache.iter().position(|(existing, _)| existing == &key)
+                && let Some(entry) = cache.remove(at)
+            {
+                let hit = entry.1.clone();
+                cache.push_back(entry);
+                return Ok(hit);
+            }
         }
+        let first =
+            mirror::read_blobs(dir, vec![(sha.clone(), position.path.clone())], limits(MIB))
+                .await?;
+        let Some(Blob::Content(bytes)) = first.into_iter().next() else {
+            return Ok(Found::default());
+        };
+        let (path, line, column) = (position.path.clone(), position.line, position.column);
+        let plan = parse_in_slot(permit.clone(), move || {
+            plugin_for(&path).symbol_lookup(&path, std::str::from_utf8(&bytes).ok()?, line, column)
+        })
+        .await?;
+        let Some(plan) = plan else {
+            return Ok(Found::default());
+        };
+        self.confirm(dir, sha, key, plan, permit).await
     }
-    let first =
-        mirror::read_blobs(dir, vec![(sha.clone(), position.path.clone())], limits(MIB)).await?;
-    let Some(Blob::Content(bytes)) = first.into_iter().next() else {
-        return Ok(Found::default());
-    };
-    let (path, line, column) = (position.path.clone(), position.line, position.column);
-    let plan = parse_in_slot(permit.clone(), move || {
-        plugin_for(&path).symbol_lookup(&path, std::str::from_utf8(&bytes).ok()?, line, column)
-    })
-    .await?;
-    let Some(plan) = plan else {
-        return Ok(Found::default());
-    };
-    confirm(dir, sha, key, plan, permit, bin).await
-}
 
-async fn confirm(
-    dir: &Path,
-    sha: &CommitSha,
-    key: Key,
-    plan: SymbolLookup,
-    permit: LookupPermit,
-    bin: &Path,
-) -> Result<Found, LinesError> {
-    let found = match package::lookup(dir, sha, plan, permit, bin, &key.path).await? {
-        package::Outcome::Complete(found) => found,
-        package::Outcome::Uncached(found) => return Ok(found),
-    };
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(existing, _)| existing != &key);
-    if cache.len() == MAX_ENTRIES {
-        cache.pop_front();
+    async fn confirm(
+        &self,
+        dir: &Path,
+        sha: &CommitSha,
+        key: Key,
+        plan: SymbolLookup,
+        permit: LookupPermit,
+    ) -> Result<Found, LinesError> {
+        let found =
+            match package::lookup(dir, sha, plan, permit, self.bin.as_deref(), &key.path).await? {
+                package::Outcome::Complete(found) => found,
+                package::Outcome::Uncached(found) => return Ok(found),
+            };
+        let mut cache = self.cache.lock().await;
+        cache.retain(|(existing, _)| existing != &key);
+        if cache.len() == MAX_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((key, found.clone()));
+        Ok(found)
     }
-    cache.push_back((key, found.clone()));
-    Ok(found)
 }
 
 /// The only revision metadata a Rust hover needs. Missing paths are outside Files, false entries are hidden.
@@ -309,24 +310,18 @@ impl Views {
     }
 }
 
-tokio::task_local! {
-    static READER: tokio::sync::watch::Receiver<()>;
-}
-
-/// A dropped HTTP future detaches the admitted operation. Its permit stays with preparation and blocking workers.
+/// A dropped HTTP future detaches preparation. Lookup and cache publication stay with the HTTP future.
 pub(crate) async fn finish<T: Send + 'static>(
     permit: LookupPermit,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, MirrorError> {
     use tracing::instrument::WithSubscriber;
-    let (_connected, reader) = tokio::sync::watch::channel(());
     tokio::spawn(
-        READER
-            .scope(reader, async move {
-                let _hold = permit;
-                work.await
-            })
-            .with_current_subscriber(),
+        async move {
+            let _hold = permit;
+            work.await
+        }
+        .with_current_subscriber(),
     )
     .await
     .map_err(MirrorError::Task)
@@ -368,29 +363,35 @@ fn project_response(
     }
 }
 
-pub(crate) async fn read(
-    mirror: &Path,
-    pr: &contracts::api::pr::PrSummary,
-    visibility: &Visibility,
-    query: SymbolQuery,
-    repository: Option<RepoRef>,
-    manual: bool,
-    permit: LookupPermit,
-) -> Result<SymbolResponse, LinesError> {
-    let membership = visibility.side(query.side);
-    match membership.get(&query.path) {
-        Some(false) => return Err(LinesError::NotRendered),
-        None if manual => return Err(LinesError::FileNotFound),
-        _ => {}
+impl Resolver {
+    pub(crate) async fn read(
+        &self,
+        view: &Prepared,
+        pr: &contracts::api::pr::PrSummary,
+        query: SymbolQuery,
+        repository: Option<RepoRef>,
+        manual: bool,
+        permit: LookupPermit,
+    ) -> Result<SymbolResponse, LinesError> {
+        let membership = view.visibility.side(query.side);
+        match membership.get(&query.path) {
+            Some(false) => return Err(LinesError::NotRendered),
+            None if manual => return Err(LinesError::FileNotFound),
+            _ => {}
+        }
+        let sha = match query.side {
+            LineSide::Head => &pr.head_sha,
+            LineSide::Base => &pr.base_sha,
+        };
+        let found = self.resolve(&view.mirror, sha, &query, permit).await?;
+        Ok(project_response(
+            sha,
+            repository,
+            &view.visibility,
+            query.side,
+            found,
+        ))
     }
-    let sha = match query.side {
-        LineSide::Head => &pr.head_sha,
-        LineSide::Base => &pr.base_sha,
-    };
-    let found = resolve(mirror, sha, &query, permit).await?;
-    Ok(project_response(
-        sha, repository, visibility, query.side, found,
-    ))
 }
 
 #[cfg(test)]
@@ -504,6 +505,7 @@ mod tests {
             CommitSha(git(&["rev-parse", "HEAD"]))
         };
         let base = put("/// Previous.\npub fn target(){}");
+        let resolver = Resolver::new(None);
         let head = put("\n/// Current.\npub fn target(){}");
         let cold = Key {
             mirror: dir.path().to_owned(),
@@ -516,15 +518,9 @@ mod tests {
         let mut exhausted = SymbolLookup::default();
         exhausted.paths.push("src/api.rs".to_owned());
         assert!(matches!(
-            confirm(
-                dir.path(),
-                &base,
-                cold,
-                exhausted,
-                reserve().await.unwrap(),
-                Path::new("/missing")
-            )
-            .await,
+            resolver
+                .confirm(dir.path(), &base, cold, exhausted, reserve().await.unwrap())
+                .await,
             Err(LinesError::SymbolBudget)
         ));
         // The identical pinned position below can still reach Git and return an exact result.
@@ -539,7 +535,8 @@ mod tests {
                 line: 2,
                 column: 10,
             };
-            let found = resolve(dir.path(), sha, &q, reserve().await.unwrap())
+            let found = resolver
+                .resolve(dir.path(), sha, &q, reserve().await.unwrap())
                 .await
                 .unwrap();
             assert!(found.precise);
@@ -574,7 +571,11 @@ mod tests {
             side: LineSide::Head,
             reason: NotRenderedReason::Generated,
         });
-        let mut visibility = Visibility::from_diff(&files, &prepass);
+        let mut view = Prepared {
+            base_sha: pr.base_sha.clone(),
+            mirror: dir.path().to_owned(),
+            visibility: Visibility::from_diff(&files, &prepass),
+        };
         let query = SymbolQuery {
             path: "src/user.rs".into(),
             side: LineSide::Head,
@@ -587,17 +588,10 @@ mod tests {
                     side,
                     ..query.clone()
                 };
-                let response = read(
-                    dir.path(),
-                    &pr,
-                    &visibility,
-                    position,
-                    None,
-                    manual,
-                    reserve().await.unwrap(),
-                )
-                .await
-                .unwrap();
+                let response = resolver
+                    .read(&view, &pr, position, None, manual, reserve().await.unwrap())
+                    .await
+                    .unwrap();
                 if side == LineSide::Head {
                     assert!(!response.precise && response.candidates.is_empty());
                 } else {
@@ -607,18 +601,11 @@ mod tests {
                 }
             }
         }
-        visibility.head.insert("src/user.rs".into(), false);
+        view.visibility.head.insert("src/user.rs".into(), false);
         assert!(matches!(
-            read(
-                dir.path(),
-                &pr,
-                &visibility,
-                query,
-                None,
-                true,
-                reserve().await.unwrap()
-            )
-            .await,
+            resolver
+                .read(&view, &pr, query, None, true, reserve().await.unwrap())
+                .await,
             Err(LinesError::NotRendered)
         ));
     }
@@ -629,6 +616,7 @@ mod tests {
 #[tokio::test]
 #[ignore = "requires DIFFPILOT_NAV_CORPUS with dashpay/platform#6036 Git objects"]
 async fn platform_navigation_budget() {
+    let resolver = Resolver::new(None);
     let dir = PathBuf::from(std::env::var_os("DIFFPILOT_NAV_CORPUS").expect("corpus path"));
     let base = CommitSha("dbbfb45c8874dde6d61a6407883841dea937e5f1".into());
     let head = CommitSha("e0326678387e66922d9221eb894cdb7086f09043".into());
@@ -640,7 +628,8 @@ async fn platform_navigation_budget() {
     };
     let read = async |sha: &CommitSha, q: SymbolQuery, expected: u32| {
         let start = std::time::Instant::now();
-        let found = resolve(&dir, sha, &q, reserve().await.unwrap())
+        let found = resolver
+            .resolve(&dir, sha, &q, reserve().await.unwrap())
             .await
             .unwrap();
         assert!(found.precise, "{found:?}");
@@ -677,7 +666,8 @@ async fn platform_navigation_budget() {
         line: 59,
         column: 54,
     };
-    let found = resolve(&dir, &head, &cross_file, reserve().await.unwrap())
+    let found = resolver
+        .resolve(&dir, &head, &cross_file, reserve().await.unwrap())
         .await
         .unwrap();
     assert!(!found.precise, "{found:?}");

@@ -133,8 +133,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   direct navigation only when `precise` is true. Source Markdown is untrusted. Legacy or deleted head
   repositories may be absent, in which case the UI links through the base repository at the same commit.
   An authenticated lookup reads at most 1 MiB per file plus 2 MiB of related modules. Two lookups may run
-  concurrently. The resolver builds one Rust syntax tree at a time. An admitted operation holds its
-  slot through completion if its reader disconnects.
+  concurrently. The resolver builds one Rust syntax tree at a time. After a reader disconnects,
+  admitted revision preparation and blocking parser work retain their slots until completion.
+  The disconnected lookup drops its helper and cannot publish a position.
   Concurrent requests for the same analysis revision share preparation. The application retains the
   changed paths and their visibility for the four most recently inspected analysis or manual revisions.
   Opening the manual file list alone does not occupy a navigation entry.
@@ -148,7 +149,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   Universal Ctags 6.2.1. Across both rounds a search allows 96 files, 2 MiB of input, 2 MiB of output,
   50,000 tags and two seconds of discovery wall time. Exhaustion returns retryable 503.
   An unavailable helper yields only source-confirmed same-file candidates. A later request retries
-  discovery. One helper runs at a time and its declaration hints live for one request.
+  discovery. One helper runs at a time and its declaration hints live for one request. The Linux
+  runtime launches each helper under `/usr/bin/prlimit` with a 128 MiB address-space ceiling.
+  Without this launcher, discovery follows the unavailable-helper path.
   The resolver caches completed searches by mirror, commit and position. Both routes omit hidden
   definitions, including their signatures and Rustdoc. Cargo manifest discovery, Rust parsing and semantic traversal share two
   seconds of processing time across source files, up to 240,000 work units and a semantic depth limit

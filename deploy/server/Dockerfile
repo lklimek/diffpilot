@@ -91,10 +91,10 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.s
     && dpkg-query -W -f='${Package} ${Version} ${source:Package} ${source:Version}\n' \
         > /usr/share/doc/diffpilot/packages.txt
 USER 10010:10010
-RUN features="$(ctags-universal --options=NONE --list-features)" \
+RUN features="$(/usr/bin/prlimit --as=134217728 -- ctags-universal --options=NONE --list-features)" \
     && for feature in json sandbox interactive; do echo "$features" | grep -q "^$feature " || exit 1; done \
     && frames="$(printf '%s\n%s' '{"command":"generate-tags","filename":"input.rs","size":12}' 'fn probe(){}' \
-        | ctags-universal --options=NONE --_interactive=sandbox --languages=Rust --fields=NFKn --extras= --sort=no)" \
+        | /usr/bin/prlimit --as=134217728 -- ctags-universal --options=NONE --_interactive=sandbox --languages=Rust --fields=NFKn --extras= --sort=no)" \
     && echo "$frames" | grep -F '"version": "6.2.1"' \
     && echo "$frames" | grep -F '"name": "probe"' \
     && echo "$frames" | grep -F '"command": "generate-tags"'

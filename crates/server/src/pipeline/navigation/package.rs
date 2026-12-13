@@ -223,7 +223,7 @@ pub(super) async fn lookup(
     sha: &CommitSha,
     plan: SymbolLookup,
     permit: LookupPermit,
-    bin: &Path,
+    bin: Option<&Path>,
     origin: &str,
 ) -> Result<Outcome, LinesError> {
     let Some((mut plan, mut sources)) = prepare_manifests(dir, sha, plan, permit.clone()).await?
@@ -246,7 +246,7 @@ pub(super) async fn lookup(
                     remaining = remaining.saturating_sub(bytes.len() as u64);
                 }
             }
-            if let Some(worker) = &mut discovery {
+            if let (Some(worker), Some(bin)) = (&mut discovery, bin) {
                 match worker
                     .index(bin, &paths, &blobs, &mut sources.declarations)
                     .await

@@ -43,6 +43,7 @@ pub struct AppState {
     pub(crate) comments_readers: crate::review_loop::freshness::CommentsReaders,
     /// Changed paths and their visibility on analyzed and manual revisions.
     pub(crate) navigation_views: crate::pipeline::navigation::Views,
+    pub(crate) navigation: crate::pipeline::navigation::Resolver,
     /// Recent, bounded manual review diffs admitted for individual readers.
     pub(crate) manual_reviews: crate::review::manual::Cache,
     /// Coalesces reads after agent reports within this application (ADR-023).
@@ -56,6 +57,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Use the source-only resolver and a fresh position cache for an isolated test application.
+    #[doc(hidden)]
+    pub fn with_source_only_navigation(mut self) -> Self {
+        self.navigation = crate::pipeline::navigation::Resolver::new(None);
+        self
+    }
+
     /// Starts application tasks after startup recovery.
     pub fn spawn_background(&self) {
         crate::dashboard::schedule::spawn(self.clone());
@@ -90,6 +98,7 @@ impl AppState {
             feed: FeedHub::default(),
             comments_readers: Default::default(),
             navigation_views: Default::default(),
+            navigation: Default::default(),
             manual_reviews: Default::default(),
             report_reads: ReportReads::default(),
             relay_ids: Default::default(),

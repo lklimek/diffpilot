@@ -9,8 +9,8 @@
 use super::NAVIGATION_RSS_BUDGET_KIB;
 use super::package::{load_blobs, prepare_manifests};
 use super::{
-    Found, Key, LinesError, LookupPermit, MAX_HITS, MIB, Visibility, finish, limits, mirror,
-    parse_in_slot, project_response, reserve, resolve,
+    Found, Key, LinesError, LookupPermit, MAX_HITS, MIB, Resolver, Visibility, finish, limits,
+    mirror, parse_in_slot, project_response, reserve,
 };
 use analysis::blob::Blob;
 use analysis::tech::plugin_for;
@@ -1210,7 +1210,8 @@ async fn proof_preserves_topology_secondary_targets_aliases_and_nominal_types() 
             line,
             column: col,
         };
-        let base = resolve(dir.path(), &sha, &q, reserve().await.unwrap())
+        let base = Resolver::new(None)
+            .resolve(dir.path(), &sha, &q, reserve().await.unwrap())
             .await
             .unwrap();
         let (hyb, _) = hybrid_resolve(dir.path(), &sha, &q, reserve().await.unwrap(), &ctx)
@@ -1674,16 +1675,13 @@ async fn real_ctags_binary_contract_suite() {
         column: 4,
     };
     // Fail on the same position first. A healthy request must repeat discovery and proof.
-    let unavailable = super::resolve_using(
-        dir.path(),
-        &sha,
-        &q,
-        reserve().await.unwrap(),
-        &dir.path().join("missing"),
-    )
-    .await
-    .unwrap();
+    let mut resolver = Resolver::new(Some(dir.path().join("missing")));
+    let unavailable = resolver
+        .resolve(dir.path(), &sha, &q, reserve().await.unwrap())
+        .await
+        .unwrap();
     assert!(unavailable.definitions.is_empty());
+    resolver.bin = Some(bin.clone());
     for (line, column, expected) in [
         (7, 4, Some(("src/api.inc", 2, "Real inc doc."))),
         (8, 6, Some(("src/api.inc", 4, "Raw doc."))),
@@ -1698,7 +1696,8 @@ async fn real_ctags_binary_contract_suite() {
             column,
             ..q.clone()
         };
-        let found = super::resolve_using(dir.path(), &sha, &query, reserve().await.unwrap(), &bin)
+        let found = resolver
+            .resolve(dir.path(), &sha, &query, reserve().await.unwrap())
             .await
             .unwrap();
         let targets: Vec<_> = found
@@ -1749,7 +1748,13 @@ fn fmt_stats(st: Option<&LookupStats>) -> String {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_platform_workload(dir: &Path, tag: &str, hybrid: Option<&HybridCtx>) {
+enum PlatformResolver<'a> {
+    Server(&'a Resolver),
+    Hybrid(&'a HybridCtx),
+}
+
+#[cfg(target_os = "linux")]
+async fn run_platform_workload(dir: &Path, tag: &str, resolver: PlatformResolver<'_>) {
     let (base, head) = (
         CommitSha(PLATFORM_BASE.into()),
         CommitSha(PLATFORM_HEAD.into()),
@@ -1762,15 +1767,16 @@ async fn run_platform_workload(dir: &Path, tag: &str, hybrid: Option<&HybridCtx>
     };
     let exec = async |sha: &CommitSha, q: SymbolQuery| {
         let t = Instant::now();
-        let (found, st) = match hybrid {
-            Some(ctx) => {
+        let (found, st) = match resolver {
+            PlatformResolver::Hybrid(ctx) => {
                 let (f, s) = hybrid_resolve(dir, sha, &q, reserve().await.unwrap(), ctx)
                     .await
                     .unwrap();
                 (f, Some(s))
             }
-            None => (
-                resolve(dir, sha, &q, reserve().await.unwrap())
+            PlatformResolver::Server(resolver) => (
+                resolver
+                    .resolve(dir, sha, &q, reserve().await.unwrap())
                     .await
                     .unwrap(),
                 None,
@@ -1870,11 +1876,10 @@ async fn platform_baseline_benchmark() {
         "BASELINE_CONFIG corpus={} base={PLATFORM_BASE} head={PLATFORM_HEAD}",
         dir.display()
     );
-    super::ctags::BASELINE
-        .scope((), run_platform_workload(&dir, "BASELINE", None))
-        .await;
+    let resolver = Resolver::new(None);
+    run_platform_workload(&dir, "BASELINE", PlatformResolver::Server(&resolver)).await;
     let s = sampler.finish();
-    let cache_len = super::CACHE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let cache_len = resolver.cache.lock().await.len();
     let budget_pass = s.aggregate_peak_rss_kib < NAVIGATION_RSS_BUDGET_KIB;
     println!(
         "BASELINE_RSS_SUMMARY {s:?} cache_entries={cache_len} budget_128mib_pass={budget_pass}"
@@ -1906,7 +1911,7 @@ async fn platform_ctags_hybrid_benchmark() {
         bin.display(),
         ctx.budget
     );
-    run_platform_workload(&dir, "HYBRID", Some(&ctx)).await;
+    run_platform_workload(&dir, "HYBRID", PlatformResolver::Hybrid(&ctx)).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let s = sampler.finish();
     let idxs = ctx.cache.indexes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1939,23 +1944,13 @@ async fn unavailable_ctags_does_not_publish_cross_file_results() {
         line: 7,
         column: 4,
     };
-    let found = super::resolve_using(
-        dir.path(),
-        &sha,
-        &position,
-        reserve().await.unwrap(),
-        &dir.path().join("missing"),
-    )
-    .await
-    .unwrap();
+    let resolver = Resolver::new(Some(dir.path().join("missing")));
+    let found = resolver
+        .resolve(dir.path(), &sha, &position, reserve().await.unwrap())
+        .await
+        .unwrap();
     assert!(found.definitions.is_empty());
-    assert!(
-        !super::CACHE
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(key, _)| key.mirror == dir.path())
-    );
+    assert!(resolver.cache.lock().await.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -1964,7 +1959,12 @@ async fn unavailable_ctags_does_not_publish_cross_file_results() {
 async fn platform_production_ctags_benchmark() {
     let dir = PathBuf::from(std::env::var_os("DIFFPILOT_NAV_CORPUS").unwrap());
     let sampler = start_rss_sampler(super::ctags::ACTIVE_PIDS.clone());
-    run_platform_workload(&dir, "PRODUCTION", None).await;
+    let resolver = Resolver::new(Some(
+        std::env::var_os("DIFFPILOT_CTAGS_BIN")
+            .expect("ctags bin")
+            .into(),
+    ));
+    run_platform_workload(&dir, "PRODUCTION", PlatformResolver::Server(&resolver)).await;
     let summary = sampler.finish();
     println!("PRODUCTION_RSS {summary:?}");
     assert!(summary.child_peak_rss_kib > 0);
@@ -1972,38 +1972,39 @@ async fn platform_production_ctags_benchmark() {
 }
 
 #[tokio::test]
-async fn disconnected_reader_cannot_publish_after_detached_preparation() {
+async fn disconnect_while_waiting_to_publish_leaves_the_position_uncached() {
     let (dir, sha) = fixture_repo();
-    let path = dir.path().to_path_buf();
+    let resolver = Resolver::new(None);
     let position = SymbolQuery {
         path: "src/user.rs".into(),
         side: LineSide::Head,
         line: 11,
         column: 6,
     };
-    let (started, waiting) = oneshot::channel();
-    let (release, gate) = oneshot::channel();
-    let (done, result) = oneshot::channel();
-    let permit = reserve().await.unwrap();
-    let request = tokio::spawn(finish(permit.clone(), async move {
-        started.send(()).unwrap();
-        gate.await.unwrap();
-        done.send(resolve(&path, &sha, &position, permit).await)
-            .unwrap();
-    }));
-    waiting.await.unwrap();
-    request.abort();
-    assert!(request.await.unwrap_err().is_cancelled());
-    release.send(()).unwrap();
-    assert!(matches!(
-        result.await.unwrap(),
-        Err(LinesError::SymbolBudget)
-    ));
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::new(slots.clone().acquire_owned().await.unwrap());
+    let mut request = Box::pin(resolver.resolve(dir.path(), &sha, &position, permit));
+    // Let the cold read pass its cache probe, then hold publication until the caller disconnects.
+    let parser = super::PARSER.lock().await;
+    assert!(futures::poll!(&mut request).is_pending());
+    let cache = resolver.cache.lock().await;
+    drop(parser);
+    tokio::select! {
+        biased;
+        result = &mut request => panic!("unexpected early result {result:?}"),
+        permit = tokio::time::timeout(super::WAIT, slots.acquire()) => {
+            let _finished = permit.unwrap().unwrap(); // Package lookup handed back the last permit.
+        }
+    }
+    drop(request);
+    assert!(cache.is_empty());
+    drop(cache);
     assert!(
-        !super::CACHE
-            .lock()
+        resolver
+            .resolve(dir.path(), &sha, &position, reserve().await.unwrap())
+            .await
             .unwrap()
-            .iter()
-            .any(|(key, _)| key.mirror == dir.path())
+            .precise
     );
+    assert_eq!(resolver.cache.lock().await.len(), 1);
 }

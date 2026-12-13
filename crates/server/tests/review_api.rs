@@ -108,7 +108,7 @@ impl Harness {
             Some(timeout) => file_backed_with_busy_timeout(dir.path(), timeout).await,
         }
         .expect("db");
-        let state = AppState::with_queue(config(dir.path()), db);
+        let state = AppState::with_queue(config(dir.path()), db).with_source_only_navigation();
         let pr: PrSummary = serde_json::from_value(
             read_json(&fixtures().join("api-seed/default/pr-resolve.json"))["pr"].clone(),
         )

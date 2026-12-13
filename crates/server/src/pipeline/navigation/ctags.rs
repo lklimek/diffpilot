@@ -11,7 +11,7 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, oneshot};
 use tokio::time::{Instant, timeout_at};
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "ctags_tests.rs"]
 mod tests;
 
@@ -27,11 +27,6 @@ const INTERACTIVE: &[&str] = &[
     "--extras=",
     "--sort=no",
 ];
-
-#[cfg(test)]
-tokio::task_local! {
-    pub(super) static BASELINE: ();
-}
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -81,7 +76,10 @@ async fn execute<T>(
     exchange: impl AsyncFnOnce(ChildStdin, ChildStdout) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let permit = WORKER.lock().await;
-    let mut child = Command::new(bin)
+    let mut child = Command::new("/usr/bin/prlimit")
+        .arg(format!("--as={}", 128 * MIB))
+        .arg("--")
+        .arg(bin)
         .arg("--options=NONE")
         .args(args)
         .env_clear()
@@ -189,10 +187,6 @@ impl Discovery {
         blobs: &[Blob],
         index: &mut DeclarationIndex,
     ) -> Result<(), Error> {
-        #[cfg(test)]
-        if BASELINE.try_with(|_| ()).is_ok() {
-            return Ok(());
-        }
         if self.verified && Instant::now() >= self.deadline {
             return Err(Error::Budget);
         }
@@ -249,6 +243,10 @@ impl Discovery {
                     loop {
                         match self.frame(&mut reader, &mut buf).await? {
                             Frame::Completed { command } if command == "generate-tags" => break,
+                            Frame::Error {
+                                warning: Some(true),
+                                fatal: None | Some(false),
+                            } => {}
                             Frame::Tag {
                                 name,
                                 path,

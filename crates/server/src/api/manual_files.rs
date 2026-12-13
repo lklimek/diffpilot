@@ -578,7 +578,9 @@ async fn symbol(
         crate::pipeline::navigation::reserve_after(admitted.symbol_turn(&state.navigation_views))
             .await
             .map_err(|e| failure(AnalysisApiError::from(e)))?;
-    crate::pipeline::navigation::finish(permit.clone(), async move {
+    let resolver = state.navigation.clone();
+    let side = q.side;
+    let (view, pr, repo) = crate::pipeline::navigation::finish(permit.clone(), async move {
         let view = state
             .manual_reviews
             .symbol_view(&state, &admitted, turn)
@@ -589,23 +591,16 @@ async fn symbol(
         }
         let mut pr = admitted.pr.clone();
         pr.base_sha = view.base_sha.clone();
-        let repo =
-            super::lines::symbol_repo(&state, &session.tenant_id, admitted.pr_id, &pr, q.side)
-                .await
-                .map_err(failure)?;
-        crate::pipeline::navigation::read(
-            &view.mirror,
-            &pr,
-            &view.visibility,
-            q,
-            repo,
-            true,
-            permit,
-        )
+        let repo = super::lines::symbol_repo(&state, &session.tenant_id, admitted.pr_id, &pr, side)
+            .await
+            .map_err(failure)?;
+        Ok((view, pr, repo))
+    })
+    .await
+    .map_err(|e| failure(AnalysisApiError::from(e)))??;
+    resolver
+        .read(&view, &pr, q, repo, true, permit)
         .await
         .map(Json)
         .map_err(|e| failure(AnalysisApiError::from(e)))
-    })
-    .await
-    .map_err(|e| failure(AnalysisApiError::from(e)))?
 }
