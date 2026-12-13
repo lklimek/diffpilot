@@ -6577,6 +6577,61 @@ async fn public_catalogue_denial_before_repair_reservation_keeps_only_the_siblin
 }
 
 #[tokio::test]
+async fn renewed_issue_floor_rebuilds_an_identical_paid_repair() {
+    let h = harness().await;
+    let mut target = issue(1, "Release");
+    target.facts.body = "a".repeat(301);
+    let mut snap = snapshot(vec![], vec![target, issue(2, "Sibling")], vec![]);
+    let run = h.rank("u1", &snap).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+
+    // An edit beyond the excerpt fences the old observation without changing the prompt.
+    let original = candidates(&snap, LlmLanguage::En).remove(0);
+    let key = original.item.key;
+    let fingerprint = original.fingerprint;
+    let issue = &mut snap.issues[0];
+    issue.facts.body.push('b');
+    let proof = issue.access.as_mut().unwrap();
+    let floor = h
+        .db()
+        .queue_issue_change(
+            DEFAULT_TENANT,
+            "u1",
+            &key,
+            Some((proof.repository_id, proof.generation)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(floor > proof.generation);
+    proof.generation = floor;
+    assert_eq!(
+        candidates(&snap, LlmLanguage::En)[0].fingerprint,
+        fingerprint
+    );
+    h.db()
+        .dashboard()
+        .replace_current_snapshot(DEFAULT_TENANT, "u1", run, &snap)
+        .await
+        .unwrap();
+
+    fail_paid(&h, &first).await;
+    let (items, _) = h
+        .serve_until_ended("u1", run, |i| succeeded(neutral(i)))
+        .await;
+    assert_eq!(items, 2);
+    assert_eq!(h.ranked("u1", run).await.judged, 2);
+    assert_eq!(h.sent_since(now()).await, 4);
+    for job in h.jobs(run).await {
+        if job.id != first.id {
+            assert_eq!(job.generation, 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn public_catalogue_renewal_cannot_rebind_an_already_paid_repair() {
     let h = harness().await;
     let mut snap = catalogue_target(true);

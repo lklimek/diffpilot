@@ -789,7 +789,9 @@ impl PrivateAccess {
                 if self.todos.get(&id).is_some_and(|(_, fingerprint)| fingerprint == &queued.fingerprint));
         };
         let markers = self.paid_markers(key, None);
-        queued.catalogue == target.catalogue
+        // A webhook can advance the denial floor without changing the judged excerpt.
+        queued.source.0 == self.floor(key)
+            && queued.catalogue == target.catalogue
             && !queued.source.1.is_empty()
             && queued
                 .neutral
