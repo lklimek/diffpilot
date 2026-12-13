@@ -1,4 +1,5 @@
 import { useAnchoredPanel } from "../popover/useAnchoredPanel";
+import { Tooltip } from "../tooltip/Tooltip";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LineSide, SymbolCandidate } from "../../api/generated/types";
@@ -277,21 +278,23 @@ export function SymbolText({
                     <pre className="whitespace-pre-wrap">{c.signature}</pre>
                     {c.documentation ? <Rustdoc text={c.documentation} /> : <p>No source Rustdoc.</p>}
                     {c.open ? (
-                      <button
-                        type="button"
-                        role="link"
-                        onClick={(event) => void openCandidate(event.currentTarget, c)}
-                        onAuxClick={(event) => {
-                          if (event.button === 1) {
-                            event.preventDefault();
-                            event.currentTarget.click();
-                          }
-                        }}
-                        className="cursor-pointer text-left text-accent underline"
-                      >
-                        Open {c.label} · {c.path}:{c.line}
-                        {c.viaBase ? " · via base repository" : ""}
-                      </button>
+                      <Tooltip tip="Opens this definition in a new tab.">
+                        <button
+                          type="button"
+                          role="link"
+                          onClick={(event) => void openCandidate(event.currentTarget, c)}
+                          onAuxClick={(event) => {
+                            if (event.button === 1) {
+                              event.preventDefault();
+                              event.currentTarget.click();
+                            }
+                          }}
+                          className="cursor-pointer text-left text-accent underline"
+                        >
+                          Open {c.label} · {c.path}:{c.line}
+                          {c.viaBase ? " · via base repository" : ""}
+                        </button>
+                      </Tooltip>
                     ) : (
                       <p>
                         {c.label} · {c.path}:{c.line} · Repository unavailable
