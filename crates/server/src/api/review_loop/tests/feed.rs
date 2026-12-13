@@ -411,17 +411,17 @@ async fn round_executed_once_every_decision_is_done() {
     }
 }
 
-#[tokio::test]
-async fn completed_fix_on_a_resolved_thread_survives_a_bot_edit_at_a_new_head() {
+const FIX_THREAD: &str = "PRRT_fixture482_l2";
+
+async fn complete_fix() -> (World, String) {
     let w = world().await;
     let decision = fix_here(&w).await;
     let (token, _) = agent(&w, &EXECUTE).await;
     let (status, _, _) =
         with_token(&w, &token, "POST", &claim_uri(&decision), Some(all_kinds())).await;
     assert_eq!(status, StatusCode::CREATED);
-    let thread_id = "PRRT_fixture482_l2";
     let reply = "https://github.com/acme/node-client/pull/482#discussion_r3000000999";
-    for (index, reference) in ["9f3c2e1", reply, thread_id].into_iter().enumerate() {
+    for (index, reference) in ["9f3c2e1", reply, FIX_THREAD].into_iter().enumerate() {
         let effect = decision["effects"][index]["id"].as_str().unwrap();
         let (status, _, body) = with_token(
             &w,
@@ -434,30 +434,38 @@ async fn completed_fix_on_a_resolved_thread_survives_a_bot_edit_at_a_new_head() 
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
 
-    let resolve = |answer: &mut Value| {
-        let thread = thread_node(answer, thread_id);
-        thread["isResolved"] = json!(true);
-        thread["resolvedBy"] = json!({"login": "lklimek"});
-    };
-    w.reread(&[("review-threads.json", &resolve)]).await;
+    (w, token)
+}
+
+fn resolve_fix(answer: &mut Value) {
+    let thread = thread_node(answer, FIX_THREAD);
+    thread["isResolved"] = json!(true);
+    thread["resolvedBy"] = json!({"login": "lklimek"});
+}
+
+fn next_head(answer: &mut Value) {
+    answer["data"]["repository"]["pullRequest"]["headRefOid"] = json!("9".repeat(40));
+}
+
+#[tokio::test]
+async fn completed_fix_on_a_resolved_thread_survives_a_bot_edit_at_a_new_head() {
+    let (w, token) = complete_fix().await;
+    w.reread(&[("review-threads.json", &resolve_fix)]).await;
     let completed = w.item(L2).await;
     assert_eq!(completed["state"], "done");
 
     let edit = |answer: &mut Value| {
-        let body = &mut thread_node(answer, thread_id)["comments"]["nodes"][0]["body"];
+        let body = &mut thread_node(answer, FIX_THREAD)["comments"]["nodes"][0]["body"];
         *body = json!(format!(
             "{}\n✅ Confirmed as addressed by @lklimek",
             body.as_str().unwrap()
         ));
     };
-    let head = |answer: &mut Value| {
-        answer["data"]["repository"]["pullRequest"]["headRefOid"] = json!("9".repeat(40));
-    };
     serve(
         &w.server,
         &[
-            ("pr.json", &head),
-            ("review-threads.json", &resolve),
+            ("pr.json", &next_head),
+            ("review-threads.json", &resolve_fix),
             ("review-threads.json", &edit),
         ],
     )
@@ -491,9 +499,67 @@ async fn completed_fix_on_a_resolved_thread_survives_a_bot_edit_at_a_new_head() 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["decisions"], json!([]));
 
-    w.reread(&[("pr.json", &head), ("review-threads.json", &edit)])
+    w.reread(&[("pr.json", &next_head), ("review-threads.json", &edit)])
         .await;
     assert_eq!(w.item(L2).await["state"], "reopened");
+}
+
+#[tokio::test]
+async fn renewed_bot_finding_reopens_a_completed_fix_on_a_still_resolved_thread() {
+    let (w, _) = complete_fix().await;
+    let mark = |answer: &mut Value| {
+        let body = &mut thread_node(answer, FIX_THREAD)["comments"]["nodes"][0]["body"];
+        *body = json!(body.as_str().unwrap().replacen(
+            '\n',
+            "\n<!-- thepastaclaw-thread-status v1 -->\n> ✅ **Resolved** at `9f3c2e1a`; see the replies below.\n\n",
+            1
+        ));
+    };
+    w.reread(&[
+        ("review-threads.json", &resolve_fix),
+        ("review-threads.json", &mark),
+    ])
+    .await;
+    let completed = w.item(L2).await;
+    assert_eq!(completed["state"], "done");
+    assert_eq!(completed["github"]["bot_status"], "resolved");
+
+    let renew = |answer: &mut Value| {
+        let body = &mut thread_node(answer, FIX_THREAD)["comments"]["nodes"][0]["body"];
+        let (key, _) = body.as_str().unwrap().split_once('\n').unwrap();
+        *body = json!(format!(
+            "{key}\n**🟡 Suggestion: Cap the reset delay**\n\nReset retries still bypass the cap."
+        ));
+    };
+    w.reread(&[
+        ("pr.json", &next_head),
+        ("review-threads.json", &resolve_fix),
+        ("review-threads.json", &renew),
+    ])
+    .await;
+    let item = w.item(L2).await;
+    assert_eq!(item["github"]["resolved"], true);
+    assert_eq!(item["url"], completed["url"]);
+    assert_eq!(item["state"], "reopened");
+    assert_eq!(item["decisions"], completed["decisions"]);
+    let overview = w.get(&format!("{PR}/comments")).await;
+    assert!(
+        overview["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["reason"] == "asked_again"
+                && entry["item_nos"] == json!([item["no"]]))
+    );
+    let log = w.get(&format!("{PR}/comments/log")).await;
+    let events = log["carry_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "asked_again");
+    assert_eq!(events[0]["reason"], "bot_edited");
+    assert_eq!(
+        events[0]["source_decision"],
+        completed["decisions"][0]["id"]
+    );
 }
 
 /// Sets a webhook push target for `token` and records its capabilities through RF1.
