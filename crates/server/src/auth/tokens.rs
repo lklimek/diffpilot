@@ -327,7 +327,14 @@ async fn refresh_if_due(state: &AppState, user_id: &str) -> Result<SecretString,
         match store_pending(state, user_id, &pending).await {
             Ok(stored) => log_pending_outcome(user_id, stored),
             Err(_) if pending.tokens.access_expires_at - Timestamp::now() > REFRESH_MARGIN => {
-                return Ok(pending.access.clone());
+                // A failed write cannot tell whether logout or a new sign-in replaced this pair.
+                return match tokens.get(user_id).await? {
+                    Some(stored) if stored.version == pending.replaces => {
+                        Ok(pending.access.clone())
+                    }
+                    Some(_) => Err(UserTokenError::Superseded),
+                    None => Err(UserTokenError::SignInRequired),
+                };
             }
             Err(error) => return Err(error.into()),
         }

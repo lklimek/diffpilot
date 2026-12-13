@@ -197,7 +197,7 @@ impl PublicAnswer {
                 return None;
             }
             let generation = match observed(key) {
-                Some(Some(p)) if p.source == source => p.generation,
+                Some(Some(p)) if p.source == source && p.generation >= 0 => p.generation,
                 Some(_) => return None,
                 None => 0,
             };
@@ -366,20 +366,24 @@ impl Dashboard<'_> {
                 continue;
             };
 
-            if family.starts_with("public-") {
-                let Some((_, groups)) =
-                    serde_json::from_str::<PublicAnswer>(&body)
-                        .ok()
-                        .and_then(|a| {
-                            a.admission(&row.item_key, |k| version.public.get(k).copied().map(Some))
-                        })
+            let public = if family.starts_with("public-") {
+                let Some((proofs, groups)) = serde_json::from_str::<PublicAnswer>(&body)
+                    .ok()
+                    .and_then(|a| {
+                        a.admission(&row.item_key, |k| Some(version.public.get(k).copied()))
+                    })
                 else {
                     continue;
                 };
-                if !groups_current(&mut tx, self.pending, tenant, user, &groups).await? {
+                if proofs.len() != version.public.len()
+                    || !groups_current(&mut tx, self.pending, tenant, user, &groups).await?
+                {
                     continue;
                 }
-            }
+                Some(proofs)
+            } else {
+                None
+            };
             if let Some(sources) = admitted_sources(
                 &mut tx,
                 self.pending,
@@ -395,11 +399,8 @@ impl Dashboard<'_> {
                 let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
                     column: "dashboard_judgements.body",
                 })?;
-                if family.starts_with("public-") {
-                    body.insert(
-                        "public_import".into(),
-                        serde_json::to_value(&version.public)?,
-                    );
+                if let Some(proofs) = public {
+                    body.insert("public_import".into(), serde_json::to_value(proofs)?);
                 }
                 if let Some(proof) = version.proof {
                     body.insert(

@@ -518,7 +518,8 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             } else {
                 "PRIVATE"
             };
-            json!({"nameWithOwner":"acme/wallet-ui","fullDatabaseId":42,"isPrivate":true,"visibility":visibility,
+            let repository = (scenario != Some("issue_missing_repo")).then_some(42);
+            json!({"nameWithOwner":"acme/wallet-ui","fullDatabaseId":repository,"isPrivate":true,"visibility":visibility,
                 "issue": {"number": number, "state": "OPEN", "title": "Changed issue", "body": "new body",
                 "author": {"login":"bob"}, "createdAt": "2026-11-01T00:00:00Z",
                 "updatedAt": "2026-11-18T08:55:00Z", "labels": {"nodes": [{"name":"bug"}]},
@@ -977,6 +978,7 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
         Some("issue_absent"),
         Some("issue_closed"),
         Some("issue_partial"),
+        Some("issue_missing_repo"),
     ] {
         let (mut h, github) = setup("alice", 1, 4000).await;
         let at = Timestamp::now();
@@ -987,6 +989,12 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
             Duration::ZERO,
         );
         let mut item = issue(1, "Original");
+        if mode == Some("issue_missing_repo") {
+            item.facts.title = "Changed issue".into();
+            item.facts.body = "new body".into();
+            item.facts.labels = vec!["bug".into()];
+            item.facts.updated_at = "2026-11-18T08:55:00Z".parse().unwrap();
+        }
         item.access.as_mut().unwrap().observed_at = at;
         let mut snap = snapshot(vec![], vec![item], vec![]);
         snap.scanned_at = at;
@@ -1014,9 +1022,9 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
             })
             .await
             .unwrap();
-        if mode == Some("issue_partial") {
+        if matches!(mode, Some("issue_partial" | "issue_missing_repo")) {
             assert_eq!(claimed.unwrap().id, job.id);
-            assert_eq!(read(&h, "u1").await.issues[0].facts.title, "Original");
+            assert_eq!(read(&h, "u1").await.issues, snap.issues);
         } else {
             assert!(claimed.is_none());
             assert_eq!(

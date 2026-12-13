@@ -291,6 +291,61 @@ async fn invalid_output_leaves_the_provisional_order() {
 }
 
 #[tokio::test]
+async fn logout_during_discovery_fences_later_private_reads() {
+    let mut w = private_world().await;
+    w.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(Timestamp::now()),
+        Duration::from_secs(120),
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    link_judge_payer(&w).await;
+    let run = w.start_held().await;
+    let logout = api::router(w.state.clone())
+        .oneshot(
+            Request::post("/auth/logout")
+                .header("cookie", ALICE)
+                .header("x-csrf-token", "csrf")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"everywhere":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert!(w.state.db.user_tokens().get("u1").await.unwrap().is_none());
+    assert!(w.reader_denials().await.contains("github:sign-in"));
+    w.gate.open();
+
+    let status = w
+        .wait_until(run.id, |s| s.state != RefreshState::Scanning)
+        .await;
+    assert_eq!(
+        status.failure.map(|f| f.code),
+        Some(RefreshFailureCode::SignInRequired)
+    );
+    w.settle(run.id).await;
+    assert!(
+        w.state
+            .db
+            .jobs()
+            .list_for_refresh(run.id, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        w.state
+            .db
+            .dashboard()
+            .sent_today(DEFAULT_TENANT, "u1", run.started_at)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn full_scan_rejects_issue_closed_or_absent_in_discussion() {
     for result in ["closed issue", "null issue", "partial issue"] {
         let mut w = private_world().await;

@@ -851,10 +851,12 @@ impl<T: TokenSource> WorkClient<T> {
                         .filter(|v| ["author", "milestone"].iter().all(|field| v.get(field).is_some()))
                         .and_then(|v| IssueDetail::deserialize(v).ok())
                         .filter(|d| matches!(d.state.as_str(), "OPEN" | "CLOSED"))
-                        .map(|mut detail| {
+                        .and_then(|mut detail| {
                             detail.private = value["isPrivate"].as_bool().map(|p| p || value["visibility"] == "INTERNAL");
                             detail.repository_id = verified_repository_id(&value, &item.repo);
-                            Some(detail)
+                            // An incomplete open identity cannot confirm a replacement or renew access.
+                            (detail.state == "CLOSED" || detail.repository_id.is_some())
+                                .then_some(Some(detail))
                         }),
                     Lookup::Value { .. } => None,
                 };

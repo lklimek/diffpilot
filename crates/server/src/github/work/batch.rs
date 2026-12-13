@@ -58,7 +58,8 @@ impl QueryData {
         })
     }
 
-    /// Only a returned null repository or PR can prove absence. A child error may bubble up to either.
+    /// A null repository, PR or issue can prove absence unless a child error caused the null.
+    /// A confirmed closed issue also counts as absent.
     pub(super) fn take_lookup(&mut self, alias: &str, scoped: bool, field: &str) -> Lookup {
         let value = self.fields.remove(alias);
         let evidence = self.item_evidence(alias, value.as_ref(), Some(field), scoped);

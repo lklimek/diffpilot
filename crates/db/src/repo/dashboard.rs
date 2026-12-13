@@ -4145,6 +4145,20 @@ mod tests {
             .version
             .clone();
         let sibling = ItemKey::parse("acme~pr~pr~2").unwrap();
+        let mut missing = version.clone();
+        missing.public.remove(&sibling);
+        let mut extra = version.clone();
+        extra.public.insert(key(3), proof);
+        let mut invalid = version.clone();
+        invalid.public.get_mut(&sibling).unwrap().generation = -1;
+        for forged in [missing, extra, invalid] {
+            assert!(
+                dash.import_assessments(T, "u2", None, &[(forged, row.clone())], || at(2))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         let mut edited = observed.clone();
         let mut newer = proof;
         newer.source.facts = [8; 32];
