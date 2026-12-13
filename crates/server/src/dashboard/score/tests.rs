@@ -641,6 +641,7 @@ fn human_waiting_change_requests_and_unanswered_comments() {
         (p.points_tenths, p.status),
         (Some(0), PartStatus::Estimated)
     );
+    assert!(p.basis.starts_with("local estimate: "));
     assert!(p.basis.contains("team"));
     assert_eq!(
         computed(&scored(&pr()), C::HumanWaiting),

@@ -450,10 +450,16 @@ fn human_waiting(rules: &ScoreRules, pr: &PrFacts, now: Timestamp) -> Part {
     if hints.is_empty() {
         Part::computed(C::HumanWaiting, value, basis)
     } else {
-        Part::to_confirm(
+        Part::new(
             C::HumanWaiting,
-            value,
-            &format!("{basis}; {}", hints.join("; ")),
+            Some(value),
+            PartSource::Computed,
+            PartStatus::Estimated,
+            format!(
+                "local estimate: {basis}; {} → {}",
+                hints.join("; "),
+                show(value)
+            ),
         )
     }
 }
