@@ -81,7 +81,7 @@ test.describe("My work (msw)", () => {
     await expect(removed).toHaveCount(0);
   });
 
-  test("P0 preferences distinguish excluded snapshot rows from unknown rows", async ({ page }) => {
+  test("P0 preferences distinguish excluded stale identities from unknown rows", async ({ page }) => {
     await open(page, "v14");
     const statuses = await page.evaluate(async () => {
       const request = (key: string, method: "PUT" | "DELETE") =>
@@ -96,7 +96,7 @@ test.describe("My work (msw)", () => {
         request("outside~snapshot~issue~1", "DELETE"),
       ]);
     });
-    expect(statuses).toEqual([409, 204, 404, 404]);
+    expect(statuses).toEqual([409, 409, 404, 404]);
   });
 
   test("restoring a snoozed P0 by keyboard preserves its original wake time", async ({ page }) => {
