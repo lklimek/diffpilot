@@ -4772,7 +4772,9 @@ async fn nonpublic_batch_prose_is_never_reused_after_visibility_changes() {
         let mut rows = vec![pr(start, "Target"), pr(start + 1, "Sibling")];
         for row in &mut rows {
             row.private = private;
-            row.internal_repository_id = (!private).then_some(42);
+            if !private {
+                row.internal_repository_id = row.repository_id.take();
+            }
             row.confirmed_public = false;
         }
         let snap = snapshot(rows.clone(), vec![], vec![]);
@@ -4810,6 +4812,9 @@ async fn nonpublic_batch_prose_is_never_reused_after_visibility_changes() {
             .save_judgements(DEFAULT_TENANT, "u2", &[legacy_hit])
             .await
             .unwrap();
+        if !private {
+            rows[0].repository_id = rows[0].internal_repository_id.take();
+        }
         rows[0].private = false;
         rows[0].confirmed_public = true;
         assert!(
