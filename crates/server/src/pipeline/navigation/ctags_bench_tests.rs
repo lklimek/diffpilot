@@ -1373,19 +1373,53 @@ async fn real_io_deadline_bounded_read_and_followup_budgets() {
         .unwrap_err();
     assert!(matches!(err, CtagsError::Budget("wall_time")), "{err:?}");
 
-    let (entered_tx, entered_rx) = oneshot::channel();
+    tokio::time::pause();
+    let default_budget = CtagsBudget::default();
+
+    let (expired_entered_tx, mut expired_entered_rx) = oneshot::channel();
+    let (_expired_release_tx, expired_release_rx) = oneshot::channel();
+    let expired_gate = Tagger::Gate {
+        entered: Mutex::new(Some(expired_entered_tx)),
+        release: tokio::sync::Mutex::new(Some(expired_release_rx)),
+    };
+    let expired_start = tokio::time::Instant::now();
+    let err = expired_gate
+        .index(&blobs, &default_budget, expired_start)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtagsError::Budget("wall_time")), "{err:?}");
+    assert!(
+        matches!(
+            expired_entered_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ),
+        "expired deadline must reject before signaling gate entry"
+    );
+    assert_eq!(expired_start.elapsed(), Duration::ZERO);
+
+    let (entered_tx, mut entered_rx) = oneshot::channel();
     let (_release_tx, release_rx) = oneshot::channel();
     let gate = Tagger::Gate {
         entered: Mutex::new(Some(entered_tx)),
         release: tokio::sync::Mutex::new(Some(release_rx)),
     };
-    let default_budget = CtagsBudget::default();
-    let gate_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
-    let gate_fut = gate.index(&blobs, &default_budget, gate_deadline);
-    let (entered, gate_res) = tokio::join!(entered_rx, gate_fut);
-    entered.unwrap();
-    let err = gate_res.unwrap_err();
+    let gate_start = tokio::time::Instant::now();
+    let gate_deadline = gate_start + Duration::from_millis(20);
+    let err = gate
+        .index(&blobs, &default_budget, gate_deadline)
+        .await
+        .unwrap_err();
     assert!(matches!(err, CtagsError::Budget("wall_time")), "{err:?}");
+    assert_eq!(
+        entered_rx.try_recv(),
+        Ok(()),
+        "unexpired deadline must enter gate before timing out on release"
+    );
+    assert!(
+        gate_start.elapsed() >= Duration::from_millis(20),
+        "gate must wait until deadline expires before returning wall_time"
+    );
+    tokio::time::resume();
 
     let zero_cache = Arc::new(HybridCache::default());
     let zero_rec = Arc::new(Tagger::Record {
