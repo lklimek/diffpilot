@@ -926,6 +926,17 @@
             "type": "string"
           }
         },
+        "p0_restore_key": {
+          "description": "Key for restoring this reader's suppressed P0 alarm, when active.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "reason": {
           "description": "Why it waits on others.",
           "$ref": "#/$defs/AwaitingReason"

@@ -1005,6 +1005,11 @@ fn awaiting(rules: &ScoreRules, snapshot: &Snapshot, overlay: &Overlay) -> Vec<A
                 waiting_on,
                 reason,
                 waiting_since: since,
+                p0_restore_key: item_key(ItemTarget::PullRequest {
+                    repo: f.repo.clone(),
+                    number: f.number,
+                })
+                .filter(|key| snapshot.p0_suppressions.contains(key)),
                 tags: ci_tag(stored).into_iter().collect(),
                 change_size: score::size_mark(f),
                 // Never ranked (K15).

@@ -7,6 +7,7 @@ import type {
   MeResponse,
   DashboardSummary,
   ItemPage,
+  PrRef,
   RefreshStatus,
   ScanStep,
   SnapshotMeta,
@@ -107,6 +108,7 @@ const noTimeZone = (): Base => ({
 const SCENARIOS = {
   /** A finished manual refresh of 08:12, ranked at 08:15. */
   normal: (): Base => ({ summary: SUMMARY, items: ITEMS }),
+  "waiting-suppressed": (): Base => ({ summary: SUMMARY, items: ITEMS }),
   v14: (): Base => ({ summary: SUMMARY, items: ITEMS }),
   "v14-no-app": (): Base => ({ summary: SUMMARY, items: ITEMS }),
   "v14-rejudge-error": (): Base => ({ summary: SUMMARY, items: ITEMS }),
@@ -345,6 +347,7 @@ export function resetDashboard(): void {
   hiddenMentions.clear();
   snoozed.clear();
   suppressedAlarms.clear();
+  if (scenarioName === "waiting-suppressed") suppressedAlarms.add("acme~platform~pr~1176");
   watchedPrs.clear();
   rejudgedAt.clear();
   timeZone = null;
@@ -474,6 +477,10 @@ function findRefresh(id: unknown): RefreshStatus | undefined {
   return FIXTURE_REFRESHES.find((r) => r.id === id);
 }
 
+function prKey(pr: PrRef): string {
+  return `${pr.repo.owner}~${pr.repo.name}~pr~${pr.number}`.toLowerCase();
+}
+
 function withP0Suppressions(view: Base): Base {
   const snapshot = view.summary.snapshot;
   if (!snapshot || !suppressedAlarms.size) return view;
@@ -498,9 +505,13 @@ function withP0Suppressions(view: Base): Base {
       Number(b.score.tier === "p0") - Number(a.score.tier === "p0") ||
       b.score.total_tenths - a.score.total_tenths,
   );
+  const awaiting = snapshot.awaiting.map((pr) => {
+    const key = prKey(pr);
+    return suppressedAlarms.has(key) ? { ...pr, p0_restore_key: key } : pr;
+  });
   const revision = `${view.items.revision}-p0${hashOf([...suppressedAlarms].sort())}`;
   return {
-    summary: { ...view.summary, revision, snapshot: { ...snapshot, item_counts: counts } },
+    summary: { ...view.summary, revision, snapshot: { ...snapshot, awaiting, item_counts: counts } },
     items: { ...view.items, revision, items },
   };
 }
@@ -933,15 +944,18 @@ export const wakeDashboardItem = route("wakeDashboardItem", ({ params }) => {
 
 function p0SnapshotRows(key: string) {
   const view = current();
+  const snapshot = view.summary.snapshot;
   return {
     ranked: view.items.items.find((row) => row.key === key),
-    excluded: view.summary.snapshot?.exclusions?.items?.find((row) => row.key === key),
+    excluded: snapshot?.exclusions?.items?.find((row) => row.key === key),
+    awaiting: snapshot?.awaiting.some((pr) => prKey(pr) === key) ?? false,
   };
 }
 
 function setP0Suppressed(key: string, suppressed: boolean) {
-  const { ranked, excluded } = p0SnapshotRows(key);
-  if (!ranked && !excluded) return apiError(404, "not_found", "The requested item was not found.");
+  const { ranked, excluded, awaiting } = p0SnapshotRows(key);
+  if (!ranked && !excluded && !awaiting)
+    return apiError(404, "not_found", "The requested item was not found.");
   if (suppressed) {
     const alreadySuppressed =
       suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;

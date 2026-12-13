@@ -835,7 +835,8 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   size filter on R1b. A pull request of the user that waits on others (plan §C.2 K15) is not an
   item: it is listed in `SnapshotMeta.awaiting` only (`AwaitingItem.total_tenths` is null), never ranked, counted
   or excluded, so no tier filter hands it out as work; `waiting_on` names whom to ping and `reason` why
-  (`ready_label`, `plugin` with the source's reason and evidence, `review_requested`). `SnapshotMeta.ready_to_merge`
+  (`ready_label`, `plugin` with the source's reason and evidence, `review_requested`). When the reader has suppressed P0 for this PR,
+  `p0_restore_key` is the key for restoring future alarms while it waits. `SnapshotMeta.ready_to_merge`
   lists, by display id, the user's pull requests ready to merge at the scan (plan §C.2 K17: into the default branch
   or a release branch, every check passed except ignored ones, nothing left to answer, no ready label, not held by a
   current plug-in); they are ranked. `merge_state_pending` counts those of the user's pull requests Ready to merge

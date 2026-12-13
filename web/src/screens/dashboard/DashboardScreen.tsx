@@ -400,6 +400,8 @@ export function DashboardScreen() {
           <SidePanel main={main} railText={railText(snapshot)}>
             <WaitingOnOthers
               items={snapshot.awaiting}
+              onRestoreP0={(key) => page.p0Suppression.mutate({ key, suppressed: false })}
+              p0PendingKeys={page.p0Suppression.pendingKeys}
               now={now}
               slackNames={page.slackNames}
               prHref={prHref}

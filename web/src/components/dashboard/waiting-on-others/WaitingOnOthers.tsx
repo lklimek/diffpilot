@@ -1,5 +1,6 @@
 import type { AwaitingItem, PrRef, SlackName } from "../../../api/generated/types";
 import { CopyLineButton } from "../common/CopyLineButton";
+import { RowActionButton } from "../common/RowActionButton";
 import { CopyListButton } from "../common/CopyListButton";
 import { atLogin, slackName } from "../common/copyList";
 import { daysSince } from "../common/format";
@@ -40,12 +41,16 @@ export function WaitingOnOthers({
   slackNames,
   prHref,
   onNavigate,
+  onRestoreP0,
+  p0PendingKeys = [],
 }: {
   items: AwaitingItem[];
   now: Date;
   slackNames?: SlackName[];
   prHref?: (pr: PrRef) => string | undefined;
   onNavigate?: Navigate;
+  onRestoreP0?: (key: string) => void;
+  p0PendingKeys?: string[];
 }) {
   const sorted = [...items].sort((a, b) => a.waiting_since.localeCompare(b.waiting_since));
   const oldest = sorted[0] ? daysSince(sorted[0].waiting_since, now) : null;
@@ -79,11 +84,19 @@ export function WaitingOnOthers({
         <ul className="m-0 list-none p-0">
           {sorted.map((item) => (
             <li key={item.url} className="grid gap-0.5 border-t border-border py-1.5 first:border-t-0">
-              <div className="flex items-baseline gap-2">
+              <div className="flex flex-wrap items-baseline gap-2">
                 <span className="font-mono text-[12.5px] font-semibold">{item.id}</span>
                 <OpenExternal href={item.url} label={openLabel(item)} />
                 <CopyLineButton line={line(item)} id={item.id} />
                 {slackLine && <CopyLineButton line={slackLine(item)} id={item.id} slack />}
+                <RowActionButton
+                  id={item.id}
+                  itemKey={item.p0_restore_key}
+                  label="Restore P0"
+                  tip="Allow P0 alarms when this pull request needs your work again."
+                  pendingKeys={p0PendingKeys}
+                  onAction={onRestoreP0}
+                />
               </div>
               <WorkTitleLink
                 className="block min-h-6 [overflow-wrap:anywhere]"

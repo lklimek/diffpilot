@@ -4593,6 +4593,74 @@ async fn excluded_pages_restore_the_last_snoozed_override_independently() {
 }
 
 #[tokio::test]
+async fn suppressed_alarm_can_be_restored_while_waiting_and_returns_when_work_resumes() {
+    use axum::http::Method;
+    let h = harness().await;
+    let original = snapshot(prs(1), vec![], vec![]);
+    let first = h.rank("u1", &original).await;
+    h.serve(|i| {
+        let mut answer = neutral(i);
+        answer["items"][0]["alarm"] = json!("Active incident.");
+        succeeded(answer)
+    })
+    .await;
+    h.ranked("u1", first).await;
+    let key = key(1);
+    let path = format!("/api/v1/dashboard/items/{key}/p0-suppression");
+    assert_eq!(
+        h.request("u1", Method::PUT, &path, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    let mut waiting = original.clone();
+    waiting.pull_requests[0].facts.review_requested_from_others = vec!["ana".into()];
+    let (waiting_id, _) = h.rank_all("u1", &waiting).await;
+    h.stored("u2", &waiting).await;
+    let summary = async |reader: &str| {
+        h.request(reader, Method::GET, "/api/v1/dashboard?excluded=true", None)
+            .await
+            .1
+    };
+    let before = summary("u1").await;
+    let snapshot = &before["snapshot"];
+    assert_eq!(snapshot["item_counts"]["total"], 0);
+    assert_eq!(snapshot["exclusions"]["total"], 0);
+    assert_eq!(snapshot["awaiting"].as_array().unwrap().len(), 1);
+    let row = &snapshot["awaiting"][0];
+    assert_eq!(row["reason"]["kind"], "review_requested");
+    assert_eq!(row["waiting_on"], json!(["ana"]));
+    assert_eq!(row["p0_restore_key"], key.as_str());
+    assert!(summary("u2").await["snapshot"]["awaiting"][0]["p0_restore_key"].is_null());
+    assert_eq!(
+        h.request("u2", Method::DELETE, &path, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(summary("u1").await["snapshot"]["awaiting"][0], *row);
+    assert_eq!(
+        h.request("u1", Method::DELETE, &path, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let after = summary("u1").await;
+    assert_ne!(before["revision"], after["revision"]);
+    let mut expected = snapshot.clone();
+    expected["awaiting"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("p0_restore_key");
+    assert_eq!(after["snapshot"], expected);
+    assert!(h.jobs(waiting_id).await.is_empty());
+
+    let (returned, _) = h.rank_all("u1", &original).await;
+    let alarms = h
+        .request("u1", Method::GET, "/api/v1/dashboard/items?tier=p0", None)
+        .await
+        .1;
+    assert_eq!(alarms["items"][0]["key"], key.as_str());
+    assert_eq!(alarms["items"][0]["llm"]["alarm"], "Active incident.");
+    assert!(h.jobs(returned).await.is_empty());
+}
+
+#[tokio::test]
 async fn suppressed_alarm_can_be_restored_after_the_pr_becomes_an_excluded_draft() {
     use axum::http::Method;
     let h = harness().await;

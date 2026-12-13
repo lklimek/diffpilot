@@ -622,6 +622,10 @@ pub struct AwaitingItem {
     /// Whom to ping: logins and teams (`team:<slug>`) whose review is requested, or those a plug-in says owe a
     /// review; empty when nobody is named.
     pub waiting_on: Vec<String>,
+    /// Key for restoring this reader's suppressed P0 alarm, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub p0_restore_key: Option<ItemKey>,
     /// Why it waits on others.
     pub reason: AwaitingReason,
     /// Since when it waits (the oldest open request; else when the pull request was opened).

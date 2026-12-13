@@ -149,3 +149,32 @@ it("returns to the current exclusions when the next page's revision expires", as
   expect(await screen.findByText("Current WUI-330")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Next exclusions" })).toBeNull();
 });
+
+it("restores a waiting PR's alarm by keyboard and keeps it waiting", async () => {
+  const waiting = summary.snapshot.awaiting[0]!;
+  const key = `${waiting.repo.owner}~${waiting.repo.name}~pr~${waiting.number}`;
+  const restored: string[] = [];
+  server.use(
+    http.get("/api/v1/dashboard", () =>
+      HttpResponse.json({
+        ...summary,
+        snapshot: {
+          ...summary.snapshot,
+          awaiting: [{ ...waiting, p0_restore_key: restored.length ? undefined : key }],
+        },
+      }),
+    ),
+    http.delete("/api/v1/dashboard/items/:key/p0-suppression", ({ params }) => {
+      restored.push(String(params.key));
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  renderRoute("/");
+  const label = `Restore P0 ${waiting.id}`;
+  const action = await screen.findByRole("button", { name: label });
+  action.focus();
+  await userEvent.keyboard("{Enter}");
+  await waitFor(() => expect(screen.queryByRole("button", { name: label })).toBeNull());
+  expect(restored).toEqual([key]);
+  expect(screen.getByText(waiting.title)).toBeVisible();
+});

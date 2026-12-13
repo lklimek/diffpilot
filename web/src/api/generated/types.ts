@@ -1142,6 +1142,10 @@ url: string,
  */
 waiting_on: Array<string>,
 /**
+ * Key for restoring this reader's suppressed P0 alarm, when active.
+ */
+p0_restore_key?: ItemKey,
+/**
  * Why it waits on others.
  */
 reason: AwaitingReason,

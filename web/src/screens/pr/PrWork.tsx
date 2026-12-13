@@ -11,7 +11,13 @@ import { WorkItemRow } from "../../components/dashboard/work-item/WorkItemRow";
 import { dateTimeText } from "../../components/format/time";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { useMentionBots } from "../dashboard/mentions";
-import { useDashboardItems, useDashboardSummary, useHideMention, useSlackNames } from "../dashboard/queries";
+import {
+  useDashboardItems,
+  useDashboardSummary,
+  useHideMention,
+  useP0Suppression,
+  useSlackNames,
+} from "../dashboard/queries";
 import { WorkItemPathLinks } from "../dashboard/WorkItemPathLinks";
 import { LLM_USAGE_PATH } from "../shell/paths";
 import { commentsPath, prPath, samePr } from "./paths";
@@ -36,6 +42,7 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
   const items = useDashboardItems(summary.data?.revision, snapshot != null);
   const slackNames = useSlackNames(Boolean(snapshot?.awaiting.some((item) => matches(pr, item))));
   const hide = useHideMention();
+  const p0Suppression = useP0Suppression();
   const [withBots, setWithBots] = useMentionBots();
   const [mentionsExpanded, setMentionsExpanded] = useState(true);
   const [expanded, setExpanded] = useState(true);
@@ -47,7 +54,7 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
   const excluded = snapshot?.exclusions?.items?.find((item) => item.kind === "pr" && matches(pr, item));
   const id = `${pr.repo.owner}/${pr.repo.name}#${pr.number}`.toLowerCase();
   const events = snapshot?.history.filter((event) => event.item_id.toLowerCase() === id) ?? [];
-  const error = summary.error ?? items.error ?? hide.error;
+  const error = summary.error ?? items.error ?? hide.error ?? p0Suppression.error;
   const ranking = entry && {
     item: entry,
     expanded,
@@ -90,7 +97,15 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
         hidingIds={hide.pendingIds}
         now={now}
       />
-      {awaiting.length > 0 && <WaitingOnOthers items={awaiting} now={now} slackNames={slackNames.data} />}
+      {awaiting.length > 0 && (
+        <WaitingOnOthers
+          items={awaiting}
+          now={now}
+          slackNames={slackNames.data}
+          onRestoreP0={(key) => p0Suppression.mutate({ key, suppressed: false })}
+          p0PendingKeys={p0Suppression.pendingKeys}
+        />
+      )}
       {ready.length > 0 && <ReadyToMerge items={ready} pending={0} plugins={summary.data?.plugins} />}
       {excluded && (
         <ExcludedItems
