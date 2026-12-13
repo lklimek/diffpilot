@@ -1,8 +1,7 @@
-//! Deterministic parsing of thepastaclaw's markers (spike S13-1): the finding key (`finding=`, `dedupe=`), the
+//! Deterministic parsing of confirmation receipts and thepastaclaw's markers (spike S13-1): the finding key (`finding=`, `dedupe=`), the
 //! thread-status block, thread answers, the round phase marker and the gate comment; the normalised finding text
 //! and its hash; body findings of a round review and those it carries from earlier rounds. Only `thepastaclaw-*`
-//! markers and their known keys are read; every other marker and key is ignored (threat model T24). Callers apply
-//! these to bot-authored text only.
+//! markers and their known keys establish bot status or finding identity (threat model T24).
 
 use contracts::api::review_loop::{BotThreadStatus, DecisionKind};
 use contracts::common::LineRange;
@@ -119,6 +118,37 @@ pub fn normalise(body: &str) -> String {
         kept.push(line);
     }
     kept.join("\n").trim().to_owned()
+}
+
+/// The normalised finding without trailing confirmation receipts on a completed thread.
+pub(super) fn finding_content(mut body: &str) -> &str {
+    loop {
+        let (rest, line) = body.rsplit_once('\n').unwrap_or(("", body));
+        let line = line.trim();
+        let confirmed = line
+            .strip_prefix("✅ Confirmed as addressed by @")
+            .is_some_and(crate::github::work::valid_login);
+        let addressed = line
+            .strip_prefix("✅ Addressed in commit ")
+            .is_some_and(|sha| {
+                let sha = sha
+                    .strip_prefix('`')
+                    .and_then(|s| s.strip_suffix('`'))
+                    .unwrap_or(sha);
+                (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if !confirmed
+            && !addressed
+            && !matches!(
+                line,
+                "<!-- This is an auto-generated reply by CodeRabbit -->"
+                    | "<!-- This is an auto-generated comment by CodeRabbit -->"
+            )
+        {
+            return body;
+        }
+        body = rest.trim_end();
+    }
 }
 
 /// SHA-256 hex of the normalised text.
@@ -444,6 +474,23 @@ fn negation(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmation_receipts_are_removed_from_completed_findings() {
+        let finding = "Retry still exceeds the limit.";
+        let receipt = "<!-- This is an auto-generated reply by CodeRabbit -->\n\n✅ Confirmed as addressed by @reviewer\n\n<!-- This is an auto-generated comment by CodeRabbit -->";
+        for footer in [receipt, "✅ Addressed in commit `abc1234`"] {
+            assert_eq!(finding_content(&format!("{finding}\n\n{footer}")), finding);
+            assert_eq!(finding_content(footer), "");
+        }
+        for detail in [
+            "The reset path also exceeds the limit.",
+            "✅ Confirmed as addressed by @reviewer, except after a reset.",
+        ] {
+            let body = format!("{finding}\n{detail}");
+            assert_eq!(finding_content(&body), body);
+        }
+    }
 
     #[test]
     fn relay_cannot_record_internal_marks() {

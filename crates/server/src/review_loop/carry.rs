@@ -30,10 +30,13 @@ pub fn raised(previous: &ItemRecord, observed: &ObservedItem) -> Option<Raised> 
     let status_removed = previous.github.bot_status.is_some_and(|status| {
         status != BotThreadStatus::Disputed && observed.github.bot_status.is_none()
     });
-    // A bot may append confirmation prose after the fix. Its own status removal still signals a repeat.
     let completed_resolution =
         previous.state == ItemState::Done && observed.github.resolved == Some(true);
-    let rewritten = previous.body_hash != observed.body_hash && !completed_resolution;
+    let rewritten = previous.body_hash != observed.body_hash
+        && (!completed_resolution || {
+            let current = super::markers::finding_content(&observed.body);
+            !current.is_empty() && current != super::markers::finding_content(&previous.body)
+        });
     let unresolved_again =
         previous.github.resolved == Some(true) && observed.github.resolved == Some(false);
     let bot = previous.author_kind == AuthorKind::Bot;

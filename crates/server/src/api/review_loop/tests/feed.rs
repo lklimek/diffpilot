@@ -506,8 +506,20 @@ async fn completed_fix_on_a_resolved_thread_survives_a_bot_edit_at_a_new_head() 
 
 #[tokio::test]
 async fn renewed_bot_finding_reopens_a_completed_fix_on_a_still_resolved_thread() {
+    check_renewed_finding(true).await;
+}
+
+#[tokio::test]
+async fn renewed_bot_finding_between_reads_reopens_a_completed_fix() {
+    check_renewed_finding(false).await;
+}
+
+async fn check_renewed_finding(observe_status: bool) {
     let (w, _) = complete_fix().await;
     let mark = |answer: &mut Value| {
+        if !observe_status {
+            return;
+        }
         let body = &mut thread_node(answer, FIX_THREAD)["comments"]["nodes"][0]["body"];
         *body = json!(body.as_str().unwrap().replacen(
             '\n',
@@ -522,13 +534,16 @@ async fn renewed_bot_finding_reopens_a_completed_fix_on_a_still_resolved_thread(
     .await;
     let completed = w.item(L2).await;
     assert_eq!(completed["state"], "done");
-    assert_eq!(completed["github"]["bot_status"], "resolved");
+    assert_eq!(
+        completed["github"]["bot_status"],
+        json!(observe_status.then_some("resolved"))
+    );
 
     let renew = |answer: &mut Value| {
         let body = &mut thread_node(answer, FIX_THREAD)["comments"]["nodes"][0]["body"];
-        let (key, _) = body.as_str().unwrap().split_once('\n').unwrap();
-        *body = json!(format!(
-            "{key}\n**🟡 Suggestion: Cap the reset delay**\n\nReset retries still bypass the cap."
+        *body = json!(body.as_str().unwrap().replace(
+            "The delay doubles without a ceiling after the fifth attempt.",
+            "Reset retries still bypass the cap."
         ));
     };
     w.reread(&[
@@ -539,6 +554,7 @@ async fn renewed_bot_finding_reopens_a_completed_fix_on_a_still_resolved_thread(
     .await;
     let item = w.item(L2).await;
     assert_eq!(item["github"]["resolved"], true);
+    assert_eq!(item["github"]["bot_status"], Value::Null);
     assert_eq!(item["url"], completed["url"]);
     assert_eq!(item["state"], "reopened");
     assert_eq!(item["decisions"], completed["decisions"]);
