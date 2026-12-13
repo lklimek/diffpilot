@@ -81,6 +81,11 @@ async fn reader_scoped_repair_requires_current_access() {
 #[tokio::test]
 async fn paid_scan_rechecks_targets_with_unknown_repository_visibility() {
     for (binding, response, checked, charged) in [
+        ("unbound_public", "omitted", true, false),
+        ("unbound_public", "repo_denied", true, false),
+        ("unbound_public", "public_open", true, true),
+        ("unbound_public", "public_no_id", true, false),
+        ("unbound_public", "granted", true, false),
         ("legacy", "omitted", true, false),
         ("legacy", "repo_denied", true, false),
         ("legacy", "granted", true, true),
@@ -94,15 +99,19 @@ async fn paid_scan_rechecks_targets_with_unknown_repository_visibility() {
         let (h, github, mut snap) = private_read_world().await;
         snap.pull_requests.truncate(1);
         let pr = &mut snap.pull_requests[0];
-        pr.private = !matches!(binding, "public" | "no_current_visibility");
-        pr.confirmed_public = binding == "public";
+        pr.private = !matches!(
+            binding,
+            "public" | "unbound_public" | "no_current_visibility"
+        );
+        pr.confirmed_public = matches!(binding, "public" | "unbound_public");
         pr.repository_id = matches!(binding, "private" | "public").then_some(42);
         pr.internal_repository_id = (binding == "internal").then_some(42);
         pr.denial_repository_id =
             matches!(binding, "classified" | "legacy" | "no_current_visibility").then_some(42);
         pr.denial_repository_class =
             matches!(binding, "classified" | "no_current_visibility").then(|| "PRIVATE".into());
-        pr.private_observed_at = None;
+        pr.private_observed_at = (binding == "unbound_public")
+            .then(|| snap.scanned_at - super::SignedDuration::from_secs(601));
         github.queries.lock().unwrap().clear();
         *github.private_mode.lock().unwrap() = Some(response);
         let run = h.rank_private("u2", &snap).await;
@@ -117,4 +126,154 @@ async fn paid_scan_rechecks_targets_with_unknown_repository_visibility() {
             "{binding} / {response}"
         );
     }
+}
+
+#[tokio::test]
+async fn incomplete_public_reread_fences_queued_terminal_pull() {
+    use super::*;
+    for mode in ["public_terminal_CLOSED", "public_terminal_MERGED"] {
+        let (h, github, mut snap) = private_read_world().await;
+        for pr in &mut snap.pull_requests {
+            pr.private = false;
+            pr.confirmed_public = true;
+        }
+        let candidates = runtime_candidates(&h.state, "u2", &snap, LlmLanguage::En)
+            .await
+            .unwrap();
+        let target = candidates.iter().find(|c| c.item.key == key(201)).unwrap();
+        let held = h
+            .state
+            .dashboard
+            .readers()
+            .assessment_slot(DEFAULT_TENANT, &target.neutral.as_ref().unwrap().family)
+            .try_claim()
+            .unwrap();
+        let id = h.rank_private("u2", &snap).await;
+        let (first, input) = h.claim_input("u2").await;
+        assert_eq!(input.items[0].key, key(202));
+        *github.private_mode.lock().unwrap() = Some(mode);
+        let changed = snap
+            .pull_requests
+            .iter()
+            .map(|pr| crate::dashboard::plugin::PrKey::new(&pr.facts.repo, pr.facts.number))
+            .collect();
+        assert!(matches!(
+            refresh::reread::reread(&h.state, &scope("u2"), &changed).await,
+            Err(refresh::reread::RereadError::Incomplete { .. })
+        ));
+        assert_eq!(read(&h, "u2").await.pull_requests, snap.pull_requests);
+        drop(held);
+        h.complete(&first, succeeded(neutral(&input))).await;
+        tokio::select! {
+            _ = h.ranked("u2", id) => {},
+            (_, extra) = h.claim_input("u2") => panic!("terminal pull admitted: {:?}", extra.items[0].key),
+        }
+        assert_eq!(
+            h.db()
+                .dashboard()
+                .sent_today(DEFAULT_TENANT, "u2", now())
+                .await
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn overlapping_unbound_history_fences_paid_target() {
+    overlapping_unbound_read("history_unbound", 201, "u2", true).await;
+}
+
+#[tokio::test]
+async fn incomplete_observer_fences_overlapping_unbound_paid_target() {
+    for (mode, number, reader, blocked) in [
+        ("repo_denied", 202, "u2", true),
+        ("denied", 201, "u2", true),
+        ("denied", 202, "u2", false),
+        ("repo_denied", 201, "u1", false),
+        ("child", 201, "u2", false),
+        ("internal", 201, "u2", true),
+    ] {
+        overlapping_unbound_read(mode, number, reader, blocked).await;
+    }
+}
+
+async fn overlapping_unbound_read(mode: &'static str, number: u32, user: &str, blocked: bool) {
+    use super::*;
+    use crate::github::work::{ItemRef, ReaderAccess};
+    let (h, github, mut snap) = private_read_world().await;
+    snap.pull_requests.truncate(1);
+    let pr = &mut snap.pull_requests[0];
+    pr.repository_id = None;
+    pr.private_observed_at = None;
+    *github.private_mode.lock().unwrap() = Some("scan_overlap");
+    let id = h.rank_private("u2", &snap).await;
+    tokio::time::timeout(WAIT, github.overlap.click_read.notified())
+        .await
+        .unwrap();
+    {
+        let source = ItemRef::new("acme", "wallet-ui", number).unwrap();
+        let reader = ReaderAccess::new(
+            h.db().clone(),
+            DEFAULT_TENANT,
+            user,
+            std::iter::empty(),
+            std::iter::empty(),
+        );
+        let client = crate::github::work::WorkClient::new(
+            h.state.config.github.api_url.clone(),
+            crate::github::work::UserTokens {
+                state: h.state.clone(),
+                user_id: user.into(),
+            },
+        )
+        .unwrap()
+        .with_access(h.state.dashboard.readers().sources.track(reader));
+        *github.private_mode.lock().unwrap() = Some(mode);
+        if mode == "history_unbound" {
+            client
+                .history_details(std::slice::from_ref(&source), &["alice".to_owned()])
+                .await
+                .unwrap();
+        } else {
+            client.reread_pulls(std::slice::from_ref(&source)).await;
+            *github.private_mode.lock().unwrap() = Some("omitted");
+            let incomplete = client.reread_pulls(std::slice::from_ref(&source)).await;
+            assert!(incomplete.fetched.found.is_empty());
+        }
+    }
+    github.overlap.return_click.notify_one();
+    assert_eq!(
+        paid_ranking(&h, id).await.1.is_empty(),
+        blocked,
+        "{mode} {number} {user}"
+    );
+    if mode == "repo_denied" && blocked {
+        assert!(denials(h.db(), "u2").await.is_empty());
+        *github.private_mode.lock().unwrap() = Some("granted");
+        let later = h.rank_private("u2", &snap).await;
+        assert_eq!(paid_ranking(&h, later).await.1, [key(201)]);
+    }
+}
+
+#[tokio::test]
+async fn unchanged_internal_visibility_with_nullable_database_id_preserves_access() {
+    use super::*;
+    use crate::github::work::{ItemRef, ReaderAccess};
+    let (h, github, _) = private_read_world().await;
+    let item = ItemRef::new("acme", "wallet-ui", 201).unwrap();
+    let reader = ReaderAccess::new(
+        h.db().clone(),
+        DEFAULT_TENANT,
+        "u2",
+        [(item.clone(), Some(42), Some("INTERNAL"))].into_iter(),
+        std::iter::empty(),
+    );
+    let client = reader_client(&h).with_access(reader);
+    *github.private_mode.lock().unwrap() = Some("history_partial_internal");
+    client
+        .reach(std::slice::from_ref(&item.repo), &[])
+        .await
+        .unwrap();
+    assert!(denials(h.db(), "u2").await.is_empty());
 }

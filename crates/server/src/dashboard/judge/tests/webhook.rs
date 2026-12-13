@@ -91,6 +91,16 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                 repository.as_object_mut().unwrap().remove(field);
             }
         }
+        if mode == "history_partial_internal" {
+            repository["id"] = json!("node42");
+            repository["fullDatabaseId"] = Value::Null;
+            repository["visibility"] = json!("INTERNAL");
+            repository["isPrivate"] = json!(false);
+            return graphql(json!({"data":{"a0":repository}}));
+        }
+        if mode == "history_unbound" {
+            pr["number"] = json!(201);
+        }
         let q2 = document.contains("fragment Pull on PullRequest");
         let mut path = if q16 {
             vec![json!("a0"), json!("pullRequests"), json!("nodes"), json!(0)]
@@ -334,7 +344,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                     };
                     continue;
                 }
-                if mode == "omitted" {
+                if mode == "omitted" || (mode.starts_with("public_terminal_") && number == 202) {
                     continue;
                 }
                 if matches!(mode, "child" | "expire_child") {
@@ -355,9 +365,15 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                 if mode == "third_identity" {
                     pr["baseRepository"]["fullDatabaseId"] = json!(100);
                 }
-                if matches!(mode, "public_catalogue" | "changed_public_catalogue") {
+                if mode.starts_with("public_") || mode == "changed_public_catalogue" {
                     pr["baseRepository"]["visibility"] = json!("PUBLIC");
                     pr["baseRepository"]["isPrivate"] = json!(false);
+                    if mode == "public_no_id" {
+                        pr["baseRepository"]["fullDatabaseId"] = Value::Null;
+                    }
+                    if let Some(state) = mode.strip_prefix("public_terminal_") {
+                        pr["state"] = json!(state);
+                    }
                 }
                 if mode == "internal" {
                     pr["baseRepository"]["visibility"] = json!("INTERNAL");
@@ -3179,6 +3195,13 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         ("late_observer_repo_denied", StatusCode::ACCEPTED),
         ("late_observer_denied", StatusCode::ACCEPTED),
         ("late_observer_child", StatusCode::ACCEPTED),
+        ("public_click", StatusCode::ACCEPTED),
+        ("public_click_expired", StatusCode::ACCEPTED),
+        ("public_click_legacy", StatusCode::ACCEPTED),
+        ("public_click_private", StatusCode::NOT_FOUND),
+        ("lost_classless_visibility", StatusCode::ACCEPTED),
+        ("lost_visibility", StatusCode::ACCEPTED),
+        ("observer_visibility", StatusCode::ACCEPTED),
         ("lost_unknown", StatusCode::ACCEPTED),
         ("lost_internal", StatusCode::ACCEPTED),
         ("unknown", StatusCode::NOT_FOUND),
@@ -3225,6 +3248,18 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         if expected == StatusCode::NOT_FOUND {
             *github.private_mode.lock().unwrap() = Some("omitted");
         }
+        if mode.starts_with("public_click") {
+            let pr = &mut snap.pull_requests[0];
+            pr.private = false;
+            pr.confirmed_public = true;
+            pr.repository_id = None;
+            pr.private_observed_at = None;
+            *github.private_mode.lock().unwrap() = Some(if mode == "public_click_private" {
+                "granted"
+            } else {
+                "public_open"
+            });
+        }
         if mode != "no_regrant" {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(601)).await;
@@ -3260,6 +3295,24 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
                     .is_some_and(|p| p.local)
             );
         }
+        if mode.starts_with("public_click") && expected == StatusCode::ACCEPTED {
+            let mut rows = reader_judgement(h.db(), 201).await;
+            let stored = &mut rows[0].body["reader_only_rejudge"];
+            assert_eq!(stored["visibility"], "PUBLIC");
+            assert_eq!(stored["repository_id"], 42);
+            if mode == "public_click_legacy" {
+                stored.as_object_mut().unwrap().remove("visibility");
+                dashboard
+                    .save_judgements(DEFAULT_TENANT, "u2", &rows)
+                    .await
+                    .unwrap();
+                *github.private_mode.lock().unwrap() = Some("omitted");
+            } else if mode == "public_click_expired" {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(600)).await;
+                tokio::time::resume();
+            }
+        }
         if mode == "stale_observer_repo_denied" {
             *github.private_mode.lock().unwrap() = Some("repo_denied");
             refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &[key(201)].into())
@@ -3281,7 +3334,17 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
             };
             assert_eq!(denials(h.db(), "u2").await, expected, "{mode}");
         }
+        if mode == "observer_visibility" {
+            *github.private_mode.lock().unwrap() = Some("internal");
+            refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &[key(201)].into())
+                .await
+                .unwrap();
+            assert!(denials(h.db(), "u2").await.contains("github:42"));
+        }
         if mode.starts_with("lost_") {
+            if mode == "lost_classless_visibility" {
+                snap.pull_requests[0].denial_repository_id = Some(42);
+            }
             // An overlapping full scan can commit its older, still-unbound document after a click.
             dashboard
                 .replace_current_snapshot(DEFAULT_TENANT, "u2", run, &snap)
@@ -3294,18 +3357,22 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
                 Arc::new(JudgeRanker),
                 Duration::ZERO,
             );
-            *github.private_mode.lock().unwrap() = Some(if mode == "lost_unknown" {
+            *github.private_mode.lock().unwrap() = Some(if mode.ends_with("_visibility") {
+                "internal"
+            } else if mode == "lost_unknown" {
                 "repo_denied"
             } else {
                 "denied"
             });
             let changed =
                 crate::dashboard::plugin::PrKey::new(&snap.pull_requests[0].facts.repo, 201);
-            assert!(
-                refresh::reread::reread(&h.state, &scope("u2"), &[changed].into())
-                    .await
-                    .is_err()
-            );
+            let reread = refresh::reread::reread(&h.state, &scope("u2"), &[changed].into()).await;
+            if mode.ends_with("_visibility") {
+                assert!(reread.is_ok());
+                assert!(denials(h.db(), "u2").await.contains("github:42"));
+            } else {
+                assert!(reread.is_err());
+            }
         }
         h.state.db = Db::open(&db_path).await.unwrap();
         h.state.dashboard = DashboardHub::testing(
@@ -3318,7 +3385,11 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         let (_, keys) = paid_ranking(&h, run).await;
         let admitted = (expected == StatusCode::ACCEPTED
             && !mode.starts_with("lost_")
-            && !mode.ends_with("denied"))
+            && !mode.ends_with("denied")
+            && !matches!(
+                mode,
+                "observer_visibility" | "public_click_expired" | "public_click_legacy"
+            ))
         .then(|| key(201));
         assert_eq!(keys, admitted.as_slice(), "{mode}");
         if matches!(mode, "catalogue" | "public_catalogue") {
