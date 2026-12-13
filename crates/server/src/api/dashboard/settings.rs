@@ -19,7 +19,7 @@ use contracts::time::Timestamp;
 use db::error::DbError;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::dashboard::settings::{self, InvalidSettings};
 use crate::dashboard::snapshot;
 use crate::state::AppState;
@@ -77,7 +77,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn read(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> SettingsResult<Json<DashboardSettingsView>> {
     let settings = settings::effective(&state.db, &session.tenant_id, &session.user_id)
         .await

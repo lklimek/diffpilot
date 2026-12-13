@@ -146,6 +146,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_and_review_reads_reject_a_different_browser_session() {
+        let state = test_state().await;
+        let cookie = crate::test_support::other_user_cookie(&state).await;
+        let app = router(state);
+        for path in [
+            "/api/v1/llm/activity",
+            "/api/v1/settings/comment-assessment",
+            "/api/v1/settings/codex",
+            "/api/v1/settings/codex/link",
+            "/api/v1/settings/ranking-usage",
+            "/api/v1/settings/dashboard",
+            "/api/v1/settings/access-tokens",
+            "/api/v1/settings/notifications",
+            "/api/v1/settings/github-webhook",
+            "/api/v1/settings/repository-installations",
+            "/api/v1/repos/acme/demo/settings",
+            "/api/v1/prs/acme/demo/1/comments/assessment-comparison",
+            "/api/v1/prs/acme/demo/1/comments/items/1/context",
+            "/api/v1/prs/acme/demo/1/comments/decide-rest",
+            "/api/v1/prs/acme/demo/1/comments/log",
+            "/api/v1/prs/acme/demo/1/comments/threads/example",
+            "/api/v1/comments/carry-overs",
+            "/api/v1/review-loop/not-a-review-point",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/files",
+            "/api/v1/analyses/00000000-0000-4000-8000-000000000001/tour",
+        ] {
+            let request = Request::get(path)
+                .header(axum::http::header::COOKIE, &cookie)
+                .header(crate::auth::CSRF_HEADER, "earlier-session")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "csrf_rejected", "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn runner_protocol_is_not_served_on_the_public_router() {
         for route in contracts::routes::ROUTES
             .iter()

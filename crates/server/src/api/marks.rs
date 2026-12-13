@@ -9,7 +9,7 @@ use contracts::routes::LIST_MARKED_ITEMS;
 use contracts::time::Timestamp;
 
 use super::review_loop::ReviewLoopApiError;
-use crate::auth::Session;
+use crate::auth::ScopedReadSession;
 use crate::review_loop::LoopError;
 use crate::state::AppState;
 
@@ -19,7 +19,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 async fn list(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     query: Result<Query<MarkedItemsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<MarkedItems>, ReviewLoopApiError> {
     let Query(query) = query?;

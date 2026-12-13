@@ -379,7 +379,7 @@ async fn items(
 
 async fn context(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: ItemPath,
     query: Result<Query<ContextQuery>, QueryRejection>,
 ) -> ApiResult<Json<CodeContext>> {
@@ -411,7 +411,7 @@ async fn submit_agent_comment(
 
 async fn github_thread(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: ItemPath,
 ) -> ApiResult<Json<GithubThreadDetail>> {
     let Path((owner, name, number, id)) = path?;
@@ -673,7 +673,7 @@ async fn preview(
 
 async fn decide_rest(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ApiResult<Json<DecideRest>> {
     let Path((owner, name, number)) = path?;
@@ -686,7 +686,7 @@ async fn decide_rest(
 
 async fn log(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ApiResult<Json<CommentLog>> {
     let Path((owner, name, number)) = path?;
@@ -697,7 +697,7 @@ async fn log(
 
 async fn carry_overs(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     query: Result<Query<CarryOverQuery>, QueryRejection>,
 ) -> ApiResult<Json<CarryOverPage>> {
     let Query(query) = query?;

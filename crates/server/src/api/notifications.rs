@@ -21,7 +21,7 @@ use contracts::routes::{
 use contracts::time::Timestamp;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, SessionCsrf};
 use crate::review_loop::notify::outbound::UrlError;
 use crate::review_loop::notify::{self, NotifyError};
 use crate::state::AppState;
@@ -136,7 +136,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn settings(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> ApiResult<Json<NotificationSettings>> {
     Ok(Json(
         notify::settings(&state, &session).await.map_err(failure)?,

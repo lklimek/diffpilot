@@ -1,7 +1,7 @@
 //! Assessment settings and read-only payer-scoped comparison; no operation here starts work.
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::{review_loop, state::AppState};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
@@ -107,7 +107,7 @@ async fn read_settings(state: &AppState, session: &Session) -> Result<Assessment
 
 async fn settings(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> Result<Json<AssessmentSettings>> {
     Ok(Json(read_settings(&state, &session).await?))
 }
@@ -176,7 +176,7 @@ async fn handle(
 
 async fn comparison(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
     query: std::result::Result<Query<Cutoff>, QueryRejection>,
 ) -> Result<Json<AssessmentComparison>> {

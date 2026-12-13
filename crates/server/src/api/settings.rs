@@ -28,7 +28,9 @@ use db::repo::settings::{AnalysedRepo, CallFailure, LastCall, LlmSelectionUpdate
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::auth::access_tokens::github_read;
-use crate::auth::{AuthError, Session, SessionCsrf, user_access_token, user_token_rejected};
+use crate::auth::{
+    AuthError, ScopedReadSession, Session, SessionCsrf, user_access_token, user_token_rejected,
+};
 use crate::github::rest::{self, GithubError, is_valid_repo};
 use crate::memcan::profile;
 use crate::pipeline;
@@ -285,7 +287,7 @@ async fn set_judge_effort(
 
 async fn read_repo(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> SettingsResult<Json<RepoSettings>> {
     let Path((owner, name)) = path.map_err(failure)?;

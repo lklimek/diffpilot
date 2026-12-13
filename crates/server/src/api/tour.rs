@@ -11,7 +11,7 @@ use contracts::ids::AnalysisId;
 use contracts::routes::GET_TOUR;
 
 use crate::api::analyses::{ApiResult, failure, visible_analysis};
-use crate::auth::Session;
+use crate::auth::ScopedReadSession;
 use crate::auth::access_tokens::github_read;
 use crate::pipeline::tour;
 use crate::state::AppState;
@@ -23,7 +23,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn read(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> ApiResult<Json<Tour>> {
     let Path(id) = id.map_err(failure)?;

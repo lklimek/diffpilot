@@ -17,7 +17,7 @@ use contracts::routes::{GET_FILES, SET_FILE_VIEWED};
 use crate::api::analyses::{AnalysisApiError, ApiResult, failure, visible_analysis};
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::auth::access_tokens::github_read;
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, SessionCsrf};
 use crate::pipeline::context::StoredResults;
 use crate::pipeline::tour::{self, TourLoadError};
 use crate::pipeline::{PrDiffError, files};
@@ -110,7 +110,7 @@ pub fn routes() -> Router<AppState> {
 /// The file list of the Tour's analysis with the user's Viewed marks (read from GitHub; null when not read).
 async fn list(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> ApiResult<Json<FilesResponse>> {
     let Path(id) = id.map_err(failure)?;

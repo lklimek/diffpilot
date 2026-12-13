@@ -20,7 +20,7 @@ use jiff::SignedDuration;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::auth::access_tokens::{TOKEN_PREFIX, is_token_id, issue};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, SessionCsrf};
 use crate::secrets::SecretError;
 use crate::state::AppState;
 
@@ -122,7 +122,7 @@ fn listed(record: AccessTokenRecord) -> AccessToken {
 /// R8: the user's tokens that are not revoked, newest first; never their secrets or hashes.
 async fn list(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> TokensResult<Json<Vec<AccessToken>>> {
     // The token check refuses tokens on this `session` route; this keeps it so if routing ever changes.
     if session.csrf_token().is_none() {
