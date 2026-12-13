@@ -683,28 +683,29 @@ impl Dashboard<'_> {
         settings: &DashboardSettings,
         now: Timestamp,
     ) -> Result<(), DbError> {
-        if let Some(previous) = read_settings(&mut *tx, tenant_id, user_id).await? {
-            let current = settings.memcan_projects();
-            for removed in previous
-                .settings
-                .memcan_projects()
-                .iter()
-                .filter(|name| !current.contains(name))
-            {
-                sqlx::query("INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id, user_id, item_key) VALUES (?, ?, ?)")
-                    .bind(tenant_id).bind(user_id).bind(todo_project_marker(removed)).execute(&mut *tx).await?;
-            }
+        let previous = read_settings(&mut *tx, tenant_id, user_id)
+            .await?
+            .map(|row| row.settings)
+            .unwrap_or_default();
+        let projects = settings.memcan_projects();
+        let mut removed: Vec<_> = previous
+            .memcan_projects()
+            .into_iter()
+            .filter(|name| !projects.contains(name))
+            .map(|name| todo_project_marker(&name))
+            .collect();
+        if previous.include_todos && !settings.include_todos {
+            removed.push(TODO_OPT_OUT.to_owned());
         }
-        if !settings.include_todos {
+        if !removed.is_empty() {
             sqlx::query(
                 "INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id, user_id, item_key)
-                 SELECT ?1, ?2, ?3 FROM memberships WHERE tenant_id=?1 AND user_id=?2
-                 AND COALESCE((SELECT include_todos FROM dashboard_settings
-                                                      WHERE tenant_id=?1 AND user_id=?2), 1)",
+                 SELECT m.tenant_id, m.user_id, key.value FROM memberships m, json_each(?3) AS key
+                 WHERE m.tenant_id = ?1 AND m.user_id = ?2",
             )
             .bind(tenant_id)
             .bind(user_id)
-            .bind(TODO_OPT_OUT)
+            .bind(serde_json::to_string(&removed)?)
             .execute(&mut *tx)
             .await?;
         }
