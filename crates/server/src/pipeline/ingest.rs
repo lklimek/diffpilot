@@ -83,15 +83,18 @@ pub(crate) async fn fetch_pull(
         .upsert(&session.tenant_id, repo.id, &pull.summary, Timestamp::now())
         .await?;
     let requests = state.db.pull_requests();
-    requests
-        .record_head_source(
-            &session.tenant_id,
-            pr_id,
-            &pull.summary.head_sha,
-            pull.head_source.as_ref(),
-            read_at,
-        )
-        .await?;
+    let record_source = async |observed: &GithubPull, started_at| {
+        requests
+            .record_head_source(
+                &session.tenant_id,
+                pr_id,
+                &observed.summary.head_sha,
+                observed.head_source.as_ref(),
+                started_at,
+            )
+            .await
+    };
+    record_source(&pull, read_at).await?;
     let repo_id = Some(pull.repo_github_id);
     if let Some((lifecycle, updated_at)) = pull.lifecycle
         && !requests
@@ -104,11 +107,13 @@ pub(crate) async fn fetch_pull(
         if let Ok(current) = rest::get_pull(&state.config.github, &token, pr).await
             && !current.private
             && current.repo_github_id == pull.repo_github_id
-            && let Some((lifecycle, updated_at)) = current.lifecycle
         {
-            requests
-                .record_lifecycle(pr_id, lifecycle, updated_at, retry_at, repo_id)
-                .await?;
+            record_source(&current, retry_at).await?;
+            if let Some((lifecycle, updated_at)) = current.lifecycle {
+                requests
+                    .record_lifecycle(pr_id, lifecycle, updated_at, retry_at, repo_id)
+                    .await?;
+            }
         }
     }
     Ok((pull, pr_id))
