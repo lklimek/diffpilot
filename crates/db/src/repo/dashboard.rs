@@ -38,7 +38,7 @@ pub const REFRESHES_KEPT: u32 = 10;
 const RECENT_REFRESHES_KEPT: SignedDuration = SignedDuration::from_hours(48);
 /// Log lines kept per refresh (the newest).
 pub const LOG_LINES_KEPT: usize = 200;
-/// Days a judgement is kept after its item was last seen.
+/// Retention in days from last sighting for personal rows, or from judgement for shared PR answers.
 pub const JUDGEMENT_RETENTION_DAYS: i64 = 90;
 /// Keep send records for eight days.
 const SEND_RETENTION: SignedDuration = SignedDuration::from_hours(8 * 24);
@@ -458,7 +458,8 @@ pub struct RankingWrite<'a> {
 pub struct StoredJudgement {
     /// The item.
     pub item_key: ItemKey,
-    /// SHA-256 hex of the judge-input version and the canonical judged inputs.
+    /// Opaque input fingerprint. PRs encode a family and language variant or provisional marker.
+    /// Issues can prefix their input digest with a repository and node identity.
     pub input_fingerprint: String,
     /// `JUDGE_INPUT_VERSION` of the fingerprint.
     pub input_version: u32,

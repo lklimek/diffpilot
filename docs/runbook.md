@@ -131,6 +131,18 @@ live installation. Apply the new image/digest env, run the production guard, the
 Confirm health, preserved sign-in/settings and a new analysis/Ask. Rollback requires the old images/commit and
 the matching pre-migration full DB-volume backup; never start old binaries against the migrated database.
 
+### Upgrade to v1.10
+
+1. Deploy the matching web client with the server and reload existing tabs. Older cookie-only clients get
+   403 on user, analysis and dashboard refresh streams. See the [SSE client upgrade](contracts/sse-events.md).
+2. Allow for a one-time increase in ranking usage. Databases predating migration 0051 lack the current PR
+   identities, and sends predating 0054 lack a list of the tasks that went into each prompt. Migrations
+   0056 and 0057 preserve verifiable lists and mark missing evidence as unknown. Earlier answers without
+   the required source evidence or matching item identity no longer appear or count as reusable.
+3. Check My work after the first manual or nightly scan. Even unchanged items can appear under "Not judged yet"
+   and incur a new ranking charge. Eligible shared hits are free. The normal scan and daily limits apply,
+   so several scans or days may be needed to replace missing assessments.
+
 ## Upgrade to v1.4 and enable GitHub webhooks
 
 1. Run `traefik version` on the proxy host, or run it inside the running Traefik container with `docker exec`.
@@ -405,16 +417,18 @@ Every Settings option, with when it is used and an example: `docs/settings.md` (
      first visit to "My work" if none is set; without a zone the schedule does not run. Choose another zone here.
    - Save. A refused value names its field.
 2. **Refresh.** The "Refresh" button on "My work" starts a scan (about one minute) and then the ranking. A refresh
-   scans GitHub with your sign-in; a ranking uses the owner's Codex quota.
+   scans GitHub with your sign-in. New ranking jobs use the payer’s linked plan.
 3. **Schedule.** The scheduler checks every minute. It runs once per local day at the set time; a run missed (server
    stopped, user not seen) is caught up once on the same local date, so the first visit after the time normally
    triggers one refresh within about a minute. A manual refresh that succeeded after the scheduled time cancels the
    catch-up. Users run one at a time, each offset by 0 to 9 minutes.
-4. **Ranking cost.** The ranking judges at most 48 items per refresh and 120 per user and local day; the rest stay
-   provisional with a note. Unchanged items are not judged again.
-5. **Efforts** (Settings → LLM, installation-wide, shared by all users): "Dashboard ranking effort" (default low) and
-   the Ask effort (default medium; migration 0006 gives an existing selection `medium`). The analysis effort is
-   unchanged. A new job reads the current value.
+4. **Ranking cost.** A scan can send up to 48 items, with a daily allowance of 120 per user from local
+   midnight or the last reset, whichever came later. Retries count. Failed or cancelled jobs with zero
+   reported input and output tokens release only the daily allowance. Outside a scan, individual requests
+   and GitHub event ranking use the daily limit. Reuse is free when the assessment and its sources still
+   qualify. Click **Needs assessment** on a PR to request a missing language. Bulk rejudgement skips it.
+5. **Efforts.** Each new job uses the payer’s Settings → LLM preferences. Ranking and Ask have separate
+   efforts, defaulting to low and medium respectively when neither a personal nor installation value exists.
 6. **Access tokens** (Settings → Access tokens): for agents that read your dashboard. Scope `read` only, expiry 30, 90
    (default) or 365 days, at most 10 live tokens per user, shown once, stored as a hash. Create and revoke there.
    Tokens never change anything. Format, routes and polling rules: `docs/contracts/agent-api.md`.
@@ -422,8 +436,9 @@ Every Settings option, with when it is used and an example: `docs/settings.md` (
    HH:MM needs you to sign in again" until a later refresh succeeds. Sign in again.
 8. **Kept GitHub token pair.** After the last session ends, the server keeps your encrypted GitHub token pair if
    the nightly scan is on with a saved time zone or you are watching any pull requests. It keeps the pair for up to
-   30 days after your last sign-in (ADR-020 addendum). Then it deletes the pair and the schedule records
-   `needs_sign_in`. To prevent retention, switch the schedule off and stop watching all pull requests.
+   30 days from the last time you signed in or saved your LLM language, whichever came later (ADR-020).
+   The next sweep deletes the pair after that limit. The next scheduled run records `needs_sign_in`.
+   To prevent retention, switch the schedule off and stop watching all pull requests.
    "Sign out everywhere" deletes the pair immediately and pauses both the nightly scan and checks for watched pull
    requests until you sign in again. Removal from the sign-in allow-list or a rejected refresh also deletes the pair.
 
@@ -722,11 +737,11 @@ or a start without resolve it is absent, never reconstructed as the original pre
 from diff preparation are also absent if cancellation/failure preceded preparation. Logs contain no
 prompts, answers, PR titles or other source text. No migration or stored-document shape changed.
 
-### Installation model choice and pausing
+### Model choice and pausing
 
-Settings → LLM model changes the model and effort for everyone. Default: Sol 6.1, high; the fixed catalog
-comes from ADR-002. Saving affects newly submitted jobs, including remaining jobs of running analyses;
-a submitted job retains its spec. The server logs the editor and old/new choice, and the Tour shows
+Settings → LLM changes the payer’s own model and efforts. Unset preferences use the installation’s saved
+values, then the defaults (Sol 6.1, high for analysis). Saving affects newly submitted jobs, including
+remaining jobs of running analyses. A submitted job retains its spec. The server logs the editor and old/new choice, and the Tour shows
 choices actually used.
 
 Pause analysis lets the current job finish, retains its result and the PR session, and prevents further

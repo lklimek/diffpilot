@@ -70,7 +70,8 @@ read with tokens (ADR-019).
 4. **Detection for watched PRs reuses refresh machinery** at bounded GitHub cost: one alias-batched GraphQL probe
    (10 PRs per request) per interval with the user's token, triggered also by plug-in change signals (PR Hygiene
    change marks, thepastaclaw round end) and by the daily scheduled refresh; a full read only for PRs whose probe
-   changed. The token pair is kept for this under ADR-020's bound (30 days after the last sign-in).
+   changed. The token pair is kept for this under ADR-020's bound (30 days from the
+   latest sign-in or LLM language save, whichever came later).
 5. **Decisions are the signed-in users' only.** Decisions, supersedes, gate marks, "Resolve this thread" and
    PR-level questions need a browser session with CSRF; no token can decide.
 6. **Effects computed by the server.** A pure function maps (decision, author kind, source kind, gate, override) to the

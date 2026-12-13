@@ -85,15 +85,13 @@ macro_rules! live_session {
 }
 pub(super) use live_session;
 
-/// Days after the user's last sign-in (`users.updated_at`, also set by a language change; a session lasts at most
-/// 7 days from it) for which the dashboard schedule or a watched pull request keeps the GitHub token pair without a
-/// session (ADR-020 and its Watch amendment).
+/// Days from the latest sign-in or LLM language save (`users.updated_at`) for which the dashboard
+/// schedule or a watched pull request keeps the GitHub token pair without a session (ADR-020).
 pub const SCHEDULE_PAIR_KEEP_DAYS: i64 = 30;
 
 /// SQL condition on a `user_tokens` row: the user's dashboard schedule can run (on, time zone known) or the user
 /// watches a pull request (a watch not ended) in the pair's tenant, the user is still on that tenant's allowlist and
-/// signed in after the bound parameter `$signed_in_after` ([`schedule_keep_bound`]), so the pair outlives the
-/// sessions (ADR-020).
+/// signed in or saved the LLM language after the cutoff from [`schedule_keep_bound`] (ADR-020).
 macro_rules! pair_kept_without_session {
     ($signed_in_after:literal) => {
         concat!(
@@ -112,7 +110,7 @@ macro_rules! pair_kept_without_session {
 }
 pub(super) use pair_kept_without_session;
 
-/// The sign-in bound of [`pair_kept_without_session`] at `now`.
+/// The inactivity cutoff of [`pair_kept_without_session`] at `now`.
 pub(super) fn schedule_keep_bound(now: Timestamp) -> String {
     timestamp(now - SignedDuration::from_hours(24 * SCHEDULE_PAIR_KEEP_DAYS))
 }
@@ -782,7 +780,7 @@ mod tests {
         assert!(!pair_after_sweep(&db, now).await, "an ended watch does not");
     }
 
-    /// The schedule keeps the pair for at most [`SCHEDULE_PAIR_KEEP_DAYS`] after the user's last sign-in.
+    /// The schedule keeps the pair for at most [`SCHEDULE_PAIR_KEEP_DAYS`] after the last sign-in or LLM language save.
     #[tokio::test]
     async fn pair_kept_by_schedule_lapses_after_thirty_days_without_sign_in() {
         let db = db_with_user().await;

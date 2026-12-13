@@ -63,6 +63,18 @@ In diffpilot the runner must not hold user tokens (T3, ADR-005) or contain GitHu
    12-week window and stored as dated events in the snapshot; no accumulated history tables.
 8. **Private repositories** the token reads are included and shown only to that user.
 
+## v1.10 amendment on assessment reuse
+
+This amendment updates decisions 4, 5 and 8 above. The server evaluates PR ownership and eligibility
+for each reader. PR prompts contain repository facts and omit the reader’s relationships and paths.
+A tenant can reuse validated PR assessments only after the reader independently qualifies for every
+original prompt source. Private imports require time-limited evidence. The payer’s model and ranking effort participate in matching.
+
+The rule against repeat calls applies to usable judgements. Older rows without verified item identity or
+the required prompt source history cannot be reused, even if the GitHub content is unchanged. The next
+scan can replace them under the normal caps. Compatible points in another language await an explicit
+per-PR request. See [plan §B.4](../v1.1-dashboard-plan.md#b4-token-saving-od19-hard-rule).
+
 ## Alternatives considered
 | Alternative | Why not |
 |---|---|

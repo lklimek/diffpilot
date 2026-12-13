@@ -908,7 +908,7 @@ fn judge_input_shows_no_age_and_only_plan_facts() {
     )));
 }
 
-/// Plan §B.1 J8: an unsure human-waiting default is sent with its value and the scorer's age class, never an age.
+/// Plan §B.1 J6. An approximate PR waiting estimate stays local and keeps the score provisional.
 #[tokio::test]
 async fn approximate_human_waiting_keeps_its_local_estimate_after_a_neutral_assessment() {
     let mut p = pr(3, "feat: y");
