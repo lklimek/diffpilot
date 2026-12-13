@@ -286,6 +286,7 @@ impl SymbolLookup {
         budget: &mut Work,
         files: &Sources<'_>,
         missing: &mut BTreeSet<String>,
+        index: &super::DeclarationIndex,
     ) -> Option<(Vec<SymbolDefinition>, bool)> {
         let (line, col, origin) = self.position.as_ref()?;
         let mut sources = files.clone();
@@ -363,7 +364,7 @@ impl SymbolLookup {
                 continue;
             };
             let (mut hits, exact) =
-                q.resolve_in_files(budget, sources.iter().map(|(p, s)| (*p, *s)))?;
+                q.resolve_in_files(budget, sources.iter().map(|(p, s)| (*p, *s)), index)?;
             complete &= exact
                 && hits.len() == 1
                 && !local_module(budget, &hits[0].path)

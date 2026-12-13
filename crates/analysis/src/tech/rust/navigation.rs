@@ -8,7 +8,7 @@ use generics::{Nominal, blanket_arity};
 use layout::Layout;
 use receiver::{Receiver, method_receiver};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser, Point, Tree};
@@ -44,6 +44,9 @@ enum CallKind {
     Associated,
     Method,
 }
+
+/// Zero-based source rows by pinned path and declaration spelling. Entries only guide traversal.
+pub type DeclarationIndex = BTreeMap<String, BTreeMap<String, Vec<usize>>>;
 
 /// Candidate files and definitions already verified in the source file.
 #[derive(Clone, Debug, Default)]
@@ -1397,6 +1400,7 @@ fn matches_in(
     tree: &Tree,
     q: &SymbolLookup,
     origin: Option<usize>,
+    rows: Option<&BTreeSet<usize>>,
 ) -> (Vec<SymbolDefinition>, bool, Nominal) {
     let mut nominal = Nominal::Missing;
     let mut stack = vec![(tree.root_node(), 0)];
@@ -1405,6 +1409,13 @@ fn matches_in(
     while let Some((n, depth)) = stack.pop() {
         if !work.visit_depth(depth) {
             break;
+        }
+        if rows.is_some_and(|rows| {
+            rows.range(n.start_position().row..=n.end_position().row)
+                .next()
+                .is_none()
+        }) {
+            continue;
         }
         if matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
             && q.owner
@@ -1515,6 +1526,36 @@ fn matches_in(
 }
 
 impl SymbolLookup {
+    // A missed spelling (including raw identifiers or NFC equivalents) needs the full source walk.
+    // Only skip subtrees when every possible declaration name is covered by a discovery row.
+    fn declaration_rows(
+        &self,
+        source: &str,
+        tags: &BTreeMap<String, Vec<usize>>,
+    ) -> Option<BTreeSet<usize>> {
+        if !source.is_ascii()
+            || !self.name.is_ascii()
+            || self.owner.as_ref().is_some_and(|s| !s.is_ascii())
+        {
+            return None;
+        }
+        let names = std::iter::once(self.name.as_str())
+            .chain(self.owner.as_deref())
+            .map(|name| name.strip_prefix("r#").unwrap_or(name));
+        let rows: BTreeSet<_> = names
+            .clone()
+            .filter_map(|name| tags.get(name))
+            .flatten()
+            .copied()
+            .collect();
+        for (row, line) in source.split('\n').enumerate() {
+            if !rows.contains(&row) && names.clone().any(|name| line.contains(name)) {
+                return None;
+            }
+        }
+        Some(rows)
+    }
+
     /// Finish the search in loaded module files. Source files are untrusted; only a chain of conventional
     /// module declarations from a shared crate root confirms a cross-file candidate.
     /// The boolean indicates completeness within the supported source proof.
@@ -1531,6 +1572,15 @@ impl SymbolLookup {
         &mut self,
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Option<(Vec<SymbolDefinition>, bool)> {
+        self.resolve_indexed_round(files, &DeclarationIndex::new())
+    }
+
+    /// Verify the candidate declarations while retaining every loaded file for attachment proof.
+    pub fn resolve_indexed_round<'a>(
+        &mut self,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+        index: &DeclarationIndex,
+    ) -> Option<(Vec<SymbolDefinition>, bool)> {
         let mut budget = self.work.clone();
         budget.deadline = Instant::now() + self.remaining_time;
         let files: BTreeMap<_, _> = files.into_iter().take(97).collect();
@@ -1538,9 +1588,9 @@ impl SymbolLookup {
         let result = if files.len() > 96 {
             Some((Vec::new(), false))
         } else if self.position.is_some() {
-            self.resolve_targets(&mut budget, &files, &mut missing)
+            self.resolve_targets(&mut budget, &files, &mut missing, index)
         } else {
-            self.resolve_in_files(&budget, files)
+            self.resolve_in_files(&budget, files, index)
         };
         self.paths = missing.into_iter().take(12).collect();
         self.work.remaining.set(budget.remaining.get());
@@ -1552,6 +1602,7 @@ impl SymbolLookup {
         &self,
         budget: &Work,
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
+        index: &DeclarationIndex,
     ) -> Option<(Vec<SymbolDefinition>, bool)> {
         let work = budget;
         let mut found = self.local.clone();
@@ -1561,8 +1612,15 @@ impl SymbolLookup {
             if path == self.origin || !work.layout.modules.contains_key(path) {
                 continue;
             }
+            let rows = index
+                .get(path)
+                .and_then(|tags| self.declaration_rows(source, tags));
+            if rows.as_ref().is_some_and(BTreeSet::is_empty) {
+                continue;
+            }
             let tree = parse(work, source)?;
-            let (mut hits, incomplete, other) = matches_in(work, path, source, &tree, self, None);
+            let (mut hits, incomplete, other) =
+                matches_in(work, path, source, &tree, self, None, rows.as_ref());
             found.append(&mut hits);
             complete &= !incomplete;
             nominal.include(other);
@@ -1743,7 +1801,8 @@ fn lookup_in(
         }
         q.module = qualified;
     }
-    let (hits, incomplete, nominal) = matches_in(work, path, s, &tree, &q, Some(n.start_byte()));
+    let (hits, incomplete, nominal) =
+        matches_in(work, path, s, &tree, &q, Some(n.start_byte()), None);
     q.nominal = nominal;
     q.local = hits;
     q.uncertain |= incomplete;
@@ -1823,5 +1882,36 @@ mod budget_tests {
         assert!(q.clone().resolve_round([]).is_none());
         assert_eq!(q.resolve([]).0.len(), 0);
         assert!(!q.resolve([]).1);
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    #[test]
+    fn discovery_hints_cover_untagged_raw_and_canonically_equivalent_names() {
+        let q = SymbolLookup {
+            name: "target".into(),
+            ..Default::default()
+        };
+        let tags = BTreeMap::from([("target".into(), vec![1])]);
+        assert_eq!(
+            q.declaration_rows("fn unrelated(){}\nfn target(){}", &tags),
+            Some([1].into())
+        );
+        assert!(
+            q.declaration_rows("fn r#target(){}\nfn target(){}", &tags)
+                .is_none()
+        );
+        let q = SymbolLookup {
+            name: "K".into(),
+            ..Default::default()
+        };
+        assert!(q.declaration_rows("fn K(){}", &BTreeMap::new()).is_none());
+        let q = SymbolLookup {
+            name: "K".into(),
+            ..Default::default()
+        };
+        assert!(q.declaration_rows("fn K(){}", &BTreeMap::new()).is_none());
     }
 }

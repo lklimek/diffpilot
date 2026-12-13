@@ -17,7 +17,7 @@ pub use rust::conversions::{
     CONVERSION_PREFIXES, Candidate, CandidateKind, MAX_CANDIDATES, TypeOrigin,
     conversion_candidates, conversion_candidates_bounded, definition_line, definition_lines,
 };
-pub use rust::navigation::{SymbolDefinition, SymbolLookup};
+pub use rust::navigation::{DeclarationIndex, SymbolDefinition, SymbolLookup};
 
 /// A language plugin.
 pub trait TechPlugin: Send + Sync {

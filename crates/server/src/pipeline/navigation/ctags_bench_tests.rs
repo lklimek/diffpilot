@@ -1666,13 +1666,49 @@ async fn real_ctags_binary_contract_suite() {
     );
     let (dir, sha) = fixture_repo();
     let cache = Arc::new(HybridCache::default());
-    let tagger = Arc::new(Tagger::real(bin, None));
+    let tagger = Arc::new(Tagger::real(bin.clone(), None));
     let q = SymbolQuery {
         path: "src/user.rs".into(),
         side: LineSide::Head,
         line: 7,
         column: 4,
     };
+    // Fail on the same position first. A healthy request must repeat discovery and proof.
+    let unavailable = super::resolve_using(
+        dir.path(),
+        &sha,
+        &q,
+        reserve().await.unwrap(),
+        &dir.path().join("missing"),
+    )
+    .await
+    .unwrap();
+    assert!(unavailable.definitions.is_empty());
+    for (line, column, expected) in [
+        (7, 4, Some(("src/api.inc", 2, "Real inc doc."))),
+        (8, 6, Some(("src/api.inc", 4, "Raw doc."))),
+        (9, 17, Some(("src/api.inc", 4, "Raw doc."))),
+        (10, 6, Some(("src/gated.rs", 4, "Active."))),
+        (11, 6, Some(("src/user.rs", 5, ""))),
+        (12, 10, None),
+        (13, 4, None),
+    ] {
+        let query = SymbolQuery {
+            line,
+            column,
+            ..q.clone()
+        };
+        let found = super::resolve_using(dir.path(), &sha, &query, reserve().await.unwrap(), &bin)
+            .await
+            .unwrap();
+        let targets: Vec<_> = found
+            .definitions
+            .iter()
+            .map(|d| (d.path.as_str(), d.line, d.documentation.as_str()))
+            .collect();
+        assert_eq!(found.precise, expected.is_some(), "{line}");
+        assert_eq!(targets, expected.into_iter().collect::<Vec<_>>(), "{line}");
+    }
     let tight = HybridCtx {
         tagger: tagger.clone(),
         cache: cache.clone(),
@@ -1713,16 +1749,11 @@ fn fmt_stats(st: Option<&LookupStats>) -> String {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_platform_workload(dir: &Path, hybrid: Option<&HybridCtx>) {
+async fn run_platform_workload(dir: &Path, tag: &str, hybrid: Option<&HybridCtx>) {
     let (base, head) = (
         CommitSha(PLATFORM_BASE.into()),
         CommitSha(PLATFORM_HEAD.into()),
     );
-    let tag = if hybrid.is_some() {
-        "HYBRID"
-    } else {
-        "BASELINE"
-    };
     let pq = |line, column| SymbolQuery {
         path: "packages/rs-platform-wallet-ffi/src/persistence.rs".into(),
         side: LineSide::Head,
@@ -1839,7 +1870,9 @@ async fn platform_baseline_benchmark() {
         "BASELINE_CONFIG corpus={} base={PLATFORM_BASE} head={PLATFORM_HEAD}",
         dir.display()
     );
-    run_platform_workload(&dir, None).await;
+    super::ctags::BASELINE
+        .scope((), run_platform_workload(&dir, "BASELINE", None))
+        .await;
     let s = sampler.finish();
     let cache_len = super::CACHE.lock().unwrap_or_else(|e| e.into_inner()).len();
     let budget_pass = s.aggregate_peak_rss_kib < NAVIGATION_RSS_BUDGET_KIB;
@@ -1873,7 +1906,7 @@ async fn platform_ctags_hybrid_benchmark() {
         bin.display(),
         ctx.budget
     );
-    run_platform_workload(&dir, Some(&ctx)).await;
+    run_platform_workload(&dir, "HYBRID", Some(&ctx)).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let s = sampler.finish();
     let idxs = ctx.cache.indexes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1894,5 +1927,83 @@ async fn platform_ctags_hybrid_benchmark() {
         budget_pass,
         "128 MiB navigation aggregate RSS budget exceeded: aggregate_peak_rss_kib={} limit={NAVIGATION_RSS_BUDGET_KIB}",
         s.aggregate_peak_rss_kib
+    );
+}
+
+#[tokio::test]
+async fn unavailable_ctags_does_not_publish_cross_file_results() {
+    let (dir, sha) = fixture_repo();
+    let position = SymbolQuery {
+        path: "src/user.rs".into(),
+        side: LineSide::Head,
+        line: 7,
+        column: 4,
+    };
+    let found = super::resolve_using(
+        dir.path(),
+        &sha,
+        &position,
+        reserve().await.unwrap(),
+        &dir.path().join("missing"),
+    )
+    .await
+    .unwrap();
+    assert!(found.definitions.is_empty());
+    assert!(
+        !super::CACHE
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key.mirror == dir.path())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires DIFFPILOT_NAV_CORPUS and DIFFPILOT_CTAGS_BIN"]
+async fn platform_production_ctags_benchmark() {
+    let dir = PathBuf::from(std::env::var_os("DIFFPILOT_NAV_CORPUS").unwrap());
+    let sampler = start_rss_sampler(super::ctags::ACTIVE_PIDS.clone());
+    run_platform_workload(&dir, "PRODUCTION", None).await;
+    let summary = sampler.finish();
+    println!("PRODUCTION_RSS {summary:?}");
+    assert!(summary.child_peak_rss_kib > 0);
+    assert!(summary.aggregate_peak_rss_kib < NAVIGATION_RSS_BUDGET_KIB);
+}
+
+#[tokio::test]
+async fn disconnected_reader_cannot_publish_after_detached_preparation() {
+    let (dir, sha) = fixture_repo();
+    let path = dir.path().to_path_buf();
+    let position = SymbolQuery {
+        path: "src/user.rs".into(),
+        side: LineSide::Head,
+        line: 11,
+        column: 6,
+    };
+    let (started, waiting) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let (done, result) = oneshot::channel();
+    let permit = reserve().await.unwrap();
+    let request = tokio::spawn(finish(permit.clone(), async move {
+        started.send(()).unwrap();
+        gate.await.unwrap();
+        done.send(resolve(&path, &sha, &position, permit).await)
+            .unwrap();
+    }));
+    waiting.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(LinesError::SymbolBudget)
+    ));
+    assert!(
+        !super::CACHE
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key.mirror == dir.path())
     );
 }

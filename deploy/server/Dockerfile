@@ -1,5 +1,5 @@
 # diffpilot server image: web UI built with npm, embedded into the release binary (feature embed-ui only;
-# no test features). Runtime: Ubuntu with git (bare mirrors) and CA certificates, non-root uid 10010. Licence and
+# no test features). Runtime: Ubuntu with git, sandboxed Universal Ctags and CA certificates, non-root uid 10010. Licence and
 # third-party notices in /usr/share/doc/diffpilot (deploy/notices/README.md); a notice that cannot be generated fails
 # the build.
 #
@@ -72,9 +72,17 @@ RUN --mount=type=cache,id=diffpilot-cargo-registry,target=/root/.cargo/registry 
         --features embed-ui -o /out/notices/third-party-rust-server.txt deploy/notices/about.hbs \
     && test -s /out/notices/third-party-rust-server.txt
 
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS server
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS navigation-runtime
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git universal-ctags=6.2.1-1 \
+    && install -d /usr/share/doc/diffpilot/source/universal-ctags \
+    && cd /usr/share/doc/diffpilot/source/universal-ctags \
+    && apt-get source --download-only universal-ctags=6.2.1-1 \
+    && test -s universal-ctags_6.2.1-1.dsc \
+    && test -s universal-ctags_6.2.1.orig.tar.gz \
+    && test -s universal-ctags_6.2.1-1.debian.tar.xz \
+    && test -s /usr/share/doc/universal-ctags/copyright \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10010 diffpilot \
     && useradd --uid 10010 --gid 10010 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin diffpilot \
@@ -82,6 +90,16 @@ RUN apt-get update \
     && install -d -m 0755 /usr/share/doc/diffpilot \
     && dpkg-query -W -f='${Package} ${Version} ${source:Package} ${source:Version}\n' \
         > /usr/share/doc/diffpilot/packages.txt
+USER 10010:10010
+RUN features="$(ctags-universal --options=NONE --list-features)" \
+    && for feature in json sandbox interactive; do echo "$features" | grep -q "^$feature " || exit 1; done \
+    && frames="$(printf '%s\n%s' '{"command":"generate-tags","filename":"input.rs","size":12}' 'fn probe(){}' \
+        | ctags-universal --options=NONE --_interactive=sandbox --languages=Rust --fields=NFKn --extras= --sort=no)" \
+    && echo "$frames" | grep -F '"version": "6.2.1"' \
+    && echo "$frames" | grep -F '"name": "probe"' \
+    && echo "$frames" | grep -F '"command": "generate-tags"'
+
+FROM navigation-runtime AS server
 COPY --from=build /out/diffpilot-server /out/diffpilot-gateway /usr/local/bin/
 COPY --from=web /out/notices/ /usr/share/doc/diffpilot/
 COPY --from=build /out/notices/ /usr/share/doc/diffpilot/
@@ -94,7 +112,6 @@ ENV SR_DATA_DIR=/var/lib/diffpilot \
     SR_RUNNER_LISTEN_ADDR=0.0.0.0:3001 \
     SR_WEBHOOK_LISTEN_ADDR=0.0.0.0:3002 \
     HOME=/nonexistent
-USER 10010:10010
 EXPOSE 3000 3001 3002
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --start-interval=1s CMD ["/usr/local/bin/diffpilot-healthcheck"]
 ENTRYPOINT ["/usr/local/bin/diffpilot-server-entrypoint"]

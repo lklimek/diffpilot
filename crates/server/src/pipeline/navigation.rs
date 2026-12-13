@@ -1,4 +1,5 @@
 //! Source-only navigation. The caller authorizes the PR/analysis and pins both sides before entering.
+mod ctags;
 #[cfg(test)]
 mod ctags_bench_tests;
 mod package;
@@ -111,6 +112,30 @@ async fn resolve(
     position: &SymbolQuery,
     permit: LookupPermit,
 ) -> Result<Found, LinesError> {
+    let bin = Path::new("/usr/bin/ctags-universal");
+    #[cfg(test)]
+    let override_bin = std::env::var_os("DIFFPILOT_CTAGS_BIN").map(PathBuf::from);
+    #[cfg(test)]
+    let bin = override_bin.as_deref().unwrap_or(bin);
+    let work = resolve_using(dir, sha, position, permit, bin);
+    if let Ok(mut reader) = READER.try_with(Clone::clone) {
+        tokio::select! {
+            biased;
+            _ = reader.changed() => Err(LinesError::SymbolBudget),
+            found = work => found,
+        }
+    } else {
+        work.await
+    }
+}
+
+async fn resolve_using(
+    dir: &Path,
+    sha: &CommitSha,
+    position: &SymbolQuery,
+    permit: LookupPermit,
+    bin: &Path,
+) -> Result<Found, LinesError> {
     let key = Key {
         mirror: dir.to_owned(),
         sha: sha.clone(),
@@ -141,7 +166,7 @@ async fn resolve(
     let Some(plan) = plan else {
         return Ok(Found::default());
     };
-    confirm(dir, sha, key, plan, permit).await
+    confirm(dir, sha, key, plan, permit, bin).await
 }
 
 async fn confirm(
@@ -150,8 +175,12 @@ async fn confirm(
     key: Key,
     plan: SymbolLookup,
     permit: LookupPermit,
+    bin: &Path,
 ) -> Result<Found, LinesError> {
-    let found = package::lookup(dir, sha, plan, permit).await?;
+    let found = match package::lookup(dir, sha, plan, permit, bin, &key.path).await? {
+        package::Outcome::Complete(found) => found,
+        package::Outcome::Uncached(found) => return Ok(found),
+    };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|(existing, _)| existing != &key);
     if cache.len() == MAX_ENTRIES {
@@ -280,18 +309,24 @@ impl Views {
     }
 }
 
+tokio::task_local! {
+    static READER: tokio::sync::watch::Receiver<()>;
+}
+
 /// A dropped HTTP future detaches the admitted operation. Its permit stays with preparation and blocking workers.
 pub(crate) async fn finish<T: Send + 'static>(
     permit: LookupPermit,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, MirrorError> {
     use tracing::instrument::WithSubscriber;
+    let (_connected, reader) = tokio::sync::watch::channel(());
     tokio::spawn(
-        async move {
-            let _hold = permit;
-            work.await
-        }
-        .with_current_subscriber(),
+        READER
+            .scope(reader, async move {
+                let _hold = permit;
+                work.await
+            })
+            .with_current_subscriber(),
     )
     .await
     .map_err(MirrorError::Task)
@@ -481,7 +516,15 @@ mod tests {
         let mut exhausted = SymbolLookup::default();
         exhausted.paths.push("src/api.rs".to_owned());
         assert!(matches!(
-            confirm(dir.path(), &base, cold, exhausted, reserve().await.unwrap()).await,
+            confirm(
+                dir.path(),
+                &base,
+                cold,
+                exhausted,
+                reserve().await.unwrap(),
+                Path::new("/missing")
+            )
+            .await,
             Err(LinesError::SymbolBudget)
         ));
         // The identical pinned position below can still reach Git and return an exact result.

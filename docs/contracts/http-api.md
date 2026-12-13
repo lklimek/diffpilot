@@ -144,6 +144,11 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   Cold preparation uses the normal diff limits (64 MiB output and 120 seconds) and up to 128 MiB of
   blob reads when the prepass is missing. Only the elected manual preparation reserves a worker.
   It returns 503 if a worker is unavailable for 60 seconds.
+  For cross-file declaration discovery the server sends admitted regular source blobs to sandboxed
+  Universal Ctags 6.2.1. Across both rounds a search allows 96 files, 2 MiB of input, 2 MiB of output,
+  50,000 tags and two seconds of discovery wall time. Exhaustion returns retryable 503.
+  An unavailable helper yields only source-confirmed same-file candidates. A later request retries
+  discovery. One helper runs at a time and its declaration hints live for one request.
   The resolver caches completed searches by mirror, commit and position. Both routes omit hidden
   definitions, including their signatures and Rustdoc. Cargo manifest discovery, Rust parsing and semantic traversal share two
   seconds of processing time across source files, up to 240,000 work units and a semantic depth limit

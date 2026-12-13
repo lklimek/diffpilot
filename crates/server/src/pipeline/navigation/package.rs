@@ -1,7 +1,8 @@
 //! Bounded target and module evidence for a position at one pinned commit.
+use super::ctags::{Discovery, Error as CtagsError};
 use super::{Found, LinesError, LookupPermit, MAX_HITS, MIB, WAIT, limits, mirror, parse_in_slot};
 use analysis::blob::{self, Blob, Limits};
-use analysis::tech::SymbolLookup;
+use analysis::tech::{DeclarationIndex, SymbolLookup};
 use contracts::ids::CommitSha;
 use std::path::Path;
 use std::sync::Arc;
@@ -80,6 +81,7 @@ async fn evidence<T: Send + 'static>(
 pub(super) struct Sources {
     pub(super) manifests: Vec<(String, Arc<[u8]>)>,
     pub(super) paths: Vec<String>,
+    declarations: DeclarationIndex,
     pub(super) blobs: Vec<Blob>,
 }
 
@@ -105,7 +107,7 @@ impl Sources {
                 Blob::TooLarge { .. } | Blob::OverBudget { .. } => complete = false,
             }
         }
-        let (mut definitions, parsed) = plan.resolve_round(files)?;
+        let (mut definitions, parsed) = plan.resolve_indexed_round(files, &self.declarations)?;
         let precise = complete && parsed && definitions.len() == 1;
         definitions.truncate(MAX_HITS);
         Some(Found {
@@ -211,29 +213,51 @@ pub(super) async fn load_blobs(
     .await
 }
 
+pub(super) enum Outcome {
+    Complete(Found),
+    Uncached(Found),
+}
+
 pub(super) async fn lookup(
     dir: &Path,
     sha: &CommitSha,
     plan: SymbolLookup,
     permit: LookupPermit,
-) -> Result<Found, LinesError> {
+    bin: &Path,
+    origin: &str,
+) -> Result<Outcome, LinesError> {
     let Some((mut plan, mut sources)) = prepare_manifests(dir, sha, plan, permit.clone()).await?
     else {
-        return Ok(Found::default());
+        return Ok(Outcome::Uncached(Found::default()));
     };
     let mut remaining = 2 * MIB;
     let mut follow_up = false;
+    let mut discovery = Some(Discovery::default());
     loop {
         let paths = std::mem::take(&mut plan.paths);
         if !paths.is_empty() {
             let Some((paths, blobs)) =
                 load_blobs(dir, sha, paths, remaining, permit.clone()).await?
             else {
-                return Ok(Found::default());
+                return Ok(Outcome::Uncached(Found::default()));
             };
             for blob in &blobs {
                 if let Blob::Content(bytes) = blob {
                     remaining = remaining.saturating_sub(bytes.len() as u64);
+                }
+            }
+            if let Some(worker) = &mut discovery {
+                match worker
+                    .index(bin, &paths, &blobs, &mut sources.declarations)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(CtagsError::Budget) => return Err(LinesError::SymbolBudget),
+                    Err(error) => {
+                        tracing::warn!(%error, "Rust declaration discovery unavailable");
+                        sources.declarations.clear();
+                        discovery = None;
+                    }
                 }
             }
             sources.paths.extend(paths);
@@ -250,9 +274,15 @@ pub(super) async fn lookup(
         } else {
             collect()
         };
-        let result = result.ok_or(LinesError::SymbolBudget)?;
+        let mut result = result.ok_or(LinesError::SymbolBudget)?;
         if follow_up || next.paths.is_empty() || remaining == 0 {
-            return Ok(result);
+            return if discovery.is_some() {
+                Ok(Outcome::Complete(result))
+            } else {
+                result.definitions.retain(|d| d.path == origin);
+                result.precise &= result.definitions.len() == 1;
+                Ok(Outcome::Uncached(result))
+            };
         }
         plan = next;
         sources = loaded;

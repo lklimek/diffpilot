@@ -20,7 +20,12 @@ copyrights but do not generate separate application Rust-dependency notices; com
 release-packaging follow-up, outside W7. Codex's upstream binary also lacks a complete linked-dependency notice
 bundle; its supplied LICENSE/NOTICE and bubblewrap COPYING are redistributed. No completeness claim is made.
 
-For Ubuntu sources use the exact `packages.txt` versions at Launchpad or `apt-get source`; Debian sources use
+The server and gateway include the unmodified Ubuntu Universal Ctags package `6.2.1-1` (GPL-2.0-or-later).
+Each image carries its complete corresponding source under `/usr/share/doc/diffpilot/source/universal-ctags/`:
+the signed source description, upstream archive and Debian packaging archive, including build scripts.
+The package notice is at `/usr/share/doc/universal-ctags/copyright`.
+
+For other Ubuntu sources use the exact `packages.txt` versions at Launchpad or `apt-get source`; Debian sources use
 the installed package/version and Debian archive. The image package managers install those binaries unmodified.
 Codex notice digests and release archive checksum are pinned in `deploy/worker/Dockerfile`; claudius source is
 recorded by `deploy/containers/prepare-claudius.sh`. Update pins and notices together when upgrading.
