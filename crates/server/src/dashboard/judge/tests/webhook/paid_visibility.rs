@@ -3,8 +3,8 @@ use super::{key, paid_ranking, private_read_world};
 #[tokio::test]
 async fn reader_scoped_repair_requires_current_access() {
     use super::{
-        ChangeKind, Dispatcher, Instant, JobFailureKind, JobOutcome, Usage, WINDOW, enqueue, flush,
-        issue, neutral, now, read, repo, signal, snapshot, succeeded,
+        ChangeKind, Dispatcher, Instant, WINDOW, enqueue, fail_paid, flush, issue, neutral, now,
+        read, repo, signal, snapshot, succeeded,
     };
 
     for (webhook, elapsed, event_visibility, live_response, repairs, public_catalogue) in [
@@ -61,19 +61,7 @@ async fn reader_scoped_repair_requires_current_access() {
             );
         }
         *github.private_mode.lock().unwrap() = Some(live_response);
-        h.complete_with_usage(
-            &first,
-            JobOutcome::Failed {
-                kind: JobFailureKind::ProviderFailed,
-                message: "provider failed".into(),
-            },
-            Some(Usage {
-                input_tokens: 1,
-                ..Usage::default()
-            }),
-            None,
-        )
-        .await;
+        fail_paid(&h, &first).await;
         assert_eq!(
             h.serve_until_ended("u1", run, |i| succeeded(neutral(i)))
                 .await,

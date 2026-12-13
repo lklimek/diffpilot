@@ -5518,19 +5518,7 @@ async fn paid_admission_rechecks_internal_evidence_before_a_repair() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(601)).await;
     tokio::time::resume();
-    h.complete_with_usage(
-        &first,
-        JobOutcome::Failed {
-            kind: JobFailureKind::ProviderFailed,
-            message: "provider failed".into(),
-        },
-        Some(Usage {
-            input_tokens: 1,
-            ..Usage::default()
-        }),
-        None,
-    )
-    .await;
+    fail_paid(&h, &first).await;
     assert_eq!(
         h.serve_until_ended("u1", id, |i| succeeded(neutral(i)))
             .await,
