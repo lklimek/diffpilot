@@ -31,11 +31,12 @@ it("Sign out everywhere asks first, says what it ends, and Cancel keeps everythi
   render(<AccountCard login="alice" busy={false} onSignOutEverywhere={onSignOutEverywhere} />);
   const button = screen.getByRole("button", { name: "Sign out everywhere" });
   expect(button).toHaveAccessibleDescription(/Asks first/);
+  expect(button).toHaveAccessibleDescription(/nightly scan.*watched pull requests/i);
   await userEvent.click(button);
   expect(onSignOutEverywhere).not.toHaveBeenCalled();
   const dialog = screen.getByRole("alertdialog", { name: "Sign out everywhere?" });
   expect(dialog).toHaveAccessibleDescription(
-    "This ends every session of yours in every browser, revokes all your personal access tokens and deletes the GitHub sign-in this server keeps for the nightly scan; the nightly scan then waits until you sign in again. Nothing changes on GitHub.",
+    "This ends every session of yours in every browser, revokes all your personal access tokens and deletes your GitHub sign-in from this server. The nightly scan and checks for watched pull requests pause until you sign in again. Nothing changes on GitHub.",
   );
   const cancel = within(dialog).getByRole("button", { name: "Cancel" });
   expect(cancel).toHaveFocus();

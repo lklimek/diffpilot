@@ -15,8 +15,9 @@ interface Props {
   onSignOutEverywhere: () => void;
 }
 
-const EVERYWHERE_TEXT =
-  "This ends every session of yours in every browser, revokes all your personal access tokens and deletes the GitHub sign-in this server keeps for the nightly scan; the nightly scan then waits until you sign in again. Nothing changes on GitHub.";
+const EVERYWHERE_EFFECT =
+  "ends every session of yours in every browser, revokes all your personal access tokens and deletes your GitHub sign-in from this server. The nightly scan and checks for watched pull requests pause until you sign in again.";
+const EVERYWHERE_TEXT = `This ${EVERYWHERE_EFFECT} Nothing changes on GitHub.`;
 
 /** The signed-in account, Sign out everywhere (asked first). */
 export function AccountCard({ login, busy, error, onSignOutEverywhere }: Props) {
@@ -26,12 +27,7 @@ export function AccountCard({ login, busy, error, onSignOutEverywhere }: Props) 
     <SettingsCard title="GitHub sign-in" help={<HelpTip topic="sign_out" />}>
       <p>Signed in as {login}</p>
       <div className="flex flex-wrap items-center gap-2">
-        <Tooltip
-          tip={busyTip(
-            "Asks first, then ends every session of yours, revokes all your personal access tokens and deletes the GitHub sign-in kept for the nightly scan.",
-            busy,
-          )}
-        >
+        <Tooltip tip={busyTip(`Asks first, then ${EVERYWHERE_EFFECT}`, busy)}>
           <button
             ref={everywhere}
             type="button"
