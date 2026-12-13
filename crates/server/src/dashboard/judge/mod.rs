@@ -632,11 +632,7 @@ impl<'a> Ranking<'a> {
             && snapshot
                 .last_event_at
                 .is_none_or(|at| at <= holder.started_at);
-        if !snapshot
-            .pull_requests
-            .iter()
-            .any(|p| !p.confirmed_public || p.auto_judge_blocked)
-        {
+        if snapshot.pull_requests.is_empty() {
             return Ok(Default::default());
         }
         let (tenant, user) = self.scope();
@@ -702,9 +698,9 @@ impl<'a> Ranking<'a> {
         let key = &queued.item.key;
         self.private_access.matches(queued)
             && !self.withheld(key)
-            && (queued.source.1.is_empty()
+            && (!self.private_access.requires_reader(key)
                 || self.reader_only.contains_key(key)
-                || (!self.private_access.unknown.contains(key)
+                || (!self.private_access.unverified(key)
                     && queued
                         .scan_expires_at
                         .is_some_and(|at| self.state.dashboard.now() < at)))
@@ -729,7 +725,7 @@ impl<'a> Ranking<'a> {
         let unknown: HashSet<_> = queue
             .iter()
             .filter(|q| {
-                self.private_access.unknown.contains(&q.item.key)
+                self.private_access.unverified(&q.item.key)
                     && !self.reader_only.contains_key(&q.item.key)
                     && !self.withheld(&q.item.key)
             })
@@ -743,7 +739,10 @@ impl<'a> Ranking<'a> {
                 .iter()
                 .filter(|q| (q.requested && !q.force) || unknown.contains(&q.item.key))
                 .filter_map(|q| {
-                    let n = q.neutral.as_ref().filter(|_| !q.source.1.is_empty())?;
+                    let n = q
+                        .neutral
+                        .as_ref()
+                        .filter(|_| self.private_access.requires_reader(&q.item.key))?;
                     Some((q.item.key.clone(), n.variant.clone()))
                 })
                 .collect();
@@ -1047,15 +1046,8 @@ impl<'a> Ranking<'a> {
         for q in items {
             let key = &q.item.key;
             let grant = self.reader_only.get(key).and_then(Option::as_ref);
-            let (floor, keys) = grant.map_or_else(
-                || q.source.clone(),
-                |proof| {
-                    (
-                        proof.generation,
-                        self.private_access.paid_markers(key, Some(proof)),
-                    )
-                },
-            );
+            let floor = grant.map_or(q.source.0, |proof| proof.generation);
+            let keys = self.private_access.paid_markers(key, grant);
             if !keys.is_empty() {
                 markers.entry(floor).or_insert_with(Vec::new).extend(keys);
             }

@@ -255,11 +255,24 @@ const PRIVATE_ACCESS_SECS: i64 = 10 * 60;
 pub(super) struct PrivateAccess {
     pub generation: i64,
     pub denied_targets: HashSet<ItemKey>,
-    pub unknown: HashSet<ItemKey>,
-    targets: HashMap<ItemKey, (String, Option<i64>, Option<Timestamp>)>,
+    targets: HashMap<ItemKey, PaidTarget>,
     previous: HashMap<ItemKey, TargetProof>,
     versions: BTreeMap<String, i64>,
     sources: HashMap<ItemKey, (String, Timestamp, i64)>,
+}
+
+struct PaidTarget {
+    family: String,
+    binding: Option<i64>,
+    evidence: Evidence,
+    expires_at: Option<Timestamp>,
+}
+
+#[derive(PartialEq)]
+enum Evidence {
+    Public,
+    Reader,
+    Unverified,
 }
 
 type Sources = BTreeMap<ItemKey, String>;
@@ -312,30 +325,38 @@ impl PrivateAccess {
         let started = window.map(|(start, end)| start.min(end));
         for c in candidates {
             let Source::Pr(pr) = c.source else { continue };
-            if pr.confirmed_public && !pr.auto_judge_blocked {
-                continue;
-            }
             let key = &c.item.key;
             let Some(n) = &c.neutral else { continue };
             let facts = fact_digest(&n.family).to_owned();
             let id = pr.binding();
             let at = pr.private_observed_at.or(started);
-            access
-                .targets
-                .insert(key.clone(), (n.family.clone(), id, at));
-            if at.is_none()
+            let evidence = if pr.confirmed_public && !pr.auto_judge_blocked {
+                Evidence::Public
+            } else if at.is_none()
                 || id.is_none()
                 || pr.binding_class().is_none()
                 || (!pr.private && !pr.confirmed_public && pr.internal_repository_id.is_none())
             {
-                access.unknown.insert(key.clone());
-            }
+                Evidence::Unverified
+            } else {
+                Evidence::Reader
+            };
+            access.targets.insert(
+                key.clone(),
+                PaidTarget {
+                    family: n.family.clone(),
+                    binding: id,
+                    expires_at: at.filter(|_| evidence != Evidence::Public).map(expires_at),
+                    evidence,
+                },
+            );
             let blocked = pr.auto_judge_blocked
                 || access
                     .paid_markers(key, None)
                     .iter()
                     .any(|k| versions.get(k).is_some_and(|v| *v > generation));
             if !blocked
+                && access.requires_reader(key)
                 && let Some(repository_id) = pr.repository_id.or(pr.internal_repository_id)
                 && let Some(at) = pr.private_observed_at
             {
@@ -363,7 +384,19 @@ impl PrivateAccess {
     }
 
     pub fn scan_expiry(&self, key: &ItemKey) -> Option<Timestamp> {
-        self.targets.get(key)?.2.map(expires_at)
+        self.targets.get(key)?.expires_at
+    }
+
+    pub fn requires_reader(&self, key: &ItemKey) -> bool {
+        self.targets
+            .get(key)
+            .is_some_and(|t| t.evidence != Evidence::Public)
+    }
+
+    pub fn unverified(&self, key: &ItemKey) -> bool {
+        self.targets
+            .get(key)
+            .is_some_and(|t| t.evidence == Evidence::Unverified)
     }
 
     pub fn request_proof(&self, row: &StoredJudgement) -> Option<TargetProof> {
@@ -382,8 +415,9 @@ impl PrivateAccess {
         proof: &TargetProof,
         versions: &BTreeMap<String, i64>,
     ) -> bool {
-        self.targets.get(key).is_some_and(|(family, id, _)| {
-            fact_digest(family) == proof.facts && id.is_none_or(|id| id == proof.repository_id)
+        self.targets.get(key).is_some_and(|t| {
+            fact_digest(&t.family) == proof.facts
+                && t.binding.is_none_or(|id| id == proof.repository_id)
         }) && self
             .paid_markers(key, Some(proof))
             .iter()
@@ -392,20 +426,26 @@ impl PrivateAccess {
 
     pub fn matches(&self, queued: &super::Queued) -> bool {
         let key = &queued.item.key;
-        let Some((family, _, _)) = self.targets.get(key) else {
+        let Some(target) = self.targets.get(key) else {
             return queued.source.1.is_empty();
         };
         let markers = self.paid_markers(key, None);
         !queued.source.1.is_empty()
-            && queued.neutral.as_ref().is_some_and(|n| n.family == *family)
+            && queued
+                .neutral
+                .as_ref()
+                .is_some_and(|n| n.family == target.family)
             && queued.source.1.iter().all(|m| markers.contains(m))
     }
 
     pub fn paid_markers(&self, key: &ItemKey, proof: Option<&TargetProof>) -> Vec<String> {
-        let Some((_, binding, _)) = self.targets.get(key) else {
+        let Some(target) = self.targets.get(key) else {
             return Vec::new();
         };
-        match (proof.map(|p| p.repository_id).or(*binding), key.target()) {
+        match (
+            proof.map(|p| p.repository_id).or(target.binding),
+            key.target(),
+        ) {
             (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) => {
                 source_markers(key, id, number).into()
             }

@@ -3046,7 +3046,11 @@ async fn refreshed_queue_drops_a_removed_private_payload() {
 async fn public_localization_survives_private_queue_recheck() {
     let (h, _, mut snap) = private_read_world().await;
     publish_private(&h, &snap).await;
-    let public = snapshot(vec![pr(204, "Public localization")], vec![], vec![]);
+    let mut public_pr = pr(204, "Public localization");
+    public_pr.facts.repo = repo("public");
+    public_pr.repository_id = Some(99);
+    let public_key = public_pr.item_ref().pr_key().unwrap();
+    let public = snapshot(vec![public_pr], vec![], vec![]);
     h.rank_all("u1", &public).await;
     h.language("u2", LlmLanguage::Pl).await;
     rank_reader(&h, &public).await;
@@ -3061,9 +3065,12 @@ async fn public_localization_survives_private_queue_recheck() {
     snap.pull_requests.push(unknown);
     snap.pull_requests.extend(public.pull_requests);
     let id = h.stored_at("u2", &snap, snap.scanned_at).await;
-    assert_eq!(h.localize("u2", key(204)).await, StatusCode::ACCEPTED);
+    assert_eq!(
+        h.localize("u2", public_key.clone()).await,
+        StatusCode::ACCEPTED
+    );
     h.rank_stored("u2", id, RankMode::Scan);
-    assert_eq!(paid_ranking(&h, id).await.1, [key(204)]);
+    assert_eq!(paid_ranking(&h, id).await.1, [public_key]);
 }
 
 #[tokio::test]
