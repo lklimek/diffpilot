@@ -14,15 +14,15 @@ The guide follows the Settings pages. Find what each setting does, when diffpilo
 - **Empty or default:** Your unsent comment drafts in this tab are removed. Your GitHub pending review stays on GitHub.
 - **Example:** Sign out on a shared computer before you leave it.
 
-With the nightly scan on and a time zone stored, the server keeps your GitHub sign-in after your last session ends, so the nightly scan can keep running. It keeps it for up to 30 days after your last sign-in; after that the nightly scan says it needs you to sign in again.
+If you have watched pull requests or the nightly scan is on with a saved time zone, the server keeps your GitHub sign-in for up to 30 days after your last sign-in. After that, sign in again to resume these checks.
 
 Personal access tokens keep working after Sign out.
 
 ### Sign out everywhere
 
-- **What:** Ends every session of yours in every browser, revokes all your personal access tokens and deletes the GitHub sign-in this server keeps for the nightly scan. Nothing changes on GitHub.
+- **What:** Ends every session of yours in every browser, revokes all your personal access tokens and deletes your GitHub sign-in from this server. Nothing changes on GitHub.
 - **When used:** When you press Sign out everywhere and confirm. The API does the same for POST /auth/logout with everywhere set.
-- **Empty or default:** Until you sign in again, the nightly scan records that it needs you to sign in. Your unsent comment drafts in this tab are removed.
+- **Empty or default:** The nightly scan and checks for watched pull requests pause until you sign in again. Your unsent comment drafts in this tab are removed.
 - **Example:** Use it when a token or a browser session may have leaked.
 
 ### Access tokens

@@ -106,7 +106,7 @@ coordinator's separate gate; live networking and fake-provider journeys compleme
 
 Plan `docs/v1.1-dashboard-plan.md` §E.4; ADR-016 to ADR-020. New assets: per-user snapshots (titles, labels and
 300-character excerpts of private repositories, OD11), stored LLM judgements, MemCan TODO text, personal access
-token hashes, and the GitHub user-token pair kept without a live session while the daily schedule is on. New entry
+token hashes, and the GitHub user-token pair kept without a live session for scheduled scans or watched PRs (T21). New entry
 points: R1–R10 (`http-api.md` "Dashboard (v1.1)"), `Authorization: Bearer srp_…` on `read` routes, the in-process
 scheduler, `judge_work` jobs. The v1.1 accepted risks are AR-9 and AR-10 (AR-7 above covers service environment secrets).
 

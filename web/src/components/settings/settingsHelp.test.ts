@@ -89,6 +89,8 @@ describe("settings help (owner request B3)", () => {
     for (const help of [SETTINGS_HELP.sign_out, SETTINGS_HELP.sign_out_everywhere]) {
       const text = [help.what, help.when, help.empty, ...(help.details ?? [])].join(" ");
       expect(text).toContain("unsent comment drafts in this tab");
+      expect(text).toMatch(/watched pull requests/i);
+      expect(text).toContain("nightly scan");
       expect(text).not.toContain("drafts in this browser");
     }
   });
@@ -99,6 +101,7 @@ describe("settings help (owner request B3)", () => {
     expect(help.when).toContain("Sign out everywhere");
     expect(help.what).toContain("revokes all your personal access tokens");
     expect(help.what).toContain("GitHub sign-in");
+    expect(SETTINGS_HELP.sign_out.details?.join(" ")).toContain("30 days after your last sign-in");
   });
 
   it("release branches explain X.Y, * and that a list replaces the built-ins", () => {
