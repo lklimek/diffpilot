@@ -80,9 +80,10 @@ pub(crate) async fn assessment_sources(
     let mut denied = BTreeSet::new();
     let deadline = tokio::time::Instant::now() + crate::github::work::HTTP_TIMEOUT;
     for chunk in pulls.chunks(PR_BATCH) {
-        let Ok(read) = tokio::time::timeout_at(deadline, client.pull_details(chunk)).await else {
+        if tokio::time::Instant::now() >= deadline {
             break;
-        };
+        }
+        let read = client.pull_details(chunk, Some(deadline)).await;
         denied.extend(denied_sources(snapshot, &read, &BTreeMap::new()));
         found.extend(
             read.fetched

@@ -96,7 +96,7 @@ pub enum WorkError {
     /// This read would exceed the allowance for webhook-driven GitHub reads.
     #[error("GitHub webhook read budget reached")]
     EventBudget,
-    /// The scan's call limiter was closed.
+    /// A closed call limiter or the caller's deadline interrupted the read.
     #[error("the GitHub scan was interrupted")]
     Interrupted,
 }

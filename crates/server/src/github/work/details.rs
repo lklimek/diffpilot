@@ -610,7 +610,7 @@ impl<T: TokenSource> WorkClient<T> {
 
     /// Retains parsed first-page evidence across sibling or stack pagination failure.
     pub(crate) async fn reread_pulls(&self, pulls: &[ItemRef]) -> PullRead {
-        let mut read = self.pull_details(pulls).await;
+        let mut read = self.pull_details(pulls, None).await;
         if read.error.is_none() {
             for pr in pulls {
                 if let Some(stack) = read
@@ -630,27 +630,36 @@ impl<T: TokenSource> WorkClient<T> {
     }
 
     /// Q2 observations, including explicit absences and completed siblings of a failed read.
-    pub(crate) async fn pull_details(&self, pulls: &[ItemRef]) -> PullRead {
+    pub(crate) async fn pull_details(
+        &self,
+        pulls: &[ItemRef],
+        deadline: Option<tokio::time::Instant>,
+    ) -> PullRead {
         use std::sync::{Mutex, PoisonError};
         let read = Mutex::new(PullRead::default());
-        let answers = self
-            .batched_observing(
-                pulls,
-                PR_BATCH,
-                PULL_FRAGMENT,
-                |pr| {
-                    repository(
-                        &pr.repo,
-                        &format!("pullRequest(number: {}) {{ ...Pull }}", pr.number),
-                    )
-                },
-                |pr, lookup| {
-                    read.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .observe(pr, lookup)
-                },
-            )
-            .await;
+        let request = self.batched_observing(
+            pulls,
+            PR_BATCH,
+            PULL_FRAGMENT,
+            |pr| {
+                repository(
+                    &pr.repo,
+                    &format!("pullRequest(number: {}) {{ ...Pull }}", pr.number),
+                )
+            },
+            |pr, lookup| {
+                read.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .observe(pr, lookup)
+            },
+        );
+        // The deadline cancels pending HTTP work; completed physical responses remain in `read`.
+        let answers = match deadline {
+            Some(end) => tokio::time::timeout_at(end, request)
+                .await
+                .unwrap_or(Err(WorkError::Interrupted)),
+            None => request.await,
+        };
         let mut read = read.into_inner().unwrap_or_else(PoisonError::into_inner);
         read.error = answers.err();
         read.fetched.notes = pulls

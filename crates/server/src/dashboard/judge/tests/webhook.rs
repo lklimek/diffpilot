@@ -20,9 +20,22 @@ struct Github {
     review_page_cost: Arc<Mutex<Option<u32>>>,
 }
 
-async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (HeaderMap, Json<Value>) {
+async fn answer(
+    State(github): State<Github>,
+    Json(body): Json<Value>,
+) -> Result<(HeaderMap, Json<Value>), StatusCode> {
     let document = body["query"].as_str().unwrap();
     github.queries.lock().unwrap().push(document.to_owned());
+    if *github.private_mode.lock().unwrap() == Some("split_timeout")
+        && document.contains("pullRequest(number: 201)")
+        && document.contains("pullRequest(number: 203)")
+    {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    Ok(answer_query(&github, &body, document).await)
+}
+
+async fn answer_query(github: &Github, body: &Value, document: &str) -> (HeaderMap, Json<Value>) {
     let mut headers = HeaderMap::new();
     if let Some(reset) = github.throttle_once.lock().unwrap().take() {
         headers.insert(
@@ -66,7 +79,16 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
         "../../../../../../fixtures/dashboard/github/pull-requests.json"
     ))
     .unwrap();
-    if *github.private_mode.lock().unwrap() == Some("timeout") {
+    let mode = *github.private_mode.lock().unwrap();
+    if mode == Some("split_timeout") {
+        tokio::time::pause();
+        tokio::time::advance(crate::github::work::HTTP_TIMEOUT / 2 + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        if document.contains("pullRequest(number: 203)") {
+            std::future::pending::<()>().await;
+        }
+    }
+    if mode == Some("timeout") {
         tokio::time::pause();
         tokio::time::advance(crate::github::work::HTTP_TIMEOUT + Duration::from_secs(1)).await;
         tokio::time::resume();
@@ -104,7 +126,9 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                 {"requestedReviewer": {"__typename": "User", "login": github.reviewer}}
             ]});
             if let Some(mode) = *github.private_mode.lock().unwrap() {
-                if mode == "denied" || (mode == "partial" && number == 202) {
+                if mode == "denied"
+                    || (matches!(mode, "partial" | "split_timeout") && number == 202)
+                {
                     data[format!("a{i}")] = Value::Null;
                     continue;
                 }
@@ -2080,6 +2104,30 @@ fn extra_private(snap: &Snapshot, number: u32) -> StoredPr {
     pr.facts.number = number;
     pr.facts.title = format!("Changed pull request {number}");
     pr
+}
+
+#[tokio::test]
+async fn private_recheck_keeps_completed_half_when_the_next_half_times_out() {
+    let (h, github, mut snap) = private_read_world().await;
+    snap.pull_requests = (201..=204)
+        .map(|number| extra_private(&snap, number))
+        .collect();
+    let requested = (201..=204).map(key).collect();
+    *github.private_mode.lock().unwrap() = Some("split_timeout");
+    let before = github.queries.lock().unwrap().len();
+    let read = refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &requested)
+        .await
+        .unwrap();
+    assert_eq!(github.queries.lock().unwrap().len() - before, 3);
+    assert_eq!(
+        read.current
+            .pull_requests
+            .iter()
+            .map(|pr| pr.facts.number)
+            .collect::<Vec<_>>(),
+        [201]
+    );
+    assert_eq!(read.denied, [key(202)].into());
 }
 
 async fn incomplete_private_read(
