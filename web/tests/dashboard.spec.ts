@@ -672,7 +672,7 @@ test.describe("My work (msw)", () => {
     const unjudged = main(page).getByRole("menuitemradio", { name: /^Not judged yet/ });
     await expect(unjudged).toHaveAccessibleDescription(/resets at 25 Nov 2026, 23:00/);
     await unjudged.click();
-    await expect(main(page).getByText("◌ not judged · daily limit")).toBeVisible();
+    await expect(main(page).getByText("◌ not judged · ranking limit")).toBeVisible();
   });
 
   test("an unknown stored zone leaves My work usable and names the browser fallback", async ({ page }) => {

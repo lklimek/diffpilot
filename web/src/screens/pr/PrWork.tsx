@@ -16,6 +16,7 @@ import {
   useDashboardSummary,
   useHideMention,
   useP0Suppression,
+  useRejudgeItem,
   useSlackNames,
 } from "../dashboard/queries";
 import { WorkItemPathLinks } from "../dashboard/WorkItemPathLinks";
@@ -42,6 +43,7 @@ export function PrWork({ pr, now, scope }: { pr: PrRef; now: Date; scope: number
   const items = useDashboardItems(summary.data?.revision, snapshot != null, scope);
   const slackNames = useSlackNames(Boolean(snapshot?.awaiting.some((item) => matches(pr, item))));
   const hide = useHideMention(scope);
+  const rejudge = useRejudgeItem(scope);
   const p0Suppression = useP0Suppression(scope);
   const restoreP0 = (target: string, key: string) =>
     p0Suppression.mutate({ key, target, suppressed: false, scope });
@@ -56,9 +58,17 @@ export function PrWork({ pr, now, scope }: { pr: PrRef; now: Date; scope: number
   const excluded = snapshot?.exclusions?.items?.find((item) => item.kind === "pr" && matches(pr, item));
   const id = `${pr.repo.owner}/${pr.repo.name}#${pr.number}`.toLowerCase();
   const events = snapshot?.history.filter((event) => event.item_id.toLowerCase() === id) ?? [];
-  const error = summary.error ?? items.error ?? hide.error ?? p0Suppression.error;
+  const error = summary.error ?? items.error ?? hide.error ?? p0Suppression.error ?? rejudge.error;
+  const target = entry?.p0_target;
   const ranking = entry && {
     item: entry,
+    onSetP0Suppressed: target
+      ? (suppressed: boolean) => p0Suppression.mutate({ key: entry.key, target, suppressed, scope })
+      : undefined,
+    changingP0: p0Suppression.pendingKeys.includes(entry.key),
+    onRejudge: () =>
+      rejudge.mutate({ key: entry.key, localize: entry.judgement?.state === "needs_assessment", scope }),
+    rejudging: rejudge.pendingKeys.includes(entry.key),
     expanded,
     onToggle: () => setExpanded((open) => !open),
     snapshotAt: snapshot?.scanned_at,
