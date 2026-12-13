@@ -443,6 +443,8 @@ pub(super) fn issue(
         None => Milestone::Unassigned,
     };
     StoredIssue {
+        node_id: candidate.node_id.clone(),
+        membership_repository_id: None,
         facts: IssueFacts {
             repo: item.repo.clone(),
             number: item.number,

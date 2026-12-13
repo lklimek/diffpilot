@@ -4101,6 +4101,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_edit_only_reconciles_its_own_denial() {
+        let db = db().await;
+        sqlx::query(
+            "INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't')",
+        )
+        .bind(T)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let dash = db.dashboard();
+        let key = ItemKey::parse("acme~platform~issue~1").unwrap();
+        for other in [
+            key.to_string(),
+            PrivateSource::Repository(42).marker(),
+            PrivateSource::SignIn.marker(),
+            "unrelated".to_owned(),
+        ] {
+            for edit_first in [true, false] {
+                let floor = dash.reader_generation(T, "u1").await.unwrap();
+                let held = write_tx(&db.pool).await.unwrap();
+                let edit = || db.queue_issue_change(T, "u1", &key, Some((42, floor)));
+                let deny = || db.queue_source_denials(T, "u1", [other.clone()].into());
+                let (changed, denied) = if edit_first {
+                    (edit(), deny())
+                } else {
+                    let denied = deny();
+                    (edit(), denied)
+                };
+                held.commit().await.unwrap();
+                denied.await.unwrap().unwrap();
+                let renewed = changed.await.unwrap().unwrap();
+                let versions = dash.denial_versions(T, "u1", floor).await.unwrap();
+                assert!(versions.contains_key(key.as_str()));
+                assert_eq!(
+                    renewed,
+                    (other == "unrelated").then(|| versions[key.as_str()]),
+                    "{other}, edit first: {edit_first}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pending_denial_blocks_public_projection_and_import_of_an_earlier_lookup() {
         let db = db().await;
         let dash = db.dashboard();

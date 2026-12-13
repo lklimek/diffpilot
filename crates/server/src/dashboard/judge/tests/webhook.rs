@@ -513,14 +513,23 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
             }
             json!({"pullRequest": pr})
         } else {
+            let repository = match scenario {
+                Some("issue_missing_repo") => None,
+                Some("issue_replaced_repo") => Some(72),
+                _ => Some(42),
+            };
             let visibility = if scenario == Some("internal") {
                 "INTERNAL"
             } else {
                 "PRIVATE"
             };
-            let repository = (scenario != Some("issue_missing_repo")).then_some(42);
+            let node = match scenario {
+                Some("issue_missing_node") => None,
+                Some("issue_replaced_node") => Some("I_replacement".to_owned()),
+                _ => Some(format!("I_{number}")),
+            };
             json!({"nameWithOwner":"acme/wallet-ui","fullDatabaseId":repository,"isPrivate":true,"visibility":visibility,
-                "issue": {"number": number, "state": "OPEN", "title": "Changed issue", "body": "new body",
+                "issue": {"id":node, "number": number, "state": "OPEN", "title": "Changed issue", "body": "new body",
                 "author": {"login":"bob"}, "createdAt": "2026-11-01T00:00:00Z",
                 "updatedAt": "2026-11-18T08:55:00Z", "labels": {"nodes": [{"name":"bug"}]},
                 "assignees": {"nodes": []}, "comments": {"totalCount": 7},
@@ -853,6 +862,57 @@ async fn issue_event_rereads_issue() {
     assert!(!fenced.contains("acme~wallet-ui~issue~2"));
 }
 
+#[tokio::test]
+async fn edited_issue_event_renews_rejudge_without_overriding_concurrent_denials() {
+    for marker in [
+        None,
+        Some("acme~wallet-ui~issue~1"),
+        Some("github:42"),
+        Some("github:sign-in"),
+    ] {
+        let (h, github) = setup("alice", 1, 4000).await;
+        let snap = snapshot(vec![], vec![issue(1, "Previously judged")], vec![]);
+        h.rank_all("u1", &snap).await;
+        *github.private_mode.lock().unwrap() = Some("late_observer_granted");
+        let mut dispatcher = Dispatcher::default();
+        let start = Instant::now();
+        enqueue(
+            &h,
+            &mut dispatcher,
+            start,
+            signal(ChangeKind::Issue, repo("wallet-ui"), Some(1)),
+        )
+        .await;
+        let receive = flush(&h, &mut dispatcher, start + WINDOW);
+        let deny = async {
+            github.overlap.click_read.notified().await;
+            if let Some(marker) = marker {
+                h.db()
+                    .queue_source_denials(DEFAULT_TENANT, "u1", [marker.to_owned()].into())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            github.overlap.return_click.notify_one();
+        };
+        tokio::join!(receive, deny);
+        let key = ItemKey::parse("acme~wallet-ui~issue~1").unwrap();
+        let result = refresh::rejudge(&h.state, &scope("u1"), &key, false).await;
+        if marker.is_some() {
+            assert!(
+                matches!(result, Err(RejudgeError::RefreshIssue)),
+                "{marker:?} {result:?}"
+            );
+        } else {
+            result.expect("fresh issue observation");
+            let (job, batch) = h.claim_input("u1").await;
+            assert_eq!(batch.items[0].facts.title, "Changed issue");
+            assert!(job.spec.prompt.contains("new body"));
+            h.complete(&job, succeeded(neutral(&batch))).await;
+        }
+    }
+}
+
 async fn reservation(h: &Harness, id: RefreshId) -> JobRecord {
     tokio::time::timeout(WAIT, async {
         loop {
@@ -977,6 +1037,9 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
         None,
         Some("issue_absent"),
         Some("issue_closed"),
+        Some("issue_replaced_repo"),
+        Some("issue_replaced_node"),
+        Some("issue_missing_node"),
         Some("issue_partial"),
         Some("issue_missing_repo"),
     ] {
@@ -1022,7 +1085,10 @@ async fn first_claim_obeys_issue_events_and_preserves_a_transient_read() {
             })
             .await
             .unwrap();
-        if matches!(mode, Some("issue_partial" | "issue_missing_repo")) {
+        if matches!(
+            mode,
+            Some("issue_partial" | "issue_missing_node" | "issue_missing_repo")
+        ) {
             assert_eq!(claimed.unwrap().id, job.id);
             assert_eq!(read(&h, "u1").await.issues, snap.issues);
         } else {

@@ -124,6 +124,8 @@ fn pr(number: u32, title: &str) -> StoredPr {
 
 fn issue(number: u32, title: &str) -> StoredIssue {
     StoredIssue {
+        node_id: Some(format!("I_{number}")),
+        membership_repository_id: Some(42),
         facts: IssueFacts {
             repo: repo("wallet-ui"),
             number,
@@ -937,6 +939,30 @@ fn closing_issues_are_judged_inputs_and_old_snapshots_load() {
     old.as_object_mut().expect("object").remove("linked_issues");
     let loaded: StoredPr = serde_json::from_value(old).expect("an old stored pull request loads");
     assert!(loaded.linked_issues.is_empty());
+}
+
+#[test]
+fn legacy_issue_snapshot_retains_display_without_renewable_access() {
+    let snap = snapshot(vec![], vec![issue(1, "Assigned")], vec![]);
+    for missing in [
+        &["node_id"][..],
+        &["membership_repository_id"],
+        &["node_id", "membership_repository_id"],
+    ] {
+        let mut document = serde_json::to_value(&snap).unwrap();
+        for field in missing {
+            document["issues"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(*field);
+        }
+        let stored = snapshot::readable(document).unwrap();
+        assert_eq!(stored.issues[0].facts, snap.issues[0].facts);
+        assert!(stored.issues[0].access.is_none());
+        if missing.contains(&"node_id") {
+            assert_eq!(stored.issues[0].membership_repository_id, Some(42));
+        }
+    }
 }
 
 /// An excluded author's item is never sent to the judge, even when its review is requested from the user, and

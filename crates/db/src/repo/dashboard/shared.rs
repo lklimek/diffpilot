@@ -2,9 +2,22 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-type SourceVersions = BTreeMap<String, u64>;
+#[derive(Clone, Debug)]
+struct PendingSource {
+    serial: u64,
+    edit: Option<Arc<IssueEdit>>,
+}
+
+#[derive(Debug)]
+struct IssueEdit {
+    repository: String,
+    floor: i64,
+    renewed: OnceLock<i64>,
+}
+
+type SourceVersions = BTreeMap<String, PendingSource>;
 #[derive(Default, Debug)]
 pub(in crate::repo) struct PendingDenials {
     serial: AtomicU64,
@@ -13,19 +26,26 @@ pub(in crate::repo) struct PendingDenials {
     flush: tokio::sync::Mutex<()>,
 }
 impl PendingDenials {
-    fn register(&self, tenant: &str, user: &str, sources: BTreeSet<String>) {
+    fn register(
+        &self,
+        tenant: &str,
+        user: &str,
+        sources: BTreeSet<String>,
+        edit: Option<&Arc<IssueEdit>>,
+    ) {
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-        self.sources
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry((tenant.into(), user.into()))
-            .or_default()
-            .extend(sources.into_iter().map(|key| (key, serial)));
+        let mut pending = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let local = pending.entry((tenant.into(), user.into())).or_default();
+        for key in sources {
+            // A coalesced earlier denial is independent of this edit.
+            let edit = edit.filter(|_| !local.contains_key(&key)).cloned();
+            local.insert(key, PendingSource { serial, edit });
+        }
     }
-    fn current(&self, tenant: &str, user: &str) -> SourceVersions {
-        let mut sources = self.local(tenant, user);
-        if let Some(serial) = self.sign_in(user) {
-            sources.insert(PrivateSource::SignIn.marker(), serial);
+    fn current(&self, tenant: &str, user: &str) -> BTreeSet<String> {
+        let mut sources: BTreeSet<_> = self.local(tenant, user).into_keys().collect();
+        if self.sign_in(user).is_some() {
+            sources.insert(PrivateSource::SignIn.marker());
         }
         sources
     }
@@ -48,7 +68,11 @@ impl PendingDenials {
         let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
         let scope = (tenant.into(), user.into());
         if let Some(keys) = sources.get_mut(&scope) {
-            keys.retain(|key, serial| written.get(key) != Some(serial));
+            keys.retain(|key, source| {
+                written
+                    .get(key)
+                    .is_none_or(|old| old.serial != source.serial)
+            });
             if keys.is_empty() {
                 sources.remove(&scope);
             }
@@ -81,9 +105,34 @@ impl Db {
         user: &str,
         sources: BTreeSet<String>,
     ) -> tokio::task::JoinHandle<Result<(), DbError>> {
-        self.pending_denials.register(tenant, user, sources);
+        self.pending_denials.register(tenant, user, sources, None);
         let (db, tenant, user) = (self.clone(), tenant.to_owned(), user.to_owned());
         tokio::spawn(async move { db.dashboard().flush_denials(&tenant, &user).await })
+    }
+
+    /// Fence the previous issue payload immediately. Only this edit can advance the
+    /// new payload's evidence, and only if its read did not overlap another denial.
+    pub fn queue_issue_change(
+        &self,
+        tenant: &str,
+        user: &str,
+        key: &ItemKey,
+        observation: Option<(i64, i64)>,
+    ) -> tokio::task::JoinHandle<Result<Option<i64>, DbError>> {
+        let edit = observation.map(|(repository, floor)| {
+            Arc::new(IssueEdit {
+                repository: PrivateSource::Repository(repository).marker(),
+                floor,
+                renewed: OnceLock::new(),
+            })
+        });
+        self.pending_denials
+            .register(tenant, user, [key.to_string()].into(), edit.as_ref());
+        let (db, tenant, user) = (self.clone(), tenant.to_owned(), user.to_owned());
+        tokio::spawn(async move {
+            db.dashboard().flush_denials(&tenant, &user).await?;
+            Ok(edit.and_then(|e| e.renewed.get().copied()))
+        })
     }
 }
 
@@ -287,8 +336,7 @@ impl Dashboard<'_> {
         }
         let sources = self.pending.local(tenant, user);
         if !sources.is_empty() {
-            self.record_source_denials(tenant, user, &sources.keys().cloned().collect())
-                .await?;
+            self.record_source_denials(tenant, user, &sources).await?;
             self.pending.committed(tenant, user, &sources);
         }
         Ok(())
@@ -314,12 +362,29 @@ impl Dashboard<'_> {
         &self,
         tenant: &str,
         user: &str,
-        sources: &std::collections::BTreeSet<String>,
+        sources: &SourceVersions,
     ) -> Result<(), DbError> {
         let mut tx = write_tx(self.pool).await?;
-        sqlx::query("INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id,user_id,item_key) SELECT ?,?,value FROM json_each(?)")
-            .bind(tenant).bind(user).bind(serde_json::to_string(sources)?).execute(&mut *tx).await?;
+        let sign_in = PrivateSource::SignIn.marker();
+        let mut renewals = BTreeMap::new();
+        for (key, source) in sources {
+            if let Some(edit) = &source.edit
+                && !sources.contains_key(&edit.repository)
+                && !sources.contains_key(&sign_in)
+                && latest_denial(&mut tx, tenant, user, &[key, &edit.repository, &sign_in]).await?
+                    <= edit.floor
+            {
+                renewals.insert(key.as_str(), edit);
+            }
+        }
+        let written = sqlx::query_as::<_, (String, i64)>("INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id,user_id,item_key) SELECT ?,?,value FROM json_each(?) RETURNING item_key,generation")
+            .bind(tenant).bind(user).bind(serde_json::to_string(&sources.keys().collect::<Vec<_>>())?).fetch_all(&mut *tx).await?;
         tx.commit().await?;
+        for (key, generation) in written {
+            if let Some(edit) = renewals.get(key.as_str()) {
+                edit.renewed.set(generation).ok();
+            }
+        }
         Ok(())
     }
 
@@ -496,7 +561,7 @@ impl Dashboard<'_> {
                     .iter()
                     .all(|(floor, keys)| {
                         keys.iter().all(|k| {
-                            !waiting.contains_key(k) && versions.get(k).is_none_or(|v| v <= floor)
+                            !waiting.contains(k) && versions.get(k).is_none_or(|v| v <= floor)
                         })
                     })
                     .then_some(answer)
@@ -582,6 +647,23 @@ async fn admitted_sources(
     )
 }
 
+async fn latest_denial(
+    tx: &mut Transaction<'static, Sqlite>,
+    tenant: &str,
+    user: &str,
+    keys: &[impl Serialize],
+) -> Result<i64, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(MAX(generation),0) FROM dashboard_private_pr_denials
+         WHERE tenant_id=? AND user_id=? AND item_key IN (SELECT value FROM json_each(?))",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(serde_json::to_string(&keys)?)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 pub(super) async fn sources_current(
     tx: &mut Transaction<'static, Sqlite>,
     pending: &PendingDenials,
@@ -590,17 +672,9 @@ pub(super) async fn sources_current(
     generation: i64,
     keys: &[String],
 ) -> Result<bool, DbError> {
-    let latest: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(generation),0) FROM dashboard_private_pr_denials
-         WHERE tenant_id=? AND user_id=? AND item_key IN (SELECT value FROM json_each(?))",
-    )
-    .bind(tenant)
-    .bind(user)
-    .bind(serde_json::to_string(&keys)?)
-    .fetch_one(&mut **tx)
-    .await?;
+    let latest = latest_denial(tx, tenant, user, keys).await?;
     let waiting = pending.current(tenant, user);
-    Ok(latest <= generation && keys.iter().all(|key| !waiting.contains_key(key)))
+    Ok(latest <= generation && keys.iter().all(|key| !waiting.contains(key)))
 }
 
 /// Check the floors of all original inputs in one database read and one pending-denial snapshot.
@@ -620,7 +694,7 @@ pub(super) async fn groups_current(
          WHERE d.generation>CAST(floor.key AS INTEGER))",
     ).bind(serde_json::to_string(groups)?).bind(tenant).bind(user).fetch_one(&mut **tx).await?;
     let waiting = pending.current(tenant, user);
-    Ok(!revoked && groups.values().flatten().all(|k| !waiting.contains_key(k)))
+    Ok(!revoked && groups.values().flatten().all(|k| !waiting.contains(k)))
 }
 
 /// Evidence captured at reservation, rechecked before releasing a prompt or publishing its result.

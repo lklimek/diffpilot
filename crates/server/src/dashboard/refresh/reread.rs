@@ -61,7 +61,9 @@ pub(super) fn reader_access(
             stored
                 .into_iter()
                 .flat_map(|snap| snap.issues.iter())
-                .filter_map(|issue| Some((issue.facts.repo.clone(), issue.access?.repository_id))),
+                .filter_map(|issue| {
+                    Some((issue.facts.repo.clone(), issue.membership_repository_id?))
+                }),
         ),
     )
 }

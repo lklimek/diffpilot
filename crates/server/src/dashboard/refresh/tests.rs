@@ -986,16 +986,41 @@ async fn full_scan_never_binds_discovered_issue_to_a_replacement_repository() {
         *w.gate.followup.lock().unwrap() = Some((kind, result));
         w.refreshed().await;
         assert!(w.gate.followup.lock().unwrap().is_none());
-        let (_, snap) = plugin::stored(&w).await;
-        let issue = snap
-            .issues
-            .iter()
-            .find(|i| i.facts.number == number)
-            .expect("discovered issue");
-        if kind == "state title body" {
-            assert_eq!(issue.facts.title, "Replacement");
+        let item = crate::github::work::ItemRef {
+            repo: repo(
+                "acme",
+                if number == 1187 {
+                    "platform"
+                } else {
+                    "consensus"
+                },
+            ),
+            number,
+        };
+        let mut items = event::EventItems::default();
+        items.issues.insert(
+            crate::dashboard::plugin::PrKey::new(&item.repo, number),
+            item,
+        );
+        for _ in 0..2 {
+            if kind == "state title body" {
+                *w.gate.followup.lock().unwrap() = Some((kind, result));
+            }
+            event::reread_items(
+                &w.state,
+                &alice(),
+                &items,
+                Default::default(),
+                tokio::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+            let (_, snap) = plugin::stored(&w).await;
+            assert!(
+                snap.issues.iter().all(|i| i.facts.number != number),
+                "{result}"
+            );
         }
-        assert!(issue.access.is_none(), "{result}");
     }
 }
 

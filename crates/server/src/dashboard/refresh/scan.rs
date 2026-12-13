@@ -451,30 +451,43 @@ pub(super) async fn scan<T: TokenSource>(
                 milestones.get(&item.repo).cloned().unwrap_or_default(),
                 private.iter().any(|repo| same_repo(repo, &item.repo)),
             );
+            issue.membership_repository_id = reach
+                .repository_ids
+                .get(&repo_name(&item.repo).to_ascii_lowercase())
+                .copied();
             if let Some(detail) = issue_details.found.remove(item) {
                 let detail = detail.filter(|d| d.state == "OPEN")?;
-                let same_issue = detail
-                    .id
-                    .as_ref()
-                    .is_some_and(|id| !id.is_empty() && Some(id) == candidate.node_id.as_ref());
+                if issue.node_id.as_deref().is_none_or(str::is_empty)
+                    || issue.membership_repository_id.is_none()
+                {
+                    if issue
+                        .node_id
+                        .as_ref()
+                        .zip(detail.id.as_ref())
+                        .is_some_and(|(a, b)| a != b)
+                        || issue
+                            .membership_repository_id
+                            .zip(detail.repository_id)
+                            .is_some_and(|(a, b)| a != b)
+                    {
+                        return None;
+                    }
+                    // Without a complete membership binding, retain only the discovered facts.
+                    return Some(issue);
+                }
                 issue = super::event::updated_issue(
                     &issue,
                     item,
                     detail,
                     issue_generation,
                     issue_started_at,
-                );
+                )?;
                 issue.access = issue.access.filter(|proof| {
                     use db::repo::dashboard::PrivateSource;
                     let id = proof.repository_id;
                     let revoked =
                         |marker: &str| versions.get(marker).is_some_and(|g| *g > issue_generation);
-                    same_issue
-                        && reach
-                            .repository_ids
-                            .get(&repo_name(&item.repo).to_ascii_lowercase())
-                            == Some(&id)
-                        && !revoked(&PrivateSource::SignIn.marker())
+                    !revoked(&PrivateSource::SignIn.marker())
                         && !revoked(&PrivateSource::Repository(id).marker())
                         && item.issue_key().is_some_and(|key| !revoked(key.as_str()))
                 });

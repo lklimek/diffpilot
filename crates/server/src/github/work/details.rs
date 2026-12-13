@@ -855,7 +855,8 @@ impl<T: TokenSource> WorkClient<T> {
                             detail.private = value["isPrivate"].as_bool().map(|p| p || value["visibility"] == "INTERNAL");
                             detail.repository_id = verified_repository_id(&value, &item.repo);
                             // An incomplete open identity cannot confirm a replacement or renew access.
-                            (detail.state == "CLOSED" || detail.repository_id.is_some())
+                            (detail.state == "CLOSED" || (detail.repository_id.is_some()
+                                && detail.id.as_deref().is_some_and(|id| !id.is_empty())))
                                 .then_some(Some(detail))
                         }),
                     Lookup::Value { .. } => None,

@@ -215,6 +215,12 @@ pub struct IssueAccess {
 /// An issue of the snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredIssue {
+    /// GitHub issue node selected by membership discovery.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Repository independently confirmed by the membership scan.
+    #[serde(default)]
+    pub membership_repository_id: Option<i64>,
     /// Scoring facts.
     pub facts: IssueFacts,
     /// From a private repository, as far as the scan saw (pull request details tell a repository's privacy).
@@ -347,11 +353,24 @@ pub(crate) fn readable(document: Value) -> Option<Snapshot> {
         );
         return None;
     }
-    serde_json::from_value(document)
+    let mut snapshot: Snapshot = serde_json::from_value(document)
         .inspect_err(|error| {
             tracing::warn!(%error, "stored dashboard snapshot is unreadable; shown as none until the next refresh");
         })
-        .ok()
+        .ok()?;
+    for issue in &mut snapshot.issues {
+        let has_node = issue.node_id.as_deref().is_some_and(|id| !id.is_empty());
+        if !has_node {
+            // A legacy repository ID can still revoke an outstanding send.
+            issue.membership_repository_id = issue
+                .membership_repository_id
+                .or_else(|| issue.access.map(|proof| proof.repository_id));
+        }
+        issue.access = issue
+            .access
+            .filter(|p| has_node && issue.membership_repository_id == Some(p.repository_id));
+    }
+    Some(snapshot)
 }
 
 /// The configured repositories and owners the token could not see at the latest scan (Settings marks).
