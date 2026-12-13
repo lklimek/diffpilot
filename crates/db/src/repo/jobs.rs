@@ -398,6 +398,29 @@ fn carry_judge_usage(row: &SqliteRow, result: &mut JobResult) -> Result<(), DbEr
     Ok(())
 }
 
+fn interrupted_result(
+    row: &SqliteRow,
+    job: JobId,
+    attempt: u32,
+    next: JobState,
+    message: &str,
+    judge: bool,
+) -> Result<Option<JobResult>, DbError> {
+    let outcome = match next {
+        JobState::Cancelled => JobOutcome::Cancelled,
+        JobState::Failed => JobOutcome::Failed {
+            kind: JobFailureKind::Internal,
+            message: message.to_owned(),
+        },
+        _ => return Ok(None),
+    };
+    let mut result = server_result(job, attempt, outcome);
+    if judge {
+        carry_judge_usage(row, &mut result)?;
+    }
+    Ok(Some(result))
+}
+
 async fn cancel_waiting(
     tx: &mut SqliteConnection,
     job: JobId,
@@ -1390,21 +1413,7 @@ impl Jobs<'_> {
                 })
                 .map_err(|_| DbError::Conflict)?;
             let judge = row.try_get::<&str, _>("kind")? == JobKind::JudgeWork.as_str();
-            let mut result = match next {
-                JobState::Cancelled => Some(server_result(job, attempt, JobOutcome::Cancelled)),
-                JobState::Failed => Some(server_result(
-                    job,
-                    attempt,
-                    JobOutcome::Failed {
-                        kind: JobFailureKind::Internal,
-                        message: RUNNER_LOST_MESSAGE.to_owned(),
-                    },
-                )),
-                _ => None,
-            };
-            if judge && let Some(result) = &mut result {
-                carry_judge_usage(row, result)?;
-            }
+            let result = interrupted_result(row, job, attempt, next, RUNNER_LOST_MESSAGE, judge)?;
             sqlx::query(
                 "UPDATE jobs SET state = ?1, result = CASE WHEN ?2 IS NULL AND kind = 'judge_work' THEN result ELSE ?2 END,
                      finished_at = ?3, lease_expires_at = NULL,
@@ -1496,21 +1505,8 @@ impl Jobs<'_> {
             })
             .map_err(|_| DbError::Conflict)?;
         let judge = row.try_get::<&str, _>("kind")? == JobKind::JudgeWork.as_str();
-        let mut result = match next {
-            JobState::Cancelled => Some(server_result(job, attempt, JobOutcome::Cancelled)),
-            JobState::Failed => Some(server_result(
-                job,
-                attempt,
-                JobOutcome::Failed {
-                    kind: JobFailureKind::Internal,
-                    message: CONTEXT_UNPREPARED_MESSAGE.to_owned(),
-                },
-            )),
-            _ => None,
-        };
-        if judge && let Some(result) = &mut result {
-            carry_judge_usage(&row, result)?;
-        }
+        let result =
+            interrupted_result(&row, job, attempt, next, CONTEXT_UNPREPARED_MESSAGE, judge)?;
         sqlx::query(
             "UPDATE jobs SET state = ?1, result = CASE WHEN ?2 IS NULL AND kind = 'judge_work' THEN result ELSE ?2 END,
                  finished_at = ?3, lease_expires_at = NULL, job_token_hash = NULL
