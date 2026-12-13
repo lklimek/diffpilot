@@ -95,6 +95,8 @@ async fn paid_scan_rechecks_targets_with_unknown_repository_visibility() {
         ("legacy", "granted", true, true),
         ("unbound", "repo_denied", true, false),
         ("classified", "repo_denied", false, true),
+        ("denial_only", "repo_denied", true, false),
+        ("denial_only", "granted", true, true),
         ("no_current_visibility", "omitted", true, false),
         ("private", "repo_denied", false, true),
         ("internal", "repo_denied", false, true),
@@ -110,10 +112,17 @@ async fn paid_scan_rechecks_targets_with_unknown_repository_visibility() {
         pr.confirmed_public = matches!(binding, "public" | "unbound_public");
         pr.repository_id = matches!(binding, "private" | "public").then_some(42);
         pr.internal_repository_id = (binding == "internal").then_some(42);
-        pr.denial_repository_id =
-            matches!(binding, "classified" | "legacy" | "no_current_visibility").then_some(42);
-        pr.denial_repository_class =
-            matches!(binding, "classified" | "no_current_visibility").then(|| "PRIVATE".into());
+        pr.partial_repository_id = (binding == "classified").then_some(42);
+        pr.denial_repository_id = matches!(
+            binding,
+            "classified" | "denial_only" | "legacy" | "no_current_visibility"
+        )
+        .then_some(42);
+        pr.denial_repository_class = matches!(
+            binding,
+            "classified" | "denial_only" | "no_current_visibility"
+        )
+        .then(|| "PRIVATE".into());
         pr.private_observed_at = (binding == "unbound_public")
             .then(|| snap.scanned_at - super::SignedDuration::from_secs(601));
         github.queries.lock().unwrap().clear();

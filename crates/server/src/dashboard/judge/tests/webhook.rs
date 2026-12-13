@@ -2422,7 +2422,15 @@ async fn reread_compares_visibility_to_the_last_verified_repository_identity() {
             if mode == missing || mode == Some("child") {
                 let stored = read(&h, "u2").await;
                 let partial = &stored.pull_requests[0];
-                assert_eq!(partial.denial_repository_id, Some(42));
+                assert_eq!(
+                    partial.denial_repository_id,
+                    Some(42),
+                    "{first:?} / {mode:?}"
+                );
+                if mode == missing {
+                    assert!(partial.auto_judge_blocked);
+                    assert!(partial.partial_repository_id.is_none());
+                }
                 assert!(
                     partial.repository_id.is_none() && partial.internal_repository_id.is_none()
                 );
