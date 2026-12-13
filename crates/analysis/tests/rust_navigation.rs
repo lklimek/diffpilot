@@ -237,6 +237,58 @@ fn explicitly_self_typed_parameter_resolves_the_inherent_owner() {
 }
 
 #[test]
+fn explicitly_self_typed_local_resolves_the_inherent_owner() {
+    for (receiver, annotation) in [
+        ("self", "Wallet"),
+        ("self", "Self"),
+        ("&self", "&Self"),
+        ("&mut self", "&mut Self"),
+    ] {
+        let source = format!(
+            "struct Wallet;\nimpl Wallet {{\n fn open({receiver}) {{}}\n fn forward(input: {annotation}) {{ let value: {annotation} = input; value.open(); }}\n}}"
+        );
+        let target = precise_target(&source, "open();").expect(annotation);
+        assert_eq!((target.label.as_str(), target.line), ("Wallet::open", 3));
+    }
+}
+
+#[test]
+fn explicitly_self_typed_local_requires_its_own_inherent_impl() {
+    let source = r#"struct Wallet<T = bool>(T);
+trait Open: Sized { fn open(self); }
+impl Open for Wallet<u8> { fn open(self) {} }
+impl Wallet {
+    fn open(self) {}
+    fn plain(input: Self) { let value: Self = input; value.open(); } // control
+    fn outer() {
+        fn inner(input: Wallet) { let value: Self = input; value.open(); } // inner
+        trait Local: Open { fn run(input: Self) { let value: Self = input; value.open(); } } // trait
+    }
+    #[rewrite]
+    fn rewritten(input: Self) { let value: Self = input; value.open(); } // macro
+    fn rewritten_binding(input: Self) { #[rewrite] let value: Self = input; value.open(); } // binding
+}
+impl Wallet<u8> {
+    fn run(input: Self) { let value: Self = input; value.open(); } // specialized
+}"#;
+    assert_eq!(
+        precise_target(source, "open(); } // control")
+            .unwrap()
+            .label,
+        "Wallet::open"
+    );
+    for marker in [
+        "open(); } // inner",
+        "open(); } } // trait",
+        "open(); } // macro",
+        "open(); } // binding",
+        "open(); } // specialized",
+    ] {
+        assert!(precise_target(source, marker).is_none(), "{marker}");
+    }
+}
+
+#[test]
 fn explicitly_self_typed_parameter_keeps_trait_and_specialization_uncertainty() {
     let source = r#"struct Wallet<T = bool>(T);
 trait Open { fn open(self); }

@@ -1060,9 +1060,7 @@ fn value_scopes<'a, 'tree: 'a>(
         .take_while(|n| n.kind() != "mod_item")
         .map(move |scope| {
             let visible = locals_visible;
-            if (scope.kind().ends_with("_item") || scope.kind() == "associated_type")
-                && associated_container(scope).is_none()
-            {
+            if item_scope(scope) && associated_container(scope).is_none() {
                 locals_visible = false;
             }
             (scope, visible)
@@ -1263,7 +1261,8 @@ fn receiver_type<'tree>(
         ) {
             return None;
         }
-        let gate = attached(work, binding, s);
+        let attributes = item_attributes(work, binding, s);
+        let gate = attributes.membership;
         if gate == Gate::Inactive {
             return Some(gate);
         }
@@ -1276,8 +1275,13 @@ fn receiver_type<'tree>(
         }
         let ty = binding.child_by_field_name("type")?;
         let form = Receiver::from_type(work, ty);
-        let ty = if binding.kind() == "parameter" && receiver::is_self_type(ty, s) {
-            associated_container(binding.parent()?.parent()?)
+        let ty = if matches!(binding.kind(), "parameter" | "let_declaration")
+            && attributes.expansion == Expansion::None
+            && receiver::is_self_type(ty, s)
+        {
+            ancestors(work, binding)
+                .find(|scope| item_scope(*scope))
+                .and_then(associated_container)
                 .filter(|item| {
                     item.kind() == "impl_item" && item.child_by_field_name("trait").is_none()
                 })
@@ -1615,6 +1619,10 @@ fn definition(
         documentation: docs(work, node, s),
     })
 }
+fn item_scope(node: Node<'_>) -> bool {
+    node.kind().ends_with("_item") || node.kind() == "associated_type"
+}
+
 fn associated_container(node: Node<'_>) -> Option<Node<'_>> {
     node.parent()?
         .parent()
