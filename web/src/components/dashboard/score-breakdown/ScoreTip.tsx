@@ -1,3 +1,4 @@
+import { awaitingLanguage } from "../../../api/dashboard-judgement";
 import type { WorkItem } from "../../../api/generated/types";
 import { dayText, pointsText } from "../common/format";
 import { partLabel } from "./parts";
@@ -11,6 +12,12 @@ export function scoreHeadline(item: WorkItem): string {
     return `Provisional ~${points}: computed parts and fixed estimates; the LLM has not judged this item yet`;
   }
   if (item.score.state === "provisional") {
+    if (awaitingLanguage(item.judgement?.state)) {
+      return `Provisional ~${points} with points from an assessment in another language`;
+    }
+    if (item.judgement?.state === "current") {
+      return `Provisional ~${points} with a current assessment and local estimates`;
+    }
     const since = item.llm ? ` since the ${dayText(item.llm.judged_at)} judgement` : "";
     return `Provisional ~${points}: changed${since}; LLM parts are carried over until re-judged`;
   }

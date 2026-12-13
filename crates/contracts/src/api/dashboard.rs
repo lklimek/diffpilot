@@ -53,7 +53,7 @@ pub struct DashboardSummary {
 pub struct StatusCounts {
     /// Items judged against older facts or an older prompt, including those being re-judged.
     pub outdated: u32,
-    /// Items never judged, including queued and capped items.
+    /// Items awaiting an initial assessment or an assessment in the reader's language.
     pub not_judged: u32,
     /// Items in repositories without live webhook updates.
     pub not_live: u32,
@@ -86,6 +86,10 @@ pub struct Judgement {
 pub enum JudgementState {
     /// The judged facts and prompt are current.
     Current,
+    /// Compatible points are available, but an assessment in the reader's selected language is missing.
+    NeedsAssessment,
+    /// A ranking is preparing the requested assessment in the reader's language.
+    Localizing,
     /// The facts or prompt changed since the judgement.
     Outdated,
     /// A live ranking can judge this previously unjudged item.
@@ -536,6 +540,15 @@ pub const MAX_SNOOZE_DAYS: u32 = 365;
 pub struct SnoozeRequest {
     /// Days from now, 1 to [`MAX_SNOOZE_DAYS`].
     pub days: u32,
+}
+
+/// Query of `POST /api/v1/dashboard/items/{key}/rejudge`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct RejudgeQuery {
+    /// Request the selected language. A current answer satisfies this request without another send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub localize: Option<bool>,
 }
 
 /// Query of `GET /api/v1/dashboard`.

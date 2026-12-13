@@ -1,3 +1,4 @@
+import { awaitingLanguage } from "../../../api/dashboard-judgement";
 import type { WorkItem } from "../../../api/generated/types";
 import { ProvenanceTag } from "../../section/ProvenanceTag";
 import { Tooltip } from "../../tooltip/Tooltip";
@@ -44,7 +45,7 @@ export function ScoreBreakdown({ item, now }: { item: WorkItem; now: Date }) {
           </thead>
           <tbody className="[&_td]:border-b [&_td]:border-border [&_td]:px-2 [&_td]:py-1 [&_td]:align-top">
             {item.score.parts.map((part) => {
-              const source = sourceView(part, judgedOn);
+              const source = sourceView(part, judgedOn, awaitingLanguage(item.judgement?.state));
               const tenths = part.points_tenths;
               return (
                 <tr key={part.component} data-part={part.component}>

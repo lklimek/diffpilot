@@ -28,7 +28,7 @@ export interface SourceView {
 }
 
 /** Source of a part as text: who decided it and how final it is (every part names its source, ADR-016). */
-export function sourceView(part: ScorePart, judgedOn: string | null): SourceView {
+export function sourceView(part: ScorePart, judgedOn: string | null, awaitingLanguage = false): SourceView {
   if (part.source === "not_applicable") {
     return { llm: false, note: "not applicable", tip: "Does not apply to this kind of item; it adds 0." };
   }
@@ -54,7 +54,9 @@ export function sourceView(part: ScorePart, judgedOn: string | null): SourceView
     return {
       llm: true,
       note: `${from}provisional`,
-      tip: "Judged by the LLM before the item changed; carried over until the LLM judges it again.",
+      tip: awaitingLanguage
+        ? "Provisional points from an assessment in another language."
+        : "Judged by the LLM before the item changed; carried over until the LLM judges it again.",
     };
   }
   if (part.status === "overridden") {

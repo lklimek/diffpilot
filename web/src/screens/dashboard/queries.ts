@@ -4,6 +4,7 @@ import { useMutationState } from "@tanstack/react-query";
 // re-judgement (v1.4 C2) and the browser's time zone on the first visit (R6b).
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { judgementRunning } from "../../api/dashboard-judgement";
 import { ApiError, api } from "../../api/client";
 import type { DashboardSummary, PrRef, RefreshId, RefreshStatus, WorkItem } from "../../api/generated/types";
 
@@ -159,7 +160,7 @@ export function useDashboardItems(revision: string | undefined, hasSnapshot: boo
     enabled: revision !== undefined && hasSnapshot,
     placeholderData: (previous) => previous,
     refetchInterval: (query) =>
-      query.state.data?.items.some(({ judgement }) => judgement?.state === "judging")
+      query.state.data?.items.some(({ judgement }) => judgementRunning(judgement?.state))
         ? 5_000
         : SUMMARY_REFETCH_MS,
   });
@@ -290,7 +291,8 @@ export function useRejudgeItem() {
   const pendingKeys = usePendingKeys("rejudge-item");
   const mutation = useMutation({
     mutationKey: ["rejudge-item"],
-    mutationFn: ({ key }: { key: string }) => api.rejudgeDashboardItem(key),
+    mutationFn: ({ key, localize }: { key: string; localize?: boolean }) =>
+      api.rejudgeDashboardItem(key, localize),
     onError: setError,
     onSuccess: () => {
       setError(null);

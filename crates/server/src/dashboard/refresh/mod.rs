@@ -245,9 +245,10 @@ pub(crate) async fn rejudge(
     state: &AppState,
     scope: &Scope,
     key: &ItemKey,
+    localize: bool,
 ) -> Result<(), judge::RejudgeError> {
     let _writer = state.dashboard.readers().writer(scope).await;
-    if judge::request_rejudge(state, scope, key).await? {
+    if judge::request_rejudge(state, scope, key, localize).await? {
         state.dashboard.readers().queue_rejudge(scope, key.clone());
         rank_pending_locked(state, scope, RankMode::Rejudge).await?;
     }

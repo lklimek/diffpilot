@@ -1,4 +1,5 @@
 import { HttpResponse } from "msw";
+import { requestedJudgement } from "../../api/dashboard-judgement";
 import type {
   DashboardEvent,
   ExcludedItem,
@@ -563,7 +564,7 @@ function withV14(view: Base): Base {
     const started = rejudgedAt.get(item.key);
     if (started === undefined || !row.judgement) return row;
     if (now < started + SCRIPT_STEP_MS)
-      return { ...row, judgement: { ...row.judgement, state: "judging" as const } };
+      return { ...row, judgement: { ...row.judgement, state: requestedJudgement(row.judgement.state) } };
     const judged_at = new Date(started + SCRIPT_STEP_MS).toISOString();
     const llm = row.llm ?? item.llm;
     return {
@@ -681,7 +682,9 @@ export const rejudgeItem = route("rejudgeDashboardItem", ({ params, request }) =
   if (!item) return apiError(404, "not_found", "This item is no longer in your list.");
   if (scenarioName === "v14-rejudge-error")
     return apiError(503, "unavailable", "LLM ranking is unavailable.");
-  if (item.judgement?.state !== "outdated")
+  if (new URL(request.url).searchParams.get("localize") === "true" && item.judgement?.state === "current")
+    return new HttpResponse(null, { status: 202 });
+  if (item.judgement?.state !== "outdated" && item.judgement?.state !== "needs_assessment")
     return apiError(409, "conflict", "This item has no outdated judgement.");
   rejudgedAt.set(item.key, Date.now());
   return new HttpResponse(null, { status: 202 });

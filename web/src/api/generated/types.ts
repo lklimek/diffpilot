@@ -5019,7 +5019,7 @@ outdated_because: OutdatedBecause | null, };
 /**
  * Whether an item has a current judgement or is waiting for one.
  */
-export type JudgementState = "current" | "outdated" | "queued" | "judging" | "not_judged" | "capped";
+export type JudgementState = "current" | "needs_assessment" | "localizing" | "outdated" | "queued" | "judging" | "not_judged" | "capped";
 
 /**
  * Reasons to revoke a local virtual key; none authorizes upstream revoke.
@@ -7532,6 +7532,15 @@ log: Array<string>, };
 export type RefreshTrigger = "manual" | "scheduled" | "automatic";
 
 /**
+ * Query of `POST /api/v1/dashboard/items/{key}/rejudge`.
+ */
+export type RejudgeQuery = {
+/**
+ * Request the selected language. A current answer satisfies this request without another send.
+ */
+localize?: boolean, };
+
+/**
  * One piece of related work.
  */
 export type RelatedWork = {
@@ -8609,7 +8618,7 @@ export type StatusCounts = {
  */
 outdated: number,
 /**
- * Items never judged, including queued and capped items.
+ * Items awaiting an initial assessment or an assessment in the reader's language.
  */
 not_judged: number,
 /**

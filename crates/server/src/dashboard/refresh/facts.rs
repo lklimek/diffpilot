@@ -227,17 +227,17 @@ pub(super) fn pr(
             .as_deref()
             .is_some_and(|login| !scanned(login) && !is_bot_actor(rules, a))
     });
-    let ci = classify_ci(
-        rollup(
-            detail
-                .commits
-                .nodes
-                .first()
-                .and_then(|n| n.commit.status_check_rollup.as_ref()),
-        )
-        .as_ref(),
-        |check| rules.is_ignored_check(&item.repo, check),
+    let raw_rollup = rollup(
+        detail
+            .commits
+            .nodes
+            .first()
+            .and_then(|n| n.commit.status_check_rollup.as_ref()),
     );
+    let raw_ci = classify_ci(raw_rollup.as_ref(), |_| false).effective;
+    let ci = classify_ci(raw_rollup.as_ref(), |check| {
+        rules.is_ignored_check(&item.repo, check)
+    });
     let default_branch = detail
         .base_repository
         .as_ref()
@@ -276,6 +276,17 @@ pub(super) fn pr(
     let changes_requested_by_bot = latest
         .iter()
         .any(|(login, _, _, bot)| *bot && changes_requested_by.contains(&name(login)));
+    let repository = detail.base_repository.as_ref();
+    let visibility = repository.and_then(|r| r.visibility_for(&item.repo));
+    let identity = repository.and_then(|r| r.github_id()).filter(|id| *id > 0);
+    let repository_id =
+        identity.filter(|_| !detail.incomplete && matches!(visibility, Some("PUBLIC" | "PRIVATE")));
+    let internal_repository_id = identity.filter(|_| visibility == Some("INTERNAL"));
+    let confirmed_public = !detail.incomplete && visibility == Some("PUBLIC");
+    let mut milestones = context.milestones;
+    if !confirmed_public || milestones.public_repository_id != repository_id {
+        milestones.public_repository_id = None;
+    }
     let facts = PrFacts {
         repo: item.repo.clone(),
         number: item.number,
@@ -294,7 +305,7 @@ pub(super) fn pr(
         dependents,
         stacked_on,
         milestone_context: if matches!(milestone, Milestone::Assigned(_)) {
-            context.milestones
+            milestones
         } else {
             MilestoneContext::default()
         },
@@ -368,6 +379,12 @@ pub(super) fn pr(
             .and_then(|repo| crate::github::work::parse_repo(&repo.name_with_owner)),
         base_sha: detail.base_ref_oid.as_deref().map(name),
         created_at: detail.created_at,
+        repository_id,
+        internal_repository_id,
+        private_watermark: None,
+        private_observed_at: None,
+        confirmed_public,
+        raw_ci: Some(raw_ci),
         ci_red: ci.red.iter().map(|c| name(c)).collect(),
         ci_pending: ci.pending.iter().map(|c| name(c)).collect(),
         ci_ignored: ci.ignored_not_passing.iter().map(|c| name(c)).collect(),
@@ -725,6 +742,39 @@ mod tests {
     }
 
     #[test]
+    fn only_a_confirmed_public_repository_can_share_a_cross_repository_batch() {
+        let mut data = node();
+        data["baseRepository"] =
+            serde_json::json!({"nameWithOwner": "acme/platform", "isPrivate": false});
+        let mut detail: PullDetail = serde_json::from_value(data).expect("PR detail");
+        for (visibility, private, public) in [
+            (None, false, false),
+            (Some("PUBLIC"), false, true),
+            (Some("INTERNAL"), false, false),
+            (Some("PRIVATE"), true, false),
+            (Some("PUBLIC"), true, false),
+        ] {
+            let repo = detail.base_repository.as_mut().expect("base repository");
+            repo.visibility = visibility.map(str::to_owned);
+            repo.is_private = private;
+            assert_eq!(stored(&detail).confirmed_public, public);
+        }
+    }
+
+    #[test]
+    fn incomplete_alias_preserves_reader_facts_without_public_or_private_cache_evidence() {
+        for (visibility, private) in [("PUBLIC", false), ("PRIVATE", true)] {
+            let mut data = node();
+            data["baseRepository"] = serde_json::json!({"nameWithOwner": "acme/platform", "isPrivate": private, "visibility": visibility, "fullDatabaseId": 43});
+            let mut detail: PullDetail = serde_json::from_value(data).unwrap();
+            detail.incomplete = true;
+            let pr = stored(&detail);
+            assert_eq!(pr.facts.title, detail.title);
+            assert!(!pr.confirmed_public && pr.repository_id.is_none());
+        }
+    }
+
+    #[test]
     fn effective_ci_turns_green_under_an_ignored_failure() {
         let mut answer = node();
         answer["mergeStateStatus"] = "UNSTABLE".into();
@@ -746,6 +796,10 @@ mod tests {
         assert_eq!(
             stored(&detail).facts.ci,
             crate::dashboard::score::CiEffective::Green
+        );
+        assert_eq!(
+            stored(&detail).raw_ci,
+            Some(crate::dashboard::score::CiEffective::Red)
         );
         assert_eq!(stored(&detail).ci_red, Vec::<String>::new());
     }

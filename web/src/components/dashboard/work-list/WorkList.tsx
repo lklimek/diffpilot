@@ -7,6 +7,7 @@ import type {
   WorkItem,
   StatusCounts,
 } from "../../../api/generated/types";
+import { awaitingLanguage, judgementRunning } from "../../../api/dashboard-judgement";
 import { AlarmRow } from "../alarm-row/AlarmRow";
 import { TIER_RULE, tierName } from "../common/format";
 import type { Navigate } from "../common/navigate";
@@ -47,7 +48,7 @@ interface WorkListProps {
   guideOrigin?: string;
   onWake?: (key: string) => void;
   wakingKeys?: string[];
-  onRejudge?: (key: string) => void;
+  onRejudge?: (key: string, localize: boolean) => void;
   rejudgingKeys?: string[];
   rankingNotice?: string | null;
   usageHref?: string;
@@ -151,7 +152,11 @@ export function WorkList({
   const [status, setStatus] = useState<WorkStatus>("all");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [cursor, setCursor] = useState<string | null>(null);
-  const [lastRejudge, setLastRejudge] = useState<{ key: string; judgedAt: string | null }>();
+  const [lastRejudge, setLastRejudge] = useState<{
+    key: string;
+    judgedAt: string | null;
+    localize: boolean;
+  }>();
   /** Focus targets of the rows for `j`/`k`: a row's expander, an alarm's frame. */
   const targets = useRef(new Map<string, HTMLElement>());
   const titleId = useId();
@@ -171,16 +176,21 @@ export function WorkList({
   const alarms = groupItems(items).alarms;
   const { tiers, notJudged } = groupItems(shown);
   const rows = [...alarms, ...tiers.flatMap((group) => group.items), ...notJudged];
-  const rejudging = items.filter(
-    ({ key, judgement }) => rejudgingKeys.includes(key) || judgement?.state === "judging",
-  ).length;
+  const running = items.filter(
+    ({ key, judgement }) => rejudgingKeys.includes(key) || judgementRunning(judgement?.state),
+  );
+  const localizing = running.some(({ judgement }) => awaitingLanguage(judgement?.state));
   const lastItem = lastRejudge && items.find(({ key }) => key === lastRejudge.key);
   const updated =
-    lastItem?.judgement?.state === "current" && lastItem.judgement.judged_at !== lastRejudge?.judgedAt;
-  const judgementAnnouncement = rejudging
-    ? `Re-judging ${rejudging} ${rejudging === 1 ? "item" : "items"}.`
+    lastRejudge &&
+    lastItem?.judgement?.state === "current" &&
+    (lastRejudge.localize || lastItem.judgement.judged_at !== lastRejudge.judgedAt);
+  const judgementAnnouncement = running.length
+    ? `${localizing ? "Assessing" : "Re-judging"} ${running.length} ${running.length === 1 ? "item" : "items"}.`
     : updated
-      ? `Re-judged ${lastItem.title}.`
+      ? lastRejudge.localize
+        ? `Assessment ready for ${lastItem.title}.`
+        : `Re-judged ${lastItem.title}.`
       : null;
   const count = (kind: ItemKind) => items.filter((item) => item.kind === kind).length;
   const filterBy =
@@ -254,8 +264,9 @@ export function WorkList({
     onRejudge:
       onRejudge &&
       (() => {
-        setLastRejudge({ key: item.key, judgedAt: item.judgement?.judged_at ?? null });
-        onRejudge(item.key);
+        const localize = item.judgement?.state === "needs_assessment";
+        setLastRejudge({ key: item.key, judgedAt: item.judgement?.judged_at ?? null, localize });
+        onRejudge(item.key, localize);
       }),
     rejudging: rejudgingKeys.includes(item.key),
     usageHref,

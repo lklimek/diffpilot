@@ -1265,6 +1265,7 @@ fn excluded_author_items_are_left_out_whatever_their_relation() {
 fn context(tags: Option<&[&str]>, titles: Option<&[&str]>) -> MilestoneContext {
     let own = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
     MilestoneContext {
+        public_repository_id: None,
         release_tags: tags.map(own),
         milestone_titles: titles.map(own),
     }

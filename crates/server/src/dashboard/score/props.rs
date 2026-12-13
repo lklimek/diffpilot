@@ -68,6 +68,7 @@ fn milestone() -> impl Strategy<Value = (Milestone, MilestoneContext)> {
         (
             m,
             MilestoneContext {
+                public_repository_id: None,
                 release_tags,
                 milestone_titles,
             },

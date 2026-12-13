@@ -109,7 +109,7 @@
           "minimum": 0
         },
         "not_judged": {
-          "description": "Items never judged, including queued and capped items.",
+          "description": "Items awaiting an initial assessment or an assessment in the reader's language.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0

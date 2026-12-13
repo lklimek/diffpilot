@@ -50,6 +50,7 @@ pub(super) enum Source<'a> {
 #[derive(Clone, Debug)]
 pub(super) struct Candidate<'a> {
     pub source: Source<'a>,
+    pub neutral: Option<super::shared::Neutral>,
     /// Scored without a judgement.
     pub scored: Scored,
     /// The judge input (without `previous`).
@@ -142,6 +143,7 @@ pub(super) fn candidates(snapshot: &Snapshot, language: LlmLanguage) -> Vec<Cand
             };
             let fingerprint = fingerprint(&item, &scored, language);
             Candidate {
+                neutral: None,
                 source,
                 scored,
                 item,
@@ -526,4 +528,61 @@ fn references(text: &str, repo: &RepoRef, number: u32) -> Option<usize> {
                 .map(|(at, _)| at)
         })
         .min()
+}
+
+/// Only repository facts visible in the requesting user's PR scan may enter a shared batch.
+pub(super) fn neutral_pr(
+    stored: &StoredPr,
+    key: &ItemKey,
+    release_context: Option<String>,
+) -> JudgeItem {
+    use ScoreComponent::{BlockedPenalty, ChangeImpact, Completion, DefectSeverity, UrgencyBonus};
+    let pr = &stored.facts;
+    let place = place(&pr.repo).to_ascii_lowercase();
+    let mut asks = vec![
+        DefectSeverity,
+        ChangeImpact,
+        Completion,
+        UrgencyBonus,
+        BlockedPenalty,
+    ];
+    if release_context.is_some() {
+        asks.push(ScoreComponent::MilestoneBonus);
+    }
+    JudgeItem {
+        key: key.clone(),
+        id: format!("{place}#{}", pr.number),
+        kind: ItemKind::Pr,
+        facts: JudgeFacts {
+            title: pr.title.clone(),
+            text: excerpt(&pr.body, EXCERPT_CHARS),
+            place,
+            author: pr.author.clone(),
+            labels: sorted(pr.labels.clone()),
+            draft: pr.is_draft,
+            ci: stored.raw_ci.map(wire),
+            mergeable: Some(wire(pr.mergeable)),
+            review_decision: pr.review_decision.map(wire),
+            unresolved_threads: Some(thread_class(pr.unresolved_threads)),
+            base_branch: pr.base_ref.clone(),
+            targets_default_branch: pr
+                .base_ref
+                .as_ref()
+                .zip(pr.default_branch.as_ref())
+                .map(|(a, b)| a == b),
+            milestone: milestone_title(&pr.milestone),
+            release_context,
+            change_size: size_class(pr),
+            ..JudgeFacts::default()
+        },
+        known: Vec::new(),
+        asks,
+        asks_eligibility: false,
+        eligibility: Eligibility {
+            eligible: true,
+            reason: "Repository assessment; eligibility is evaluated by the dashboard.".into(),
+        },
+        previous: None,
+        suggested_merges: Vec::new(),
+    }
 }

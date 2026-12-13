@@ -887,6 +887,38 @@ async fn invalid_logins_and_repositories_never_reach_a_search() {
     );
 }
 
+#[tokio::test]
+async fn public_catalogue_requires_matching_identity_and_visibility_on_the_catalogue_read() {
+    let server = MockServer::start().await;
+    let client = mock_client(&server);
+    for (visibility, name, id, next, ok) in [
+        ("PUBLIC", "acme/app", 41, false, true),
+        ("PRIVATE", "acme/app", 41, false, false),
+        ("INTERNAL", "acme/app", 41, false, false),
+        ("PUBLIC", "acme/redirect", 41, false, false),
+        ("PUBLIC", "acme/app", 99, false, false),
+        ("PUBLIC", "acme/app", 41, true, false),
+    ] {
+        let source = json!({"nameWithOwner":name,"fullDatabaseId":id,"visibility":visibility,"isPrivate":visibility=="PRIVATE",
+            "releases":{"pageInfo":{"hasNextPage":next},"nodes":[{"tagName":"stable","isDraft":false,"isPrerelease":false},{"tagName":"draft","isDraft":true,"isPrerelease":false}]},
+            "milestones":{"pageInfo":{"hasNextPage":false},"nodes":[{"title":"shipping"}]}});
+        let _only = Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"a0":source}})))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let result = client
+            .public_catalogue(&repo("acme/app"), 41)
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            ok.then(|| (vec!["stable".to_owned()], vec!["shipping".to_owned()]))
+        );
+    }
+}
+
 /// A client of a wiremock server, for answers the fake cannot produce.
 fn mock_client(server: &MockServer) -> WorkClient<TestTokens> {
     WorkClient::new(
@@ -1210,6 +1242,77 @@ async fn mention_query_is_light_and_q2_excludes_review_bodies() {
     );
     let discussion = fake.client().pull_discussions(&[key]).await.unwrap();
     assert_eq!(discussion.found.len(), 1);
+}
+
+#[tokio::test]
+async fn q2_reports_only_explicit_source_scoped_absences() {
+    let mock = MockServer::start().await;
+    let rows: Vec<_> = (1..=7)
+        .map(|n| ItemRef::new("acme", "wallet-ui", n).unwrap())
+        .collect();
+    let data = json!({"a0":null,"a1":{"pullRequest":null},"a2":{},"a3":null,"a4":null,"a5":null});
+    let errors = json!([
+        {"type":"FORBIDDEN","path":["a1","pullRequest"]},
+        {"type":"NOT_FOUND","path":["a3"]},
+        {"type":"FORBIDDEN","path":["a4","pullRequest","milestone"]},
+        {"type":"RATE_LIMITED","path":["a5"]}
+    ]);
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":data,"errors":errors})),
+        )
+        .mount(&mock)
+        .await;
+    let read = mock_client(&mock).reread_pulls(&rows).await;
+    assert_eq!(
+        read.absent,
+        [rows[0].clone(), rows[1].clone(), rows[3].clone()]
+    );
+    assert_eq!(read.into_result().unwrap().notes.len(), rows.len());
+}
+
+#[tokio::test]
+async fn q2_observations_survive_a_sibling_retry_failing() {
+    let mock = MockServer::start().await;
+    let mut pulls: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../../fixtures/dashboard/github/pull-requests.json"
+    ))
+    .unwrap();
+    let mut closed = pulls.remove(0);
+    closed["number"] = json!(1);
+    closed["state"] = json!("CLOSED");
+    closed["url"] = json!("https://github.com/acme/wallet-ui/pull/1");
+    closed["isDraft"] = json!(false);
+    closed["isCrossRepository"] = json!(false);
+    for field in ["assignees", "reviews", "comments", "reviewThreads"] {
+        closed[field] = json!({"nodes":[]});
+    }
+    Mock::given(method("POST"))
+        .respond_with(move |request: &wiremock::Request| {
+            let doc = String::from_utf8_lossy(&request.body);
+            if doc.contains("a3: repository") {
+                ResponseTemplate::new(503)
+            } else if doc.contains("pullRequest(number: 1)") {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data":{"a0":{"pullRequest":closed},"a1":null}}))
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data":null,"errors":[{"type":"RATE_LIMITED"}]}))
+            }
+        })
+        .mount(&mock)
+        .await;
+    let rows = (1..=4)
+        .map(|n| ItemRef::new("acme", "wallet-ui", n).unwrap())
+        .collect::<Vec<_>>();
+    let read = mock_client(&mock).reread_pulls(&rows).await;
+    assert_eq!(read.absent, rows[1..2]);
+    assert_eq!(read.fetched.found[&rows[0]].state, "CLOSED");
+    assert!(!read.fetched.found[&rows[0]].incomplete);
+    assert!(matches!(
+        read.into_result(),
+        Err(WorkError::PrimaryRateLimit { .. })
+    ));
 }
 
 #[tokio::test]

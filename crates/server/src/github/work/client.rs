@@ -21,7 +21,7 @@ use crate::github::oauth::endpoint;
 use crate::secrets::secrets_equal;
 use crate::state::AppState;
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_NAME: &str = "diffpilot";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 /// Searches of one user run one at a time, at least this far apart (S11-2: 3 s never tripped the limit).
@@ -243,9 +243,41 @@ fn present<'de, De: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-struct ErrorEntry {
+pub(super) struct ErrorEntry {
     #[serde(rename = "type")]
     kind: Option<String>,
+    path: Option<Value>,
+}
+
+impl ErrorEntry {
+    fn path(&self) -> &[Value] {
+        self.path
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn field(&self) -> &str {
+        self.path()
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn denies_pull(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("NOT_FOUND" | "FORBIDDEN"))
+            && match self.path() {
+                [_] => true,
+                [_, field] => field == "pullRequest",
+                _ => false,
+            }
+    }
+}
+
+pub(super) struct QueryData {
+    pub fields: Map<String, Value>,
+    pub errors: Vec<ErrorEntry>,
 }
 
 /// Items of a list, with what a search answer says about its completeness.
@@ -524,14 +556,14 @@ impl<T: TokenSource> WorkClient<T> {
     /// Runs a GraphQL query; returns `data` (an unresolved lookup is `null`). Errors next to data are dropped
     /// (their lookups are `null`); errors without data fail, `RATE_LIMITED` as the primary limit.
     pub(crate) async fn graphql(&self, document: &str) -> Result<Map<String, Value>, WorkError> {
-        self.graphql_costed(document, 1).await
+        Ok(self.graphql_costed(document, 1).await?.fields)
     }
 
     pub(super) async fn graphql_costed(
         &self,
         document: &str,
         estimate: u64,
-    ) -> Result<Map<String, Value>, WorkError> {
+    ) -> Result<QueryData, WorkError> {
         if !document.trim_start().starts_with("query") {
             return Err(WorkError::NotAQuery);
         }
@@ -586,7 +618,10 @@ impl<T: TokenSource> WorkClient<T> {
                     tracing::trace!(cost = %rate["cost"], remaining = %rate["remaining"],
                         "GitHub GraphQL cost of a scan query");
                 }
-                Ok(data)
+                Ok(QueryData {
+                    fields: data,
+                    errors: envelope.errors,
+                })
             }
             _ if kinds.iter().any(|kind| kind == "RATE_LIMITED") => {
                 Err(WorkError::PrimaryRateLimit { reset })

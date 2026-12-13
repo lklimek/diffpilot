@@ -169,7 +169,7 @@ pub const RESET_RANKING_USAGE: Route = route(
     "/api/v1/settings/ranking-usage/reset",
     SessionCsrf,
 );
-/// Request a new judgement for an outdated dashboard item.
+/// Request a replacement or a missing selected-language assessment for a dashboard item.
 pub const REJUDGE_DASHBOARD_ITEM: Route = route(
     "rejudgeDashboardItem",
     Post,

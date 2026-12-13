@@ -33,14 +33,14 @@ use crate::github::rest::is_valid_repo;
 
 pub use batch::{MAX_PR_BATCH, PR_BATCH};
 pub(crate) use budget::EventBudget;
-pub(crate) use client::SEARCH_INTERVAL;
+pub(crate) use client::{HTTP_TIMEOUT, SEARCH_INTERVAL};
 pub use client::{TokenSource, UserTokens, WorkClient, WorkError};
-pub(crate) use details::IssueDetail;
 pub use details::{
     Actor, CheckContext, Comment, CommitNode, CommitRollup, Contexts, Count, HasNextPage,
     HistoryPr, LinkedIssue, Login, Name, Nodes, Oid, PullDetail, PullRepository, Reach, ReviewNode,
     ReviewRequest, ReviewThread, Reviewer, StatusRollup, TimelineRequest,
 };
+pub(crate) use details::{IssueDetail, PullRead};
 pub use enumerate::{AUTHORED_PAGES, AuthoredPulls, Enumeration};
 pub use reads::{PullFile, Release, RestMilestone, UserEvent, UserFeed};
 pub use refs::{Blockers, OpenPrRef, RefListing};

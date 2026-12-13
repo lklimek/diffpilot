@@ -9,7 +9,7 @@ use contracts::time::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::batch::{PR_BATCH, literal, query};
+use super::batch::{Lookup, PR_BATCH, literal, query};
 use super::client::{TokenSource, WorkClient, WorkError};
 use super::{Fetched, ItemRef, Milestone, note, repo_name, timestamp};
 
@@ -20,12 +20,12 @@ const REACH_BATCH: usize = 50;
 
 /// The selection of Q2 (the skill's `PR_DETAIL_QUERY` plus the head and base commits, the repository's privacy and
 /// name).
-const PULL_FRAGMENT: &str = " fragment Pull on PullRequest { number title url state isDraft \
+pub(super) const PULL_FRAGMENT: &str = " fragment Pull on PullRequest { number title url state isDraft \
 isCrossRepository body additions deletions createdAt closedAt mergedAt updatedAt mergeable mergeStateStatus reviewDecision \
 baseRefName baseRefOid headRefName headRefOid milestone { title number state } \
 stackEntry { position stack { id baseRefName size entries(first: 100) { pageInfo { hasNextPage endCursor } \
 nodes { position pullRequest { number state } } } } } \
-baseRepository { nameWithOwner fullDatabaseId isPrivate viewerPermission defaultBranchRef { name } } \
+baseRepository { nameWithOwner fullDatabaseId isPrivate visibility viewerPermission defaultBranchRef { name } } \
 headRepository { nameWithOwner } author { __typename login } \
 labels(first: 20) { nodes { name } } participants { totalCount } \
 closingIssuesReferences(first: 5) { nodes { number title labels(first: 10) { nodes { name } } } } \
@@ -106,6 +106,8 @@ pub struct PullRepository {
     pub name_with_owner: String,
     /// Private repository (OD11: shown to this user only).
     pub is_private: bool,
+    /// GitHub repository visibility. Only PUBLIC permits mixing unrelated repositories in a judge batch.
+    pub visibility: Option<String>,
     /// Default branch.
     pub default_branch_ref: Option<Name>,
     /// The signed-in user's permission (`ADMIN`, `MAINTAIN`, `WRITE`, `TRIAGE`, `READ`); null when unknown.
@@ -114,6 +116,22 @@ pub struct PullRepository {
 }
 
 impl PullRepository {
+    pub(crate) fn visibility_for(&self, repo: &RepoRef) -> Option<&str> {
+        if !self.name_with_owner.eq_ignore_ascii_case(&repo_name(repo)) {
+            return None;
+        }
+        match (self.visibility.as_deref(), self.is_private) {
+            (Some("PUBLIC"), false) => Some("PUBLIC"),
+            (Some("PRIVATE"), true) => Some("PRIVATE"),
+            (Some("INTERNAL"), _) => Some("INTERNAL"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn confirmed_public(&self, repo: &RepoRef) -> bool {
+        self.visibility_for(repo) == Some("PUBLIC")
+    }
+
     /// Stable GitHub repository identity from the details read.
     pub(crate) fn github_id(&self) -> Option<i64> {
         let id = self.full_database_id.as_ref()?;
@@ -328,6 +346,9 @@ pub(crate) struct IssueDetail {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullDetail {
+    /// A nullable Q2 field carried a GitHub error. Local reads may still show the returned facts.
+    #[serde(skip)]
+    pub(crate) incomplete: bool,
     /// Number.
     pub number: u32,
     /// Title.
@@ -547,42 +568,111 @@ fn left_out(item: &ItemRef, what: &str, issue: bool) -> ScanNote {
     )
 }
 
-impl<T: TokenSource> WorkClient<T> {
-    /// Details of open pull requests (Q2), ten per query. A pull request GitHub does not resolve, or whose
-    /// batch and half both fail, is left out with a note.
-    pub async fn pull_requests(&self, pulls: &[ItemRef]) -> Result<Fetched<PullDetail>, WorkError> {
-        let answers = self
-            .batched(pulls, PR_BATCH, PULL_FRAGMENT, |pr| {
-                repository(
-                    &pr.repo,
-                    &format!("pullRequest(number: {}) {{ ...Pull }}", pr.number),
-                )
-            })
-            .await?;
-        let mut fetched = Fetched::default();
-        for (pr, value) in answers.resolved {
-            match serde_json::from_value::<Option<PullDetail>>(value["pullRequest"].clone()) {
-                Ok(Some(mut detail)) => {
-                    if let Some(stack) = detail
-                        .stack_entry
-                        .as_mut()
-                        .and_then(|entry| entry.stack.as_mut())
-                    {
-                        self.read_remaining_stack_entries(&pr, stack).await?;
+/// Q2 observations kept even when the aggregate reread cannot update the snapshot.
+#[derive(Default)]
+pub(crate) struct PullRead {
+    pub(crate) fetched: Fetched<PullDetail>,
+    pub(crate) absent: Vec<ItemRef>,
+    error: Option<WorkError>,
+}
+
+impl PullRead {
+    pub(crate) fn into_result(self) -> Result<Fetched<PullDetail>, WorkError> {
+        self.error.map_or(Ok(self.fetched), Err)
+    }
+
+    fn observe(&mut self, pr: &ItemRef, lookup: Lookup<'_>) {
+        match lookup {
+            Lookup::Absent => self.absent.push(pr.clone()),
+            Lookup::Value { value, complete } => {
+                if let Some(value) = value.get("pullRequest").filter(|v| !v.is_null()) {
+                    match PullDetail::deserialize(value) {
+                        Ok(mut detail) if detail.number == pr.number => {
+                            detail.incomplete = !complete;
+                            self.fetched.found.insert(pr.clone(), detail);
+                        }
+                        Err(error) => {
+                            tracing::debug!(%pr, %error, "GitHub pull request details did not parse")
+                        }
+                        _ => {}
                     }
-                    fetched.found.insert(pr, detail);
-                }
-                Ok(None) => fetched.notes.push(left_out(&pr, "Details", false)),
-                Err(error) => {
-                    tracing::debug!(%pr, %error, "GitHub pull request details did not parse");
-                    fetched.notes.push(left_out(&pr, "Details", false));
                 }
             }
         }
-        for pr in answers.failed {
-            fetched.notes.push(left_out(&pr, "Details", false));
+    }
+}
+
+impl<T: TokenSource> WorkClient<T> {
+    /// Details of pull requests (Q2), ten per query. Missing lookups are left out with a note.
+    pub async fn pull_requests(&self, pulls: &[ItemRef]) -> Result<Fetched<PullDetail>, WorkError> {
+        self.reread_pulls(pulls).await.into_result()
+    }
+
+    /// Judge proofs use Q2 facts only; stack membership and its extra pages never enter the assessment.
+    pub(crate) async fn assessment_details(
+        &self,
+        pulls: &[ItemRef],
+    ) -> Result<Fetched<PullDetail>, WorkError> {
+        let mut read = self.pull_details(pulls).await;
+        read.fetched.found.retain(|pr, detail| {
+            if detail.incomplete {
+                read.fetched.notes.push(left_out(pr, "Details", false));
+            }
+            !detail.incomplete
+        });
+        read.into_result()
+    }
+
+    /// Retains parsed first-page evidence across sibling or stack pagination failure.
+    pub(crate) async fn reread_pulls(&self, pulls: &[ItemRef]) -> PullRead {
+        let mut read = self.pull_details(pulls).await;
+        if read.error.is_none() {
+            for pr in pulls {
+                if let Some(stack) = read
+                    .fetched
+                    .found
+                    .get_mut(pr)
+                    .and_then(|detail| detail.stack_entry.as_mut())
+                    .and_then(|entry| entry.stack.as_mut())
+                    && let Err(error) = self.read_remaining_stack_entries(pr, stack).await
+                {
+                    read.error = Some(error);
+                    break;
+                }
+            }
         }
-        Ok(fetched)
+        read
+    }
+
+    async fn pull_details(&self, pulls: &[ItemRef]) -> PullRead {
+        use std::sync::{Mutex, PoisonError};
+        let read = Mutex::new(PullRead::default());
+        let answers = self
+            .batched_observing(
+                pulls,
+                PR_BATCH,
+                PULL_FRAGMENT,
+                |pr| {
+                    repository(
+                        &pr.repo,
+                        &format!("pullRequest(number: {}) {{ ...Pull }}", pr.number),
+                    )
+                },
+                |pr, lookup| {
+                    read.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .observe(pr, lookup)
+                },
+            )
+            .await;
+        let mut read = read.into_inner().unwrap_or_else(PoisonError::into_inner);
+        read.error = answers.err();
+        read.fetched.notes = pulls
+            .iter()
+            .filter(|pr| !read.fetched.found.contains_key(pr))
+            .map(|pr| left_out(pr, "Details", false))
+            .collect();
+        read
     }
 
     async fn read_remaining_stack_entries(

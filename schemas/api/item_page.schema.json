@@ -419,6 +419,16 @@
           "const": "current"
         },
         {
+          "description": "Compatible points are available, but an assessment in the reader's selected language is missing.",
+          "type": "string",
+          "const": "needs_assessment"
+        },
+        {
+          "description": "A ranking is preparing the requested assessment in the reader's language.",
+          "type": "string",
+          "const": "localizing"
+        },
+        {
           "description": "The facts or prompt changed since the judgement.",
           "type": "string",
           "const": "outdated"

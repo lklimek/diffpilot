@@ -217,6 +217,107 @@ async fn a_current_statement_holds_a_pull_request_out_of_ready_to_merge_and_note
 }
 
 #[tokio::test]
+async fn internal_repository_keeps_its_reader_milestone_score_across_rereads() {
+    let w = world_with_fixture("repositories.json", |repos| {
+        let repo = repos
+            .iter_mut()
+            .find(|r| r["nameWithOwner"] == "acme/platform")
+            .unwrap();
+        repo["visibility"] = json!("INTERNAL");
+        repo["isPrivate"] = json!(false);
+    })
+    .await;
+    w.refreshed().await;
+    let (id, mut document) = stored(&w).await;
+    let rules = crate::dashboard::score::ScoreRules::new(&document.own_login, &document.settings);
+    let at = document.scanned_at;
+    let score = |pr: &snapshot::StoredPr| {
+        crate::dashboard::score::score_pr(&rules, &pr.facts, None, at)
+            .unwrap()
+            .score
+            .parts
+            .into_iter()
+            .find(|p| p.component == contracts::api::dashboard::ScoreComponent::MilestoneBonus)
+            .unwrap()
+            .points_tenths
+    };
+    let scanned = pr_mut(&mut document, "acme/platform", 1203);
+    let catalogue = scanned.facts.milestone_context.clone();
+    let points = score(scanned).expect("the authenticated REST catalogue maps the PR milestone");
+    for (old_internal, old_public, keep) in [
+        (Some(43), false, true),
+        (Some(123), false, false),
+        (None, false, false),
+        (None, true, false),
+    ] {
+        let target = pr_mut(&mut document, "acme/platform", 1203);
+        assert_eq!(target.internal_repository_id, Some(43));
+        assert!(
+            target.repository_id.is_none()
+                && !target.confirmed_public
+                && target.private_observed_at.is_none()
+        );
+        target.internal_repository_id = old_internal;
+        target.confirmed_public = old_public;
+        target.repository_id = old_public.then_some(43);
+        target.facts.milestone_context = catalogue.clone();
+        let key = PrKey::new(&target.facts.repo, 1203);
+        assert_eq!(score(target), Some(points));
+        write(&w, id, &document).await;
+        reread(&w.state, &alice(), &HashSet::from([key]))
+            .await
+            .unwrap();
+        document = stored(&w).await.1;
+        let target = pr_mut(&mut document, "acme/platform", 1203);
+        assert_eq!(score(target), keep.then_some(points));
+    }
+}
+
+#[tokio::test]
+async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
+    let w = world().await;
+    w.refreshed().await;
+    let (id, mut document) = stored(&w).await;
+    let item = PrKey::new(
+        &RepoRef {
+            owner: "acme".into(),
+            name: "platform".into(),
+        },
+        1203,
+    );
+    for (old_public, old_repo, source_id, keep) in [
+        (true, Some(43), Some(43), true),
+        (false, Some(43), None, false),
+        (true, Some(43), None, true),
+        (true, Some(123), Some(123), false),
+        (true, None, None, false),
+    ] {
+        let target = pr_mut(&mut document, "acme/platform", 1203);
+        assert!(target.confirmed_public);
+        target.confirmed_public = old_public;
+        target.private = !old_public;
+        target.repository_id = old_repo;
+        target.facts.milestone_context.public_repository_id = source_id;
+        target.facts.milestone_context.milestone_titles = Some(vec!["old catalogue".into()]);
+        write(&w, id, &document).await;
+        reread(&w.state, &alice(), &HashSet::from([item.clone()]))
+            .await
+            .unwrap();
+        document = stored(&w).await.1;
+        let target = pr_mut(&mut document, "acme/platform", 1203);
+        assert!(target.confirmed_public);
+        assert_eq!(
+            target.facts.milestone_context.milestone_titles.is_some(),
+            keep
+        );
+        assert_eq!(
+            target.facts.milestone_context.public_repository_id,
+            source_id.filter(|_| keep)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_change_signal_rereads_only_the_changed_pull_requests_with_the_details_query() {
     let w = world().await;
     w.refreshed().await;

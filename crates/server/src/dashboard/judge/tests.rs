@@ -2,6 +2,7 @@
 //! stale attempts, cancel and recovery, user isolation and the prompt golden. Rankings run on real time with the
 //! injected dashboard clock; the test plays the runner by claiming judge jobs from the queue and completing them.
 
+use axum::http::StatusCode;
 use contracts::agent::judge_work::{JudgeWorkInput, LinkedIssue, part_values};
 use contracts::api::dashboard::{
     DashboardSettings, ItemKey, ItemTarget, KindCounts, PartStatus, RankingState, RefreshState,
@@ -104,6 +105,12 @@ fn pr(number: u32, title: &str) -> StoredPr {
         head_repository: None,
         base_sha: None,
         created_at: now() - SignedDuration::from_hours(24 * 3),
+        repository_id: Some(42),
+        internal_repository_id: None,
+        private_watermark: None,
+        private_observed_at: None,
+        confirmed_public: true,
+        raw_ci: Some(CiEffective::Green),
         ci_red: Vec::new(),
         ci_pending: Vec::new(),
         ci_ignored: Vec::new(),
@@ -180,9 +187,16 @@ fn snapshot(prs: Vec<StoredPr>, issues: Vec<StoredIssue>, todos: Vec<StoredTodo>
         last_event_at: None,
         event_additions: Vec::new(),
         pending_event_items: Vec::new(),
+        private_generation: Some(0),
         todos_hidden: false,
         snoozes: Vec::new(),
     }
+}
+
+/// A new repository observation, before and after the reader's CI filters.
+fn red_ci(pr: &mut StoredPr) {
+    pr.raw_ci = Some(CiEffective::Red);
+    pr.facts.ci = CiEffective::Red;
 }
 
 fn prs(count: u32) -> Vec<StoredPr> {
@@ -305,24 +319,63 @@ impl Harness {
 
     /// A refresh of `user` in `ranking` holding `snapshot` (attempt 0), without a ranking task.
     async fn stored(&self, user: &str, snapshot: &Snapshot) -> RefreshId {
-        let dashboard = self.db().dashboard();
-        let StartOutcome::Started { refresh, .. } = dashboard
-            .start_refresh(
-                DEFAULT_TENANT,
-                user,
-                RefreshTrigger::Manual,
-                self.state.dashboard.now(),
-            )
+        self.stored_at(user, snapshot, self.state.dashboard.now())
+            .await
+    }
+
+    async fn link_payer(&self, user: &str) {
+        use contracts::ids::UserId;
+        self.db()
+            .llm_credentials()
+            .register(DEFAULT_TENANT, &UserId(user.into()), true, now())
+            .await
+            .unwrap();
+    }
+
+    async fn localize(&self, user: &str, key: ItemKey) -> axum::http::StatusCode {
+        let path = format!("/api/v1/dashboard/items/{key}/rejudge?localize=true");
+        self.post(user, &path, None).await.0
+    }
+
+    async fn high_judge_effort(&self, user: &str) {
+        use contracts::job::spec::ReasoningEffort::High;
+        use db::repo::settings::LlmSelectionUpdate::JudgeEffort;
+        self.db()
+            .settings()
+            .set_llm_selection(user, JudgeEffort(High), now())
+            .await
+            .unwrap();
+    }
+
+    async fn language(&self, user: &str, language: LlmLanguage) {
+        self.db()
+            .settings()
+            .set_language(user, language, now())
+            .await
+            .unwrap();
+    }
+
+    async fn scanning(&self, user: &str, started: Timestamp) -> RefreshId {
+        let StartOutcome::Started { refresh, .. } = self
+            .db()
+            .dashboard()
+            .start_refresh(DEFAULT_TENANT, user, RefreshTrigger::Manual, started)
             .await
             .expect("start")
         else {
             panic!("a refresh is scanning");
         };
+        refresh.id
+    }
+
+    async fn stored_at(&self, user: &str, snapshot: &Snapshot, started: Timestamp) -> RefreshId {
+        let id = self.scanning(user, started).await;
+        let dashboard = self.db().dashboard();
         dashboard
-            .store_snapshot(DEFAULT_TENANT, user, refresh.id, snapshot, now())
+            .store_snapshot(DEFAULT_TENANT, user, id, snapshot, now())
             .await
             .expect("snapshot");
-        refresh.id
+        id
     }
 
     /// Stores `snapshot` for `user` and runs its ranking as the refresh's task.
@@ -332,6 +385,23 @@ impl Harness {
 
     async fn rank_mode(&self, user: &str, snapshot: &Snapshot, mode: RankMode) -> RefreshId {
         let id = self.stored(user, snapshot).await;
+        self.rank_stored(user, id, mode)
+    }
+
+    async fn rank_private(&self, user: &str, snapshot: &Snapshot) -> RefreshId {
+        let mut snapshot = snapshot.clone();
+        let watermark = self.db().dashboard().assessment_watermark().await.unwrap();
+        for pr in &mut snapshot.pull_requests {
+            if pr.private_observed_at == Some(snapshot.scanned_at) && pr.private_watermark.is_none()
+            {
+                pr.private_watermark = Some(watermark);
+            }
+        }
+        let id = self.stored_at(user, &snapshot, snapshot.scanned_at).await;
+        self.rank_stored(user, id, RankMode::Scan)
+    }
+
+    fn rank_stored(&self, user: &str, id: RefreshId, mode: RankMode) -> RefreshId {
         let run = RankRun {
             scope: scope(user),
             refresh_id: id,
@@ -483,6 +553,16 @@ impl Harness {
     }
 
     async fn claim(&self) -> JobRecord {
+        self.claim_for(CREDENTIAL_ID).await
+    }
+
+    async fn claim_input(&self, user: &str) -> (JobRecord, JudgeWorkInput) {
+        let job = self.claim_for(user).await;
+        let input = JudgeWorkInput::from_prompt(&job.spec.prompt).unwrap();
+        (job, input)
+    }
+
+    async fn claim_for(&self, user: &str) -> JobRecord {
         let claimed = tokio::time::timeout(WAIT, async {
             loop {
                 let now = Timestamp::now();
@@ -490,7 +570,7 @@ impl Harness {
                     .db()
                     .jobs()
                     .claim(ClaimParams {
-                        payer_ids: &[CREDENTIAL_ID.to_owned()],
+                        payer_ids: &[user.to_owned()],
                         job_token_hash: b"hash",
                         lease_until: now + SignedDuration::from_hours(1),
                         now,
@@ -763,8 +843,8 @@ fn judge_input_shows_no_age_and_only_plan_facts() {
 }
 
 /// Plan §B.1 J8: an unsure human-waiting default is sent with its value and the scorer's age class, never an age.
-#[test]
-fn unsure_human_waiting_default_is_sent_with_its_age_class() {
+#[tokio::test]
+async fn approximate_human_waiting_keeps_its_local_estimate_after_a_neutral_assessment() {
     let mut p = pr(3, "feat: y");
     p.facts.author = Some("carol".to_owned());
     p.facts.relations = vec![Relation::ReviewRequested];
@@ -772,14 +852,17 @@ fn unsure_human_waiting_default_is_sent_with_its_age_class() {
     p.facts.review_request_age_is_approx = true;
     p.facts.review_requested_at = Some(now() - SignedDuration::from_hours(24));
     let snap = snapshot(vec![p], vec![], vec![]);
-    let items = candidates(&snap, LlmLanguage::En);
+    let h = harness().await;
+    let items = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
+        .await
+        .unwrap();
     let item = &items[0].item;
     assert!(item.asks.contains(&ScoreComponent::HumanWaiting), "premise");
     let default = item
         .known
         .iter()
         .find(|k| k.component == ScoreComponent::HumanWaiting)
-        .expect("the default is sent");
+        .expect("reader-specific default");
     assert_eq!(
         (default.points_tenths, default.status),
         (Some(150), PartStatus::Estimated)
@@ -788,6 +871,30 @@ fn unsure_human_waiting_default_is_sent_with_its_age_class() {
         default.basis,
         "default to confirm: a request within 2 days → 15; unsure: a team review request, an approximate request \
          date or an unanswered comment"
+    );
+    let (id, _) = h.rank_all("u1", &snap).await;
+    let input = JudgeWorkInput::from_prompt(&h.jobs(id).await[0].spec.prompt).unwrap();
+    assert!(!input.items[0].asks.contains(&ScoreComponent::HumanWaiting));
+    let scores = h.judgements("u1", &snap).await;
+    let view = snapshot::build(&snap, &scores, None, &Default::default(), None);
+    let row = &view.items[0].item;
+    assert_eq!(
+        row.judgement.unwrap().state,
+        contracts::api::dashboard::JudgementState::Current
+    );
+    assert_eq!(
+        row.score.state,
+        contracts::api::dashboard::ScoreState::Provisional
+    );
+    let local = row
+        .score
+        .parts
+        .iter()
+        .find(|p| p.component == ScoreComponent::HumanWaiting)
+        .unwrap();
+    assert_eq!(
+        (local.points_tenths, local.status),
+        (Some(150), PartStatus::Estimated)
     );
 }
 
@@ -1133,7 +1240,7 @@ async fn refresh_judges_only_never_judged() {
     let snap = snapshot(prs(3), vec![], vec![]);
     h.rank_all("u1", &snap).await;
     let mut changed = snap.clone();
-    changed.pull_requests[0].facts.ci = CiEffective::Red;
+    red_ci(&mut changed.pull_requests[0]);
     changed.pull_requests.push(pr(9, "feat: new"));
     let id = h.rank("u1", &changed).await;
     let (_, input) = h.serve(|i| succeeded(neutral(i))).await;
@@ -1151,7 +1258,7 @@ async fn facts_change_marks_outdated_not_queued() {
     let snap = snapshot(prs(2), vec![], vec![]);
     h.rank_all("u1", &snap).await;
     let mut changed = snap.clone();
-    changed.pull_requests[1].facts.ci = CiEffective::Red;
+    red_ci(&mut changed.pull_requests[1]);
     let before = h.judgements("u1", &changed).await;
     assert_eq!(before[&key(1)].judgement.freshness, Freshness::Current);
     assert_eq!(before[&key(2)].judgement.freshness, Freshness::Inherited);
@@ -1184,10 +1291,16 @@ async fn prompt_bump_marks_prompt_changed() {
         .expect("save");
     let applied = h.judgements("u1", &snap).await;
     assert_eq!(applied[&key(1)].judgement.freshness, Freshness::Inherited);
-    assert!(applied[&key(1)].older_prompt);
+    assert_eq!(
+        applied[&key(1)].outdated_because,
+        Some(OutdatedBecause::PromptChanged)
+    );
     let (_, done) = h.rank_all("u1", &snap).await;
     assert_eq!((done.judged, done.reused), (0, 0));
-    assert!(h.judgements("u1", &snap).await[&key(1)].older_prompt);
+    assert_eq!(
+        h.judgements("u1", &snap).await[&key(1)].outdated_because,
+        Some(OutdatedBecause::PromptChanged)
+    );
 }
 
 #[tokio::test]
@@ -1226,8 +1339,8 @@ async fn rejudge_one_item_counts_daily_cap_only() {
         .expect("reserve"),
         SendReservation::Reserved,
     );
-    snap.pull_requests[0].facts.ci = CiEffective::Red;
-    snap.pull_requests[1].facts.ci = CiEffective::Red;
+    red_ci(&mut snap.pull_requests[0]);
+    red_ci(&mut snap.pull_requests[1]);
     db.replace_current_snapshot(DEFAULT_TENANT, "u1", filler, &snap)
         .await
         .expect("change facts");
@@ -1279,7 +1392,7 @@ async fn rejudge_one_item_counts_daily_cap_only() {
         input.items.iter().map(|i| &i.key).collect::<Vec<_>>(),
         vec![&key(1)]
     );
-    assert!(input.items[0].previous.is_some());
+    assert!(input.items[0].previous.is_none());
     h.ranked("u1", filler).await;
     let totals = db
         .sent_totals(DEFAULT_TENANT, "u1", filler, day_start(at, &TimeZone::UTC))
@@ -1297,7 +1410,7 @@ async fn rejudge_while_ranking_is_drained() {
     let h = harness().await;
     let mut snap = snapshot(prs(1), vec![], vec![]);
     h.rank_all("u1", &snap).await;
-    snap.pull_requests[0].facts.ci = CiEffective::Red;
+    red_ci(&mut snap.pull_requests[0]);
     snap.pull_requests.push(pr(2, "New PR"));
     let id = h.rank("u1", &snap).await;
     let first = h.claim().await;
@@ -1306,7 +1419,7 @@ async fn rejudge_while_ranking_is_drained() {
         input.items.iter().map(|i| &i.key).collect::<Vec<_>>(),
         vec![&key(2)]
     );
-    refresh::rejudge(&h.state, &scope("u1"), &key(1))
+    refresh::rejudge(&h.state, &scope("u1"), &key(1), false)
         .await
         .expect("request");
     snap.pull_requests.push(pr(3, "Event-added PR"));
@@ -1430,9 +1543,7 @@ async fn c2_restart_only_judges_the_clicked_item() {
     let h = harness().await;
     let mut snap = snapshot(prs(2), vec![], vec![]);
     h.rank_all("u1", &snap).await;
-    snap.pull_requests
-        .iter_mut()
-        .for_each(|pr| pr.facts.ci = CiEffective::Red);
+    snap.pull_requests.iter_mut().for_each(red_ci);
     snap.pull_requests
         .extend((3..=REFRESH_CAP + 4).map(|n| pr(n, "New PR")));
     let (id, done) = h.rank_all("u1", &snap).await;
@@ -1463,7 +1574,7 @@ async fn c2_accepted_during_a_failing_batch_gets_a_new_attempt() {
     let h = harness().await;
     let mut snap = snapshot(prs(1), vec![], vec![]);
     h.rank_all("u1", &snap).await;
-    snap.pull_requests[0].facts.ci = CiEffective::Red;
+    red_ci(&mut snap.pull_requests[0]);
     snap.pull_requests.push(pr(2, "New PR"));
     let id = h.rank("u1", &snap).await;
     let first = h.claim().await;
@@ -1492,7 +1603,7 @@ async fn c2_accepted_before_a_superseded_ranking_is_picked_up_after_a_failed_sca
     let h = harness().await;
     let mut snap = snapshot(prs(1), vec![], vec![]);
     h.rank_all("u1", &snap).await;
-    snap.pull_requests[0].facts.ci = CiEffective::Red;
+    red_ci(&mut snap.pull_requests[0]);
     snap.pull_requests.push(pr(2, "New PR"));
     let id = h.rank("u1", &snap).await;
     let first = h.claim().await;
@@ -1519,7 +1630,7 @@ async fn c2_accepted_during_cancelled_scan_gets_a_new_attempt() {
     let h = harness().await;
     let mut snap = snapshot(prs(1), vec![], vec![]);
     let (id, _) = h.rank_all("u1", &snap).await;
-    snap.pull_requests[0].facts.ci = CiEffective::Red;
+    red_ci(&mut snap.pull_requests[0]);
     snap.pull_requests.push(pr(2, "New PR"));
     let dashboard = h.db().dashboard();
     dashboard
@@ -1574,7 +1685,7 @@ async fn c2_waiting_on_cancelled_rejudge_gets_a_new_attempt() {
     let mut snap = snapshot(prs(2), vec![], vec![]);
     let (id, _) = h.rank_all("u1", &snap).await;
     for pr in &mut snap.pull_requests {
-        pr.facts.ci = CiEffective::Red;
+        red_ci(pr);
     }
     let dashboard = h.db().dashboard();
     dashboard
@@ -1621,7 +1732,7 @@ async fn c2_double_click_accepts_once_and_charges_once() {
     sent_earlier(&h, "u1", DAILY_CAP - 2).await;
     let mut snap = snapshot(prs(1), vec![], vec![]);
     let (id, _) = h.rank_all("u1", &snap).await;
-    snap.pull_requests[0].facts.ci = CiEffective::Red;
+    red_ci(&mut snap.pull_requests[0]);
     h.db()
         .dashboard()
         .replace_current_snapshot(DEFAULT_TENANT, "u1", id, &snap)
@@ -1862,38 +1973,32 @@ async fn also_ids_limited_to_suggestions() {
         vec![todo("Follow up acme/wallet-ui#5")],
     );
     let id = h.rank("u1", &snap).await;
-    let todo_key = candidates(&snap, LlmLanguage::En)
-        .iter()
-        .find(|c| c.item.kind == contracts::api::dashboard::ItemKind::Todo)
-        .map(|c| c.item.key.clone())
-        .expect("todo");
-    let (_, input) = h
+    let (job, input) = h
         .serve(|i| {
             let mut answer = neutral(i);
-            for item in answer["items"].as_array_mut().expect("items") {
-                if item["key"] == json!(key(5)) {
-                    item["also_keys"] = json!([todo_key]);
-                }
-                if item["key"] == json!(key(6)) {
-                    item["also_keys"] = json!([key(5)]);
-                }
-            }
+            answer["items"][0]["also_keys"] = json!([key(6)]);
             succeeded(answer)
         })
         .await;
-    assert_eq!(input.items.len(), 3);
-    let (_, retried) = h.serve(|i| succeeded(neutral(i))).await;
+    assert_eq!(input.items.len(), 2);
+    assert!(!job.spec.prompt.contains("Follow up acme"));
+    assert!(input.items.iter().all(|i| i.suggested_merges.is_empty()));
+    let (_, retry) = h.serve(|i| succeeded(neutral(i))).await;
+    assert_eq!(retry.items.len(), 1);
+    let (_, private) = h.serve(|i| succeeded(neutral(i))).await;
+    assert_eq!(private.items.len(), 1);
     assert_eq!(
-        retried.items.iter().map(|i| &i.key).collect::<Vec<_>>(),
-        [&key(6)]
+        private.items[0].kind,
+        contracts::api::dashboard::ItemKind::Todo
     );
     h.ranked("u1", id).await;
     let judged = h.judgements("u1", &snap).await;
-    assert_eq!(judged[&key(5)].judgement.also, vec![todo_key.clone()]);
-    let view = snapshot::build(&snap, &judged, None, &Default::default(), None);
-    assert!(
-        view.items.iter().all(|i| i.item.key != todo_key),
-        "the TODO is merged into PR #5"
+    assert!(judged[&key(5)].judgement.also.is_empty());
+    assert_eq!(
+        snapshot::build(&snap, &judged, None, &Default::default(), None)
+            .items
+            .len(),
+        3
     );
 }
 
@@ -1946,10 +2051,9 @@ async fn alarm_raises_p0_only_for_asked_items() {
     );
 }
 
-/// An eligibility answer counts only where the scorer asks for it: #1 (ownership unchecked, asked) is left out by
-/// the judge's `false`, #2 (eligible by the computed rules) stays ranked although its answer says `false` too.
+/// Ownership uncertainty is reader-relative. A shared response cannot exclude either PR.
 #[tokio::test]
-async fn eligibility_answer_hides_an_item_only_when_asked() {
+async fn neutral_eligibility_cannot_hide_a_readers_pr() {
     let h = harness().await;
     let mut unchecked = pr(1, "fix: owned paths unknown");
     unchecked.facts.owned_change = OwnedChange::Unknown;
@@ -1973,7 +2077,7 @@ async fn eligibility_answer_hides_an_item_only_when_asked() {
             .iter()
             .map(|i| (i.key.clone(), i.asks_eligibility))
             .collect::<Vec<_>>(),
-        [(key(1), true), (key(2), false)]
+        [(key(1), false), (key(2), false)]
     );
     h.ranked("u1", id).await;
     let view = snapshot::build(
@@ -1984,7 +2088,7 @@ async fn eligibility_answer_hides_an_item_only_when_asked() {
         None,
     );
     let ids: Vec<&str> = view.items.iter().map(|i| i.item.id.as_str()).collect();
-    assert_eq!(ids, ["wallet-ui#2"]);
+    assert!(ids.contains(&"wallet-ui#2") && ids.contains(&"wallet-ui#1"));
 }
 
 /// D19 review repro: a stored "not eligible" answer, given while the pull request was not directed at the user,
@@ -2008,6 +2112,33 @@ async fn stored_not_eligible_answer_never_hides_a_pull_request_directed_at_the_u
     })
     .await;
     h.ranked("u1", id).await;
+    // Import the previous per-user format, whose answer was allowed to decide the ownership uncertainty.
+    let mut legacy = h
+        .db()
+        .dashboard()
+        .judgements(DEFAULT_TENANT, "u1", &[key(1)])
+        .await
+        .unwrap()
+        .remove(0);
+    legacy.input_fingerprint = candidates(&snap, LlmLanguage::En)
+        .into_iter()
+        .find(|c| c.item.key == key(1))
+        .unwrap()
+        .fingerprint;
+    legacy.body["eligibility"] = json!({"eligible": false,"reason":"Generated code only."});
+    h.db()
+        .dashboard()
+        .save_judgements(DEFAULT_TENANT, "u1", &[legacy])
+        .await
+        .unwrap();
+    let before = snapshot::build(
+        &snap,
+        &h.judgements("u1", &snap).await,
+        None,
+        &Default::default(),
+        None,
+    );
+    assert!(before.items.iter().all(|r| r.item.key != key(1)));
     let directed = &mut snap.pull_requests[0].facts;
     directed.relations = vec![Relation::ReviewRequested];
     directed.review_pending_for_us = true;
@@ -2084,12 +2215,11 @@ async fn ranking_texts_follow_the_users_language() {
         .expect("language");
     assert_eq!(
         h.judgements("u1", &snap).await[&key(1)].judgement.freshness,
-        Freshness::Inherited
+        Freshness::OtherLanguage
     );
 }
 
-/// After a language switch the judge gets the previous judgement's points without its old-language texts, so it
-/// cannot copy them into the new judgement.
+/// Shared PR prompts exclude the previous answer, including when a reader explicitly requests a new assessment.
 #[tokio::test]
 async fn previous_texts_are_not_sent_after_a_language_switch() {
     let h = harness().await;
@@ -2107,28 +2237,13 @@ async fn previous_texts_are_not_sent_after_a_language_switch() {
         .set_language("u1", LlmLanguage::En, Timestamp::now())
         .await
         .expect("language");
-    refresh::rejudge(&h.state, &scope("u1"), &key(1))
+    refresh::rejudge(&h.state, &scope("u1"), &key(1), false)
         .await
         .expect("re-judge in English");
     let (_, input) = h.serve(|i| succeeded(neutral(i))).await;
-    let previous = input.items[0].previous.clone().expect("previous judgement");
-    assert_eq!(
-        (
-            previous.why.as_str(),
-            previous.next.as_str(),
-            previous.alarm
-        ),
-        ("", "", None)
-    );
-    assert!(!previous.parts.is_empty());
-    assert!(
-        previous
-            .parts
-            .iter()
-            .all(|p| p.basis.is_empty() && p.points_tenths.is_some())
-    );
+    assert!(input.items[0].previous.is_none());
     h.ranked("u1", first).await;
-    // Judged again in English: its own texts are sent next time.
+    // A changed PR also starts from its repository facts alone.
     h.db()
         .dashboard()
         .replace_current_snapshot(
@@ -2139,12 +2254,11 @@ async fn previous_texts_are_not_sent_after_a_language_switch() {
         )
         .await
         .expect("change title");
-    refresh::rejudge(&h.state, &scope("u1"), &key(1))
+    refresh::rejudge(&h.state, &scope("u1"), &key(1), false)
         .await
         .expect("re-judge after title change");
     let (_, input) = h.serve(|i| succeeded(neutral(i))).await;
-    let previous = input.items[0].previous.clone().expect("previous judgement");
-    assert_eq!(previous.why, "Judged for the test.");
+    assert!(input.items[0].previous.is_none());
     h.ranked("u1", first).await;
 }
 
@@ -2378,6 +2492,8 @@ async fn unclaimed_judge_job_ends_the_ranking() {
         language: LlmLanguage::En,
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
+        reader_only: HashSet::new(),
+        private_access: Default::default(),
         unclaimed_since: Some(long_ago),
         provisional: None,
         left_provisional_by: None,
@@ -2387,7 +2503,10 @@ async fn unclaimed_judge_job_ends_the_ranking() {
     };
     let job = JobId::new_random();
     h.reserve(id, job, now()).await;
-    ranking.submit(job, 1, 0, &input).await.expect("submit");
+    ranking
+        .submit(job, 1, 0, &input, None)
+        .await
+        .expect("submit");
     // Paused for the usage limit: the wait does not count, and starts again after the pause.
     h.db()
         .llm_credentials()
@@ -2397,7 +2516,10 @@ async fn unclaimed_judge_job_ends_the_ranking() {
         )
         .await
         .expect("pause");
-    ranking.observe(job).await.expect("paused, not timed out");
+    ranking
+        .observe(job, &Claims::new())
+        .await
+        .expect("paused, not timed out");
     assert_eq!(ranking.live, RankingState::Paused);
     assert_eq!(ranking.unclaimed_since, None);
     h.db()
@@ -2409,14 +2531,79 @@ async fn unclaimed_judge_job_ends_the_ranking() {
         .await
         .expect("resume");
     ranking
-        .observe(job)
+        .observe(job, &Claims::new())
         .await
         .expect("queued, within the limit");
     assert_eq!(ranking.live, RankingState::Running);
     ranking.unclaimed_since = Some(long_ago);
-    let error = ranking.observe(job).await.expect_err("unclaimed too long");
+    h.db()
+        .llm_credentials()
+        .register(
+            DEFAULT_TENANT,
+            &contracts::ids::UserId("u2".into()),
+            true,
+            now(),
+        )
+        .await
+        .unwrap();
+    let candidates = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
+        .await
+        .unwrap();
+    let family = candidates[0].neutral.as_ref().unwrap().family.clone();
+    let slot = h
+        .state
+        .dashboard
+        .readers()
+        .assessment_slot(DEFAULT_TENANT, &family);
+    let claims = Claims::from([(family.clone(), slot.try_claim().unwrap())]);
+    let second = h.rank("u2", &snap).await;
+    tokio::time::timeout(WAIT, async {
+        while !claims[&family].has_ready_waiter() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second eligible payer waiting for the same family");
+    assert!(h.jobs(second).await.is_empty());
+    let error = ranking
+        .observe(job, &claims)
+        .await
+        .expect_err("an expired owner terminates even with a ready waiter");
     assert!(matches!(error, RankError::Unclaimed));
     assert_eq!(error.message(), "No runner picked up the ranking job");
+    assert_eq!(
+        h.db().jobs().get(job).await.unwrap().state,
+        JobState::Cancelled
+    );
+    drop(claims);
+    tokio::time::timeout(WAIT, async {
+        while h.jobs(second).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second payer gets its own attempt");
+    // Let the immediate interval tick observe the queue before advancing the monotonic clock.
+    tokio::time::sleep(TICK + Duration::from_millis(50)).await;
+    tokio::time::pause();
+    tokio::time::advance(UNCLAIMED_LIMIT + TICK).await;
+    tokio::time::resume();
+    let result = h
+        .ranked("u2", second)
+        .await
+        .ranking
+        .expect("second ranking");
+    assert_eq!(result.state, RankingState::Failed);
+    assert_eq!(h.jobs(second).await.len(), 1);
+    assert_eq!(h.jobs(second).await[0].state, JobState::Cancelled);
+    assert_eq!(
+        h.db()
+            .dashboard()
+            .sent_today(DEFAULT_TENANT, "u2", now())
+            .await
+            .unwrap(),
+        0
+    );
     h.reserve(id, JobId::new_random(), now()).await;
     cancel_jobs(&h.state, id, Some(0)).await;
     assert_eq!(h.sent_since(now()).await, 0);
@@ -2467,6 +2654,8 @@ async fn unclaimed_judge_timeout_starts_when_the_payer_has_a_slot() {
         language: LlmLanguage::En,
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
+        reader_only: HashSet::new(),
+        private_access: Default::default(),
         unclaimed_since: Some(long_ago),
         provisional: None,
         left_provisional_by: None,
@@ -2475,7 +2664,7 @@ async fn unclaimed_judge_timeout_starts_when_the_payer_has_a_slot() {
         items: vec![candidates(&snap, LlmLanguage::En)[0].item.clone()],
     };
     let job = ranking
-        .submit(JobId::new_random(), 1, 0, &input)
+        .submit(JobId::new_random(), 1, 0, &input, None)
         .await
         .expect("submit")
         .job_id;
@@ -2510,7 +2699,7 @@ async fn unclaimed_judge_timeout_starts_when_the_payer_has_a_slot() {
     assert_eq!(ask.kind, JobKind::Ask, "the later Ask is claimed first");
 
     ranking
-        .observe(job)
+        .observe(job, &Claims::new())
         .await
         .expect("the payer's only slot is in use");
     assert!(ranking.unclaimed_since.is_none());
@@ -2521,7 +2710,7 @@ async fn unclaimed_judge_timeout_starts_when_the_payer_has_a_slot() {
         .unwrap();
     ranking.unclaimed_since = Some(long_ago);
     let error = ranking
-        .observe(job)
+        .observe(job, &Claims::new())
         .await
         .expect_err("a free payer slot starts the unclaimed timeout");
     assert!(matches!(error, RankError::Unclaimed));
@@ -2590,6 +2779,8 @@ async fn unclaimed_judge_timeout_counts_while_analysis_leaves_its_payer_a_slot()
             language: LlmLanguage::En,
             left_provisional_keys: Vec::new(),
             bulk_rejudge_keys: Vec::new(),
+            reader_only: HashSet::new(),
+            private_access: Default::default(),
             unclaimed_since: Some(long_ago),
             provisional: None,
             left_provisional_by: None,
@@ -2598,12 +2789,15 @@ async fn unclaimed_judge_timeout_counts_while_analysis_leaves_its_payer_a_slot()
             items: vec![candidates(&snap, LlmLanguage::En)[0].item.clone()],
         };
         let judge = ranking
-            .submit(JobId::new_random(), 1, 0, &input)
+            .submit(JobId::new_random(), 1, 0, &input, None)
             .await
             .unwrap()
             .job_id;
         assert!(
-            matches!(ranking.observe(judge).await, Err(RankError::Unclaimed)),
+            matches!(
+                ranking.observe(judge, &Claims::new()).await,
+                Err(RankError::Unclaimed)
+            ),
             "running payer {analyse_as}, judgment payer {CREDENTIAL_ID}, slots {slots}"
         );
         assert_eq!(ranking.live, RankingState::Running);
@@ -2729,6 +2923,8 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
         language: LlmLanguage::En,
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
+        reader_only: HashSet::new(),
+        private_access: Default::default(),
         unclaimed_since: None,
         provisional: None,
         left_provisional_by: None,
@@ -2762,6 +2958,8 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
     );
     let candidates = candidates(&snap, LlmLanguage::En);
     let queued = Queued {
+        neutral: None,
+        force: false,
         item: candidates[0].item.clone(),
         fingerprint: candidates[0].fingerprint.clone(),
         new: true,
@@ -2772,7 +2970,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
         items: vec![queued.item.clone()],
     };
     let job = old
-        .submit(JobId::new_random(), 1, 0, &input)
+        .submit(JobId::new_random(), 1, 0, &input, None)
         .await
         .expect("submit")
         .job_id;
@@ -3025,9 +3223,17 @@ async fn another_users_items_never_enter_a_batch() {
     assert!(!job.spec.prompt.contains("fix: theirs"));
     h.ranked("u1", id).await;
     assert!(h.judgements("u2", &theirs).await.is_empty());
+    assert_eq!(
+        h.click("u2", key(1)).await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
     assert!(
-        h.judgements("u2", &mine).await.is_empty(),
-        "u1's judgements are not u2's"
+        h.db()
+            .dashboard()
+            .judgements(DEFAULT_TENANT, "u2", &[key(1), key(2)])
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -3061,6 +3267,7 @@ fn release_tag_that_keeps_the_milestone_bonus_keeps_the_fingerprint() {
         let mut p = pr(1, "fix(sync): retry");
         p.facts.milestone = crate::dashboard::score::Milestone::Assigned("v1.8.0".into());
         p.facts.milestone_context = MilestoneContext {
+            public_repository_id: None,
             release_tags: Some(tags.iter().map(|t| (*t).to_owned()).collect()),
             milestone_titles: Some(vec!["v1.8.0".into()]),
         };
@@ -3366,6 +3573,8 @@ async fn failed_submit_releases_its_reservation() {
         language: LlmLanguage::En,
         left_provisional_keys: Vec::new(),
         bulk_rejudge_keys: Vec::new(),
+        reader_only: HashSet::new(),
+        private_access: Default::default(),
         unclaimed_since: None,
         provisional: None,
         left_provisional_by: None,
@@ -3377,7 +3586,9 @@ async fn failed_submit_releases_its_reservation() {
         false,
     );
     assert!(matches!(
-        ranking.batch(1, &queued, Some(REFRESH_CAP)).await,
+        ranking
+            .batch(1, &queued, Some(REFRESH_CAP), &mut Claims::new())
+            .await,
         Err(RankError::Unusable)
     ));
     assert!(
@@ -3739,7 +3950,7 @@ async fn every_pull_request_the_read_path_ranks_is_judged_whatever_the_statement
     let (_, input) = h.serve(|input| succeeded(neutral(input))).await;
     let mut sent: Vec<_> = input.items.iter().map(|i| i.id.as_str()).collect();
     sent.sort_unstable();
-    assert_eq!(sent, ["wallet-ui#2", "wallet-ui#7"]);
+    assert_eq!(sent, ["acme/wallet-ui#2", "acme/wallet-ui#7"]);
     assert_eq!(h.ranked("u1", id).await.state, RefreshState::Finished);
     let key = ItemKey::new(&ItemTarget::PullRequest {
         repo: repo("wallet-ui"),
@@ -3844,3 +4055,701 @@ async fn retryable_worker_loss_is_judged_again() {
 }
 
 mod webhook;
+
+#[test]
+fn shared_pr_block_excludes_viewer_inputs_and_sibling_suggestions() {
+    let source = pr(12, "fix: recover from a timeout");
+    let mut other = source.clone();
+    other.facts.relations = vec![Relation::ReviewRequested];
+    other.facts.owned_change = OwnedChange::Significant;
+    other.facts.changes_requested_by_human = true;
+    other.facts.awaiting_our_reply = true;
+    other.facts.updated_at = now();
+    other.facts.ci = CiEffective::Red;
+    other.ci_red = vec!["a viewer-configured check".into()];
+    other.facts.dependents = Some(vec![123]);
+    other.facts.stacked_on = Some(vec![456]);
+    let key = key(12);
+    let first = input::neutral_pr(&source, &key, None);
+    assert_eq!(first, input::neutral_pr(&other, &key, None));
+    assert!(first.suggested_merges.is_empty());
+    assert!(first.previous.is_none());
+    other.facts.title.push_str(" in the parser");
+    assert_ne!(first, input::neutral_pr(&other, &key, None));
+}
+
+#[tokio::test]
+async fn cache_hit_while_waiting_leaves_the_last_send_for_the_next_pr() {
+    let h = harness().await;
+    h.link_payer("u2").await;
+    sent_earlier(&h, "u2", DAILY_CAP - 1).await;
+    let first = snapshot(vec![pr(1, "A")], vec![], vec![]);
+    let a = h.rank("u1", &first).await;
+    let (job, input) = h.claim_input("u1").await;
+    let second = snapshot(vec![pr(1, "A"), pr(2, "B")], vec![], vec![]);
+    let b = h.rank("u2", &second).await;
+    h.wait_until("u2", b, |s| {
+        s.ranking.as_ref().is_some_and(|r| r.total == 1)
+    })
+    .await;
+    h.complete(&job, succeeded(neutral(&input))).await;
+    let (result, rest) = h.claim_input("u2").await;
+    assert_eq!(rest.items.len(), 1);
+    assert_eq!(rest.items[0].key, key(2));
+    h.complete(&result, succeeded(neutral(&rest))).await;
+    h.ranked("u1", a).await;
+    let status = h.ranked("u2", b).await;
+    assert_eq!(
+        (status.judged, status.reused, status.left_provisional),
+        (1, 1, 0)
+    );
+    assert_eq!(h.jobs(b).await.len(), 1);
+}
+
+#[tokio::test]
+async fn overlapping_neutral_batches_share_only_the_common_pr_and_reserve_only_misses() {
+    let h = harness().await;
+    h.link_payer("u2").await;
+    let first = snapshot(
+        vec![pr(1, "fix: first"), pr(2, "fix: shared")],
+        vec![],
+        vec![],
+    );
+    let second = snapshot(
+        vec![pr(3, "fix: new"), pr(2, "fix: shared")],
+        vec![],
+        vec![],
+    );
+    let a = h.rank("u1", &first).await;
+    let (job, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    let b = h.rank("u2", &second).await;
+    assert!(
+        !h.db()
+            .jobs()
+            .cancel_waiting_judge(job.id, now())
+            .await
+            .unwrap()
+    );
+    assert!(!h.db().jobs().get(job.id).await.unwrap().cancel_requested);
+    h.complete(&job, succeeded(neutral(&input))).await;
+    let (job, rest) = h.claim_input("u2").await;
+    assert_eq!(
+        rest.items.iter().map(|i| &i.key).collect::<Vec<_>>(),
+        [&key(3)]
+    );
+    h.complete(&job, succeeded(neutral(&rest))).await;
+    h.ranked("u1", a).await;
+    h.ranked("u2", b).await;
+    let sent = h
+        .db()
+        .dashboard()
+        .sent_totals(DEFAULT_TENANT, "u2", b, Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert_eq!(sent.refresh, 1);
+    assert_eq!(h.judgements("u2", &second).await.len(), 2);
+    assert_eq!(h.click("u2", key(1)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn foreign_neutral_pr_points_wait_for_one_localized_click() {
+    use axum::http::{Method, StatusCode};
+    let h = harness().await;
+    let snap = snapshot(prs(1), vec![], vec![]);
+    let original = h.rank("u1", &snap).await;
+    h.serve(|i| {
+        let mut answer = neutral(i);
+        answer["items"][0]["defect"] =
+            json!({"likelihood":7,"impact":5,"basis":"English-only basis"});
+        answer["items"][0]["alarm"] = json!("English-only alarm");
+        succeeded(answer)
+    })
+    .await;
+    h.ranked("u1", original).await;
+    h.language("u1", LlmLanguage::Pl).await;
+    let refresh = h.rank_mode("u1", &snap, RankMode::ScanWithRejudge).await;
+    h.ranked("u1", refresh).await;
+    assert!(h.jobs(refresh).await.is_empty());
+    let scores = h.judgements("u1", &snap).await;
+    let projected = &scores[&key(1)];
+    assert!(projected.missing_language && projected.text.is_none());
+    assert!(!projected.judgement.alarm);
+    assert!(projected.judgement.eligibility.is_none());
+    assert!(projected.judgement.parts.iter().all(|p| p.basis.is_empty()));
+    assert!(
+        projected
+            .judgement
+            .parts
+            .iter()
+            .any(|p| p.component == ScoreComponent::DefectSeverity && p.points == 12)
+    );
+    let view = snapshot::build(&snap, &scores, None, &Default::default(), None);
+    assert_eq!(
+        view.items[0].item.judgement.unwrap().state,
+        contracts::api::dashboard::JudgementState::NeedsAssessment
+    );
+    let uri = format!("/api/v1/dashboard/items/{}/rejudge?localize=true", key(1));
+    assert_eq!(h.post("u1", &uri, None).await.0, StatusCode::ACCEPTED);
+    let job = h.claim().await;
+    let (status, page) = h
+        .request("u1", Method::GET, "/api/v1/dashboard/items", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let item = &page["items"][0];
+    assert_eq!(item["judgement"]["state"], "localizing");
+    assert_eq!(
+        item["score"],
+        serde_json::to_value(&view.items[0].item.score).unwrap()
+    );
+    assert!(item["llm"].is_null());
+    let (status, summary) = h
+        .request("u1", Method::GET, "/api/v1/dashboard", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["status_counts"]["not_judged"], 1);
+    assert_eq!(summary["status_counts"]["outdated"], 0);
+    let mut answer = neutral(&JudgeWorkInput::from_prompt(&job.spec.prompt).unwrap());
+    answer["items"][0]["why"] = json!("Naprawia synchronizację.");
+    h.complete(&job, succeeded(answer)).await;
+    assert!(job.spec.prompt.contains("Polish"));
+    h.ranked("u1", refresh).await;
+    assert_eq!(
+        h.judgements("u1", &snap).await[&key(1)]
+            .text
+            .as_ref()
+            .unwrap()
+            .why,
+        "Naprawia synchronizację."
+    );
+}
+
+#[test]
+fn shared_hash_covers_model_effort_language_and_pr_data() {
+    use LlmLanguage::{En, Pl};
+    use contracts::job::spec::{
+        ModelChoice,
+        ReasoningEffort::{High, Low},
+    };
+    let snap = snapshot(prs(1), vec![], vec![]);
+    let hash = |model: &str, reasoning_effort, language, snap: &Snapshot| {
+        let mut items = candidates(snap, language);
+        shared::prepare(
+            &mut items,
+            &ModelChoice {
+                model: model.into(),
+                reasoning_effort,
+            },
+            language,
+        )
+        .unwrap();
+        items.remove(0).neutral.unwrap()
+    };
+    let original = hash("model-a", Low, En, &snap);
+    let translated = hash("model-a", Low, Pl, &snap);
+    assert_eq!(original.item, translated.item);
+    assert_eq!(original.family, translated.family);
+    assert_ne!(original.variant, translated.variant);
+    assert_ne!(original.family, hash("model-b", Low, En, &snap).family);
+    assert_ne!(original.family, hash("model-a", High, En, &snap).family);
+    let mut changed = snap.clone();
+    changed.pull_requests[0]
+        .facts
+        .body
+        .push_str(" A different defect.");
+    assert_ne!(original.family, hash("model-a", Low, En, &changed).family);
+}
+
+#[tokio::test]
+async fn localization_click_reuses_an_exact_answer_at_the_daily_limit() {
+    let h = harness().await;
+    let snap = snapshot(prs(1), vec![], vec![]);
+    let (refresh, _) = h.rank_all("u1", &snap).await;
+    h.language("u2", LlmLanguage::Pl).await;
+    sent_earlier(&h, "u2", DAILY_CAP).await;
+    let u2 = h.rank("u2", &snap).await;
+    h.ranked("u2", u2).await;
+    assert!(h.judgements("u2", &snap).await[&key(1)].missing_language);
+    assert_eq!(h.click("u2", key(1)).await.0, StatusCode::CONFLICT);
+    h.language("u1", LlmLanguage::Pl).await;
+    assert_eq!(h.click("u1", key(1)).await.0, StatusCode::ACCEPTED);
+    h.serve(|i| succeeded(neutral(i))).await;
+    h.ranked("u1", refresh).await;
+    assert_eq!(h.click("u2", key(1)).await.0, StatusCode::ACCEPTED);
+    assert_eq!(h.localize("u2", key(1)).await, StatusCode::ACCEPTED);
+    assert_eq!(h.click("u2", key(1)).await.0, StatusCode::CONFLICT);
+    assert!(h.jobs(u2).await.is_empty());
+    assert!(h.judgements("u2", &snap).await[&key(1)].text.is_some());
+}
+
+#[tokio::test]
+async fn cold_public_prs_pack_across_repositories_and_unknown_visibility_is_isolated() {
+    let h = harness().await;
+    let mut inputs = prs(4);
+    for (index, pr) in inputs.iter_mut().enumerate() {
+        pr.facts.repo = repo(&format!("repo-{index}"));
+        pr.confirmed_public = index < 2;
+    }
+    inputs[3].private = true;
+    let snap = snapshot(inputs, vec![], vec![]);
+    let (id, done) = h.rank_all("u1", &snap).await;
+    assert_eq!(done.judged, 4);
+    let mut groups: Vec<Vec<String>> = h
+        .jobs(id)
+        .await
+        .into_iter()
+        .map(|job| {
+            assert!(job.spec.prompt.contains(prompt::NEUTRAL_INSTRUCTIONS));
+            assert_eq!(
+                job.spec.prompt.contains(prompt::PUBLIC_CONTEXT),
+                job.spec.prompt.contains("acme/repo-0")
+            );
+            JudgeWorkInput::from_prompt(&job.spec.prompt)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.facts.place)
+                .collect()
+        })
+        .collect();
+    for repos in &mut groups {
+        repos.sort();
+    }
+    groups.sort();
+    assert_eq!(
+        groups,
+        vec![
+            vec!["acme/repo-0", "acme/repo-1"],
+            vec!["acme/repo-2"],
+            vec!["acme/repo-3"]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rejected_shared_work_releases_a_waiting_reader_to_judge_the_pr() {
+    let h = harness().await;
+    h.link_payer("u2").await;
+    let snap = snapshot(prs(1), vec![], vec![]);
+    let first = h.rank("u1", &snap).await;
+    let invalid = h.claim().await;
+    let second = h.rank("u2", &snap).await;
+    h.complete(&invalid, succeeded(json!({"items": []}))).await;
+    for _ in 0..RETRIES {
+        h.serve(|_| succeeded(json!({"items": []}))).await;
+    }
+    assert_eq!(
+        h.ranked("u1", first).await.ranking.unwrap().state,
+        RankingState::Failed
+    );
+    assert!(h.judgements("u2", &snap).await.is_empty());
+    let (retry, input) = h.claim_input("u2").await;
+    h.complete(&retry, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u2", second).await.judged, 1);
+}
+
+fn private_pair(at: Timestamp) -> Snapshot {
+    let mut rows = vec![pr(201, "Target"), pr(202, "Sibling")];
+    for pr in &mut rows {
+        pr.private = true;
+        pr.confirmed_public = false;
+        pr.private_observed_at = Some(at);
+    }
+    let mut snap = snapshot(rows, vec![], vec![]);
+    snap.scanned_at = at;
+    // Full scans retain the last webhook time from earlier snapshots.
+    snap.last_event_at = Some(at - SignedDuration::from_hours(1));
+    snap
+}
+
+async fn produce_private_batch(h: &Harness) {
+    h.link_payer("u2").await;
+    let pair = private_pair(h.state.dashboard.now());
+    let first = h.rank_private("u1", &pair).await;
+    h.serve(|i| {
+        assert_eq!(i.items.len(), 2);
+        let mut answer = neutral(i);
+        for item in answer["items"].as_array_mut().unwrap() {
+            item["why"] = json!("Generated from the complete private batch");
+            item["alarm"] = json!("Private alarm");
+            item["defect"] = json!({"likelihood":7,"impact":5,"basis":"Private basis"});
+        }
+        succeeded(answer)
+    })
+    .await;
+    h.ranked("u1", first).await;
+}
+
+#[tokio::test]
+async fn fresh_private_scan_reuses_validated_batch_for_both_supported_language_paths() {
+    for lang in [LlmLanguage::En, LlmLanguage::Pl] {
+        let h = harness().await;
+        produce_private_batch(&h).await;
+        h.language("u2", lang).await;
+        let pair = private_pair(h.state.dashboard.now());
+        // Loading a snapshot does not authorize an import, even one containing all inputs.
+        assert!(h.judgements("u2", &pair).await.is_empty());
+        let next = h.rank_private("u2", &pair).await;
+        assert_eq!(h.ranked("u2", next).await.judged, 0);
+        assert!(h.jobs(next).await.is_empty());
+        let rows = h.judgements("u2", &pair).await;
+        assert_eq!(rows.len(), 2);
+        let row = &rows[&key(201)];
+        if lang == LlmLanguage::En {
+            assert_eq!(
+                row.text.as_ref().unwrap().why,
+                "Generated from the complete private batch"
+            );
+        } else {
+            assert!(row.missing_language && row.text.is_none() && !row.judgement.alarm);
+            assert!(row.judgement.parts.iter().any(|p| p.points == 12));
+            assert!(row.judgement.parts.iter().all(|p| p.basis.is_empty()));
+            assert!(row.judgement.eligibility.is_none() && row.judgement.also.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_import_needs_every_original_source_and_a_new_authorized_scan() {
+    let h = harness().await;
+    let old = h.state.dashboard.now();
+    produce_private_batch(&h).await;
+    // A cold reader must execute a normal batch when any source proof is missing.
+    // Cancel each attempted batch to keep this same account cold for the next case.
+    for case in [
+        "partial",
+        "changed",
+        "replaced",
+        "revoked",
+        "legacy",
+        "expired",
+        "event-updated",
+        "model",
+    ] {
+        let mut pair = private_pair(h.state.dashboard.now());
+        let sibling = &mut pair.pull_requests[1];
+        match case {
+            "partial" => {
+                pair.pull_requests.pop();
+            }
+            "changed" => sibling.facts.body.push_str(" Newly visible details."),
+            "replaced" => sibling.repository_id = Some(88),
+            "revoked" => sibling.private_observed_at = Some(old),
+            "legacy" => sibling.private_observed_at = None,
+            "expired" => sibling.private_observed_at = Some(old - SignedDuration::from_hours(1)),
+            "event-updated" => {
+                pair.last_event_at = Some(pair.scanned_at + SignedDuration::from_secs(1))
+            }
+            "model" => h.high_judge_effort("u2").await,
+            _ => unreachable!(),
+        }
+        assert!(h.judgements("u2", &pair).await.is_empty(), "{case}");
+        let next = h.rank_private("u2", &pair).await;
+        tokio::time::timeout(WAIT, async {
+            while h.jobs(next).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(case);
+        assert!(
+            h.judgements("u2", &pair).await.is_empty(),
+            "{case} leaked a sibling"
+        );
+        assert_eq!(
+            JudgeWorkInput::from_prompt(&h.jobs(next).await[0].spec.prompt)
+                .unwrap()
+                .items
+                .len(),
+            pair.pull_requests.len(),
+            "{case}"
+        );
+        refresh::cancel(&h.state, &scope("u2"), next).await.unwrap();
+        h.jobs_ended(next).await;
+    }
+}
+
+#[tokio::test]
+async fn pending_private_items_use_the_existing_user_batch_without_importing_foreign_prose() {
+    let h = harness().await;
+    produce_private_batch(&h).await;
+    let mut snap = private_pair(h.state.dashboard.now());
+    snap.pending_event_items = vec![key(201), key(202)];
+    let id = h.stored_at("u2", &snap, snap.scanned_at).await;
+    h.rank_stored("u2", id, RankMode::Pending);
+    let (job, input) = h.claim_input("u2").await;
+    assert_eq!(input.items.len(), 2);
+    assert!(h.judgements("u2", &snap).await.is_empty());
+    h.complete(&job, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u2", id).await.judged, 2);
+}
+
+#[tokio::test]
+async fn private_projection_never_imports_new_text_on_a_localization_click() {
+    let h = harness().await;
+    produce_private_batch(&h).await;
+    let pair = private_pair(h.state.dashboard.now());
+    h.language("u2", LlmLanguage::Pl).await;
+    let b = h.rank_private("u2", &pair).await;
+    h.ranked("u2", b).await;
+    let current = h.judgements("u2", &pair).await;
+    assert!(current[&key(201)].missing_language);
+    // The matching language now exists in another user's cache, after this reader's observation.
+    h.language("u2", LlmLanguage::En).await;
+    assert!(h.judgements("u2", &pair).await[&key(201)].text.is_none());
+    assert_eq!(h.localize("u2", key(201)).await, StatusCode::ACCEPTED);
+    let (queued, input) = h.claim_input("u2").await;
+    assert_eq!(input.items.len(), 1);
+    h.complete(&queued, succeeded(neutral(&input))).await;
+    h.ranked("u2", b).await;
+}
+
+#[tokio::test]
+async fn nonpublic_batch_prose_is_never_reused_after_visibility_changes() {
+    let h = harness().await;
+    for private in [true, false] {
+        let start = if private { 10 } else { 20 };
+        let mut rows = vec![pr(start, "Target"), pr(start + 1, "Sibling")];
+        for row in &mut rows {
+            row.private = private;
+            row.confirmed_public = false;
+        }
+        let snap = snapshot(rows.clone(), vec![], vec![]);
+        let first = h.rank("u1", &snap).await;
+        h.serve(|i| {
+            assert_eq!(i.items.len(), 2);
+            let mut answer = neutral(i);
+            answer["items"][0]["why"] = json!("A detail from the synthetic sibling.");
+            succeeded(answer)
+        })
+        .await;
+        h.ranked("u1", first).await;
+        rows.truncate(1);
+        let older_view = snapshot(rows.clone(), vec![], vec![]);
+        assert!(h.judgements("u2", &older_view).await.is_empty());
+        // An older build could also have materialized a shared hit into the reader's own table.
+        let mut legacy_hit = h
+            .db()
+            .dashboard()
+            .judgements(DEFAULT_TENANT, "u1", &[key(start)])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        legacy_hit.job_id = None;
+        legacy_hit.refresh_id = None;
+        legacy_hit.input_fingerprint = format!(
+            "public-{}.{}:{}",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64)
+        );
+        h.db()
+            .dashboard()
+            .save_judgements(DEFAULT_TENANT, "u2", &[legacy_hit])
+            .await
+            .unwrap();
+        rows[0].private = false;
+        rows[0].confirmed_public = true;
+        assert!(
+            h.judgements("u2", &snapshot(rows, vec![], vec![]))
+                .await
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn unaudited_catalogues_are_isolated_from_public_sibling_jobs_and_readers() {
+    let h = harness().await;
+    for (id, observed) in [(1, None), (11, Some(99))] {
+        let mut target = pr(id, "Catalogue target");
+        target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+        target.facts.milestone_context = MilestoneContext {
+            public_repository_id: observed,
+            release_tags: Some(vec!["private-tag".into()]),
+            milestone_titles: Some(vec!["private-milestone".into()]),
+        };
+        let sibling = pr(id + 1, "Public sibling");
+        let snap = snapshot(vec![target, sibling], vec![], vec![]);
+        let refresh = h.rank("u1", &snap).await;
+        for _ in 0..2 {
+            let (job, input) = h
+                .serve(|i| {
+                    assert_eq!(i.items.len(), 1);
+                    succeeded(neutral(i))
+                })
+                .await;
+            let with_catalogue = input.items[0].key == key(id);
+            assert_eq!(job.spec.prompt.contains("private-tag"), with_catalogue);
+            assert_eq!(
+                job.spec.prompt.contains(prompt::PUBLIC_CONTEXT),
+                !with_catalogue
+            );
+        }
+        h.ranked("u1", refresh).await;
+        let shared = h.judgements("u2", &snap).await;
+        assert!(shared.contains_key(&key(id + 1)));
+        assert!(!shared.contains_key(&key(id)));
+    }
+}
+
+#[test]
+fn milestone_prompt_keeps_the_twenty_most_recent_stable_releases() {
+    let mut target = pr(1, "Catalogue target");
+    target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+    let tags: Vec<_> = (1..=35).rev().map(|n| format!("v{n}.0.0")).collect();
+    target.facts.milestone_context.release_tags = Some(tags.clone());
+    let snap = snapshot(vec![target], vec![], vec![]);
+    let items = candidates(&snap, LlmLanguage::En);
+    let expected = format!(
+        "stable releases: {}; milestones: could not be read",
+        tags[..20].join(", ")
+    );
+    assert_eq!(
+        items[0].item.facts.release_context.as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[tokio::test]
+async fn shared_milestone_answer_projects_only_for_an_unmapped_repository_milestone() {
+    let h = harness().await;
+    let mut snap = snapshot(prs(1), vec![], vec![]);
+    let pr = &mut snap.pull_requests[0].facts;
+    pr.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+    pr.milestone_context.public_repository_id = Some(42);
+    pr.milestone_context.release_tags = Some(vec!["v2.0.0".into()]);
+    pr.milestone_context.milestone_titles = Some(vec!["Spring".into()]);
+    let id = h.rank("u1", &snap).await;
+    h.serve(|i| {
+        assert!(
+            i.items[0]
+                .facts
+                .release_context
+                .as_ref()
+                .unwrap()
+                .contains("v2.0.0")
+        );
+        let mut output = neutral(i);
+        let part = output["items"][0]["parts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["component"] == "milestone_bonus")
+            .unwrap();
+        part["points"] = json!(10);
+        succeeded(output)
+    })
+    .await;
+    h.ranked("u1", id).await;
+    let answers = h.judgements("u2", &snap).await;
+    let view = snapshot::build(&snap, &answers, None, &Default::default(), None);
+    let points = |score: &contracts::api::dashboard::ItemScore| {
+        score
+            .parts
+            .iter()
+            .find(|p| p.component == ScoreComponent::MilestoneBonus)
+            .unwrap()
+            .points_tenths
+    };
+    assert_eq!(points(&view.items[0].item.score), Some(100));
+    assert_eq!(
+        view.items[0].item.score.state,
+        contracts::api::dashboard::ScoreState::Final
+    );
+    snap.pull_requests[0].facts.milestone_context.release_tags = Some(vec!["v3.0.0".into()]);
+    assert!(h.judgements("u2", &snap).await.is_empty());
+    snap.pull_requests[0].facts.milestone = crate::dashboard::score::Milestone::Unassigned;
+    let own = h.judgements("u1", &snap).await;
+    let view = snapshot::build(&snap, &own, None, &Default::default(), None);
+    assert_eq!(points(&view.items[0].item.score), Some(0));
+}
+
+#[tokio::test]
+async fn paused_payer_yields_only_after_independent_miss_and_cache_hit_proceed() {
+    let h = harness().await;
+    h.link_payer("u2").await;
+    let warm = snapshot(vec![pr(3, "Already evaluated")], vec![], vec![]);
+    h.rank_all("u1", &warm).await;
+    sent_earlier(&h, "u1", DAILY_CAP - 2).await;
+    h.db()
+        .llm_credentials()
+        .pause("u1", Timestamp::now() + SignedDuration::from_hours(1))
+        .await
+        .unwrap();
+    let first = snapshot(vec![pr(1, "X"), pr(2, "Y")], vec![], vec![]);
+    let a = h.rank("u1", &first).await;
+    h.wait_until("u1", a, |s| {
+        s.ranking
+            .as_ref()
+            .is_some_and(|r| r.state == RankingState::Paused)
+    })
+    .await;
+    let blocked = &h.jobs(a).await[0];
+    let held = JudgeWorkInput::from_prompt(&blocked.spec.prompt).unwrap();
+    assert_eq!(held.items.len(), 1);
+    let x = &held.items[0].key;
+    let y = if x == &key(1) { key(2) } else { key(1) };
+    let second = snapshot(
+        vec![pr(1, "X"), pr(2, "Y"), pr(3, "Already evaluated")],
+        vec![],
+        vec![],
+    );
+    let b = h.rank("u2", &second).await;
+    let (independent, independent_input) = h.claim_input("u2").await;
+    assert_eq!(
+        independent_input
+            .items
+            .iter()
+            .map(|i| &i.key)
+            .collect::<Vec<_>>(),
+        [&y]
+    );
+    assert!(h.judgements("u2", &second).await.contains_key(&key(3)));
+    assert_eq!(
+        h.db().jobs().get(blocked.id).await.unwrap().state,
+        JobState::Queued
+    );
+    h.complete(&independent, succeeded(neutral(&independent_input)))
+        .await;
+    let (successor, input) = h.claim_input("u2").await;
+    assert_eq!(input.items.iter().map(|i| &i.key).collect::<Vec<_>>(), [x]);
+    assert_eq!(
+        h.db().jobs().get(blocked.id).await.unwrap().state,
+        JobState::Cancelled
+    );
+    h.complete(&successor, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u2", b).await.judged, 2);
+    assert_eq!(h.ranked("u1", a).await.judged, 0);
+    assert_eq!(h.jobs(a).await.len(), 1);
+    let send = h
+        .db()
+        .dashboard()
+        .sent_totals(DEFAULT_TENANT, "u1", a, Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert_eq!(send.day, DAILY_CAP - 1, "unclaimed handoff refunded");
+}
+
+#[tokio::test]
+async fn ranking_effort_change_invalidates_the_assessment_without_reporting_changed_facts() {
+    use contracts::api::dashboard::{JudgementState, OutdatedBecause};
+    let h = harness().await;
+    let mut snap = snapshot(prs(1), vec![], vec![]);
+    let (id, _) = h.rank_all("u1", &snap).await;
+    h.high_judge_effort("u1").await;
+    let scores = h.judgements("u1", &snap).await;
+    let view = snapshot::build(&snap, &scores, None, &Default::default(), None);
+    let status = view.items[0].item.judgement.unwrap();
+    assert_eq!(status.state, JudgementState::Outdated);
+    assert_eq!(status.outdated_because, None);
+    assert_eq!(h.jobs(id).await.len(), 1);
+    snap.pull_requests[0].facts.title.push_str(" changed");
+    let scores = h.judgements("u1", &snap).await;
+    let view = snapshot::build(&snap, &scores, None, &Default::default(), None);
+    assert_eq!(
+        view.items[0].item.judgement.unwrap().outdated_because,
+        Some(OutdatedBecause::FactsChanged)
+    );
+}
