@@ -337,6 +337,10 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                 pr["baseRepository"]["fullDatabaseId"] = json!(42);
                 pr["baseRepository"]["visibility"] = json!("PRIVATE");
                 pr["baseRepository"]["isPrivate"] = json!(true);
+                if mode == "public_catalogue" {
+                    pr["baseRepository"]["visibility"] = json!("PUBLIC");
+                    pr["baseRepository"]["isPrivate"] = json!(false);
+                }
                 if mode == "internal" {
                     pr["baseRepository"]["visibility"] = json!("INTERNAL");
                     pr["baseRepository"]["isPrivate"] = json!(false);
@@ -350,7 +354,7 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                     }
                 }
                 pr["author"] = json!({"__typename":"User","login":"alice"});
-                pr["milestone"] = if mode == "catalogue" {
+                pr["milestone"] = if matches!(mode, "catalogue" | "public_catalogue") {
                     json!({"title":"Spring","number":1,"state":"OPEN"})
                 } else {
                     Value::Null
@@ -2894,9 +2898,87 @@ async fn missing_private_sibling(h: &Harness, user: &str, path: &str) {
 }
 
 #[tokio::test]
+async fn repeated_private_click_renews_a_pending_request_without_another_charge() {
+    for deny_after_renewal in [false, true] {
+        let (h, github, mut snap) = private_read_world().await;
+        snap.pull_requests.truncate(1);
+        *github.private_mode.lock().unwrap() = Some("catalogue");
+        let facts = &mut snap.pull_requests[0].facts;
+        facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+        facts.milestone_context.release_tags = Some(vec!["v1.2.3".into()]);
+        paid_ranking(&h, h.rank_private("u2", &snap).await).await;
+        let dashboard = h.db().dashboard();
+        let mut row = reader_judgement(h.db(), 201).await;
+        row[0].prompt_version -= 1;
+        dashboard
+            .save_judgements(DEFAULT_TENANT, "u2", &row)
+            .await
+            .unwrap();
+        snap.issues.push(issue(301, "Unrelated issue"));
+        let run = h.rank_private("u2", &snap).await;
+        let (first, input) = h.claim_input("u2").await;
+        assert_ne!(input.items[0].key, key(201));
+        let charged = dashboard
+            .sent_today(DEFAULT_TENANT, "u2", now())
+            .await
+            .unwrap();
+        assert_eq!(h.click("u2", key(201)).await.0, StatusCode::ACCEPTED);
+        let first_proof = reader_judgement(h.db(), 201).await[0]
+            .private_request()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(590)).await;
+        tokio::time::resume();
+        assert_eq!(h.click("u2", key(201)).await.0, StatusCode::ACCEPTED);
+        let renewed = reader_judgement(h.db(), 201).await[0]
+            .private_request()
+            .unwrap();
+        assert!(renewed.expires_at > first_proof.expires_at);
+        *github.private_mode.lock().unwrap() = Some("omitted");
+        assert_eq!(h.click("u2", key(201)).await.0, StatusCode::ACCEPTED);
+        assert_eq!(
+            reader_judgement(h.db(), 201).await[0]
+                .private_request()
+                .unwrap()
+                .expires_at,
+            renewed.expires_at
+        );
+        if deny_after_renewal {
+            h.db()
+                .queue_source_denials(DEFAULT_TENANT, "u2", ["github:42".into()].into())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        h.complete(&first, succeeded(neutral(&input))).await;
+        if !deny_after_renewal {
+            let (replacement, input) = h.claim_input("u2").await;
+            assert_eq!(input.items.len(), 1);
+            assert_eq!(input.items[0].key, key(201));
+            h.complete(&replacement, succeeded(neutral(&input))).await;
+        }
+        assert_eq!(
+            h.ranked("u2", run).await.judged,
+            1 + u32::from(!deny_after_renewal)
+        );
+        assert_eq!(
+            dashboard
+                .sent_today(DEFAULT_TENANT, "u2", now())
+                .await
+                .unwrap(),
+            charged + u32::from(!deny_after_renewal)
+        );
+    }
+}
+
+#[tokio::test]
 async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
     for (mode, expected) in [
         ("catalogue", StatusCode::ACCEPTED),
+        ("public_catalogue", StatusCode::ACCEPTED),
         ("regrant", StatusCode::ACCEPTED),
         ("no_regrant", StatusCode::NOT_FOUND),
         ("stale_observer_repo_denied", StatusCode::ACCEPTED),
@@ -2911,7 +2993,12 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         let db_path = directory.path().join("access.sqlite");
         let (mut h, github, mut snap) = private_world_in(Db::open(&db_path).await.unwrap()).await;
         snap.pull_requests.retain(|p| p.facts.number == 201);
-        if mode == "catalogue" {
+        if matches!(mode, "catalogue" | "public_catalogue") {
+            if mode == "public_catalogue" {
+                snap.pull_requests[0].private = false;
+                snap.pull_requests[0].confirmed_public = true;
+                snap.pull_requests[0].private_observed_at = None;
+            }
             *github.private_mode.lock().unwrap() = Some(mode);
             let facts = &mut snap.pull_requests[0].facts;
             facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
@@ -2969,7 +3056,16 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
         } else {
             None
         };
+        let before = github.queries.lock().unwrap().len();
         assert_eq!(h.click("u2", key(201)).await.0, expected, "{mode}");
+        if mode == "public_catalogue" {
+            assert_eq!(github.queries.lock().unwrap().len(), before + 1);
+            assert!(
+                reader_judgement(h.db(), 201).await[0]
+                    .private_request()
+                    .is_some_and(|p| p.local)
+            );
+        }
         if mode == "stale_observer_repo_denied" {
             *github.private_mode.lock().unwrap() = Some("repo_denied");
             refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &[key(201)].into())
@@ -3031,11 +3127,85 @@ async fn paid_click_uses_current_target_evidence_after_the_snapshot_expires() {
             && !mode.ends_with("denied"))
         .then(|| key(201));
         assert_eq!(keys, admitted.as_slice(), "{mode}");
-        if mode == "catalogue" {
+        if matches!(mode, "catalogue" | "public_catalogue") {
             assert_eq!(publication(&h).await, 0);
             assert!(h.jobs(run).await[0].spec.prompt.contains("v1.2.3"));
         }
     }
+}
+
+#[tokio::test]
+async fn reader_snapshot_takes_precedence_over_a_cached_repository_binding() {
+    use crate::github::work::ReaderAccess;
+    let (h, github, mut snap) = private_read_world().await;
+    let observers = &h.state.dashboard.readers().sources;
+    let target = key(201);
+    observers
+        .checking(DEFAULT_TENANT, "u2", [(&target, None)].into_iter())
+        .learn(
+            Instant::now() + Duration::from_secs(600),
+            [(&target, (42, "PRIVATE"))].into_iter(),
+        );
+    for pr in &mut snap.pull_requests {
+        pr.repository_id = Some(99);
+    }
+    let run = h.stored_at("u2", &snap, snap.scanned_at).await;
+    let reader = observers.track(ReaderAccess::new(
+        h.db().clone(),
+        DEFAULT_TENANT,
+        "u2",
+        snap.pull_requests
+            .iter()
+            .map(|pr| (pr.item_ref(), pr.binding(), pr.binding_class())),
+        std::iter::empty(),
+    ));
+    let query = snap.pull_requests[0].item_ref();
+    assert_eq!(
+        reader
+            .scan_evidence(&query, &target)
+            .0
+            .unwrap()
+            .repository_id,
+        99
+    );
+    *github.private_mode.lock().unwrap() = Some("repo_denied");
+    reader_client(&h)
+        .with_access(reader)
+        .reread_pulls(&[query])
+        .await;
+    let markers = denials(h.db(), "u2").await;
+    assert!(markers.contains("github:99"));
+    assert!(!markers.contains("github:42"));
+    assert!(markers.contains(key(202).as_str()));
+    h.rank_stored("u2", run, RankMode::Scan);
+    assert!(paid_ranking(&h, run).await.1.is_empty());
+}
+
+#[tokio::test]
+async fn signed_replacement_fences_the_existing_sibling_import() {
+    let (h, github, snap) = private_read_world().await;
+    let mut single = snap.clone();
+    single.pull_requests.truncate(1);
+    publish_private(&h, &single).await;
+    rank_reader(&h, &single).await;
+    assert!(h.judgements("u2", &single).await.contains_key(&key(201)));
+    let sibling = snap.pull_requests[1].item_ref();
+    let access = crate::github::work::ReaderAccess::new(
+        h.db().clone(),
+        DEFAULT_TENANT,
+        "u2",
+        snap.pull_requests
+            .iter()
+            .map(|pr| (pr.item_ref(), pr.binding(), pr.binding_class())),
+        [(sibling.clone(), 88)].into_iter(),
+    );
+    *github.private_mode.lock().unwrap() = Some("mixed_identity");
+    reader_client(&h)
+        .with_access(access)
+        .reread_pulls(&[sibling])
+        .await;
+    assert!(h.judgements("u2", &single).await.is_empty());
+    assert!(h.judgements("u1", &single).await.contains_key(&key(201)));
 }
 
 #[tokio::test]

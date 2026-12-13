@@ -906,7 +906,8 @@ mod tests {
             (77, "Acme/Unrelated", "PRIVATE", None, false),
             (42, "Acme/Wallet", "PRIVATE", None, false),
             (88, "Acme/Wallet", "PRIVATE", Some(42), false),
-            (88, "Acme/Wallet", "PRIVATE", Some(88), false),
+            (88, "Acme/Wallet", "PRIVATE", Some(88), true),
+            (88, "Acme/Unrelated", "PRIVATE", Some(88), false),
         ] {
             let a = ItemRef::parse("Acme/Wallet", 1).unwrap();
             let b = ItemRef::parse("Acme/Wallet", 2).unwrap();
@@ -915,11 +916,15 @@ mod tests {
             bindings.bind(&a, 42, Some("PRIVATE"), None);
             bindings.bind(&b, 42, Some("PRIVATE"), None);
             bindings.bind(&other, 99, Some("PRIVATE"), None);
-            let lookup = ItemRef::parse(name, 2).unwrap();
+            let lookup = if name == "Acme/Unrelated" {
+                b.clone()
+            } else {
+                ItemRef::parse(name, 2).unwrap()
+            };
             if let Some(signed) = signed {
                 bindings
                     .signed
-                    .insert((name.to_ascii_lowercase(), 2), signed);
+                    .insert((repo_name(&lookup.repo).to_ascii_lowercase(), 2), signed);
             }
             let data = json!({"pullRequest":{"number":2,"baseRepository":{"nameWithOwner":name,
                 "fullDatabaseId":id,"visibility":class,"isPrivate":class=="PRIVATE"}}});

@@ -1,24 +1,31 @@
 use super::{key, paid_ranking, private_read_world};
 
 #[tokio::test]
-async fn internal_repair_requires_current_access_after_a_webhook_reread() {
+async fn reader_scoped_repair_requires_current_access() {
     use super::{
         ChangeKind, Dispatcher, Instant, JobFailureKind, JobOutcome, Usage, WINDOW, enqueue, flush,
         issue, neutral, now, read, repo, signal, snapshot, succeeded,
     };
     use std::time::Duration;
 
-    for (webhook, elapsed, live_response, repairs) in [
-        (true, 601, "omitted", 0),
-        (false, 30, "omitted", 1),
-        (true, 30, "omitted", 0),
-        (true, 601, "internal", 1),
+    for (webhook, elapsed, live_response, repairs, public_catalogue) in [
+        (true, 601, "omitted", 0, false),
+        (false, 601, "omitted", 0, true),
+        (false, 30, "omitted", 1, false),
+        (true, 30, "omitted", 0, false),
+        (true, 601, "internal", 1, false),
     ] {
         let (h, github, mut snap) = private_read_world().await;
         snap.pull_requests.truncate(1);
         let target = &mut snap.pull_requests[0];
         target.private = false;
-        target.internal_repository_id = target.repository_id.take();
+        if public_catalogue {
+            target.confirmed_public = true;
+            target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+            target.facts.milestone_context.release_tags = Some(vec!["v1.2.3".into()]);
+        } else {
+            target.internal_repository_id = target.repository_id.take();
+        }
         target.private_observed_at = None;
         // The issue is already judged and its webhook does not observe the queued pull request.
         snap.issues.push(issue(301, "Unrelated issue"));
