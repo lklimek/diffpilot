@@ -323,6 +323,7 @@ impl PrivateAccess {
                 .insert(key.clone(), (n.family.clone(), id, at));
             if at.is_none()
                 || id.is_none()
+                || pr.binding_class().is_none()
                 || (!pr.private && !pr.confirmed_public && pr.internal_repository_id.is_none())
             {
                 access.unknown.insert(key.clone());
