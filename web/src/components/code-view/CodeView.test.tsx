@@ -1178,3 +1178,32 @@ it("carries a literal across adjacent context and resets it at a gap or change o
     "head_call",
   ]);
 });
+
+it.each(['"; run();', '"##; run();'])(
+  "preserves calls in a slice starting at a closing delimiter %s",
+  (end) => {
+    render(
+      <CodeView
+        lines={plain(17, [end, "next();"])}
+        symbolLookup={async () => ({ precise: false, candidates: [] })}
+        annotations={[]}
+        band={null}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Inspect run" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Inspect next" })).toBeVisible();
+  },
+);
+
+it("keeps a standalone opening quote after an assignment in the same range", () => {
+  render(
+    <CodeView
+      lines={plain(17, ["let s =", '"', "hidden()", '"; run();'])}
+      symbolLookup={async () => ({ precise: false, candidates: [] })}
+      annotations={[]}
+      band={null}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Inspect hidden" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Inspect run" })).toBeVisible();
+});

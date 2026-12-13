@@ -828,3 +828,41 @@ fn local_tuple_constructor_shadows_for_the_whole_block_when_present() {
         }
     }
 }
+
+#[test]
+fn block_items_shadow_outer_typed_receivers_throughout_the_block() {
+    for item in [
+        "const v: B = B;",
+        "static v: B = B;",
+        "use crate::values::{DEFAULT as v};",
+        "use crate::values::*;",
+        "struct v; GATE impl v {fn open(self){}}",
+    ] {
+        for (gate, permits_outer) in [
+            ("", false),
+            ("#[cfg(unix)]", false),
+            ("#[cfg(any())]", true),
+        ] {
+            let item = item.replace("GATE", gate);
+            let source = format!(
+                "#[derive(Copy, Clone)] struct B; struct A; impl A {{fn open(self){{}}}} impl B {{fn open(self){{}}}} mod values {{pub const DEFAULT: super::B = super::B; pub const v: super::B = super::B;}} fn run(v: A) {{{{ v.open(); {gate} {item} }}}}"
+            );
+            let (hits, complete) = lookup("src/lib.rs", &source, "open();")
+                .unwrap()
+                .resolve([]);
+            let precise_outer = complete && hits.len() == 1 && hits[0].label == "A::open";
+            assert_eq!(precise_outer, permits_outer, "{gate} {item}");
+        }
+    }
+}
+
+#[test]
+fn an_inner_let_receiver_precedes_block_items_and_outer_lets() {
+    let source = "struct A; struct B; impl A {fn open(self){}} impl B {fn open(self){}} fn run(){let v: B=B; {fn v(){} let v: A=A; v.open();}}";
+    let (hits, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(
+        hits.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(),
+        ["A::open"]
+    );
+}
