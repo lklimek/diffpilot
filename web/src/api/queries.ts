@@ -8,6 +8,7 @@ import type {
   AnchoredAskRequest,
   AskQuestion,
   CreateAccessToken,
+  CreateAnalysisRequest,
   CreateCommentRequest,
   DashboardSettings,
   DashboardSettingsSection,
@@ -442,11 +443,19 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
 
 /** Resolves a PR URL: the PR now, its latest analysis, head moved, commenting available. */
 export const prCheckKey = (url: string) => ["pr-check", url] as const;
-export const useResolvePr = (url: string, enabled: boolean) =>
-  useQuery({ queryKey: prCheckKey(url), queryFn: () => api.resolvePr({ url }), retry: false, enabled });
+export const useResolvePr = (url: string, scope: number | undefined) =>
+  useQuery({
+    queryKey: [...prCheckKey(url), scope],
+    queryFn: scope === undefined ? skipToken : () => api.resolvePr({ url }, scope),
+    retry: false,
+  });
 
 /** Requests a fresh analysis of a PR at the head the user saw. */
-export const useCreateAnalysis = () => useMutation({ mutationFn: api.createAnalysis });
+export const useCreateAnalysis = () =>
+  useMutation({
+    mutationFn: ({ body, scope }: { body: CreateAnalysisRequest; scope: number }) =>
+      api.createAnalysis(body, scope),
+  });
 
 /** Reading the PR table only observes work requested by reviewers. */
 export function usePrAnalysisWork(pr: PrRef, checkUrl: string) {

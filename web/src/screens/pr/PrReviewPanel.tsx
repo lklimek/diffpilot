@@ -19,6 +19,7 @@ import { analysisProgressPath } from "./paths";
 
 export function PrReviewPanel({
   check,
+  scope,
   pr,
   language,
   progressId,
@@ -26,6 +27,7 @@ export function PrReviewPanel({
   displayedHead,
   sizeWarningId,
 }: {
+  scope: number;
   check: ReturnType<typeof useResolvePr>;
   pr: PrRef;
   language?: LlmLanguage;
@@ -35,6 +37,7 @@ export function PrReviewPanel({
   sizeWarningId?: string;
 }) {
   const url = prGithubUrl(pr);
+  const key = [...prCheckKey(url), scope];
   const start = useCreateAnalysis();
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -69,15 +72,15 @@ export function PrReviewPanel({
       : null;
   const analyze = () => {
     if (start.isPending || headChanged) return;
-    void client.cancelQueries({ queryKey: prCheckKey(url) });
+    void client.cancelQueries({ queryKey: key });
     start.mutate(
-      { pr, head_sha: result.pr.head_sha },
+      { body: { pr, head_sha: result.pr.head_sha }, scope },
       {
         onError: (error) => {
           if (error instanceof ApiError && error.code === "pr_head_changed") void check.refetch();
         },
         onSuccess: (analysis) => {
-          client.setQueryData(prCheckKey(url), { ...result, analysis, head_moved: false });
+          client.setQueryData(key, { ...result, analysis, head_moved: false });
           void client.invalidateQueries({ queryKey: ["my-analyses"] });
           void client.invalidateQueries({ queryKey: ["pr-history"] });
           void client.invalidateQueries({ queryKey: ["pr-page", pr.repo.owner, pr.repo.name, pr.number] });

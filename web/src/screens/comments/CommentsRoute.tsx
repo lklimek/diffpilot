@@ -119,39 +119,73 @@ const visitUnavailable = (error: unknown) => error instanceof ApiError && error.
 const visitUnconfirmed = (error: unknown) =>
   visitUnavailable(error) || (error instanceof ApiError && error.status === 0);
 
+function useCommentsEntry(pr: PrRef, scope: number | undefined) {
+  const {
+    mutate: recordVisit,
+    isPending: recordingVisit,
+    error: visitError,
+    variables: entryScope,
+  } = useVisitComments(pr);
+  const [canRead, setCanRead] = useState(false);
+  const entered = useRef(false);
+  const visit = useCallback(
+    (readerScope: number) => {
+      recordVisit(readerScope, {
+        onSuccess: () => setCanRead(true),
+        onError: (error) => {
+          if (visitUnconfirmed(error)) setCanRead(true);
+        },
+      });
+    },
+    [recordVisit],
+  );
+  useEffect(() => {
+    if (entered.current || scope === undefined) return;
+    entered.current = true;
+    visit(scope);
+  }, [scope, visit]);
+  return {
+    canRead,
+    recordingVisit,
+    visitError,
+    retryVisit: () => entryScope !== undefined && visit(entryScope),
+  };
+}
+
 function CommentsVisit({ pr }: { pr: PrRef }) {
+  const session = useReviewSession();
+  const scope = session.reader?.sessionScope;
+  // Record entry once per navigation, but discard forms and pending follow-ups when the reader changes.
+  const entry = useCommentsEntry(pr, scope);
+  return <CommentsPage key={scope ?? "anonymous"} pr={pr} session={session} entry={entry} />;
+}
+
+function CommentsPage({
+  pr,
+  session,
+  entry,
+}: {
+  pr: PrRef;
+  session: ReturnType<typeof useReviewSession>;
+  entry: ReturnType<typeof useCommentsEntry>;
+}) {
   const { pathname } = useLocation();
   const [search] = useSearchParams();
   const navigate = useNavigate();
-  const { me, reader } = useReviewSession();
+  const { me, reader } = session;
   const scope = reader?.sessionScope;
   const login = me.data?.user?.login ?? "anonymous";
-  const { mutate: recordVisit, isPending: recordingVisit, error: visitError } = useVisitComments(pr);
-  const [canRead, setCanRead] = useState(false);
+  const { canRead, recordingVisit, visitError, retryVisit } = entry;
   const [assessmentIssue, setAssessmentIssue] = useState<AssessmentStartIssue | null>(null);
   const assessmentRequest = useStartCommentAssessment(pr);
-  const entered = useRef(false);
-  const visit = useCallback(() => {
-    recordVisit(undefined, {
-      onSuccess: () => setCanRead(true),
-      onError: (error) => {
-        if (visitUnconfirmed(error)) setCanRead(true);
-      },
-    });
-  }, [recordVisit]);
-  useEffect(() => {
-    if (entered.current) return;
-    entered.current = true;
-    visit();
-  }, [visit]);
   const uncertain = visitUnconfirmed(visitError);
   const retryingVisit = canRead && recordingVisit;
   const overview = useCommentsOverview(pr, canRead, scope);
   // Load items after the initial overview identifies the stored PR.
   const overviewRead = canRead && overview.isFetchedAfterMount;
-  const items = useCommentItems(pr, overviewRead);
+  const items = useCommentItems(pr, overviewRead, scope);
   const showImports = search.get("imported_unseen") === "true";
-  const imports = useImportedCommentItems(pr, overviewRead && showImports);
+  const imports = useImportedCommentItems(pr, overviewRead && showImports, scope);
   const page = usePrPage(pr, scope);
   const read = useReadComments(pr, setAssessmentIssue);
   const watch = useWatchPr(pr);
@@ -209,7 +243,12 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
   const display = `${pr.repo.owner}/${pr.repo.name} #${pr.number}`;
 
   const error = (uncertain ? null : visitError) ?? (overviewRead ? (overview.error ?? items.error) : null);
-  const failed = error ? errorText(error) : null;
+  const failed =
+    error || me.error
+      ? errorText(error ?? me.error)
+      : me.isSuccess && !me.data.user
+        ? "Sign in to read comments."
+        : null;
   const body = (count: (id: string) => number) => {
     if (!o || !items.data || scope === undefined)
       return failed ? (
@@ -289,7 +328,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
                       type="button"
                       className={buttonClass("plain", true)}
                       aria-disabled={retryingVisit || undefined}
-                      onClick={() => !retryingVisit && visit()}
+                      onClick={() => !retryingVisit && retryVisit()}
                     >
                       {retryingVisit ? "Retrying…" : "Retry"}
                     </button>
@@ -315,7 +354,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
             </Banner>
           </div>
         )}
-        {o && (
+        {o && scope !== undefined && (
           <div className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-border bg-surface px-3 py-2">
             <h1 className="m-0 min-w-0 text-sm font-semibold wrap-anywhere">
               {display} <span className="font-normal text-muted">{o.title}</span>{" "}
@@ -331,7 +370,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
               now={now}
               itemId={display}
               busy={read.isPending || items.isLoading}
-              onRead={() => read.mutate()}
+              onRead={() => read.mutate(scope)}
             />
             <div className="ml-auto">
               <WatchControl
@@ -412,7 +451,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
             activeTabRef={activeTab}
           />
         )}
-        {o && !o.assessment.running && o.assessment.total > 0 && (
+        {o && scope !== undefined && !o.assessment.running && o.assessment.total > 0 && (
           <div className="mb-3">
             <Banner
               tone="info"
@@ -435,7 +474,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
                     onClick={() => {
                       if (assessmentRequest.isPending) return;
                       setAssessmentIssue(null);
-                      assessmentRequest.mutate(undefined, { onSuccess: setAssessmentIssue });
+                      assessmentRequest.mutate(scope, { onSuccess: setAssessmentIssue });
                     }}
                   >
                     {assessmentRequest.isPending ? "Requesting assessment…" : "Assess comments"}

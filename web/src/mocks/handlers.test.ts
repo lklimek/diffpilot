@@ -152,12 +152,19 @@ describe("msw handlers from fixtures/pr-482", () => {
 
   it("answer the slice flow: resolve, create, tour", async () => {
     const api = createApiClient(BASE);
-    const resolved = await api.resolvePr({ url: "https://github.com/acme/node-client/pull/482" });
+    const { sessionScope } = await api.getBrowserSession();
+    const resolved = await api.resolvePr(
+      { url: "https://github.com/acme/node-client/pull/482" },
+      sessionScope,
+    );
     expect(resolved.analysis).toBeNull();
-    const created = await api.createAnalysis({
-      pr: { repo: resolved.pr.repo, number: 482 },
-      head_sha: resolved.pr.head_sha,
-    });
+    const created = await api.createAnalysis(
+      {
+        pr: { repo: resolved.pr.repo, number: 482 },
+        head_sha: resolved.pr.head_sha,
+      },
+      sessionScope,
+    );
     expect(created.state).toEqual({ state: "planning" });
     setLiveState({ state: "finished", total: 5 });
     const tour = await api.getTour(created.id);
@@ -174,9 +181,14 @@ describe("msw handlers from fixtures/pr-482", () => {
     setFixtureState("resume");
     const api = createApiClient(BASE);
     expect((await api.getReviewState(ID)).ticked_steps).toEqual(["f2.1"]);
-    expect((await api.resolvePr({ url: "https://github.com/acme/node-client/pull/482" })).analysis?.id).toBe(
-      ID,
-    );
+    expect(
+      (
+        await api.resolvePr(
+          { url: "https://github.com/acme/node-client/pull/482" },
+          (await api.getBrowserSession()).sessionScope,
+        )
+      ).analysis?.id,
+    ).toBe(ID);
   });
 
   it("answer not_found for another analysis id", async () => {
@@ -258,7 +270,8 @@ const states = (events: AnalysisEvent[]) =>
 describe("msw handlers of the screens", () => {
   it("resolve: not a PR URL, private repository, unknown PR", async () => {
     const api = createApiClient(BASE);
-    const ask = (url: string) => api.resolvePr({ url }).catch((e: unknown) => e);
+    const { sessionScope } = await api.getBrowserSession();
+    const ask = (url: string) => api.resolvePr({ url }, sessionScope).catch((e: unknown) => e);
     expect(await ask("https://github.com/acme/node-client/issues/5")).toMatchObject({
       status: 400,
       code: "not_a_pr_url",
@@ -276,11 +289,12 @@ describe("msw handlers of the screens", () => {
   it("resolve follows the scenario (head moved, no App)", async () => {
     const api = createApiClient(BASE);
     setScenario("head-moved");
-    const moved = await api.resolvePr({ url: PR_URL });
+    const { sessionScope } = await api.getBrowserSession();
+    const moved = await api.resolvePr({ url: PR_URL }, sessionScope);
     expect(moved).toMatchObject({ head_moved: true, pr: { head_sha: MOVED_HEAD } });
     expect(moved.analysis?.pr.head_sha).not.toBe(MOVED_HEAD);
     setScenario("no-app");
-    expect((await api.resolvePr({ url: PR_URL })).commenting_available).toBe(false);
+    expect((await api.resolvePr({ url: PR_URL }, sessionScope)).commenting_available).toBe(false);
   });
 
   it("me: nobody signed in in scenario signed-out", async () => {
@@ -293,10 +307,13 @@ describe("msw handlers of the screens", () => {
     async () => {
       setFixtureState("resume");
       const api = createApiClient(BASE);
-      await api.createAnalysis({
-        pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
-        head_sha: "x",
-      });
+      await api.createAnalysis(
+        {
+          pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
+          head_sha: "x",
+        },
+        (await api.getBrowserSession()).sessionScope,
+      );
       const stream = await openEvents();
       const events = await stream.take(9);
       stream.close();

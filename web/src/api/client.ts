@@ -443,8 +443,10 @@ export function createApiClient(baseUrl = "") {
       lastSessionRead = ++sessionRead;
       changeSession(undefined);
     },
-    resolvePr: (body: ResolvePrRequest) => call<ResolvePrResponse>("resolvePr", { body }),
-    createAnalysis: (body: CreateAnalysisRequest) => call<AnalysisSummary>("createAnalysis", { body }),
+    resolvePr: (body: ResolvePrRequest, sessionScope: number) =>
+      call<ResolvePrResponse>("resolvePr", { body, sessionScope }),
+    createAnalysis: (body: CreateAnalysisRequest, sessionScope: number) =>
+      call<AnalysisSummary>("createAnalysis", { body, sessionScope }),
     listMyAnalyses: (query: MyAnalysesQuery, sessionScope: number) =>
       call<MyAnalyses>("listMyAnalyses", { query: { ...query }, sessionScope }),
     getAnalysis: (id: AnalysisId) => call<AnalysisSummary>("getAnalysis", { params: { id } }),
@@ -668,17 +670,24 @@ export function createApiClient(baseUrl = "") {
         throw new ApiError(404, "not_found", "This GitHub thread was not found on this pull request.");
       return call<GithubThreadDetail>("getGithubThread", { params: { ...prParams(pr), thread } });
     },
-    visitComments: (pr: PrRef) => optional<void>("visitComments", { params: prParams(pr) }),
-    startCommentAssessment: (pr: PrRef, signal?: AbortSignal) =>
-      call("startCommentAssessment", { params: prParams(pr), signal }, true, (response) =>
+    visitComments: (pr: PrRef, sessionScope: number) =>
+      optional<void>("visitComments", { params: prParams(pr), sessionScope }),
+    startCommentAssessment: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
+      call("startCommentAssessment", { params: prParams(pr), sessionScope, signal }, true, (response) =>
         response.status === 204 ? "skipped" : "queued",
       ),
-    readComments: (pr: PrRef) => call<void>("readComments", { params: prParams(pr) }),
-    listCommentItems: (pr: PrRef, query: ItemsQuery = { state: null, kind: null }) =>
-      call<CommentItem[]>("listCommentItems", { params: prParams(pr), query: definedParams(query) }),
+    readComments: (pr: PrRef, sessionScope: number) =>
+      call<void>("readComments", { params: prParams(pr), sessionScope }),
+    listCommentItems: (pr: PrRef, query: ItemsQuery = { state: null, kind: null }, sessionScope?: number) =>
+      call<CommentItem[]>("listCommentItems", {
+        params: prParams(pr),
+        query: definedParams(query),
+        sessionScope,
+      }),
     getCommentContext: (pr: PrRef, no: number, query: ContextQuery = { from: null, to: null }) =>
       call<CodeContext>("getCommentContext", { params: itemParams(pr, no), query: definedParams(query) }),
-    assessComment: (pr: PrRef, no: number) => call<void>("assessComment", { params: itemParams(pr, no) }),
+    assessComment: (pr: PrRef, no: number, sessionScope: number) =>
+      call<void>("assessComment", { params: itemParams(pr, no), sessionScope }),
     decideComment: (pr: PrRef, no: number, body: DecideRequest) =>
       call<Decision>("decideComment", { params: itemParams(pr, no), body }),
     undoCommentDecision: (pr: PrRef, no: number, body: ItemActionRequest) =>

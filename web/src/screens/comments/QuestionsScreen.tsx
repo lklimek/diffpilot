@@ -262,11 +262,14 @@ export function QuestionsScreen() {
     });
   };
   const assess = (item: CommentItem) =>
-    assessAgain.mutate(item.no, {
-      onSuccess: () =>
-        setAssessNote({ no: item.no, text: "Asked: diffpilot's LLM assesses this comment again." }),
-      onError: (failure) => setAssessNote({ no: item.no, text: errorText(failure) }),
-    });
+    assessAgain.mutate(
+      { no: item.no, scope },
+      {
+        onSuccess: () =>
+          setAssessNote({ no: item.no, text: "Asked: diffpilot's LLM assesses this comment again." }),
+        onError: (failure) => setAssessNote({ no: item.no, text: errorText(failure) }),
+      },
+    );
   const skip = () => {
     if (!entry || entry.skipped || skipItems.isPending) return;
     const next = itemsAfter(active, entry);

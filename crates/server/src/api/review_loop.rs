@@ -365,7 +365,7 @@ async fn read_again(
 
 async fn items(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
     query: Result<Query<ItemsQuery>, QueryRejection>,
 ) -> ApiResult<Json<Vec<CommentItem>>> {

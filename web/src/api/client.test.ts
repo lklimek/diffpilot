@@ -41,7 +41,10 @@ describe("api client", () => {
       }),
     );
     const api = createApiClient(BASE);
-    await api.resolvePr({ url: "https://github.com/acme/node-client/pull/482" });
+    await api.resolvePr(
+      { url: "https://github.com/acme/node-client/pull/482" },
+      (await api.getBrowserSession()).sessionScope,
+    );
     expect(header).toBe("tok-1");
   });
 
@@ -100,8 +103,9 @@ describe("api client", () => {
     );
     const api = createApiClient(BASE);
     const pr = { repo: { owner: "acme", name: "node-client" }, number: 482 };
-    await expect(api.readComments(pr)).resolves.toBeUndefined();
-    await expect(api.assessComment(pr, 14)).resolves.toBeUndefined();
+    const { sessionScope } = await api.getBrowserSession();
+    await expect(api.readComments(pr, sessionScope)).resolves.toBeUndefined();
+    await expect(api.assessComment(pr, 14, sessionScope)).resolves.toBeUndefined();
   });
 
   it("does not send the CSRF header on GET routes", async () => {
@@ -118,24 +122,28 @@ describe("api client", () => {
 
   it("refreshes the CSRF token once when the server rejects it", async () => {
     const seen: (string | null)[] = [];
-    let token = "old";
+    const token = "same-session";
     server.use(
       http.get(`${BASE}/api/v1/me`, () => HttpResponse.json({ user: null, csrf_token: token })),
       http.post(`${BASE}/api/v1/analyses`, ({ request }) => {
         seen.push(request.headers.get("X-CSRF-Token"));
-        if (request.headers.get("X-CSRF-Token") !== "new") {
-          token = "new";
+        if (seen.length === 1) {
           return HttpResponse.json({ code: "csrf_rejected", message: "Reload the page." }, { status: 403 });
         }
         return HttpResponse.json({ id: "a1" }, { status: 201 });
       }),
     );
-    const result = await createApiClient(BASE).createAnalysis({
-      pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
-      head_sha: "0".repeat(40),
-    });
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    const result = await api.createAnalysis(
+      {
+        pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
+        head_sha: "0".repeat(40),
+      },
+      sessionScope,
+    );
     expect(result.id).toBe("a1");
-    expect(seen).toEqual(["old", "new"]);
+    expect(seen).toEqual([token, token]);
   });
 
   it.each([
@@ -181,7 +189,7 @@ describe("api client", () => {
     },
   );
 
-  it("rejects every stale dashboard action before sending when the new session is already known", async () => {
+  it("rejects stale dashboard and PR actions before sending when the new session is already known", async () => {
     const api = createApiClient(BASE);
     server.use(me("alice"));
     const { sessionScope } = await api.getBrowserSession();
@@ -197,6 +205,13 @@ describe("api client", () => {
     const pr = { repo: { owner: "acme", name: "shared" }, number: 42 };
     const key = "acme~shared~pr~42";
     for (const send of [
+      () => api.resolvePr({ url: "https://github.com/acme/shared/pull/42" }, sessionScope),
+      () => api.createAnalysis({ pr, head_sha: "0".repeat(40) }, sessionScope),
+      () => api.readComments(pr, sessionScope),
+      () => api.visitComments(pr, sessionScope),
+      () => api.listCommentItems(pr, undefined, sessionScope),
+      () => api.startCommentAssessment(pr, sessionScope),
+      () => api.assessComment(pr, 1, sessionScope),
       () => api.snoozeDashboardItem(key, 3, sessionScope),
       () => api.wakeDashboardItem(key, sessionScope),
       () => api.watchPr(pr, sessionScope),
@@ -456,8 +471,12 @@ describe("api client", () => {
     it("never retries a POST and shows the server's sentence", async () => {
       const busy = busyThen(1, "0", () => HttpResponse.json({}));
       server.use(me("tok-1"), http.post(`${BASE}/api/v1/pr/resolve`, busy.respond));
-      const error = await createApiClient(BASE)
-        .resolvePr({ url: "https://github.com/acme/node-client/pull/482" })
+      const api = createApiClient(BASE);
+      const error = await api
+        .resolvePr(
+          { url: "https://github.com/acme/node-client/pull/482" },
+          (await api.getBrowserSession()).sessionScope,
+        )
         .catch((e: unknown) => e);
       expect(error).toBeInstanceOf(ApiError);
       expect(error).toMatchObject({ status: 503, code: "unavailable", message: BUSY });

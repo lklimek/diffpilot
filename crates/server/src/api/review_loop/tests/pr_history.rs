@@ -96,6 +96,7 @@ async fn watch_controls_only_read_rows_for_the_verified_session() {
     for uri in [
         PR,
         &format!("{PR}/comments"),
+        &format!("{PR}/comments/items"),
         HISTORY,
         "/api/v1/watches",
         "/api/v1/analyses",

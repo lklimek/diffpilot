@@ -63,19 +63,22 @@ export const useCommentsOverview = (pr: PrRef, enabled: boolean, scope: number |
   });
 
 /** Every item with its assessment, decisions and effects (RC4); none without a PR or while not `enabled`. */
-export const useCommentItems = (pr: PrRef | null, enabled = true) =>
+export const useCommentItems = (pr: PrRef | null, enabled: boolean, scope: number | undefined) =>
   useQuery({
-    queryKey: itemsKey(pr),
-    queryFn: () => api.listCommentItems(pr!),
+    queryKey: [...itemsKey(pr), scope],
+    queryFn: !pr || scope === undefined ? skipToken : () => api.listCommentItems(pr, undefined, scope),
     refetchInterval: COMMENTS_POLL_MS,
-    enabled: pr !== null && enabled,
+    enabled: pr !== null && scope !== undefined && enabled,
   });
 
 /** Standing GitHub imports since the visit preceding this one. */
-export const useImportedCommentItems = (pr: PrRef, enabled: boolean) =>
+export const useImportedCommentItems = (pr: PrRef, enabled: boolean, scope: number | undefined) =>
   useQuery({
-    queryKey: [...itemsKey(pr), "imported-unseen"],
-    queryFn: () => api.listCommentItems(pr, { state: null, kind: null, imported_unseen: true }),
+    queryKey: [...itemsKey(pr), "imported-unseen", scope],
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : () => api.listCommentItems(pr, { state: null, kind: null, imported_unseen: true }, scope),
     refetchInterval: enabled ? COMMENTS_POLL_MS : false,
     enabled,
   });
@@ -219,13 +222,13 @@ function useInvalidatePr(pr: PrRef) {
 export function useVisitComments(pr: PrRef) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: () => api.visitComments(pr),
+    mutationFn: (scope: number) => api.visitComments(pr, scope),
     // A lost response can follow a committed write. Replaying it would advance the import cutoff.
     retry: false,
-    onSuccess: () =>
+    onSuccess: (_, scope) =>
       Promise.all([
-        client.invalidateQueries({ queryKey: overviewKey(pr) }),
-        client.invalidateQueries({ queryKey: [...itemsKey(pr), "imported-unseen"], exact: true }),
+        client.invalidateQueries({ queryKey: [...overviewKey(pr), scope] }),
+        client.invalidateQueries({ queryKey: [...itemsKey(pr), "imported-unseen", scope], exact: true }),
         client.invalidateQueries({ queryKey: ["dashboard-items"] }),
       ]),
   });
@@ -236,10 +239,14 @@ export type AssessmentStartIssue =
 
 const ASSESSMENT_CONFLICT_BACKOFF_MS = [2_000, 8_000];
 
-async function startCommentAssessment(pr: PrRef, signal?: AbortSignal): Promise<AssessmentStartIssue | null> {
+async function startCommentAssessment(
+  pr: PrRef,
+  scope: number,
+  signal?: AbortSignal,
+): Promise<AssessmentStartIssue | null> {
   for (let attempt = 0; !signal?.aborted; attempt += 1) {
     try {
-      const outcome = await api.startCommentAssessment(pr, signal);
+      const outcome = await api.startCommentAssessment(pr, scope, signal);
       if (outcome === "skipped") return { code: "skipped" };
       if (outcome === null) return { code: "failed", message: "Assessment is unavailable on this server." };
       return null;
@@ -261,7 +268,7 @@ async function startCommentAssessment(pr: PrRef, signal?: AbortSignal): Promise<
 export function useStartCommentAssessment(pr: PrRef) {
   const invalidate = useInvalidatePr(pr);
   return useMutation({
-    mutationFn: () => startCommentAssessment(pr),
+    mutationFn: (scope: number) => startCommentAssessment(pr, scope),
     onSuccess: (issue) =>
       !issue || issue.code === "busy" || issue.code === "skipped" ? invalidate() : undefined,
   });
@@ -278,21 +285,22 @@ export function useReadComments(pr: PrRef, onAssessment?: (issue: AssessmentStar
     return () => controller.abort();
   }, []);
   return useMutation({
-    mutationFn: async () => {
-      const before = onAssessment ? client.getQueryData<CommentItem[]>(itemsKey(pr)) : undefined;
+    mutationFn: async (scope: number) => {
+      const key = [...itemsKey(pr), scope];
+      const before = onAssessment ? client.getQueryData<CommentItem[]>(key) : undefined;
       const known = before && new Set(before.map(({ no }) => no));
-      await api.readComments(pr);
+      await api.readComments(pr, scope);
       await invalidate();
-      const fresh = client.getQueryState<CommentItem[]>(itemsKey(pr));
+      const fresh = client.getQueryState<CommentItem[]>(key);
       return known && fresh?.status === "success" && fresh.data?.some(({ no }) => !known.has(no));
     },
-    onSuccess: (newItems) => {
+    onSuccess: (newItems, scope) => {
       const current = visit.current;
       if (!newItems || !onAssessment || !current || current.assessing || current.controller.signal.aborted)
         return;
       current.assessing = true;
       onAssessment(null);
-      void startCommentAssessment(pr, current.controller.signal).then((issue) => {
+      void startCommentAssessment(pr, scope, current.controller.signal).then((issue) => {
         current.assessing = false;
         if (current.controller.signal.aborted) return;
         onAssessment(issue);
@@ -373,7 +381,10 @@ export function useUndoDecision(pr: PrRef) {
 /** "Assess again" of item `C<no>` (RC6): 202 when asked; 409 `conflict` while a pass of the PR is queued or running. */
 export function useAssessAgain(pr: PrRef) {
   const invalidate = useInvalidatePr(pr);
-  return useMutation({ mutationFn: (no: number) => api.assessComment(pr, no), onSettled: invalidate });
+  return useMutation({
+    mutationFn: ({ no, scope }: { no: number; scope: number }) => api.assessComment(pr, no, scope),
+    onSettled: invalidate,
+  });
 }
 
 /** The owner marks or clears a gate on item `C<no>` (RC15). */
