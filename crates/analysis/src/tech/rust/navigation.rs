@@ -379,11 +379,24 @@ enum Gate {
     Inactive,
 }
 
+const BUILTIN_DERIVES: &[&str] = &[
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "Eq",
+    "Hash",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+];
+
 // The standard derive appends items, but a macro import can shadow its name.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Expansion {
     #[default]
     None,
+    BuiltinDerive(u16),
     Derive,
     Replace,
 }
@@ -398,9 +411,31 @@ impl Attributes {
     fn combine(self, other: Self) -> Self {
         Self {
             membership: self.membership.max(other.membership),
-            expansion: self.expansion.max(other.expansion),
+            expansion: match (self.expansion, other.expansion) {
+                (Expansion::BuiltinDerive(a), Expansion::BuiltinDerive(b)) => {
+                    Expansion::BuiltinDerive(a | b)
+                }
+                (a, b) => a.max(b),
+            },
         }
     }
+}
+
+// A bit for each unqualified builtin lets us check only the names used by siblings.
+fn builtin_derives(work: &Work, args: Option<Node<'_>>, s: &str, depth: usize) -> Option<u16> {
+    let tokens = attribute_tokens(work, args, depth)?;
+    let mut names = 0;
+    for group in tokens
+        .split(|n| text(*n, s) == ",")
+        .filter(|g| !g.is_empty())
+    {
+        let [name] = group else { return None };
+        let index = BUILTIN_DERIVES
+            .iter()
+            .position(|&builtin| text(*name, s) == builtin)?;
+        names |= 1 << index;
+    }
+    Some(names)
 }
 
 // Use token-tree boundaries so a nested argument cannot introduce a sibling attribute.
@@ -420,7 +455,8 @@ fn attribute_effects(
                 Gate::Active
             },
             expansion: match name {
-                "derive" => Expansion::Derive,
+                "derive" => builtin_derives(work, args, s, depth)
+                    .map_or(Expansion::Derive, Expansion::BuiltinDerive),
                 "allow"
                 | "expect"
                 | "warn"
@@ -590,13 +626,16 @@ fn item_attributes(work: &Work, item: Node<'_>, s: &str) -> Attributes {
     }
 }
 
+fn nominal_item(node: Node<'_>) -> bool {
+    matches!(node.kind(), "struct_item" | "enum_item" | "union_item")
+}
+
 fn may_be_rewritten(work: &Work, path: &str, item: Node<'_>, s: &str) -> bool {
     ancestors(work, item).any(|n| match item_attributes(work, n, s).expansion {
         Expansion::None => false,
         Expansion::Replace => true,
-        Expansion::Derive => {
-            !matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
-                || derive_may_be_imported(work, path, n, s)
+        Expansion::BuiltinDerive(_) | Expansion::Derive => {
+            !nominal_item(n) || derive_may_be_imported(work, path, n, s)
         }
     })
 }
@@ -607,7 +646,9 @@ fn derive_may_be_imported(work: &Work, path: &str, item: Node<'_>, s: &str) -> b
     if !work.layout.roots.iter().any(|root| root == path) {
         return true;
     }
-    ancestors(work, item)
+    let mut sibling_derives = 0;
+    let mut uses = Vec::new();
+    let opaque = ancestors(work, item)
         .filter(|n| matches!(n.kind(), "source_file" | "declaration_list" | "block"))
         .any(|scope| {
             let mut cursor = scope.walk();
@@ -618,8 +659,13 @@ fn derive_may_be_imported(work: &Work, path: &str, item: Node<'_>, s: &str) -> b
                     if child == item {
                         return false;
                     }
-                    if statement_macro(work, child, s) {
-                        return true;
+                    match statement_expansion(work, child, s) {
+                        Expansion::None => {}
+                        // Ordinary derives only emit impls. A use can still shadow a builtin.
+                        Expansion::BuiltinDerive(names) if nominal_item(child) => {
+                            sibling_derives |= names
+                        }
+                        _ => return true,
                     }
                     if child.kind() != "use_declaration"
                         || attached(work, child, s) == Gate::Inactive
@@ -631,7 +677,17 @@ fn derive_may_be_imported(work: &Work, path: &str, item: Node<'_>, s: &str) -> b
                     };
                     let mut found = Imports::default();
                     imports(work, arg, s, "", "derive", &mut found, 0);
+                    uses.push(arg);
                     found.wildcard || !found.explicit.is_empty()
+                })
+        });
+    opaque
+        || BUILTIN_DERIVES.iter().enumerate().any(|(i, name)| {
+            sibling_derives & (1 << i) != 0
+                && uses.iter().take_while(|_| work.visit()).any(|&arg| {
+                    let mut found = Imports::default();
+                    imports(work, arg, s, "", name, &mut found, 0);
+                    !found.explicit.is_empty()
                 })
         })
 }
@@ -898,6 +954,10 @@ fn pattern_may_bind(work: &Work, pattern: Node<'_>, s: &str, name: &str) -> bool
 
 // A statement macro can emit block-wide items or call-site bindings absent from its input.
 fn statement_macro(work: &Work, statement: Node<'_>, s: &str) -> bool {
+    statement_expansion(work, statement, s) != Expansion::None
+}
+
+fn statement_expansion(work: &Work, statement: Node<'_>, s: &str) -> Expansion {
     let invocation = statement.kind() == "macro_invocation"
         || (statement.kind() == "expression_statement"
             && statement
@@ -907,10 +967,16 @@ fn statement_macro(work: &Work, statement: Node<'_>, s: &str) -> bool {
         statement.kind(),
         "line_comment" | "block_comment" | "attribute_item" | "inner_attribute_item"
     ) {
-        return false;
+        return Expansion::None;
     }
     let attrs = item_attributes(work, statement, s);
-    attrs.membership != Gate::Inactive && (invocation || attrs.expansion != Expansion::None)
+    if attrs.membership == Gate::Inactive {
+        Expansion::None
+    } else if invocation {
+        Expansion::Replace
+    } else {
+        attrs.expansion
+    }
 }
 
 // These items introduce names throughout their block. A braced struct only names a type.
@@ -1686,7 +1752,7 @@ fn matches_in(
         if !work.visit_depth(depth) {
             break;
         }
-        if matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
+        if nominal_item(n)
             && q.owner
                 .as_deref()
                 .is_some_and(|o| named(work, n, "name", s, o))

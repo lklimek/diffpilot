@@ -759,6 +759,31 @@ fn imported_derive_can_replace_an_enum() {
         ("#[macro_use] extern crate rewrite;", false),
         ("#[cfg(any())] use rewrite::constructor as derive;", true),
         ("use unrelated::Thing;", true),
+        ("#[derive(Default)] struct Sibling;", true),
+        (
+            "use std::fmt::Debug; #[derive(Default)] struct Sibling;",
+            true,
+        ),
+        (
+            "use emit::Alias as Default; #[derive(Default)] #[derive(Debug)] struct Sibling;",
+            false,
+        ),
+        (
+            "#[derive(Debug)] #[derive(Default)] struct Sibling; use emit::Alias as Default;",
+            false,
+        ),
+        (
+            "#[cfg_attr(all(), derive(Copy, Clone))] struct Sibling;",
+            true,
+        ),
+        ("#[derive(EmitAlias)] struct Sibling;", false),
+        ("#[derive(custom::Default)] struct Sibling;", false),
+        ("#[derive(Debug, EmitAlias)] struct Sibling;", false),
+        (
+            "use custom::EmitAlias as Default; #[derive(Default)] struct Sibling;",
+            false,
+        ),
+        ("#[opaque] #[derive(Default)] struct Sibling;", false),
     ] {
         let source = format!(
             "{imports} #[derive(Debug)] enum Task {{ Other }}
