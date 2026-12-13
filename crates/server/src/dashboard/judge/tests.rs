@@ -6240,6 +6240,118 @@ async fn catalogue_denial_before_claim_rebuilds_only_an_unpaid_first_run() {
     }
 }
 
+async fn pause_after_usage(h: &Harness, job: &JobRecord, usage: Usage) -> Timestamp {
+    let resumes_at = Timestamp::now() + SignedDuration::from_mins(1);
+    h.complete_with_usage(
+        job,
+        JobOutcome::UsageLimited {
+            resets_at: Some(resumes_at),
+        },
+        Some(usage),
+        None,
+    )
+    .await;
+    assert_eq!(
+        h.db().jobs().get(job.id).await.unwrap().state,
+        JobState::Paused
+    );
+    resumes_at
+}
+
+async fn resume_after_denial(h: &Harness, job: &JobRecord, resumes_at: Timestamp) {
+    deny_catalogue(h).await;
+    h.db()
+        .llm_credentials()
+        .pause(CREDENTIAL_ID, Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.db().jobs().resume_paused(resumes_at).await.unwrap(),
+        [job.id]
+    );
+}
+
+async fn check_cancelled_usage(h: &Harness, job: &JobRecord, expected: Usage) {
+    let cancelled = h.db().jobs().get(job.id).await.unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    let result = cancelled.result.unwrap();
+    assert!(matches!(result.outcome, JobOutcome::Cancelled));
+    assert_eq!(result.usage.unwrap_or_default(), expected);
+}
+
+#[tokio::test]
+async fn resumed_catalogue_denial_rebuilds_only_a_zero_usage_job() {
+    for pull in [true, false] {
+        for input_tokens in [0, 1] {
+            let h = harness().await;
+            let run = h.rank_private("u1", &catalogue_target(pull)).await;
+            let first = h.claim().await;
+            assert!(first.spec.prompt.contains("private-release"));
+            let usage = Usage {
+                input_tokens,
+                ..Usage::default()
+            };
+            let resumes_at = pause_after_usage(&h, &first, usage).await;
+            resume_after_denial(&h, &first, resumes_at).await;
+            let sent = h
+                .serve_until_ended("u1", run, |i| {
+                    assert!(i.items[0].facts.release_context.is_none());
+                    succeeded(neutral(i))
+                })
+                .await;
+            check_cancelled_usage(&h, &first, usage).await;
+            let expected = u32::from(input_tokens == 0);
+            assert_eq!(sent, (expected, expected));
+            assert_eq!(h.sent_since(now()).await, 1);
+            let jobs = h.jobs(run).await;
+            assert_eq!(jobs.len(), 1 + expected as usize);
+            assert!(jobs.iter().all(|j| j.generation == 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn metered_cancelled_repair_advances_its_sibling_only_up_to_the_limit() {
+    for generation in 1..=RETRIES {
+        let h = harness().await;
+        let mut snap = private_pair(h.state.dashboard.now());
+        require_catalogue(&mut snap);
+        let run = h.rank_private("u1", &snap).await;
+        for _ in 0..generation {
+            let prior = h.claim().await;
+            fail_paid(&h, &prior).await;
+        }
+        let (repair, input) = h.claim_input("u1").await;
+        assert_eq!(repair.generation, generation);
+        assert_eq!(input.items.len(), 2);
+        let usage = Usage {
+            output_tokens: 1,
+            ..Usage::default()
+        };
+        let resumes_at = pause_after_usage(&h, &repair, usage).await;
+        resume_after_denial(&h, &repair, resumes_at).await;
+        let sent = h
+            .serve_until_ended("u1", run, |i| {
+                assert_eq!(i.items.len(), 1);
+                assert_eq!(i.items[0].key, key(202));
+                succeeded(neutral(i))
+            })
+            .await;
+        check_cancelled_usage(&h, &repair, usage).await;
+        let expected = u32::from(generation < RETRIES);
+        assert_eq!(sent, (expected, expected));
+        assert_eq!(h.sent_since(now()).await, 2 * (generation + 1) + expected);
+        let mut generations: Vec<_> = h
+            .jobs(run)
+            .await
+            .into_iter()
+            .map(|j| j.generation)
+            .collect();
+        generations.sort_unstable();
+        assert_eq!(generations, [0, 1, 2]);
+    }
+}
+
 #[tokio::test]
 async fn cancelled_repair_keeps_the_remaining_budget_for_its_sibling() {
     let h = harness().await;

@@ -181,7 +181,7 @@ struct End {
 enum BatchEnd {
     /// Every item judged.
     Judged,
-    /// An unavailable payer yielded its unclaimed batch to a ready payer.
+    /// Reconsider these items after a source change or a handoff, keeping each repair budget.
     Yielded(Vec<Queued>),
     /// These display ids stayed unjudged after the last run.
     Unjudged(Vec<String>),
@@ -1208,30 +1208,31 @@ impl<'a> Ranking<'a> {
             }
             let handle = submitted?;
             let Some(result) = self.follow(&handle, claims).await? else {
-                return Ok(BatchEnd::Yielded(pending.into_iter().cloned().collect()));
+                // A handoff stops following the job. Read the committed cancellation,
+                // including usage carried from a pause before it returned to the queue.
+                let cancelled = self
+                    .state
+                    .db
+                    .jobs()
+                    .get(handle.job_id)
+                    .await?
+                    .result
+                    .filter(|r| matches!(r.outcome, JobOutcome::Cancelled))
+                    .ok_or(RankError::JobCancelled)?;
+                return Ok(self.yield_cancelled(pending, generation, &cancelled));
             };
             if matches!(result.outcome, JobOutcome::Cancelled) {
                 let _writer = self.state.dashboard.readers().writer(&self.run.scope).await;
                 self.reload_private_access().await?;
                 if pending.iter().any(|q| !self.can_send(q)) {
-                    return Ok(BatchEnd::Yielded(pending.into_iter().cloned().collect()));
+                    return Ok(self.yield_cancelled(pending, generation, &result));
                 }
             }
             pending = self.apply(handle.job_id, &input, pending, result).await?;
             if pending.is_empty() {
                 break;
             }
-            // A failed answer advances only its own items. Yielding an unused reservation
-            // consumes no run and must not reset a previous failure's repair budget.
-            for q in &pending {
-                self.repairs.insert(
-                    q.item.key.clone(),
-                    Repair {
-                        generation: generation + 1,
-                        catalogue: q.catalogue.map(|proof| (proof, q.fingerprint.clone())),
-                    },
-                );
-            }
+            self.advance_repairs(&pending, generation);
             tracing::info!(refresh = %self.run.refresh_id, batch, generation, items = pending.len(),
                 "dashboard judge batch left items unjudged; judging them again while runs are left");
         }
@@ -1240,6 +1241,36 @@ impl<'a> Ranking<'a> {
         } else {
             BatchEnd::Unjudged(ids(&pending))
         })
+    }
+
+    /// Match the daily refund rule. A cancelled job can have spent tokens before a usage pause.
+    fn yield_cancelled(
+        &mut self,
+        pending: Vec<&Queued>,
+        generation: u32,
+        result: &JobResult,
+    ) -> BatchEnd {
+        if result
+            .usage
+            .is_some_and(|u| u.input_tokens != 0 || u.output_tokens != 0)
+        {
+            self.advance_repairs(&pending, generation);
+        }
+        // Even exhausted items can reuse another payer's answer. The generation bound in
+        // batch prevents them from reserving another run if that lookup misses.
+        BatchEnd::Yielded(pending.into_iter().cloned().collect())
+    }
+
+    fn advance_repairs(&mut self, pending: &[&Queued], generation: u32) {
+        for q in pending {
+            self.repairs.insert(
+                q.item.key.clone(),
+                Repair {
+                    generation: generation + 1,
+                    catalogue: q.catalogue.map(|proof| (proof, q.fingerprint.clone())),
+                },
+            );
+        }
     }
 
     /// Counts `items` as sent against both caps; the limit reached when they do not fit (nothing counted).

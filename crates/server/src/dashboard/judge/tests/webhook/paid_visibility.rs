@@ -296,23 +296,52 @@ async fn unchanged_internal_visibility_with_nullable_database_id_preserves_acces
 
 #[tokio::test]
 async fn paid_repair_handoff_preserves_catalogue_and_reuses_the_sibling() {
+    catalogue_handoff(false, false).await;
+}
+
+#[tokio::test]
+async fn metered_handoff_keeps_the_catalogue_requirement_after_a_pause() {
+    for requeued in [false, true] {
+        catalogue_handoff(true, requeued).await;
+    }
+}
+
+async fn catalogue_handoff(metered: bool, requeued: bool) {
     use super::{
-        JobState, RankingState, SignedDuration, Timestamp, deny_catalogue, fail_paid, neutral, now,
-        queued_job, require_catalogue, scope, succeeded,
+        RankingState, SignedDuration, Timestamp, Usage, check_cancelled_usage, deny_catalogue,
+        fail_paid, neutral, now, pause_after_usage, queued_job, require_catalogue, scope,
+        succeeded,
     };
     let (h, _github, mut snap) = private_read_world().await;
     require_catalogue(&mut snap);
     let run = h.rank_private("u1", &snap).await;
     let (first, input) = h.claim_input("u1").await;
     assert_eq!(input.items.len(), 2);
-    fail_paid(&h, &first).await;
-    let repair = queued_job(&h, run).await;
-    assert_eq!(repair.generation, 1);
-    h.db()
-        .llm_credentials()
-        .pause("u1", Timestamp::now() + SignedDuration::from_hours(1))
-        .await
-        .unwrap();
+    let usage = Usage {
+        input_tokens: u64::from(metered),
+        ..Usage::default()
+    };
+    let cancelled = if metered {
+        let resumes_at = pause_after_usage(&h, &first, usage).await;
+        if requeued {
+            // The job is queued again while the payer credential remains paused.
+            assert_eq!(
+                h.db().jobs().resume_paused(resumes_at).await.unwrap(),
+                [first.id]
+            );
+        }
+        first
+    } else {
+        fail_paid(&h, &first).await;
+        let repair = queued_job(&h, run).await;
+        assert_eq!(repair.generation, 1);
+        h.db()
+            .llm_credentials()
+            .pause("u1", Timestamp::now() + SignedDuration::from_hours(1))
+            .await
+            .unwrap();
+        repair
+    };
     h.wait_until("u1", run, |s| {
         s.ranking
             .as_ref()
@@ -325,10 +354,7 @@ async fn paid_repair_handoff_preserves_catalogue_and_reuses_the_sibling() {
     snap.pull_requests.retain(|p| p.facts.number == 202);
     let other = h.rank_private("u2", &snap).await;
     let (job, input) = h.claim_input("u2").await;
-    assert_eq!(
-        h.db().jobs().get(repair.id).await.unwrap().state,
-        JobState::Cancelled
-    );
+    check_cancelled_usage(&h, &cancelled, usage).await;
     deny_catalogue(&h).await;
     h.complete(&job, succeeded(neutral(&input))).await;
     assert_eq!(h.ranked("u2", other).await.judged, 1);
@@ -345,6 +371,6 @@ async fn paid_repair_handoff_preserves_catalogue_and_reuses_the_sibling() {
         (0, 0)
     );
     assert_eq!(h.ranked("u1", run).await.reused, 1);
-    assert_eq!(h.jobs(run).await.len(), 2);
+    assert_eq!(h.jobs(run).await.len(), if metered { 1 } else { 2 });
     assert_eq!(h.sent_since(now()).await, 2);
 }
