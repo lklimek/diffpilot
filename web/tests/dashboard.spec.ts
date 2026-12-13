@@ -112,8 +112,20 @@ test.describe("My work (msw)", () => {
     await page.keyboard.press("Enter");
     await expect(alarm).toBeVisible();
     await expect(snoozed).toHaveCount(0);
+    const beforeRemove = await page.evaluate(async () =>
+      fetch("/api/v1/dashboard").then((response) => response.json()),
+    );
     await alarm.getByRole("button", { name: "Remove P0" }).click();
     await expect(wakeTime).toHaveText(original);
+    const snapshot = await page.evaluate(async () =>
+      fetch("/api/v1/dashboard").then((response) => response.json()),
+    );
+    expect(snapshot.snapshot.item_counts).toMatchObject({
+      total: beforeRemove.snapshot.item_counts.total - 1,
+      p0: beforeRemove.snapshot.item_counts.p0 - 1,
+      p2: beforeRemove.snapshot.item_counts.p2,
+    });
+    expect(snapshot.snapshot.excluded).toBe(beforeRemove.snapshot.excluded + 1);
     const repeated = await page.evaluate(async () =>
       fetch("/api/v1/dashboard/items/acme~platform~issue~1187/p0-suppression?target=fixture-issue-A", {
         method: "PUT",

@@ -531,6 +531,13 @@ function current(): Base {
     p0_suppressed: item.p0_suppressed,
   }));
   const items = view.items.items.filter((item) => !asleep.includes(item));
+  const itemCounts = { ...snapshot.item_counts };
+  itemCounts.total -= asleep.length;
+  for (const item of asleep) {
+    itemCounts[item.kind]--;
+    itemCounts[item.score.tier]--;
+    if (item.score.state === "unjudged") itemCounts.not_judged--;
+  }
   const { status_counts } = dashboardCoverage(items, exclusions.total + asleep.length, null);
   return {
     summary: {
@@ -539,6 +546,7 @@ function current(): Base {
       revision,
       snapshot: {
         ...snapshot,
+        item_counts: itemCounts,
         excluded: snapshot.excluded + asleep.length,
         exclusions: {
           total: exclusions.total + asleep.length,
