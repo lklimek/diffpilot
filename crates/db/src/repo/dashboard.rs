@@ -4459,6 +4459,7 @@ mod tests {
         tx.commit().await.unwrap();
         let proof = PublicProof {
             generation: 0,
+            catalogue_generation: None,
             source: public,
         };
         let keys = [(&source.item_key, source.family.as_str())];

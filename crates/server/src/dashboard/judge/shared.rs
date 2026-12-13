@@ -277,14 +277,19 @@ pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
                     )
                     .ok()?;
                     let release = input::release_context(&scored, &pr.facts.milestone_context);
-                    if release.is_some()
-                        && pr.facts.milestone_context.public_repository_id != Some(repository)
-                    {
-                        return None;
-                    }
+                    let catalogue_generation = if release.is_some() {
+                        let (id, floor) = pr.facts.milestone_context.public_proof()?;
+                        if id != repository {
+                            return None;
+                        }
+                        Some(floor)
+                    } else {
+                        None
+                    };
                     let node = pr.node_id.as_deref().filter(|id| !id.is_empty())?;
                     let facts = digest(&input::neutral_pr(pr, &key, release), Some(node)).ok()?;
                     Some(PublicProof {
+                        catalogue_generation,
                         source: PublicSource { repository, facts },
                         generation: snapshot.private_generation.unwrap_or(0),
                     })
@@ -299,9 +304,10 @@ pub(super) fn matches_public_sources(
     sources: &BTreeMap<ItemKey, PublicProof>,
 ) -> bool {
     sources.iter().all(|(key, proof)| {
-        observed
-            .get(key)
-            .is_some_and(|p| p.is_some_and(|p| p.source == proof.source))
+        observed.get(key).copied().flatten().is_some_and(|p| {
+            p.source == proof.source
+                && p.catalogue_generation.is_some() == proof.catalogue_generation.is_some()
+        })
     })
 }
 
@@ -351,7 +357,7 @@ pub(super) async fn invalid_imports(
             .and_then(|v| BTreeMap::<ItemKey, PublicProof>::deserialize(v).ok());
         if let Some(proof) = proof.filter(|sources| {
             sources.len() <= super::MAX_ITEMS
-                && sources.values().all(|proof| proof.generation >= 0)
+                && sources.values().all(|proof| proof.valid_generations())
                 && sources.contains_key(&row.item_key)
                 && matches_public_sources(observed, sources)
         }) {
@@ -370,7 +376,9 @@ pub(super) async fn invalid_imports(
     }
     for (_, sources) in &public {
         for (key, proof) in sources {
-            required.require(proof.generation, proof.markers(key));
+            for (floor, markers) in proof.marker_groups(key) {
+                required.require(floor, markers);
+            }
         }
     }
     let mut payer_access = None;
@@ -410,11 +418,11 @@ pub(super) async fn invalid_imports(
     }
     for (key, sources) in public {
         for (source, proof) in sources {
-            if proof
-                .markers(&source)
-                .iter()
-                .any(|m| versions.get(m).is_some_and(|g| *g > proof.generation))
-            {
+            if proof.marker_groups(&source).any(|(floor, markers)| {
+                markers
+                    .iter()
+                    .any(|m| versions.get(m).is_some_and(|g| *g > floor))
+            }) {
                 invalid.affected.insert(key.clone());
                 if &source == key {
                     invalid.denied_targets.insert(key.clone());

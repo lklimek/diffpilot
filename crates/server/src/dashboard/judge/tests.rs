@@ -3003,6 +3003,7 @@ async fn stale_attempt_writes_neither_notes_nor_judgements() {
     );
     let candidates = candidates(&snap, LlmLanguage::En);
     let queued = Queued {
+        public_catalogue: None,
         catalogue: None,
         source: (0, vec![]),
         todos: Vec::new(),
@@ -6023,6 +6024,11 @@ async fn prompt_source_contract_catalogue_sign_in_at_claim() {
 }
 
 #[tokio::test]
+async fn public_catalogue_denial_fences_a_reserved_prompt() {
+    check_prompt_source_at_claim("public-catalogue").await;
+}
+
+#[tokio::test]
 async fn prompt_source_contract_catalogue_expiry_at_claim() {
     check_prompt_source_at_claim("expiry").await;
 }
@@ -6033,9 +6039,18 @@ async fn check_prompt_source_at_claim(case: &str) {
     target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
     target.facts.milestone_context.release_tags = Some(vec!["v1".into()]);
     target.facts.milestone_context.reader_access = Some(catalogue_observed(now()));
+    if case == "public-catalogue" {
+        target.facts.milestone_context.public_repository_id = Some(42);
+    }
     let mut snap = if matches!(
         case,
-        "sign-in" | "expiry" | "replaced-pr" | "replaced-repo" | "unknown-pr" | "unknown-repo"
+        "public-catalogue"
+            | "sign-in"
+            | "expiry"
+            | "replaced-pr"
+            | "replaced-repo"
+            | "unknown-pr"
+            | "unknown-repo"
     ) {
         snapshot(vec![target], vec![], vec![])
     } else {
@@ -6086,6 +6101,15 @@ async fn check_prompt_source_at_claim(case: &str) {
                 .await
                 .unwrap();
         }
+        "public-catalogue" => db
+            .queue_source_denials(
+                DEFAULT_TENANT,
+                "u1",
+                [db::repo::dashboard::PrivateSource::Catalogue(42).marker()].into(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
         "sign-in" => db
             .queue_sign_in_denial(DEFAULT_TENANT, "u1")
             .await
@@ -6316,6 +6340,61 @@ async fn catalogue_denial_removes_only_the_last_dashboard_rows_release_score() {
     assert_eq!(bonus["status"], "pending");
     assert!(bonus["points_tenths"].is_null());
     assert!(!bonus["basis"].as_str().unwrap().contains("3.2.1"));
+}
+
+#[tokio::test]
+async fn public_catalogue_admission_checks_its_own_generation() {
+    use db::repo::dashboard::PrivateSource;
+    for marker in [PrivateSource::Catalogue(42), PrivateSource::Repository(42)] {
+        let h = harness().await;
+        let mut target = pr(1, "Release");
+        target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
+        target.facts.milestone_context.public_repository_id = Some(42);
+        target.facts.milestone_context.release_tags = Some(vec!["v2.0".into()]);
+        target.facts.milestone_context.reader_access =
+            Some(catalogue_observed(now() - SignedDuration::from_secs(601)));
+        let mut snap = snapshot(vec![target], vec![], vec![]);
+        h.rank_all("u1", &snap).await;
+        h.rank_all("u1", &snapshot(vec![pr(2, "Independent")], vec![], vec![]))
+            .await;
+        snap.pull_requests.push(pr(2, "Independent"));
+        assert_eq!(h.judgements("u2", &snap).await.len(), 2);
+        let imported = h.rank("u2", &snap).await;
+        assert_eq!(h.ranked("u2", imported).await.reused, 2);
+        h.db()
+            .queue_source_denials(DEFAULT_TENANT, "u2", [marker.marker()].into())
+            .await
+            .unwrap()
+            .unwrap();
+        // A later PR read does not advance the original catalogue's generation.
+        snap.private_generation = Some(
+            h.db()
+                .dashboard()
+                .reader_generation(DEFAULT_TENANT, "u2")
+                .await
+                .unwrap(),
+        );
+        let admitted = h.judgements("u2", &snap).await;
+        assert!(admitted.contains_key(&key(2)));
+        assert!(!admitted.contains_key(&key(1)));
+        h.stored("u2", &snap).await;
+        let (_, current) = snapshot::load(&h.state, DEFAULT_TENANT, "u2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.pull_requests[0].facts.milestone_context,
+            Default::default()
+        );
+        snap.pull_requests[0]
+            .facts
+            .milestone_context
+            .reader_access
+            .as_mut()
+            .unwrap()
+            .generation = snap.private_generation.unwrap();
+        assert!(h.judgements("u2", &snap).await.contains_key(&key(1)));
+    }
 }
 
 #[tokio::test]

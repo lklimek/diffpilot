@@ -125,6 +125,16 @@ pub struct MilestoneContext {
     pub milestone_titles: Option<Vec<String>>,
 }
 
+impl MilestoneContext {
+    /// Public repository and original read floor. Legacy public catalogues predate stored floors.
+    pub fn public_proof(&self) -> Option<(i64, i64)> {
+        let id = self.public_repository_id.filter(|id| *id > 0)?;
+        self.reader_access
+            .is_none_or(|p| p.repository_id == id)
+            .then(|| (id, self.reader_access.map_or(0, |p| p.generation)))
+    }
+}
+
 /// Ownership-policy verdict of a pull request's change (skill `ownedChange.verdict`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

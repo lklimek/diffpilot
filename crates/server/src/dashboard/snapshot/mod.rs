@@ -401,24 +401,37 @@ async fn admit_catalogues(
             )
         }));
     let mut proofs = db::repo::dashboard::GithubProofFloors::default();
-    let mut reader_catalogues = Vec::new();
+    let mut checked = Vec::new();
     let now = state.dashboard.now();
+    use db::repo::dashboard::PrivateSource;
     for (repository, public, ctx) in catalogues {
-        if public && repository.is_some() && ctx.public_repository_id == repository {
-            continue;
-        }
-        ctx.public_repository_id = None;
-        let Some(proof) = ctx.reader_access.filter(|p| {
-            Some(p.repository_id) == repository
-                && p.repository_id > 0
-                && super::judge::expires_at(p.observed_at) > now
-        }) else {
-            *ctx = Default::default();
-            continue;
+        let (floor, markers, expiry) = if let Some((id, floor)) = ctx.public_proof()
+            && public
+            && Some(id) == repository
+        {
+            (
+                floor,
+                Vec::from(PrivateSource::public_catalogue_markers(id)),
+                None,
+            )
+        } else {
+            ctx.public_repository_id = None;
+            let Some(proof) = ctx.reader_access.filter(|p| {
+                Some(p.repository_id) == repository
+                    && p.repository_id > 0
+                    && super::judge::expires_at(p.observed_at) > now
+            }) else {
+                *ctx = Default::default();
+                continue;
+            };
+            (
+                proof.generation,
+                Vec::from(PrivateSource::catalogue_markers(proof.repository_id)),
+                Some(super::judge::expires_at(proof.observed_at)),
+            )
         };
-        let markers = db::repo::dashboard::PrivateSource::catalogue_markers(proof.repository_id);
-        proofs.require(proof.generation, markers.iter().cloned());
-        reader_catalogues.push((ctx, proof, markers));
+        proofs.require(floor, markers.iter().cloned());
+        checked.push((ctx, floor, markers, expiry));
     }
     let versions = state
         .db
@@ -426,11 +439,11 @@ async fn admit_catalogues(
         .github_denial_versions(user, &proofs)
         .await?;
     let now = state.dashboard.now();
-    for (ctx, proof, markers) in reader_catalogues {
-        if super::judge::expires_at(proof.observed_at) <= now
+    for (ctx, floor, markers, expiry) in checked {
+        if expiry.is_some_and(|at| at <= now)
             || markers
                 .iter()
-                .any(|m| versions.get(m).is_some_and(|g| *g > proof.generation))
+                .any(|m| versions.get(m).is_some_and(|g| *g > floor))
         {
             *ctx = Default::default();
         }

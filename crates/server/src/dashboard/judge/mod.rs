@@ -198,6 +198,7 @@ struct Queued {
     source: (i64, Vec<String>),
     scan_expires_at: Option<Timestamp>,
     catalogue: Option<super::score::SourceObservation>,
+    public_catalogue: Option<(i64, i64)>,
     todos: Vec<db::repo::dashboard::TodoSource>,
     neutral: Option<shared::Neutral>,
     force: bool,
@@ -1137,6 +1138,9 @@ impl<'a> Ranking<'a> {
                 _ => &Default::default(),
             };
             queue.push(Queued {
+                public_catalogue: catalogue.public_proof().filter(|_| {
+                    item.facts.release_context.is_some() || item.facts.milestone.is_some()
+                }),
                 catalogue: catalogue
                     .reader_access
                     .filter(|_| catalogue.public_repository_id.is_none()),
@@ -1294,6 +1298,11 @@ impl<'a> Ranking<'a> {
         let mut expires_at = None;
         for q in items {
             let key = &q.item.key;
+            if let Some((repository, floor)) = q.public_catalogue {
+                markers.entry(floor).or_insert_with(Vec::new).extend(
+                    db::repo::dashboard::PrivateSource::public_catalogue_markers(repository),
+                );
+            }
             if let Some(catalogue) = q.catalogue {
                 expires_at = expires_at
                     .into_iter()
