@@ -224,7 +224,10 @@ it("sends a write-only API key for this session and shows the active provider", 
       expect(request.headers.get("X-CSRF-Token")).toBeTruthy();
       expect(await request.json()).toEqual({
         base_url: "https://api.example.com/v1",
-        image_actor: true,
+        headers: [
+          { name: "X-One", value: "test-one" },
+          { name: "X-Two", value: "test-two" },
+        ],
         api_key: "sk-test-only",
         link_generation: 0,
       });
@@ -243,10 +246,20 @@ it("sends a write-only API key for this session and shows the active provider", 
   expect(input).toHaveAttribute("type", "password");
   await userEvent.type(input, "sk-test-only");
   await userEvent.type(screen.getByLabelText("API base URL"), "https://api.example.com/v1/");
-  await userEvent.click(screen.getByLabelText(/Send x-openai-actor-authorization/));
+  for (const [index, name, value] of [
+    [1, "X-One", "test-one"],
+    [2, "X-Two", "test-two"],
+  ] as const) {
+    await userEvent.click(screen.getByRole("button", { name: "Add header" }));
+    await userEvent.type(screen.getByLabelText("Header name " + index), name);
+    await userEvent.type(screen.getByLabelText("Header value " + index), value);
+  }
+  await userEvent.click(screen.getByRole("button", { name: "Add header" }));
+  await userEvent.click(screen.getByRole("button", { name: "Remove header 3" }));
   await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
   expect(await screen.findByText("Connected to manual provider.")).toBeVisible();
   expect(screen.queryByDisplayValue("sk-test-only")).toBeNull();
+  expect(screen.queryByDisplayValue("test-two")).toBeNull();
   expect(screen.queryByText("Codex plan")).toBeNull();
 });
 
@@ -323,7 +336,7 @@ it("reports a rejected key change after refreshing to a different personal key",
     http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
       expect(await request.json()).toEqual({
         base_url: "https://api.example.com/v1",
-        image_actor: false,
+        headers: [],
         api_key: "sk-fake-only",
         link_generation: 9,
       });

@@ -124,7 +124,7 @@ impl ApiErrorSource for SettingsApiError {
             Self::Path(rejection) => rejection.public_message(),
             Self::Db(error) => error.public_message(),
             Self::InvalidSub2ApiKey => Cow::Borrowed(
-                "Check the API key and make sure the API base URL is allowed by your administrator.",
+                "Check your API key, optional headers and administrator-approved API base URL.",
             ),
             Self::InvalidModel => Cow::Borrowed("Choose a model from the available list."),
             Self::InvalidRepository => Cow::Borrowed("The repository name is not valid."),

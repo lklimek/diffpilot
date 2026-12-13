@@ -375,7 +375,7 @@ pub const DELETE_CODEX: Route = route(
     "/api/v1/settings/codex",
     RouteAuth::SessionCsrf,
 );
-/// Validate and connect a personal Sub2API key.
+/// Validate and connect a personal Responses API provider.
 pub const SET_SUB2API: Route = route(
     "setSub2Api",
     Put,

@@ -206,6 +206,9 @@ export function UsageLimitsSection({
         </Tile>
         {codex?.mode === "sub2api" ? (
           <Tile title="Manual configuration">
+            {codex.paused_until && Date.parse(codex.paused_until) > now.getTime() && (
+              <p>Usage paused until {dateTimeText(codex.paused_until)}.</p>
+            )}
             <p>Check your balance with your API provider.</p>
           </Tile>
         ) : (

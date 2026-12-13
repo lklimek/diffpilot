@@ -389,7 +389,7 @@ async fn sub2api_is_session_scoped_and_only_provider_status_is_mirrored() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error["code"], "invalid_request");
     let route = "/api/v1/settings/codex/sub2api";
-    let key = json!({"api_key":"sk-test-only","link_generation":0});
+    let key = json!({"api_key":"sk-test-only","link_generation":0,"base_url":"https://api.example/v1","headers":[{"name":"X-Example","value":"demo"}]});
     for (csrf, body, expected) in [
         (false, key.clone(), StatusCode::FORBIDDEN),
         (

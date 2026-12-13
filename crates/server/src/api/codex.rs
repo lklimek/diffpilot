@@ -55,7 +55,7 @@ pub fn routes() -> Router<AppState> {
         .route(GET_CODEX_LINK.path, post(link).get(link_status))
         .route(
             contracts::routes::SET_SUB2API.path,
-            put(sub2api).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            put(sub2api).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
 }
 
@@ -160,6 +160,7 @@ async fn sub2api(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UnlinkQuery {
     link_generation: Option<u32>,
 }

@@ -91,7 +91,7 @@ export function CodexAccountCard({
         <ManualProviderForm
           key={generation}
           currentUrl={sub ? status?.label : undefined}
-          imageActor={status?.telemetry.image_actor}
+          headerCount={status?.telemetry.provider_header_count}
           busy={busy || confirm}
           onConnect={async (key) => {
             setKeyError(undefined);

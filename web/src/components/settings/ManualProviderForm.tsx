@@ -1,19 +1,22 @@
+import { useRef, useState } from "react";
 import { buttonClass, busyTip } from "../button/button";
 import { Tooltip } from "../tooltip/Tooltip";
 
-export type ManualConfig = { base_url: string; api_key: string; image_actor: boolean };
+export type ManualConfig = { base_url: string; api_key: string; headers: { name: string; value: string }[] };
 
 export function ManualProviderForm({
   currentUrl,
-  imageActor,
+  headerCount,
   busy,
   onConnect,
 }: {
-  imageActor?: boolean;
+  headerCount?: number;
   currentUrl?: string | null;
   busy: boolean;
   onConnect: (key: ManualConfig) => Promise<void>;
 }) {
+  const [rows, setRows] = useState<number[]>([]);
+  const nextRow = useRef(0);
   return (
     <form
       className="grid gap-2"
@@ -24,10 +27,16 @@ export function ManualProviderForm({
         const value = input.value.trim();
         input.value = "";
         const form = new FormData(event.currentTarget);
+        const headers = rows.map((id) => {
+          const field = event.currentTarget.elements.namedItem("value-" + id) as HTMLInputElement;
+          const value = field.value;
+          field.value = "";
+          return { name: String(form.get("name-" + id)).trim(), value };
+        });
         await onConnect({
           api_key: value,
           base_url: String(form.get("baseUrl")).trim().replace(/\/+$/, ""),
-          image_actor: form.has("imageActor"),
+          headers,
         });
       }}
     >
@@ -51,10 +60,63 @@ export function ManualProviderForm({
         />
       </label>
       <p>Use an administrator-approved HTTPS endpoint supporting /models and /responses.</p>
-      <label className="break-all">
-        <input type="checkbox" name="imageActor" disabled={busy} defaultChecked={imageActor ?? false} /> Send
-        x-openai-actor-authorization = local-image-extension
-      </label>
+      <fieldset className="grid min-w-0 gap-2">
+        <legend>Optional headers</legend>
+        <p>
+          Use X-* headers, OpenAI-Organization, OpenAI-Project, OpenAI-Beta or api-key. Authentication and
+          transport headers are managed by DiffPilot.
+        </p>
+        {!!headerCount && (
+          <p>
+            Saved headers ({headerCount}) are hidden. Re-enter them to keep them when replacing the
+            connection.
+          </p>
+        )}
+        {rows.map((id, index) => (
+          <div key={id} className="flex flex-wrap items-end gap-2">
+            <label className="grid min-w-0 gap-1">
+              Header name {index + 1}
+              <input
+                name={"name-" + id}
+                autoComplete="off"
+                maxLength={64}
+                required
+                disabled={busy}
+                className="min-w-0 rounded border border-border bg-surface p-1"
+              />
+            </label>
+            <label className="grid min-w-0 gap-1">
+              Header value {index + 1}
+              <input
+                name={"value-" + id}
+                type="password"
+                autoComplete="new-password"
+                maxLength={512}
+                required
+                disabled={busy}
+                className="min-w-0 rounded border border-border bg-surface p-1"
+              />
+            </label>
+            <button
+              type="button"
+              className={buttonClass("plain", true)}
+              disabled={busy}
+              aria-label={"Remove header " + (index + 1)}
+              onClick={() => setRows(rows.filter((r) => r !== id))}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          className={buttonClass("plain", true)}
+          disabled={busy || rows.length >= 8}
+          onClick={() => setRows([...rows, nextRow.current++])}
+        >
+          Add header
+        </button>
+      </fieldset>
       <div className="flex flex-wrap items-center gap-2">
         <label>
           API key

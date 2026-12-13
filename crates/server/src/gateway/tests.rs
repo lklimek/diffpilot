@@ -170,8 +170,8 @@ async fn unknown_exchange_never_replays_and_terminal_errors_stay_distinct() {
             .expect(1)
             .mount(&up)
             .await;
-        assert!(g.access(&u, None).await.is_err());
-        assert!(g.access(&u, None).await.is_err());
+        assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+        assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
         assert_eq!(
             g.status(&u).await.expect("status").relink_reason,
             Some(reason)
@@ -234,11 +234,11 @@ async fn failed_persistence_after_exchange_never_publishes_replacement() {
     g.store
         .fail_after_marker
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     g.store
         .fail_after_marker
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     assert_eq!(
         g.status(&u).await.expect("status").relink_reason,
         Some(RelinkReason::Quarantined)
@@ -267,7 +267,7 @@ async fn key_rotation_is_local_and_explicit_unlink_revokes_only_its_payer() {
         .await;
     g.unlink(&u, None).await.expect("best effort unlink");
     assert!(g.access(&other, None).await.is_ok());
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     g.shutdown().await;
 }
 
@@ -1114,7 +1114,7 @@ async fn unlink_during_device_start_cannot_resurrect_connection() {
     .expect("request");
     g.unlink(&u, None).await.expect("unlink");
     assert!(!task.await.expect("link task"));
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     g.shutdown().await;
 }
 
@@ -1178,7 +1178,7 @@ async fn replica_unlink_fences_a_pending_device_link() {
     let other = Gateway::for_test(d.path(), &up.uri()).expect("replica");
     other.unlink(&u, None).await.expect("unlink");
     tokio::time::sleep(Duration::from_millis(1300)).await;
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     g.shutdown().await;
     other.shutdown().await;
 }
@@ -1192,7 +1192,7 @@ async fn refresh_401_without_json_is_terminal() {
         .expect(1)
         .mount(&up)
         .await;
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     assert_eq!(
         g.status(&u).await.expect("status").relink_reason,
         Some(RelinkReason::Terminal)
@@ -1486,7 +1486,7 @@ async fn refresh_outcome_persists_only_redacted_upstream_evidence() {
             .insert_header("x-request-id", "fake-secret-in-request-id")
             .set_body_json(json!({"error":{"code":"refresh_token_reused","message":"fake-secret-in-body"}})))
         .expect(1).mount(&up).await;
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     let tx = g.store.lock(&u).await.expect("record");
     let stored = serde_json::to_value(&tx.record).expect("json");
     assert_eq!(stored["last_auth"]["status"], 400);
@@ -2925,8 +2925,7 @@ async fn manual_endpoint_is_payer_scoped_and_rechecked_after_restart() {
     let (dir, up, g, u) = fixture().await;
     let url = "https://provider.example/v1";
     let route = "/admin/credentials/payer-1/sub2api";
-    let command =
-        json!({"base_url":url,"image_actor":false,"api_key":"fake-only","link_generation":0});
+    let command = json!({"base_url":url,"headers":[],"api_key":"fake-only","link_generation":0});
     assert_eq!(
         call(g.admin_router(), "PUT", route, &"c".repeat(32), command)
             .await
@@ -2938,7 +2937,10 @@ async fn manual_endpoint_is_payer_scoped_and_rechecked_after_restart() {
     tx.record.sub2api = Some("fake-only".into());
     tx.record.manual_endpoint = Some(super::sub2api::Endpoint {
         base_url: url.into(),
-        image_actor: false,
+        headers: vec![contracts::gateway::ProviderHeader {
+            name: "X-Test".into(),
+            value: contracts::job::access::Secret::new("private-header"),
+        }],
     });
     tx.commit_link(Some(200), None).unwrap();
     drop(tx);
@@ -2946,17 +2948,50 @@ async fn manual_endpoint_is_payer_scoped_and_rechecked_after_restart() {
     allowed.upstream.manual_endpoints.push(url.into());
     let status = allowed.status(&u).await.unwrap();
     assert_eq!(status.label.as_deref(), Some(url));
-    assert_eq!(status.telemetry.image_actor, Some(false));
+    assert_eq!(status.telemetry.provider_header_count, Some(1));
+    assert!(
+        !serde_json::to_string(&status)
+            .unwrap()
+            .contains("private-header")
+    );
     let endpoint = allowed.access(&u, None).await.unwrap().endpoint.unwrap();
     assert_eq!(endpoint.base_url, url);
     let request = endpoint
         .apply(allowed.upstream.client.get(url))
         .build()
         .unwrap();
+    assert_eq!(request.headers()["x-test"], "private-header");
     assert!(
         !request
             .headers()
             .contains_key("x-openai-actor-authorization")
     );
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert_eq!(
+        g.status(&u).await.unwrap().state,
+        CredentialState::RelinkNeeded
+    );
+    assert!(matches!(
+        g.mint(&ContainerId::Judge { payer: u }).await,
+        Err(Error::Unlinked)
+    ));
+}
+
+#[test]
+fn manual_provider_roots_are_checked_at_startup() {
+    assert!(super::Upstream::parse_endpoints("").unwrap().is_empty());
+    assert_eq!(
+        super::Upstream::parse_endpoints("https://a.example, https://b.example/v1")
+            .unwrap()
+            .len(),
+        2
+    );
+    for value in [
+        "https://",
+        "https://a.example/v1/",
+        "http://a.example",
+        "https://a.example,,https://b.example",
+    ] {
+        assert!(super::Upstream::parse_endpoints(value).is_err());
+    }
 }

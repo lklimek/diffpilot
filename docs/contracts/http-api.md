@@ -1142,11 +1142,11 @@ including zero-point source versions. `CommentItem.point` identifies a grounded 
 `evidence_text` and attributed `recorded_decision`; absent code/fix-size stay nullable.
 
 `PUT /api/v1/settings/codex/sub2api` requires session and CSRF. Send over HTTPS
-`{"base_url":"https://api.openai.com/v1","api_key":"…","image_actor":false,"link_generation":0}`.
+`{"base_url":"https://api.openai.com/v1","api_key":"…","headers":[{"name":"X-Example","value":"demo"}],"link_generation":0}`.
 The session fixes the payer. The gateway requires an exact match in `SR_GATEWAY_MANUAL_ENDPOINTS`.
 Keys contain 4–512 ASCII letters, digits or `-_.~`. Omitting both optional fields selects the legacy Sub2API
 endpoint and actor header and requires an `sk-` prefix. Status exposes the URL in `label` and the header
-choice in `telemetry.image_actor`. The gateway checks access to the model catalog before replacing
+count in `telemetry.provider_header_count`. The gateway checks access to the model catalog before replacing
 the current credential. The response is 204 on success, 400 on malformed or rejected keys, or an availability
 error when the provider or gateway is unavailable. Re-read status after an ambiguous failure.
 Send the observed link generation (zero when absent) in the PUT body and as the `link_generation`

@@ -16,14 +16,20 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "maxLength": 512,
+      "pattern": "^https://[a-zA-Z0-9:/._-]*[a-zA-Z0-9:._-]$"
     },
-    "image_actor": {
-      "description": "Opt in to the fixed local-image-extension actor header.",
+    "headers": {
+      "description": "Optional provider headers for catalog and inference requests.",
       "type": [
-        "boolean",
+        "array",
         "null"
-      ]
+      ],
+      "items": {
+        "$ref": "#/$defs/ProviderHeader"
+      },
+      "maxItems": 8
     },
     "link_generation": {
       "description": "Link observed by the user, zero before the first link.",
@@ -36,5 +42,52 @@
   "required": [
     "api_key",
     "link_generation"
-  ]
+  ],
+  "if": {
+    "properties": {
+      "base_url": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "base_url"
+    ]
+  },
+  "else": {
+    "properties": {
+      "api_key": {
+        "pattern": "^sk-"
+      },
+      "headers": {
+        "type": "null"
+      }
+    }
+  },
+  "$defs": {
+    "ProviderHeader": {
+      "description": "Optional provider metadata. Header values are write-only.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Provider extension header name.",
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9-]+$"
+        },
+        "value": {
+          "description": "Printable ASCII value without line breaks.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[ -~]+$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value"
+      ]
+    }
+  }
 }

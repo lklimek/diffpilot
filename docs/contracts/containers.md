@@ -23,9 +23,9 @@ command to the worker socket. `server::gateway` owns upstream authentication and
 `CredentialStatus` and the database store connection state, safe relink reason, optional provider label/plan,
 payer pause and last model call. Migration 0062 adds `sub2api` alongside `chatgpt_plan` and preserves existing links.
 `LinkCredential` still accepts only device login. The separate credentials-scoped
-`PUT /admin/credentials/{user}/sub2api` accepts a key, observed generation, optional base URL and actor flag.
+`PUT /admin/credentials/{user}/sub2api` accepts a key, observed generation, optional base URL and provider headers.
 The gateway checks the approved endpoint’s `/models` catalog before replacing the encrypted credential
-per payer. Personal keys use bearer authentication and optionally the fixed actor header
+per payer. Personal keys use bearer authentication and optional provider headers such as
 `x-openai-actor-authorization: local-image-extension` on models and Responses requests. They never enter
 device login, OAuth refresh or revocation requests. Changing provider or replacing a key retires existing
 virtual keys and resets link-specific observations. Active requests already sent can still complete.

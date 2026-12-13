@@ -54,9 +54,57 @@ pub enum DeviceMode {
     ChatgptPlan,
 }
 
+/// Optional provider metadata. Header values are write-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderHeader {
+    /// Provider extension header name.
+    #[schemars(length(min = 3, max = 64), regex(pattern = "^[a-zA-Z0-9-]+$"))]
+    pub name: String,
+    /// Printable ASCII value without line breaks.
+    #[ts(type = "string")]
+    #[schemars(
+        with = "String",
+        length(min = 1, max = 512),
+        regex(pattern = "^[ -~]+$")
+    )]
+    pub value: Secret,
+}
+
+impl ProviderHeader {
+    fn valid(&self) -> bool {
+        let name = self.name.to_ascii_lowercase();
+        let value = self.value.expose();
+        (3..=64).contains(&name.len())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && (name.starts_with("x-")
+                || matches!(
+                    name.as_str(),
+                    "openai-organization" | "openai-project" | "openai-beta" | "api-key"
+                ))
+            && ![
+                "x-codex-",
+                "x-forwarded-",
+                "x-openai-internal-",
+                "x-real-ip",
+                "x-openai-fedramp",
+                "x-http-method",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            && (1..=512).contains(&value.len())
+            && !value.trim().is_empty()
+            && value.bytes().all(|c| (32..=126).contains(&c))
+    }
+}
+
 /// Write-only personal key. The gateway checks the endpoint against operator policy.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"required": ["base_url"], "properties": {"base_url": {"type": "string"}}},
+    "else" = {"properties": {"api_key": {"pattern": "^sk-"}, "headers": {"type": "null"}}}
+))]
 pub struct Sub2ApiKey {
     /// Forwarded only to the scoped gateway, never returned.
     #[ts(type = "string")]
@@ -69,30 +117,47 @@ pub struct Sub2ApiKey {
     /// Exact provider root, without a trailing slash. Absent for legacy clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(
+        length(max = 512),
+        regex(pattern = "^https://[a-zA-Z0-9:/._-]*[a-zA-Z0-9:._-]$")
+    )]
     pub base_url: Option<String>,
-    /// Opt in to the fixed local-image-extension actor header.
+    /// Optional provider headers for catalog and inference requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub image_actor: Option<bool>,
+    #[schemars(length(max = 8))]
+    pub headers: Option<Vec<ProviderHeader>>,
     /// Link observed by the user, zero before the first link.
     pub link_generation: u32,
 }
 
 impl Sub2ApiKey {
+    /// Shared syntax check for configured and submitted roots.
+    pub fn valid_root(url: &str) -> bool {
+        url.starts_with("https://")
+            && url.len() <= 512
+            && !url.ends_with('/')
+            && url
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b":/.-_".contains(&b))
+    }
+
     /// Accept only a bounded bearer value without whitespace or control characters.
     pub fn valid(&self) -> bool {
         let value = self.api_key.expose();
         (4..=512).contains(&value.len())
+            && self.headers.as_ref().is_none_or(|headers| {
+                headers.len() <= 8
+                    && headers.iter().enumerate().all(|(i, h)| {
+                        h.valid()
+                            && !headers[..i]
+                                .iter()
+                                .any(|prior| prior.name.eq_ignore_ascii_case(&h.name))
+                    })
+            })
             && match &self.base_url {
-                Some(url) => {
-                    url.starts_with("https://")
-                        && url.len() <= 512
-                        && !url.ends_with('/')
-                        && url
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b":/.-_".contains(&b))
-                }
-                None => self.image_actor.is_none() && value.starts_with("sk-"),
+                Some(url) => Self::valid_root(url),
+                None => self.headers.is_none() && value.starts_with("sk-"),
             }
             && value
                 .bytes()
@@ -139,10 +204,10 @@ pub struct PlanUsage {
 /// Safe account observations; gateway fills plan data and server fills payer job data.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct CredentialTelemetry {
-    /// Whether the active manual provider expects the actor header.
+    /// Number of provider headers. Names and values remain private.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub image_actor: Option<bool>,
+    pub provider_header_count: Option<u32>,
     /// Advances on account link or unlink. Token refresh keeps the same generation.
     #[serde(default)]
     #[ts(optional = nullable)]

@@ -145,6 +145,9 @@ test("connect and remove a personal API key on mobile", async ({ page }) => {
   const card = page.getByRole("region", { name: "Codex account" });
   await card.getByLabel("Provider").selectOption({ label: "Manual configuration" });
   await card.getByLabel("API base URL").fill("https://api.example.com/v1");
+  await card.getByRole("button", { name: "Add header" }).click();
+  await card.getByLabel("Header name 1").fill("X-Example");
+  await card.getByLabel("Header value 1").fill("fake-value");
   await card.getByLabel("API key").fill("sk-fake-only");
   await card.getByRole("button", { name: "Connect provider" }).click();
   await expect(card).toContainText("Connected to manual provider.");

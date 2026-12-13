@@ -340,4 +340,44 @@ fn sub2api_key_schema_and_runtime_agree() {
         assert_eq!(parsed.valid(), valid);
         assert!(!format!("{parsed:?}").contains("sk-"));
     }
+    for (fields, valid) in [
+        (json!({"api_key":"abcd"}), false),
+        (json!({"api_key":"sk-abcd","headers":[]}), false),
+        (
+            json!({"api_key":"abcd","base_url":"http://api.example/v1"}),
+            false,
+        ),
+        (
+            json!({"api_key":"abcd","base_url":"https://api.example/v1/"}),
+            false,
+        ),
+        (
+            json!({"api_key":"abcd","base_url":"https://api.example/v1","headers":[{"name":"X-Example","value":"demo"}]}),
+            true,
+        ),
+    ] {
+        let mut value = fields;
+        value["link_generation"] = json!(0);
+        assert_eq!(validator.is_valid(&value), valid);
+        assert_eq!(
+            serde_json::from_value::<Sub2ApiKey>(value).unwrap().valid(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn manual_provider_headers_are_bounded_and_write_only() {
+    use contracts::gateway::Sub2ApiKey;
+    let header = json!({"name":"X-Example","value":"private-test"});
+    for headers in [
+        vec![header.clone(), json!({"name":"x-example","value":"other"})],
+        vec![header; 9],
+        vec![json!({"name":"Authorization","value":"private-test"})],
+        vec![json!({"name":"X-Example","value":"private-test\r\n"})],
+    ] {
+        let command:Sub2ApiKey = serde_json::from_value(json!({"api_key":"test-key","link_generation":0,"base_url":"https://api.example/v1","headers":headers})).unwrap();
+        assert!(!command.valid());
+        assert!(!format!("{command:?}").contains("private-test"));
+    }
 }

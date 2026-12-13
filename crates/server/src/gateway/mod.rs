@@ -155,6 +155,27 @@ struct Upstream {
 }
 
 impl Upstream {
+    fn parse_endpoints(value: &str) -> Result<Vec<String>, Error> {
+        if value.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        value
+            .split(',')
+            .map(str::trim)
+            .map(|root| {
+                if contracts::gateway::Sub2ApiKey::valid_root(root)
+                    && reqwest::Url::parse(root).is_ok_and(|url| {
+                        url.has_host() && url.as_str().trim_end_matches('/') == root
+                    })
+                {
+                    Ok(root.to_owned())
+                } else {
+                    Err(Error::ConfigurationSetting("SR_GATEWAY_MANUAL_ENDPOINTS"))
+                }
+            })
+            .collect()
+    }
+
     fn new(auth: &str, backend: &str) -> Result<Self, Error> {
         let client = |timeout| {
             reqwest::Client::builder()
@@ -171,15 +192,11 @@ impl Upstream {
             auth: auth.into(),
             backend: backend.into(),
             sub2api: "https://sub2api.manago.cloud/v1".into(),
-            manual_endpoints: std::env::var("SR_GATEWAY_MANUAL_ENDPOINTS")
-                .unwrap_or_else(|_| {
+            manual_endpoints: Self::parse_endpoints(
+                &std::env::var("SR_GATEWAY_MANUAL_ENDPOINTS").unwrap_or_else(|_| {
                     "https://api.openai.com/v1,https://sub2api.manago.cloud/v1".into()
-                })
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect(),
+                }),
+            )?,
         })
     }
 }
@@ -287,10 +304,19 @@ impl Gateway {
         while tasks.join_next().await.is_some() {}
     }
 
+    fn eligible(&self, record: &store::Record) -> bool {
+        record.connected()
+            && (record.sub2api.is_none()
+                || self
+                    .upstream
+                    .endpoint(record.manual_endpoint.as_ref())
+                    .is_ok())
+    }
+
     async fn mint(&self, container: &ContainerId) -> Result<MintedKey, Error> {
         let user = payer(container);
         let mut tx = self.store.lock(user).await?;
-        if !tx.record.connected() || tx.record.reason.is_some() {
+        if !self.eligible(&tx.record) || tx.record.reason.is_some() {
             return Err(Error::Unlinked);
         }
         tx.key_capacity()?;

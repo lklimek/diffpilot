@@ -2537,9 +2537,9 @@ last_call: LlmCallOutcome | null, };
  */
 export type CredentialTelemetry = {
 /**
- * Whether the active manual provider expects the actor header.
+ * Number of provider headers. Names and values remain private.
  */
-image_actor?: boolean,
+provider_header_count?: number,
 /**
  * Advances on account link or unlink. Token refresh keeps the same generation.
  */
@@ -7142,6 +7142,19 @@ export type ProposedDecisionKind = "resolve" | "fix_here" | "reject" | "handled_
 export type ProvenanceBadge = "text_identical" | "classified_by_path" | "classified_by_line_rule" | "binary_content";
 
 /**
+ * Optional provider metadata. Header values are write-only.
+ */
+export type ProviderHeader = {
+/**
+ * Provider extension header name.
+ */
+name: string,
+/**
+ * Printable ASCII value without line breaks.
+ */
+value: string, };
+
+/**
  * Private comment Ask, scoped by `JobSpec::payer`; no assessment quota or analytic archive.
  */
 export type PullRequestAskTarget = {
@@ -8835,9 +8848,9 @@ api_key: string,
  */
 base_url?: string,
 /**
- * Opt in to the fixed local-image-extension actor header.
+ * Optional provider headers for catalog and inference requests.
  */
-image_actor?: boolean,
+headers?: Array<ProviderHeader>,
 /**
  * Link observed by the user, zero before the first link.
  */

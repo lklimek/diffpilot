@@ -107,17 +107,19 @@ impl Gateway {
         let r = &tx.record;
         let linking = r.link_attempt.is_some_and(|(_, at)| at > now());
         let b = r.bundle.as_ref();
-        let reason = r.reason.or(if !r.connected() {
+        let eligible = self.eligible(r);
+        let reason = r.reason.or(if !eligible {
             Some(RelinkReason::Terminal)
         } else {
             None
         });
         Ok(CredentialStatus {
             telemetry: contracts::gateway::CredentialTelemetry {
-                image_actor: r
-                    .sub2api
-                    .as_ref()
-                    .map(|_| r.manual_endpoint.as_ref().is_none_or(|e| e.image_actor)),
+                provider_header_count: r.sub2api.as_ref().map(|_| {
+                    r.manual_endpoint
+                        .as_ref()
+                        .map_or(1, |e| e.headers.len() as u32)
+                }),
                 link_generation: (r.link_generation != 0).then_some(r.link_generation),
                 linked_at: r
                     .linked_at
@@ -132,14 +134,14 @@ impl Gateway {
             } else {
                 CredentialMode::ChatgptPlan
             },
-            state: if linking && (staged || !r.connected()) {
+            state: if linking && (staged || !eligible) {
                 CredentialState::Linking
             } else if reason.is_some() {
                 CredentialState::RelinkNeeded
             } else {
                 CredentialState::Linked
             },
-            relink_reason: if linking && (staged || !r.connected()) {
+            relink_reason: if linking && (staged || !eligible) {
                 None
             } else {
                 reason
@@ -181,7 +183,11 @@ impl Gateway {
             return Ok(Access {
                 token: key.clone(),
                 account: None,
-                endpoint: Some(self.upstream.endpoint(tx.record.manual_endpoint.as_ref())?),
+                endpoint: Some(
+                    self.upstream
+                        .endpoint(tx.record.manual_endpoint.as_ref())
+                        .map_err(|_| Error::Unlinked)?,
+                ),
                 fedramp: false,
                 generation: tx.record.generation,
                 link_generation: tx.record.link_generation,

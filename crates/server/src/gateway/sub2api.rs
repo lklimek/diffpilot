@@ -13,16 +13,15 @@ use std::{sync::Arc, time::Duration};
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Endpoint {
     pub base_url: String,
-    pub image_actor: bool,
+    pub headers: Vec<contracts::gateway::ProviderHeader>,
 }
 
 impl Endpoint {
-    pub fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.image_actor {
-            request.header("x-openai-actor-authorization", "local-image-extension")
-        } else {
-            request
+    pub fn apply(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        for header in &self.headers {
+            request = request.header(&header.name, header.value.expose());
         }
+        request
     }
 }
 
@@ -31,7 +30,10 @@ impl super::Upstream {
     pub(super) fn endpoint(&self, saved: Option<&Endpoint>) -> Result<Endpoint, Error> {
         let endpoint = saved.cloned().unwrap_or_else(|| Endpoint {
             base_url: self.sub2api.clone(),
-            image_actor: true,
+            headers: vec![contracts::gateway::ProviderHeader {
+                name: "x-openai-actor-authorization".into(),
+                value: contracts::job::access::Secret::new("local-image-extension"),
+            }],
         });
         if !self.manual_endpoints.contains(&endpoint.base_url) {
             return Err(Error::Body);
@@ -55,7 +57,7 @@ pub(super) async fn connect(
     }
     let selected = command.base_url.map(|base_url| Endpoint {
         base_url,
-        image_actor: command.image_actor.unwrap_or(false),
+        headers: command.headers.unwrap_or_default(),
     });
     let endpoint = g.upstream.endpoint(selected.as_ref())?;
     let key = command.api_key.expose();

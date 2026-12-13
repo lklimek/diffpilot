@@ -110,7 +110,9 @@ them, and never revokes upstream credentials. Do not run against another install
 
 Select Manual configuration under Settings → LLM & usage → Codex account. Enter a Responses API base URL
 and personal key, then click Connect provider. The gateway supports `https://api.openai.com/v1` and
-`https://sub2api.manago.cloud/v1` by default. For the latter, enable the local-image-extension header.
+`https://sub2api.manago.cloud/v1` by default. For the latter, click Add header and enter
+`x-openai-actor-authorization` with value `local-image-extension`. You can supply up to eight distinct
+provider headers. Values stay hidden after saving. Enter them again when replacing the connection.
 Operators can replace these defaults with a comma-separated list of trusted HTTPS roots in
 `SR_GATEWAY_MANUAL_ENDPOINTS` (no trailing slash, credentials, query or fragment). Recreate the gateway
 to apply changes. Removed endpoints stop working for existing links. Keep request bodies out of logs.

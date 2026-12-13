@@ -12,7 +12,7 @@ This amendment and [ADR-025](ADR-025-container-runtime.md) take precedence over 
 
 > Amended for v1.3 by [ADR-025](ADR-025-container-runtime.md): per-payer containers, app-server,
 > gateway-only real credentials, file-based read-only GitHub tokens and host report 4.2.
-> KL1-A is closed: per-user ChatGPT-plan linking only; no API-key mode.
+> ADR-025 extends KL1-A with manual provider configuration alongside ChatGPT device login.
 
 
 - Status: accepted (owner answers 2026-11-18: OD3, OD4, OD6, OD7, OD10–OD13, OD16, OD18, OD19);
