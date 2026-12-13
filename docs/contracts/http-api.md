@@ -1169,8 +1169,8 @@ Cards show only the frozen primary; secondary results are comparison-only.
 |---|---|---|---|---|
 | POST | `/webhooks/github` | github_signature | GitHub delivery | 202 when accepted, including deliveries dropped for untracked repositories, and 200 for ping or a duplicate |
 | POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | `RejudgeQuery` | 202 for an accepted click, an exact language hit or an item already judging, 404 outside the current snapshot, 409 `conflict` for a current item, an exhausted daily allowance or an issue requiring a fresh access check |
-| PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | `P0SuppressionQuery` | 204 when suppressed, 404 outside the reader's snapshot, 409 if the current item has no active alarm or its identity needs a fresh scan |
-| DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | `P0SuppressionQuery` | 204, including an already restored item, 404 outside the reader's snapshot, 409 if its identity changed or needs a fresh scan |
+| PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | `P0SuppressionQuery` | 204 when suppressed, 400 for a missing `target`, 404 outside the reader's snapshot, 409 if the current item has no active alarm or its identity needs a fresh scan |
+| DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | `P0SuppressionQuery` | 204, including an already restored item, 400 for a missing `target`, 404 outside the reader's snapshot, 409 if its identity changed or needs a fresh scan |
 | GET | `/api/v1/settings/repository-installations` | read | – | `RepositoryInstallations` |
 | GET | `/api/v1/settings/github-webhook` | read | – | `GithubWebhook` |
 | GET | `/api/v1/llm/activity` | read | – | `LlmActivity` |

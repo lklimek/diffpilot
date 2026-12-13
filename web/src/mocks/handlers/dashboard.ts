@@ -108,6 +108,28 @@ const noTimeZone = (): Base => ({
 const SCENARIOS = {
   /** A finished manual refresh of 08:12, ranked at 08:15. */
   normal: (): Base => ({ summary: SUMMARY, items: ITEMS }),
+  "excluded-suppressed": (): Base => {
+    const snapshot = SUMMARY.snapshot!;
+    const items = Array.from({ length: 201 }, (_, index) => {
+      const number = 1001 + index;
+      return {
+        ...snapshot.exclusions!.items![0]!,
+        key: `acme~wallet-ui~pr~${number}`,
+        id: `WUI-${number}`,
+        number,
+        url: `https://github.com/acme/wallet-ui/pull/${number}`,
+      };
+    });
+    const exclusions = {
+      items,
+      total: items.length,
+      counts: [{ reason: items[0]!.reason, count: items.length }],
+    };
+    return {
+      summary: { ...SUMMARY, snapshot: { ...snapshot, excluded: items.length, exclusions } },
+      items: ITEMS,
+    };
+  },
   "waiting-suppressed": (): Base => ({ summary: SUMMARY, items: ITEMS }),
   v14: (): Base => ({ summary: SUMMARY, items: ITEMS }),
   "v14-no-app": (): Base => ({ summary: SUMMARY, items: ITEMS }),
@@ -331,10 +353,7 @@ const hiddenMentions = new Set<string>();
 /** Snoozed item keys with the time they wake (R12); they persist across mock refreshes. */
 const snoozed = new Map<string, string>();
 const suppressedAlarms = new Set<string>();
-const fixtureAlarmTargets = new Map([
-  ...ITEMS.items.filter((row) => row.p0_target).map((row) => [row.key, row.p0_target!] as const),
-  ["acme~platform~pr~1176", "fixture-waiting-PR"] as const,
-]);
+const fixtureAlarmTargets = new Map<string, string>();
 /** Pull requests watched from My work (RW1, keys); their rows count the comments the watch read (none). */
 const watchedPrs = new Map<string, boolean>();
 const rejudgedAt = new Map<string, number>();
@@ -351,6 +370,17 @@ export function resetDashboard(): void {
   hiddenMentions.clear();
   snoozed.clear();
   suppressedAlarms.clear();
+  fixtureAlarmTargets.clear();
+  for (const row of ITEMS.items) {
+    if (row.p0_target) fixtureAlarmTargets.set(row.key, row.p0_target);
+  }
+  fixtureAlarmTargets.set("acme~platform~pr~1176", "fixture-waiting-PR");
+  if (scenarioName === "excluded-suppressed") {
+    for (const row of base.summary.snapshot!.exclusions!.items!) {
+      suppressedAlarms.add(row.key);
+      fixtureAlarmTargets.set(row.key, `fixture-pr-${row.number}`);
+    }
+  }
   if (scenarioName === "waiting-suppressed") suppressedAlarms.add("acme~platform~pr~1176");
   watchedPrs.clear();
   rejudgedAt.clear();
@@ -380,7 +410,7 @@ export function noteDashboardTimeZone(zone: string): boolean {
 }
 
 const requested = new URLSearchParams(globalThis.location?.search ?? "").get("dashboard");
-if (requested !== null) setDashboardScenario(requested as DashboardScenario);
+setDashboardScenario((requested ?? "normal") as DashboardScenario);
 
 const KEYS: ScanStep["key"][] = [
   "search_prs",
@@ -962,10 +992,12 @@ function p0SnapshotRows(key: string) {
 }
 
 function setP0Suppressed(key: string, suppressed: boolean, request: Request) {
+  const target = new URL(request.url).searchParams.get("target");
+  if (target === null) return apiError(400, "invalid_request", "The alarm target is required.");
   const { ranked, excluded, awaiting } = p0SnapshotRows(key);
   if (!ranked && !excluded && !awaiting)
     return apiError(404, "not_found", "The requested item was not found.");
-  if (new URL(request.url).searchParams.get("target") !== fixtureAlarmTargets.get(key))
+  if (target !== fixtureAlarmTargets.get(key))
     return apiError(409, "conflict", "Refresh the dashboard to confirm this item’s identity.");
   if (suppressed) {
     const alreadySuppressed = suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
