@@ -77,10 +77,10 @@ async fn evidence<T: Send + 'static>(
 }
 
 #[derive(Default)]
-struct Sources {
-    manifests: Vec<(String, Arc<[u8]>)>,
-    paths: Vec<String>,
-    blobs: Vec<Blob>,
+pub(super) struct Sources {
+    pub(super) manifests: Vec<(String, Arc<[u8]>)>,
+    pub(super) paths: Vec<String>,
+    pub(super) blobs: Vec<Blob>,
 }
 
 impl Sources {
@@ -92,16 +92,24 @@ impl Sources {
     }
 
     fn resolve(&self, plan: &mut SymbolLookup) -> Option<Found> {
+        self.resolve_filtered(plan, |_| true)
+    }
+
+    pub(super) fn resolve_filtered(
+        &self,
+        plan: &mut SymbolLookup,
+        keep: impl Fn(&str) -> bool,
+    ) -> Option<Found> {
         plan.paths.clone_from(&self.paths);
         let mut complete = true;
         let mut files = self.documents()?;
         for (path, blob) in self.paths.iter().zip(&self.blobs) {
             match blob {
-                Blob::Content(bytes) => match std::str::from_utf8(bytes) {
+                Blob::Content(bytes) if keep(path) => match std::str::from_utf8(bytes) {
                     Ok(text) => files.push((path.as_str(), text)),
                     Err(_) => complete = false,
                 },
-                Blob::Missing => {}
+                Blob::Content(_) | Blob::Missing => {}
                 Blob::TooLarge { .. } | Blob::OverBudget { .. } => complete = false,
             }
         }
@@ -115,16 +123,16 @@ impl Sources {
     }
 }
 
-pub(super) async fn lookup(
+pub(super) async fn prepare_manifests(
     dir: &Path,
     sha: &CommitSha,
     mut plan: SymbolLookup,
     permit: LookupPermit,
-) -> Result<Found, LinesError> {
+) -> Result<Option<(SymbolLookup, Sources)>, LinesError> {
     let mut sources = Sources::default();
     let mut names = plan.manifests();
     if !names.is_empty() {
-        let prepared = evidence(dir, sha, permit.clone(), move |repo, rev| {
+        let prepared = evidence(dir, sha, permit, move |repo, rev| {
             use EvidenceError::Incomplete;
             let mut limits = Limits {
                 max_blob_bytes: 64 * 1024,
@@ -190,21 +198,45 @@ pub(super) async fn lookup(
         })
         .await?;
         let Some(prepared) = prepared else {
-            return Ok(Found::default());
+            return Ok(None);
         };
         (plan, sources) = prepared;
     }
+    Ok(Some((plan, sources)))
+}
+
+pub(super) async fn load_blobs(
+    dir: &Path,
+    sha: &CommitSha,
+    paths: Vec<String>,
+    remaining: u64,
+    permit: LookupPermit,
+) -> Result<Option<(Vec<String>, Vec<Blob>)>, LinesError> {
+    evidence(dir, sha, permit, move |repo, rev| {
+        let blobs = read(repo, rev, &paths, limits(remaining))?;
+        Ok((paths, blobs))
+    })
+    .await
+}
+
+pub(super) async fn lookup(
+    dir: &Path,
+    sha: &CommitSha,
+    plan: SymbolLookup,
+    permit: LookupPermit,
+) -> Result<Found, LinesError> {
+    let Some((mut plan, mut sources)) = prepare_manifests(dir, sha, plan, permit.clone()).await?
+    else {
+        return Ok(Found::default());
+    };
     let mut remaining = 2 * MIB;
     let mut follow_up = false;
     loop {
         let paths = std::mem::take(&mut plan.paths);
         if !paths.is_empty() {
-            let loaded = evidence(dir, sha, permit.clone(), move |repo, rev| {
-                let blobs = read(repo, rev, &paths, limits(remaining))?;
-                Ok((paths, blobs))
-            })
-            .await?;
-            let Some((paths, blobs)) = loaded else {
+            let Some((paths, blobs)) =
+                load_blobs(dir, sha, paths, remaining, permit.clone()).await?
+            else {
                 return Ok(Found::default());
             };
             for blob in &blobs {

@@ -1,4 +1,6 @@
 //! Source-only navigation. The caller authorizes the PR/analysis and pins both sides before entering.
+#[cfg(test)]
+mod ctags_bench_tests;
 mod package;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
