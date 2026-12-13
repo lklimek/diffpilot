@@ -151,8 +151,12 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   budget. If candidate verification exhausts that budget, the route returns 503 and a later request
   can retry the same position.
   Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
-  supported, including simple block-local type aliases. Direct declarations take precedence over a
-  wildcard in the same scope. Conditional declarations or module edges, a nearer wildcard, macros,
+  supported, including simple block-local type aliases. An associated call matches the implementation
+  owner resolved in the implementation's own scope. Trait dispatch, generic specialization and implementations
+  outside the inspected modules can remain unresolved. Direct declarations take precedence over a
+  wildcard in the same scope. Known inactive definitions are omitted. Alternative feature-gated
+  declarations can appear as possible destinations. A derive-only conditional attribute keeps its
+  declaration eligible. Conditional module edges, a nearer wildcard, macros,
   external crates, custom module paths and unknown types can leave a call unresolved.
   Hover over a callable in Files or Flows, including visible removed lines and the classic diff, for its
   signature and documentation. Ctrl/Cmd-click opens its

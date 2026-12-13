@@ -258,3 +258,173 @@ fn external_definition_requires_unconditional_module_membership() {
         assert_eq!(complete && found.len() == 1, expected, "{edge}, {source}");
     }
 }
+
+#[test]
+fn qualified_impl_uses_the_type_owner_at_its_declaration() {
+    let source = r#"
+struct Wallet;
+mod other { pub struct Wallet; }
+impl other::Wallet { /// Other wallet.
+    pub fn open() -> u8 { 1 }
+}
+mod implementation {
+    impl crate::Wallet { /// Root wallet.
+        pub fn open() -> u8 { 2 }
+        pub fn again() -> u8 { Self::open() }
+    }
+}
+fn actual() -> u8 { Wallet::open() }
+"#;
+    for (row, line) in source
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains("::open()"))
+    {
+        let column = line.find("open()").unwrap() as u32;
+        let (found, complete) = plugin_for("src/lib.rs")
+            .symbol_lookup("src/lib.rs", source, row as u32 + 1, column)
+            .unwrap()
+            .resolve([]);
+        assert!(complete);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].documentation, "Root wallet.");
+        assert_eq!(found[0].label, "Wallet::open");
+        assert_eq!(found[0].line, 9);
+    }
+}
+
+#[test]
+fn impl_aliases_resolve_in_the_implementation_module() {
+    for owner in [
+        "super::Wallet",
+        "self::superfluous::Picked",
+        "Picked",
+        "Local",
+    ] {
+        let source = format!(
+            "pub struct Wallet; mod other {{ pub struct Wallet; }} impl other::Wallet {{ pub fn open() {{}} }}\n\
+             mod nested {{ use crate::Wallet as Picked; type Local = super::Wallet; mod superfluous {{pub struct Picked;}}\n\
+             impl {owner} {{ /// Nested impl.\n pub fn open() {{}} }} }} fn run() {{ Wallet::open() }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "open() }")
+            .unwrap()
+            .resolve([]);
+        if owner == "self::superfluous::Picked" {
+            assert!(found.is_empty());
+        } else {
+            assert!(complete);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].documentation, "Nested impl.");
+            assert_eq!(found[0].label, "Wallet::open");
+        }
+    }
+}
+
+#[test]
+fn a_trait_implementation_cannot_silently_supply_an_inherent_target() {
+    let source = "struct Wallet; trait Open {fn open();} impl Open for Wallet {fn open(){}} fn run(){ Wallet::open(); }";
+    let (found, complete) = lookup("src/lib.rs", source, "open(); }")
+        .unwrap()
+        .resolve([]);
+    assert!(!complete || found.is_empty());
+    let source = source.replace(
+        "fn run()",
+        "impl Wallet { /// Inherent.\n fn open(){} } fn run()",
+    );
+    let (found, complete) = lookup("src/lib.rs", &source, "open(); }")
+        .unwrap()
+        .resolve([]);
+    assert!(complete);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].documentation, "Inherent.");
+}
+
+#[test]
+fn explicit_receiver_arguments_cannot_borrow_a_default_types_inherent_method() {
+    let source = "struct Wallet<T = bool>(T); trait Open { fn open(&self); } impl Open for Wallet<u8> { fn open(&self){} } impl Wallet { fn open(&self){} } fn run(w: &Wallet<u8>) { w.open(); }";
+    if let Some(q) = lookup("src/lib.rs", source, "open();") {
+        let (found, complete) = q.resolve([]);
+        assert!(!complete || found.is_empty());
+    }
+}
+
+#[test]
+fn competing_trait_receiver_adjustments_do_not_select_an_exact_inherent_method() {
+    let source = "struct Wallet; trait Open { fn open(&self); } impl Open for Wallet { fn open(&self){} } impl Wallet { fn open(&mut self){} } fn run(mut w: Wallet) { w.open(); }";
+    let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(!complete || found.is_empty(), "{found:?}");
+    assert!(found.iter().any(|d| d.label == "<Wallet as Open>::open"));
+    let inherited = source
+        .replace("fn open(&self);", "fn open(&self){}")
+        .replace(
+            "impl Open for Wallet { fn open(&self){} }",
+            "impl Open for Wallet {}",
+        );
+    let (found, complete) = lookup("src/lib.rs", &inherited, "open();")
+        .unwrap()
+        .resolve([]);
+    assert!(!complete || found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn associated_members_are_not_lexical_names_in_impl_and_trait_bodies() {
+    for associated in ["Error", "Other"] {
+        let s = format!(
+            "mod api {{ pub struct Error; impl Error {{ /// Module error.\n pub fn new() {{}} }} pub fn target() {{}} }} use crate::api::{{Error, target}}; struct Other; impl Other {{fn new(){{}}}} struct Order; trait Try {{ type Error; fn target(); fn inspect(); }} impl Try for Order {{type Error = {associated}; fn target() {{}} fn inspect() {{ Error::new(); target(); }} }}"
+        );
+        for (marker, label) in [
+            ("new();", "api::Error::new"),
+            ("target(); }", "api::target"),
+        ] {
+            let (found, complete) = lookup("src/lib.rs", &s, marker).unwrap().resolve([]);
+            assert!(complete);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].label, label);
+        }
+    }
+    let s = "mod x {pub fn target(){}} use crate::x::target; trait Run {fn target(); fn run(){ target(); }}";
+    let (found, complete) = lookup("src/lib.rs", s, "target(); }").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(found[0].label, "x::target");
+}
+
+#[test]
+fn cfg_attr_changes_membership_only_when_it_applies_a_gate() {
+    let source = r#"
+#[cfg_attr(feature="serde", derive(Debug))]
+struct Wallet;
+#[cfg_attr(test, allow(dead_code))]
+impl Wallet { #[cfg_attr(feature="trace", instrument)] fn open(){} }
+fn run(){ Wallet::open(); }
+"#;
+    let (found, exact) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(exact);
+    assert_eq!(found[0].label, "Wallet::open");
+    for (attribute, exact) in [
+        ("cfg_attr(any(), cfg(any()))", true),
+        (
+            "cfg_attr(feature=\"maybe\", cfg_attr(test, cfg(any())))",
+            false,
+        ),
+        ("cfg_attr(test, doc=\"cfg(any())\", allow(unused))", true),
+    ] {
+        let s = format!("#[{attribute}] fn make(){{}} fn run(){{make();}}");
+        let (found, complete) = lookup("src/lib.rs", &s, "make();").unwrap().resolve([]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(complete, exact, "{attribute}");
+    }
+}
+
+#[test]
+fn conditional_variants_are_possible_but_never_inactive_or_precise() {
+    let s = r#"
+#[cfg(feature="a")] fn make(){}
+#[cfg(not(feature="a"))] fn make(){}
+#[cfg(any())] fn make(){}
+#[cfg(false)] fn make(){}
+fn run(){make();}
+"#;
+    let (found, complete) = lookup("src/lib.rs", s, "make();").unwrap().resolve([]);
+    assert!(!complete);
+    assert_eq!(found.iter().map(|d| d.line).collect::<Vec<_>>(), [2, 3]);
+}

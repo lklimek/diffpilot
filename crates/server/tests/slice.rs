@@ -2289,6 +2289,72 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
 }
 
 #[tokio::test]
+async fn symbol_route_uses_the_qualified_impl_owner_across_files_at_each_revision() {
+    let h = harness().await;
+    let (base, head) = h.remote_repo("owners", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let root = r#"mod user; pub struct Wallet; mod other {pub struct Wallet;}
+impl other::Wallet { /// Unrelated.
+ pub fn open(){} }
+mod implementation { use crate::Wallet as Selected; impl Selected { /// Base owner.
+ pub fn open(){} } }"#;
+        let user = r#"use crate::Wallet;
+pub fn run(){ Wallet::open(); }
+#[cfg(feature="a")] fn pick(){}
+#[cfg(not(feature="a"))] fn pick(){}
+#[cfg(any())] fn pick(){}
+fn call(){pick();}"#;
+        let base = commit(
+            repo,
+            &[("src/lib.rs", root), ("src/user.rs", user)],
+            "baseline",
+        );
+        let head = commit(
+            repo,
+            &[
+                ("src/lib.rs", &root.replace("Base owner.", "Head owner.")),
+                ("src/user.rs", &user.replace("run()", "try_open()")),
+            ],
+            "change both files",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("owners", &base, &head).await;
+    for (side, commit, col, doc) in [
+        ("base", base, 22, "Base owner."),
+        ("head", head, 27, "Head owner."),
+    ] {
+        let (status, body) = h
+            .get(&format!(
+                "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line=2&column={col}"
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["commit"], commit);
+        assert_eq!(body["precise"], true, "{body}");
+        assert_eq!(body["candidates"][0]["path"], "src/lib.rs");
+        assert_eq!(body["candidates"][0]["line"], 5);
+        assert_eq!(body["candidates"][0]["label"], "Wallet::open");
+        assert_eq!(body["candidates"][0]["documentation"], doc);
+        let (status, variants) = h
+            .get(&format!(
+                "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line=6&column=10"
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{variants}");
+        assert_eq!(variants["commit"], commit);
+        assert_eq!(variants["precise"], false);
+        let lines: Vec<_> = variants["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, [3, 4]);
+    }
+}
+
+#[tokio::test]
 async fn five_analysis_views_evict_the_least_recently_read_revision() {
     let h = harness().await;
     let (count, _capture) = diff_count::DiffReads::capture();
