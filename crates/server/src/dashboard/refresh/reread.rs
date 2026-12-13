@@ -507,6 +507,9 @@ fn refreshed_pr(
     let old = &pr.facts;
     let same_catalogue = detail.base_repository.as_ref().is_some_and(|r| {
         let previous = match r.visibility_for(&item.repo) {
+            Some("PUBLIC" | "PRIVATE") if pr.auto_judge_blocked && pr.private == r.is_private => {
+                pr.withheld_catalogue_repository_id
+            }
             Some("PUBLIC") if pr.confirmed_public && !pr.private => pr.repository_id,
             Some("PRIVATE") if pr.private && !pr.confirmed_public => pr.repository_id,
             Some("INTERNAL") => pr.internal_repository_id,

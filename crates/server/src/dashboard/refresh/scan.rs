@@ -414,7 +414,7 @@ pub(super) async fn scan<T: TokenSource>(
             pr.private_observed_at = None;
             pr.private_watermark = None;
             pr.denial_repository_id = id;
-            pr.repository_id = None;
+            pr.withheld_catalogue_repository_id = pr.repository_id.take();
             pr.confirmed_public = false;
         }
         pr.denial_repository_class = binding

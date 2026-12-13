@@ -406,6 +406,7 @@ mod tests {
             created_at: at,
             repository_id: None,
             internal_repository_id: None,
+            withheld_catalogue_repository_id: None,
             denial_repository_id: None,
             denial_repository_class: None,
             auto_judge_blocked: false,

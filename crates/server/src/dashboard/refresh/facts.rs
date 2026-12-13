@@ -380,6 +380,7 @@ pub(super) fn pr(
         base_sha: detail.base_ref_oid.as_deref().map(name),
         created_at: detail.created_at,
         repository_id,
+        withheld_catalogue_repository_id: None,
         denial_repository_id: None,
         denial_repository_class: None,
         internal_repository_id,

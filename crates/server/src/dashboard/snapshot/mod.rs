@@ -113,6 +113,9 @@ pub struct StoredPr {
     /// Stable identity from the PR detail read, when GitHub returned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_id: Option<i64>,
+    /// Q2 identity of the reader's catalogue when a later denial cleared the assessment binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_catalogue_repository_id: Option<i64>,
     /// Authenticated repository binding for denial checks on incomplete details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denial_repository_id: Option<i64>,
