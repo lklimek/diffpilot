@@ -101,7 +101,6 @@ pub(crate) struct PullBinding {
 
 struct NamedDenial {
     at: u64,
-    received: tokio::time::Instant,
     needs_binding: bool,
 }
 
@@ -180,7 +179,7 @@ impl Bindings {
         details: bool,
         value: &Value,
         response: (&QueryData, &str, u64),
-        denied: &mut BTreeSet<String>,
+        receipt: &mut Receipt,
     ) {
         let parent = if details {
             &value["pullRequest"]["baseRepository"]
@@ -193,9 +192,9 @@ impl Bindings {
         let Some(id) = parent.github_id().filter(|id| *id > 0) else {
             return;
         };
-        let Some(visibility) = parent.visibility_for(repo) else {
+        if parent.visibility_for(repo).is_none() {
             return;
-        };
+        }
         let (data, alias, at) = response;
         let name = repo_name(repo).to_ascii_lowercase();
         let path: &[&str] = if number.is_some() {
@@ -233,10 +232,16 @@ impl Bindings {
                 if let Some(read) = self.reads.get_mut(&key) {
                     read.terminal_at = read.terminal_at.max(Some(at));
                 }
-                if visibility != "PUBLIC"
-                    && self.keys.get(&id).is_some_and(|prs| prs.contains_key(&n))
+                if self.reads.contains_key(&key)
+                    || self.keys.get(&id).is_some_and(|prs| prs.contains_key(&n))
+                    || receipt.scope.as_deref().is_some_and(|scope| {
+                        scope
+                            .checks
+                            .values()
+                            .any(|targets| targets.contains_key(&key))
+                    })
                 {
-                    denied.insert(PrivateSource::Pull(id, n).marker());
+                    receipt.denied.insert(PrivateSource::Pull(id, n).marker());
                 }
             }
         };
@@ -259,15 +264,20 @@ impl Bindings {
         &mut self,
         previous: Option<i64>,
         (id, canonical, class): (i64, String, &'static str),
-        denied: &mut BTreeSet<String>,
+        receipt: &mut Receipt,
     ) {
         if let Some(old) = previous.filter(|old| *old != id && self.keys.contains_key(old)) {
-            denied.insert(PrivateSource::Repository(old).marker());
+            receipt
+                .denied
+                .insert(PrivateSource::Repository(old).marker());
         }
+        receipt.observe(&canonical, None, Some((id, class)));
         self.names.insert(canonical.clone(), id);
         if let Some(known) = self.identities.get_mut(&id) {
             if known.0 != canonical || known.1.is_some_and(|previous| previous != class) {
-                denied.insert(PrivateSource::Repository(id).marker());
+                receipt
+                    .denied
+                    .insert(PrivateSource::Repository(id).marker());
             }
             *known = (canonical, Some(class));
         }
@@ -278,7 +288,7 @@ impl Bindings {
         data: &QueryData,
         alias: &str,
         value: &Value,
-        denied: &mut BTreeSet<String>,
+        receipt: &mut Receipt,
     ) {
         let Some(nodes) = value
             .pointer("/repositories/nodes")
@@ -297,7 +307,7 @@ impl Bindings {
             }
             if let Some(identity) = repository_identity(node) {
                 let previous = self.names.get(&identity.1).copied();
-                self.record_identity(previous, identity, denied);
+                self.record_identity(previous, identity, receipt);
             }
         }
     }
@@ -309,7 +319,7 @@ impl Bindings {
         number: Option<u32>,
         value: &Value,
         evidence: Evidence,
-        denied: &mut BTreeSet<String>,
+        receipt: &mut Receipt,
     ) {
         let name = repo_name(repo).to_ascii_lowercase();
         let signed = number.and_then(|n| self.signed.get(&(name.clone(), n)).copied());
@@ -350,19 +360,29 @@ impl Bindings {
             {
                 return;
             }
-            self.record_identity(expected, (id, canonical, class), denied);
+            self.record_identity(expected, (id, canonical, class), receipt);
         } else if evidence == Evidence::Complete
             && floor.is_none()
             && value.get("id").is_some_and(|id| !id.is_null())
             && signed.is_none()
             && let Some((old, (_, Some(class)))) =
                 expected.and_then(|id| self.identities.get(&id).map(|identity| (id, identity)))
-            && value
-                .get("isPrivate")
-                .and_then(Value::as_bool)
-                .is_some_and(|private| private != matches!(*class, "PRIVATE" | "INTERNAL"))
+            && match value.get("visibility") {
+                Some(visibility) if !visibility.is_null() => PullRepository::deserialize(value)
+                    .ok()
+                    .and_then(|r| r.visibility_for(repo))
+                    .is_some_and(|seen| seen != *class),
+                _ => value
+                    .get("isPrivate")
+                    .and_then(Value::as_bool)
+                    .is_some_and(|private| {
+                        matches!((*class, private), ("PUBLIC", true) | ("PRIVATE", false))
+                    }),
+            }
         {
-            denied.insert(PrivateSource::Repository(old).marker());
+            receipt
+                .denied
+                .insert(PrivateSource::Repository(old).marker());
         }
         if let Evidence::Denied(which) = evidence {
             let denied_number = if which == Boundary::Repository {
@@ -376,14 +396,15 @@ impl Bindings {
                     .is_some_and(|prs| denied_number.is_none_or(|n| prs.contains_key(&n)))
             });
             if let Some(id) = bound {
-                self.deny(id, denied_number, denied);
+                self.deny(id, denied_number, &mut receipt.denied);
+            } else if signed.is_none() {
+                receipt.observe(&name, denied_number, None);
             }
             if signed.is_none() {
                 self.denials.insert(
                     (name, denied_number),
                     NamedDenial {
                         at,
-                        received: tokio::time::Instant::now(),
                         needs_binding: bound.is_none(),
                     },
                 );
@@ -407,7 +428,57 @@ impl Bindings {
                 && d.at >= start
             {
                 d.needs_binding = false;
-                self.deny(id, which, denied);
+                self.deny(id, which, &mut receipt.denied);
+            }
+        }
+    }
+}
+
+type Identity = (i64, &'static str);
+
+#[derive(Default, Debug)]
+struct CheckingTarget {
+    identity: Option<Identity>,
+    denied: bool,
+}
+
+type ReaderObservers = Arc<Mutex<Observers>>;
+type CheckingTargets = BTreeMap<(String, u32), (ItemKey, CheckingTarget)>;
+
+pub(crate) struct TargetCheck {
+    scope: ReaderObservers,
+    id: uuid::Uuid,
+}
+
+impl Drop for TargetCheck {
+    fn drop(&mut self) {
+        self.scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checks
+            .remove(&self.id);
+    }
+}
+
+#[derive(Default)]
+struct Receipt<'a> {
+    scope: Option<&'a mut Observers>,
+    denied: BTreeSet<String>,
+}
+
+impl Receipt<'_> {
+    fn observe(&mut self, name: &str, number: Option<u32>, identity: Option<Identity>) {
+        let Some(scope) = &mut self.scope else { return };
+        for targets in scope.checks.values_mut() {
+            for ((repo, n), (_, target)) in targets {
+                if repo == name && number.is_none_or(|wanted| wanted == *n) {
+                    if let Some(seen) = identity {
+                        target.denied |=
+                            target.identity.replace(seen).is_some_and(|old| old != seen);
+                    } else {
+                        target.denied = true;
+                    }
+                }
             }
         }
     }
@@ -416,86 +487,122 @@ impl Bindings {
 #[derive(Debug, Default)]
 struct Observers {
     readers: Vec<Weak<Mutex<Bindings>>>,
-    // A scan can load its snapshot before a click, then attach its observer afterwards.
-    targets: BTreeMap<ItemKey, (i64, tokio::time::Instant)>,
+    checks: BTreeMap<uuid::Uuid, CheckingTargets>,
+    targets: BTreeMap<ItemKey, (Identity, tokio::time::Instant)>,
 }
 
 /// In-flight observations and paid target identities scoped to the same reader.
 #[derive(Debug, Default)]
-pub(crate) struct SourceObservers(Mutex<BTreeMap<(String, String), Observers>>);
+pub(crate) struct SourceObservers(Mutex<BTreeMap<(String, String), ReaderObservers>>);
 
 impl SourceObservers {
-    pub fn track(&self, reader: ReaderAccess) -> ReaderAccess {
+    fn scope(&self, tenant: &str, user: &str) -> ReaderObservers {
         let now = tokio::time::Instant::now();
         let mut scopes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        scopes.retain(|_, scope| {
+        scopes.retain(|_, entry| {
+            let mut scope = entry.lock().unwrap_or_else(PoisonError::into_inner);
             scope.readers.retain(|r| r.strong_count() > 0);
             scope.targets.retain(|_, (_, expiry)| *expiry > now);
-            !scope.readers.is_empty() || !scope.targets.is_empty()
+            Arc::strong_count(entry) > 1 || !scope.targets.is_empty()
         });
-        let peers = scopes
-            .entry((reader.tenant.clone(), reader.user.clone()))
-            .or_default();
-        let mut bindings = reader
-            .bindings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (key, (id, _)) in &peers.targets {
-            if !bindings.pulls.contains_key(key)
-                && let ItemTarget::PullRequest { repo, number } = key.target()
-            {
-                bindings.bind(&ItemRef { repo, number }, *id, None, None);
+        scopes
+            .entry((tenant.to_owned(), user.to_owned()))
+            .or_default()
+            .clone()
+    }
+
+    pub fn track(&self, mut reader: ReaderAccess) -> ReaderAccess {
+        let entry = self.scope(&reader.tenant, &reader.user);
+        {
+            let mut scope = entry.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut bindings = reader
+                .bindings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (key, (identity, _)) in &scope.targets {
+                bindings.bind_target(key, *identity);
             }
+            scope.readers.push(Arc::downgrade(&reader.bindings));
         }
-        drop(bindings);
-        peers.readers.push(Arc::downgrade(&reader.bindings));
+        reader.scope = Some(entry);
         reader
     }
 
-    /// Install denial-only bindings without advancing a scan's Q2 generation. A negative received
-    /// after the proving read started must also fence that read if its binding arrived second.
-    pub fn learn<'a>(
+    /// Enroll before sampling the denial generation. Dropping the guard ends this read's overlap.
+    pub fn checking<'a>(
         &self,
         tenant: &str,
         user: &str,
-        started: tokio::time::Instant,
+        keys: impl Iterator<Item = (&'a ItemKey, Option<Identity>)>,
+    ) -> TargetCheck {
+        let scope = self.scope(tenant, user);
+        let id = uuid::Uuid::new_v4();
+        let targets = keys
+            .filter_map(|(key, identity)| {
+                let ItemTarget::PullRequest { repo, number } = key.target() else {
+                    return None;
+                };
+                Some((
+                    (repo_name(&repo).to_ascii_lowercase(), number),
+                    (
+                        key.clone(),
+                        CheckingTarget {
+                            identity,
+                            denied: false,
+                        },
+                    ),
+                ))
+            })
+            .collect();
+        scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checks
+            .insert(id, targets);
+        TargetCheck { scope, id }
+    }
+}
+
+impl TargetCheck {
+    pub fn learn<'a>(
+        self,
         expiry: tokio::time::Instant,
-        verified: impl Iterator<Item = (&'a ItemKey, i64)>,
-    ) -> BTreeSet<String> {
-        let mut scopes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let peers = scopes
-            .entry((tenant.to_owned(), user.to_owned()))
-            .or_default();
-        let readers: Vec<_> = peers.readers.iter().filter_map(Weak::upgrade).collect();
-        let mut denied = BTreeSet::new();
-        for (key, id) in verified {
-            let ItemTarget::PullRequest { repo, number } = key.target() else {
-                continue;
-            };
-            let item = ItemRef { repo, number };
-            let name = repo_name(&item.repo).to_ascii_lowercase();
-            peers.targets.insert(key.clone(), (id, expiry));
-            for reader in &readers {
-                let mut bindings = reader.lock().unwrap_or_else(PoisonError::into_inner);
-                if bindings
-                    .pulls
-                    .get(key)
-                    .is_none_or(|b| b.repository_id != id)
-                {
-                    bindings.bind(&item, id, None, None);
-                }
-                for n in [None, Some(number)] {
-                    if let Some(d) = bindings.denials.get_mut(&(name.clone(), n))
-                        && d.needs_binding
-                        && d.received >= started
-                    {
-                        d.needs_binding = false;
-                        bindings.deny(id, n, &mut denied);
-                    }
-                }
+        verified: impl Iterator<Item = (&'a ItemKey, Identity)>,
+    ) -> BTreeSet<ItemKey> {
+        let mut scope = self.scope.lock().unwrap_or_else(PoisonError::into_inner);
+        let blocked: BTreeSet<_> = scope
+            .checks
+            .get(&self.id)
+            .into_iter()
+            .flat_map(|targets| targets.values())
+            .filter(|(_, t)| t.denied)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for (key, identity) in verified.filter(|(key, _)| !blocked.contains(*key)) {
+            scope.targets.insert(key.clone(), (identity, expiry));
+            for reader in scope.readers.iter().filter_map(Weak::upgrade) {
+                reader
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .bind_target(key, identity);
             }
         }
-        denied
+        blocked
+    }
+}
+
+impl Bindings {
+    fn bind_target(&mut self, key: &ItemKey, (id, class): Identity) {
+        let ItemTarget::PullRequest { repo, number } = key.target() else {
+            return;
+        };
+        let binding = self.pulls.get(key);
+        if binding.is_none_or(|b| b.repository_id != id || b.visibility != Some(class)) {
+            let floor = binding
+                .filter(|b| b.repository_id == id)
+                .and_then(|b| b.q2_generation);
+            self.bind(&ItemRef { repo, number }, id, Some(class), floor);
+        }
     }
 }
 
@@ -505,6 +612,7 @@ pub(crate) struct ReaderAccess {
     db: Db,
     tenant: String,
     user: String,
+    scope: Option<ReaderObservers>,
     sequence: AtomicU64,
     bindings: Arc<Mutex<Bindings>>,
 }
@@ -513,12 +621,19 @@ impl ReaderAccess {
         db: Db,
         tenant: &str,
         user: &str,
-        tracked: impl Iterator<Item = (ItemRef, i64, Option<&'static str>)>,
+        tracked: impl Iterator<Item = (ItemRef, Option<i64>, Option<&'static str>)>,
         signed: impl Iterator<Item = (ItemRef, i64)>,
     ) -> Self {
         let mut bindings = Bindings::default();
-        for (pr, id, class) in tracked.filter(|(_, id, _)| *id > 0) {
-            bindings.bind(&pr, id, class, None);
+        for (pr, id, class) in tracked {
+            if let Some(id) = id.filter(|id| *id > 0) {
+                bindings.bind(&pr, id, class, None);
+            } else {
+                bindings
+                    .reads
+                    .entry((repo_name(&pr.repo).to_ascii_lowercase(), pr.number))
+                    .or_default();
+            }
         }
         for (pr, id) in signed {
             bindings
@@ -529,6 +644,7 @@ impl ReaderAccess {
             db,
             tenant: tenant.to_owned(),
             user: user.to_owned(),
+            scope: None,
             sequence: AtomicU64::new(0),
             bindings: Arc::new(Mutex::new(bindings)),
         }
@@ -580,7 +696,14 @@ impl ReaderAccess {
         if !data.scoped_to(&aliases) {
             return None;
         }
-        let mut denied = BTreeSet::new();
+        let mut scope = self
+            .scope
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut receipt = Receipt {
+            scope: scope.as_deref_mut(),
+            ..Default::default()
+        };
         {
             let at = self.tick();
             let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
@@ -590,7 +713,7 @@ impl ReaderAccess {
                 };
                 let Some((repo, number)) = &field.target else {
                     if field.projection == Projection::OwnerRepositories {
-                        bindings.owner_repositories(data, &alias, value, &mut denied);
+                        bindings.owner_repositories(data, &alias, value, &mut receipt);
                     }
                     continue;
                 };
@@ -626,7 +749,7 @@ impl ReaderAccess {
                         details,
                         value,
                         (data, &alias, at),
-                        &mut denied,
+                        &mut receipt,
                     );
                 }
                 bindings.observe(
@@ -635,13 +758,13 @@ impl ReaderAccess {
                     *number,
                     if parent_failed { &Value::Null } else { value },
                     evidence,
-                    &mut denied,
+                    &mut receipt,
                 );
             }
         }
-        (!denied.is_empty()).then(|| {
+        (!receipt.denied.is_empty()).then(|| {
             self.db
-                .queue_source_denials(&self.tenant, &self.user, denied)
+                .queue_source_denials(&self.tenant, &self.user, receipt.denied)
         })
     }
 }
@@ -767,32 +890,36 @@ mod tests {
             }
             let data = json!({"pullRequest":{"number":2,"baseRepository":{"nameWithOwner":name,
                 "fullDatabaseId":id,"visibility":class,"isPrivate":class=="PRIVATE"}}});
-            let mut denied = BTreeSet::new();
+            let mut receipt = Receipt::default();
             bindings.observe(
                 (1, Some(12), 2),
                 &lookup.repo,
                 Some(2),
                 &data,
                 Evidence::Complete,
-                &mut denied,
+                &mut receipt,
             );
-            assert_eq!(denied.contains("github:42"), changes, "{id} {name} {class}");
+            assert_eq!(
+                receipt.denied.contains("github:42"),
+                changes,
+                "{id} {name} {class}"
+            );
 
-            assert!(!denied.contains("github:99"));
+            assert!(!receipt.denied.contains("github:99"));
             if !changes {
-                assert!(denied.is_empty());
+                assert!(receipt.denied.is_empty());
             }
             if class == "PRIVATE" && changes {
-                denied.clear();
+                receipt.denied.clear();
                 bindings.observe(
                     (4, Some(13), 5),
                     &lookup.repo,
                     Some(2),
                     &data,
                     Evidence::Complete,
-                    &mut denied,
+                    &mut receipt,
                 );
-                assert!(denied.is_empty(), "fresh authenticated binding");
+                assert!(receipt.denied.is_empty(), "fresh authenticated binding");
                 assert_eq!(
                     bindings.pulls[&lookup.pr_key().unwrap()].q2_generation,
                     Some(13)
@@ -808,26 +935,28 @@ mod tests {
             "nameWithOwner":"Acme/Wallet","fullDatabaseId":42,"visibility":"PRIVATE","isPrivate":true}}});
         for (start, overlaps) in [(1, true), (3, false)] {
             let mut bindings = Bindings::default();
-            let mut denied = BTreeSet::new();
+            let mut receipt = Receipt::default();
             bindings.observe(
                 (0, None, 2),
                 &item.repo,
                 None,
                 &Value::Null,
                 Evidence::Denied(Boundary::Repository),
-                &mut denied,
+                &mut receipt,
             );
-            assert!(denied.is_empty());
+            assert!(receipt.denied.is_empty());
             bindings.observe(
                 (start, Some(12), 4),
                 &item.repo,
                 Some(item.number),
                 &data,
                 Evidence::Complete,
-                &mut denied,
+                &mut receipt,
             );
             assert_eq!(
-                denied.contains(&PrivateSource::Repository(42).marker()),
+                receipt
+                    .denied
+                    .contains(&PrivateSource::Repository(42).marker()),
                 overlaps
             );
             assert_eq!(

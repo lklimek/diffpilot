@@ -1827,7 +1827,7 @@ pub(super) async fn request_rejudge(
         } else {
             HashMap::new()
         };
-        if matches!(candidate.source, input::Source::Pr(pr) if !pr.confirmed_public) {
+        if matches!(candidate.source, input::Source::Pr(pr) if !pr.bound_public()) {
             let generation = snapshot.private_generation.unwrap_or(0);
             let denied = dashboard.denial_versions(tenant, user, generation).await?;
             let mut check = shared::PrivateAccess::for_recheck(

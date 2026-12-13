@@ -264,6 +264,7 @@ pub(super) struct PrivateAccess {
 struct PaidTarget {
     family: String,
     binding: Option<i64>,
+    visibility: Option<&'static str>,
     evidence: Evidence,
     expires_at: Option<Timestamp>,
 }
@@ -297,8 +298,15 @@ fn expires_at(at: Timestamp) -> Timestamp {
     Timestamp::from_second(at.as_second() + PRIVATE_ACCESS_SECS).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
-fn target_proof(repository_id: i64, facts: String, generation: i64, at: Timestamp) -> TargetProof {
+fn target_proof(
+    repository_id: i64,
+    visibility: &str,
+    facts: String,
+    generation: i64,
+    at: Timestamp,
+) -> TargetProof {
     TargetProof {
+        visibility: Some(visibility.to_owned()),
         repository_id,
         facts,
         generation,
@@ -330,9 +338,14 @@ impl PrivateAccess {
             let facts = fact_digest(&n.family).to_owned();
             let id = pr.binding();
             let at = pr.private_observed_at.or(started);
-            let evidence = if pr.confirmed_public && !pr.auto_judge_blocked {
+            let visibility = pr
+                .confirmed_public
+                .then_some("PUBLIC")
+                .or_else(|| pr.binding_class());
+            let evidence = if pr.bound_public() {
                 Evidence::Public
-            } else if at.is_none()
+            } else if pr.confirmed_public
+                || at.is_none()
                 || id.is_none()
                 || pr.binding_class().is_none()
                 || (!pr.private && !pr.confirmed_public && pr.internal_repository_id.is_none())
@@ -346,7 +359,8 @@ impl PrivateAccess {
                 PaidTarget {
                     family: n.family.clone(),
                     binding: id,
-                    expires_at: at.filter(|_| evidence != Evidence::Public).map(expires_at),
+                    visibility,
+                    expires_at: at.filter(|_| evidence == Evidence::Reader).map(expires_at),
                     evidence,
                 },
             );
@@ -358,11 +372,12 @@ impl PrivateAccess {
             if !blocked
                 && access.requires_reader(key)
                 && let Some(repository_id) = pr.repository_id.or(pr.internal_repository_id)
+                && let Some(class) = pr.binding_class()
                 && let Some(at) = pr.private_observed_at
             {
                 access.previous.insert(
                     key.clone(),
-                    target_proof(repository_id, facts, generation, at),
+                    target_proof(repository_id, class, facts, generation, at),
                 );
             }
             if blocked {
@@ -402,6 +417,7 @@ impl PrivateAccess {
     pub fn request_proof(&self, row: &StoredJudgement) -> Option<TargetProof> {
         row.rejudge_requested_at?;
         row.private_request()
+            .filter(|p| p.visibility.is_some())
             .or_else(|| self.previous.get(&row.item_key).cloned())
     }
 
@@ -416,7 +432,14 @@ impl PrivateAccess {
         versions: &BTreeMap<String, i64>,
     ) -> bool {
         self.targets.get(key).is_some_and(|t| {
-            fact_digest(&t.family) == proof.facts
+            proof.repository_id > 0
+                && matches!(
+                    proof.visibility.as_deref(),
+                    Some("PUBLIC" | "PRIVATE" | "INTERNAL")
+                )
+                && t.visibility
+                    .is_none_or(|v| Some(v) == proof.visibility.as_deref())
+                && fact_digest(&t.family) == proof.facts
                 && t.binding.is_none_or(|id| id == proof.repository_id)
         }) && self
             .paid_markers(key, Some(proof))
@@ -600,6 +623,18 @@ impl PrivateAccess {
         }
         let dashboard = state.db.dashboard();
         let (tenant, user) = (&scope.tenant_id, &scope.user_id);
+        let sources = &state.dashboard.readers().sources;
+        let check = sources.checking(
+            tenant,
+            user,
+            needed.iter().map(|key| {
+                let identity = self
+                    .targets
+                    .get(key)
+                    .and_then(|t| t.binding.zip(t.visibility));
+                (key, identity)
+            }),
+        );
         let floor = dashboard.reader_generation(tenant, user).await?;
         let mut verified = HashMap::new();
         let read_started = tokio::time::Instant::now();
@@ -613,29 +648,24 @@ impl PrivateAccess {
             for c in super::runtime_candidates(state, &scope.user_id, &current, language).await? {
                 if let Some(n) = c.neutral
                     && let Source::Pr(pr) = c.source
-                    && let Some(id) = pr.repository_id.or(pr.internal_repository_id)
+                    && let Some(id) = pr
+                        .repository_id
+                        .or(pr.internal_repository_id)
+                        .filter(|id| *id > 0)
+                    && let Some(visibility) = pr.binding_class()
                 {
-                    verified.insert(c.item.key, (id, n.family));
+                    verified.insert(c.item.key, ((id, visibility), n.family));
                 }
             }
         }
-        let observed = state.dashboard.readers().sources.learn(
-            tenant,
-            user,
-            read_started,
+        let blocked = check.learn(
             read_started + std::time::Duration::from_secs(PRIVATE_ACCESS_SECS as u64),
             verified
                 .iter()
                 .filter(|(key, _)| self.targets.contains_key(*key))
-                .map(|(key, (id, _))| (key, *id)),
+                .map(|(key, (identity, _))| (key, *identity)),
         );
-        if !observed.is_empty() {
-            state
-                .db
-                .queue_source_denials(tenant, user, observed)
-                .await
-                .map_err(|_| DbError::Conflict)??;
-        }
+        verified.retain(|key, _| !blocked.contains(key));
         let now = state.dashboard.now();
         let denied = dashboard
             .denial_versions(tenant, user, self.generation.min(floor))
@@ -649,7 +679,8 @@ impl PrivateAccess {
                 };
                 let allowed = self.covers(sources, now)
                     && sources.iter().all(|(key, family)| {
-                        !revoked.contains(key)
+                        !blocked.contains(key)
+                            && !revoked.contains(key)
                             && (!*recheck
                                 || verified.get(key).is_some_and(|(_, seen)| seen == family))
                     });
@@ -660,9 +691,13 @@ impl PrivateAccess {
             });
         }
         for key in invalid.affected.iter().chain(languages_requested.keys()) {
-            let live = verified
-                .get(key)
-                .map(|(id, family)| target_proof(*id, fact_digest(family).into(), floor, started));
+            if blocked.contains(key) {
+                invalid.denied_targets.insert(key.clone());
+                continue;
+            }
+            let live = verified.get(key).map(|((id, class), family)| {
+                target_proof(*id, class, fact_digest(family).into(), floor, started)
+            });
             let proof = live.as_ref().or_else(|| self.previous.get(key));
             if let Some(p) = proof
                 && self.admitted(key, p, &denied)

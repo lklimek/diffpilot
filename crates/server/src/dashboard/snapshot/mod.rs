@@ -150,6 +150,13 @@ pub struct StoredPr {
 }
 
 impl StoredPr {
+    pub(super) fn bound_public(&self) -> bool {
+        self.confirmed_public
+            && !self.private
+            && !self.auto_judge_blocked
+            && self.repository_id.is_some_and(|id| id > 0)
+    }
+
     pub(super) fn binding_class(&self) -> Option<&'static str> {
         match (
             self.repository_id,
@@ -159,7 +166,7 @@ impl StoredPr {
             (Some(_), _, _) if self.confirmed_public && !self.private => Some("PUBLIC"),
             (Some(_), _, _) if self.private && !self.confirmed_public => Some("PRIVATE"),
             (None, Some(_), _) => Some("INTERNAL"),
-            (None, None, Some(_)) => ["PRIVATE", "PUBLIC", "INTERNAL"]
+            (_, _, Some(id)) if self.binding() == Some(id) => ["PRIVATE", "PUBLIC", "INTERNAL"]
                 .into_iter()
                 .find(|class| self.denial_repository_class.as_deref() == Some(*class)),
             _ => None,
@@ -279,18 +286,22 @@ pub(super) async fn restore_bindings(
     let mut unbound: std::collections::HashMap<_, _> = snapshot
         .pull_requests
         .iter_mut()
-        .filter(|pr| pr.binding().is_none())
+        .filter(|pr| pr.binding_class().is_none())
         .filter_map(|pr| Some((pr.item_ref().pr_key()?, pr)))
         .collect();
     let keys: Vec<_> = unbound.keys().cloned().collect();
-    for (key, id) in state
+    for (key, proof) in state
         .db
         .dashboard()
         .pending_target_bindings(tenant_id, user_id, &keys)
         .await?
     {
-        if let Some(pr) = unbound.get_mut(&key) {
-            pr.denial_repository_id = Some(id);
+        if let Some(pr) = unbound.get_mut(&key)
+            && proof.repository_id > 0
+            && pr.binding().is_none_or(|id| id == proof.repository_id)
+        {
+            pr.denial_repository_id = Some(proof.repository_id);
+            pr.denial_repository_class = proof.visibility;
         }
     }
     Ok(())

@@ -2463,11 +2463,11 @@ async fn check_terminal_receipt(q: &str, mode: &'static str) {
         DEFAULT_TENANT,
         "u2",
         [
-            (source.clone(), 42, Some("PRIVATE")),
-            (other, 42, Some("PRIVATE")),
+            (source.clone(), Some(42), Some("PRIVATE")),
+            (other, Some(42), Some("PRIVATE")),
             (
                 ItemRef::new("acme", "unrelated", 202).unwrap(),
-                99,
+                Some(99),
                 Some("PRIVATE"),
             ),
         ]
@@ -2645,11 +2645,11 @@ async fn verify_history_rename(read: RenameRead) {
         DEFAULT_TENANT,
         "u2",
         [
-            (old, 42, class),
-            (unrelated, 77, Some("PRIVATE")),
+            (old, Some(42), class),
+            (unrelated, Some(77), Some("PRIVATE")),
             (
                 ItemRef::new("acme", "inactive", 1).unwrap(),
-                83,
+                Some(83),
                 Some("PRIVATE"),
             ),
         ]

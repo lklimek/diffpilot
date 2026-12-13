@@ -412,6 +412,9 @@ pub struct StoredJudgement {
 /// Reader-local evidence for sending the stored target, independent of shared-answer eligibility.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TargetProof {
+    /// Authenticated GitHub visibility. Older requests retain only a denial-routing identity.
+    #[serde(default)]
+    pub visibility: Option<String>,
     /// Immutable GitHub repository and digest of the target input in this reader's snapshot.
     pub repository_id: i64,
     /// Digest of the facts included in the reader’s target input.
@@ -1594,7 +1597,7 @@ impl Dashboard<'_> {
         tenant: &str,
         user: &str,
         keys: &[ItemKey],
-    ) -> Result<Vec<(ItemKey, i64)>, DbError> {
+    ) -> Result<Vec<(ItemKey, TargetProof)>, DbError> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -1613,7 +1616,7 @@ impl Dashboard<'_> {
             if let Ok(proof) = serde_json::from_str::<TargetProof>(&stored) {
                 let key =
                     ItemKey::parse(&key).map_err(|_| DbError::Corrupt { column: "item_key" })?;
-                bindings.push((key, proof.repository_id));
+                bindings.push((key, proof));
             }
         }
         Ok(bindings)

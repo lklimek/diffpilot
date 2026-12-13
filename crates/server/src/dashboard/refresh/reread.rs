@@ -48,7 +48,7 @@ pub(super) fn reader_access(
     let tracked = stored
         .into_iter()
         .flat_map(|snap| snap.pull_requests.iter())
-        .filter_map(|pr| Some((pr.item_ref(), pr.binding()?, pr.binding_class())));
+        .map(|pr| (pr.item_ref(), pr.binding(), pr.binding_class()));
     state
         .dashboard
         .readers()
