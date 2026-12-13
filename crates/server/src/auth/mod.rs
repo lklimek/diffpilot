@@ -131,8 +131,8 @@ impl Cookie {
         }
     }
 
-    /// The cookie's value in the request, if present.
-    pub(crate) fn read(self, headers: &HeaderMap, https: bool) -> Option<String> {
+    /// All values for this name, including repeats within and across Cookie fields.
+    fn values(self, headers: &HeaderMap, https: bool) -> impl Iterator<Item = &str> {
         let name = self.name(https);
         headers
             .get_all(COOKIE)
@@ -140,8 +140,12 @@ impl Cookie {
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(';'))
             .filter_map(|pair| pair.trim().split_once('='))
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value.to_owned())
+            .filter_map(move |(key, value)| (key == name).then_some(value))
+    }
+
+    /// The first value for this cookie name, if present.
+    pub(crate) fn read(self, headers: &HeaderMap, https: bool) -> Option<String> {
+        self.values(headers, https).next().map(str::to_owned)
     }
 
     /// `Set-Cookie` value: HttpOnly, SameSite=Lax, Path=/, Secure over HTTPS. `value` must be a cookie-safe

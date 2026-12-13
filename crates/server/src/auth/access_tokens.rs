@@ -403,6 +403,19 @@ impl TokenGate {
         }
     }
 
+    async fn has_live_session(&self, headers: &HeaderMap) -> Result<bool, DbError> {
+        let hashes: Vec<_> = [true, false]
+            .into_iter()
+            .flat_map(|https| Cookie::Session.values(headers, https))
+            .map(|value| hex::encode(sha256(value.as_bytes())))
+            .collect();
+        self.state
+            .db
+            .sessions()
+            .any_live(&hashes, liveness(Timestamp::now()))
+            .await
+    }
+
     /// Checks the bearer token of `parts` for its route; on success the principal it speaks for.
     async fn admit(
         &self,
@@ -410,19 +423,8 @@ impl TokenGate {
         audit: &mut AuditIds,
     ) -> Result<TokenPrincipal, TokenAuthError> {
         let presented = bearer(parts).and_then(|token| token_id(token).map(|id| (token, id)));
-        if presented.is_some() {
-            // Check both cookie names without touching the sessions' idle timeouts.
-            let sessions = self.state.db.sessions();
-            for https in [true, false] {
-                if let Some(cookie) = Cookie::Session.read(&parts.headers, https)
-                    && sessions
-                        .live(&sha256(cookie.as_bytes()), liveness(Timestamp::now()))
-                        .await?
-                        .is_some()
-                {
-                    return Err(TokenAuthError::CookieAndToken);
-                }
-            }
+        if presented.is_some() && self.has_live_session(&parts.headers).await? {
+            return Err(TokenAuthError::CookieAndToken);
         }
         let matched = parts
             .extensions

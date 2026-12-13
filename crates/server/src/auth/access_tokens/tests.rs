@@ -753,6 +753,48 @@ async fn token_and_cookie_together_are_rejected() {
 }
 
 #[tokio::test]
+async fn session_liveness_checks_all_cookie_values() {
+    let s = setup().await;
+    let gate = TokenGate::new(s.state.clone());
+    let (_, value) = s.cookie.split_once('=').expect("fixture cookie");
+    for name in ["__Host-sr_session", "sr_session"] {
+        let live = format!("{name}={value}");
+        let stale = format!("{name}=unknown");
+        for (first, second) in [(&stale, &live), (&live, &stale)] {
+            for fields in [
+                vec![format!("{first}; {second}")],
+                vec![first.clone(), second.clone()],
+            ] {
+                let mut headers = HeaderMap::new();
+                for field in fields {
+                    headers.append(COOKIE, field.parse().expect("cookie field"));
+                }
+                assert!(
+                    gate.has_live_session(&headers)
+                        .await
+                        .expect("session liveness")
+                );
+            }
+        }
+    }
+    s.state
+        .db
+        .sessions()
+        .delete(&sha256(value.as_bytes()))
+        .await
+        .expect("revoke");
+    let mut headers = HeaderMap::new();
+    headers.append(COOKIE, s.cookie.parse().expect("cookie field"));
+    headers.append(COOKIE, HeaderValue::from_static("sr_session=unknown"));
+    assert!(
+        !gate
+            .has_live_session(&headers)
+            .await
+            .expect("session liveness")
+    );
+}
+
+#[tokio::test]
 async fn unknown_session_cookie_does_not_change_bearer_authentication() {
     let s = setup().await;
     let me = |token: &str| request("GET", GET_ME.path, Some(token), Some("sr_session=unknown"));
