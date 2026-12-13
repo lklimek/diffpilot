@@ -699,3 +699,75 @@ fn inactive_parameter_and_inner_binding_fall_back_to_the_active_binding() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].label, "B::open");
 }
+
+#[test]
+fn rust_identifier_spellings_share_bindings_and_preserve_definition_spelling() {
+    for (decl, call) in [("r#run", "run"), ("cafe\u{301}", "café")] {
+        let source = format!("fn {call}() {{}} fn inspect() {{let {decl} = || 2; {call}();}}");
+        assert!(lookup("src/lib.rs", &source, &format!("{call}();")).is_none());
+    }
+    let source = "mod r#api { pub fn cafe\u{301}() {} } fn café() {} fn inspect(){use crate::api::café as r#café; café();}";
+    let (hits, complete) = lookup("src/lib.rs", source, "café();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(hits[0].label, "r#api::cafe\u{301}");
+    let source = "struct T; impl T {fn make(){}} fn inspect<r#T>() { T::make(); }";
+    assert!(lookup("src/lib.rs", source, "make();").is_none());
+}
+
+#[test]
+fn pattern_bindings_start_after_the_initializer_and_end_before_else() {
+    for body in [
+        "if let Some(run) = run() {}",
+        "if let Some(run) = value {} else { run(); }",
+        "for run in run() {}",
+        "while let Some(run) = run() {}",
+        "if run() && let Some(run) = value {}",
+    ] {
+        let source = format!("fn run() {{}} fn inspect() {{ {body} }}");
+        let (found, complete) = lookup("src/lib.rs", &source, "run()").unwrap().resolve([]);
+        assert!(complete);
+        assert_eq!(found[0].label, "run");
+    }
+    for body in [
+        "if let Some(run) = value && run() {}",
+        "for run in values {run();}",
+    ] {
+        let source = format!("fn run() {{}} fn inspect() {{ {body} }}");
+        assert!(lookup("src/lib.rs", &source, "run()").is_none());
+    }
+    for body in [
+        "for w in w.items() {}",
+        "if let Some(w) = value {} else { w.items(); }",
+    ] {
+        let source =
+            format!("struct W; impl W {{fn items(self){{}}}} fn inspect(w: W) {{ {body} }}");
+        let (found, complete) = lookup("src/lib.rs", &source, "items()")
+            .unwrap()
+            .resolve([]);
+        assert!(complete);
+        assert_eq!(found[0].label, "W::items");
+    }
+}
+
+#[test]
+fn retained_definition_labels_fit_the_qualified_name_budget() {
+    for (outer, inner) in [(1500, 1), (600, 419), (600, 417)] {
+        let source = format!(
+            "mod {} {{mod {} {{fn run() {{}} fn inspect() {{ run(); }} }} }}",
+            "a".repeat(outer),
+            "b".repeat(inner)
+        );
+        for marker in ["run() {}", "run();"] {
+            let (hits, complete) = lookup("src/lib.rs", &source, marker)
+                .map(|q| q.resolve([]))
+                .unwrap_or_default();
+            if outer + inner + 7 <= 1024 {
+                assert!(complete);
+                assert_eq!(hits[0].label.len(), 1024);
+            } else {
+                assert!(!complete);
+                assert!(hits.is_empty());
+            }
+        }
+    }
+}
