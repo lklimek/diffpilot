@@ -129,6 +129,29 @@ describe("notifyWorkDone", () => {
     expect(FakeNotification.shown).toHaveLength(0);
   });
 
+  it("aborts a stalled profile check and releases the cross-tab lock for the next event", async () => {
+    visible = false;
+    let tail = Promise.resolve();
+    vi.stubGlobal("navigator", {
+      locks: { request: (_name: string, run: () => Promise<void>) => (tail = tail.then(run)) },
+    });
+    let stalled: AbortSignal | undefined;
+    vi.mocked(api.getBrowserSession).mockImplementationOnce((signal) => {
+      stalled = signal;
+      // Simulate a retry delay that does not observe cancellation until the next request.
+      return new Promise(() => {});
+    });
+    const first = notifyWorkDone(EVENT, vi.fn());
+    const second = notifyWorkDone({ ...EVENT, key: "next", title: "Next event" }, vi.fn());
+    await vi.advanceTimersByTimeAsync(NOTIFY_HANDOVER_MS);
+    expect(api.getBrowserSession).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stalled?.aborted).toBe(true);
+    expect(api.getBrowserSession).toHaveBeenCalledTimes(2);
+    await Promise.all([first, second]);
+    expect(FakeNotification.shown.map((event) => event.title)).toEqual(["Next event"]);
+  });
+
   it("drops the event if the current browser session cannot be verified", async () => {
     visible = false;
     vi.mocked(api.getBrowserSession).mockRejectedValue(new Error("offline"));

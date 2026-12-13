@@ -469,7 +469,8 @@ export function createApiClient(baseUrl = "") {
       onRevoked();
       lastSessionRead = ++sessionRead;
       changeSession(undefined);
-      await getBrowserSession();
+      // The POST already succeeded. Leave the reader unknown if the separate profile check fails.
+      await getBrowserSession().catch(() => undefined);
     },
     resolvePr: (body: ResolvePrRequest, sessionScope: number) =>
       call<ResolvePrResponse>("resolvePr", { body, sessionScope }),
