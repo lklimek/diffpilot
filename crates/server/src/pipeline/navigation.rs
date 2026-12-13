@@ -164,9 +164,13 @@ impl Resolver {
         };
         let (path, line, column) = (position.path.clone(), position.line, position.column);
         let plan = parse_in_slot(permit.clone(), move || {
-            plugin_for(&path).symbol_lookup(&path, std::str::from_utf8(&bytes).ok()?, line, column)
+            let Ok(source) = std::str::from_utf8(&bytes) else {
+                return Ok(None);
+            };
+            plugin_for(&path).try_symbol_lookup(&path, source, line, column)
         })
-        .await?;
+        .await?
+        .map_err(|_| LinesError::SymbolBudget)?;
         let Some(plan) = plan else {
             return Ok(Found::default());
         };

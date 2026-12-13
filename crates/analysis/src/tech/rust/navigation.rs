@@ -4,6 +4,7 @@ mod layout;
 mod receiver;
 mod targets;
 mod visibility;
+use super::super::SymbolBudgetExceeded;
 use generics::{Nominal, blanket_arity};
 use layout::Layout;
 use receiver::{Receiver, method_receiver};
@@ -2031,7 +2032,12 @@ impl SymbolLookup {
     }
 }
 
-pub(super) fn lookup(path: &str, s: &str, line: u32, column: u32) -> Option<SymbolLookup> {
+pub(super) fn lookup(
+    path: &str,
+    s: &str,
+    line: u32,
+    column: u32,
+) -> Result<Option<SymbolLookup>, SymbolBudgetExceeded> {
     lookup_with_work(path, s, line, column, Work::default())
 }
 fn lookup_with_work(
@@ -2040,12 +2046,16 @@ fn lookup_with_work(
     line: u32,
     column: u32,
     mut budget: Work,
-) -> Option<SymbolLookup> {
+) -> Result<Option<SymbolLookup>, SymbolBudgetExceeded> {
     let contextual = !budget.layout.roots.is_empty();
     if !contextual {
         budget.layout = Layout::for_origin(path);
     }
-    lookup_in(path, s, line, column, &budget, contextual)
+    let plan = lookup_in(path, s, line, column, &budget, contextual);
+    budget
+        .complete()
+        .then_some(plan)
+        .ok_or(SymbolBudgetExceeded)
 }
 
 fn lookup_in(
@@ -2257,15 +2267,34 @@ mod budget_tests {
     }
 
     #[test]
+    fn deep_sibling_exhausts_origin_verification_instead_of_reporting_a_miss() {
+        let src = format!(
+            "fn hit(){{}} fn outer(){{hit();}}{}{}",
+            "mod nested {".repeat(25),
+            "}".repeat(25)
+        );
+        let col = src.find("hit();").unwrap() as u32;
+        assert!(matches!(
+            lookup("src/lib.rs", &src, 1, col),
+            Err(SymbolBudgetExceeded)
+        ));
+        assert!(matches!(lookup("src/lib.rs", &src, 1, 0), Ok(None)));
+    }
+
+    #[test]
     fn ordinary_nested_call_respects_the_shared_work_counter() {
         let src = "fn run(){} fn outer(){ if true { run(); } }";
         let col = src.rfind("run()").unwrap() as u32;
-        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default()).unwrap();
+        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(q.local[0].label, "run");
         let work = Work::default();
         work.remaining.set(3);
-        assert!(lookup_with_work("src/lib.rs", src, 1, col, work).is_none());
-        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default()).unwrap();
+        assert!(lookup_with_work("src/lib.rs", src, 1, col, work).is_err());
+        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default())
+            .unwrap()
+            .unwrap();
         q.work.remaining.set(0);
         assert!(q.clone().resolve_round([]).is_none());
         assert_eq!(q.resolve([]).0.len(), 0);
