@@ -1,7 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CreateCommentRequest } from "../../api/generated/types";
-import { clearCommentDrafts, DRAFT_WRITE_MS, useCommentDrafts, useUnresolvedPosts } from "./drafts";
+import { beginDraftLogout, DRAFT_WRITE_MS, useCommentDrafts, useUnresolvedPosts } from "./drafts";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
@@ -98,7 +98,7 @@ it("sign-out clears that login's drafts and posts only; a store from before does
   window.sessionStorage.setItem("diffpilot.layout", "kept");
   const { result, unmount } = renderHook(() => useCommentDrafts("a1", "alice"));
   act(() => result.current.set("k", "alice's"));
-  clearCommentDrafts("alice");
+  beginDraftLogout("alice", () => true).revoke();
   unmount();
   expect(stored()).not.toContain("alice");
   expect(stored()).toContain("bob's");
@@ -159,7 +159,7 @@ it("an outstanding completion cannot recreate records after explicit sign-out", 
   const { result } = renderHook(() => useUnresolvedPosts("a1", "alice"));
   const update = result.current[1];
   act(() => update(() => ({ k: { request, error: null } })));
-  clearCommentDrafts("alice");
+  beginDraftLogout("alice", () => true).revoke();
   act(() => update(() => ({ k: { request, error: "Unconfirmed" } })));
   expect(window.sessionStorage.getItem("diffpilot.comment-posts.alice.a1")).toBeNull();
 });
@@ -167,7 +167,7 @@ it("an outstanding completion cannot recreate records after explicit sign-out", 
 it("keeps the active account's draft and pending writes usable when clearing another account", () => {
   const drafts = renderHook(() => useCommentDrafts("a1", "bob"));
   const posts = renderHook(() => useUnresolvedPosts("a1", "bob"));
-  clearCommentDrafts("alice");
+  beginDraftLogout("alice", () => true).revoke();
   act(() => {
     drafts.result.current.set("line", "Own draft");
     posts.result.current[1](() => ({ line: { request, error: "Unconfirmed" } }));
@@ -196,4 +196,30 @@ it("without storage (or with damaged data) the drafts still live in memory", () 
   act(() => result.current.set("k", "text"));
   act(() => vi.advanceTimersByTime(DRAFT_WRITE_MS));
   expect(result.current.get("k")).toBe("text");
+});
+
+it("keeps both generations after an unconfirmed logout and ignores a duplicate confirmation", () => {
+  const write = (target: string, text: string) => {
+    const view = renderHook(() => useCommentDrafts("a1", "alice"));
+    act(() => view.result.current.set(target, text));
+    view.unmount();
+  };
+  write("first", "old draft");
+  let current = true;
+  const first = beginDraftLogout("alice", () => current);
+  current = false;
+  write("second", "new draft");
+  first.finish();
+  const recovered = renderHook(() => useCommentDrafts("a1", "alice"));
+  expect(recovered.result.current.get("first")).toBe("old draft");
+  expect(recovered.result.current.get("second")).toBe("new draft");
+  recovered.unmount();
+  const confirmed = beginDraftLogout("alice", () => true);
+  const duplicate = beginDraftLogout("alice", () => false);
+  confirmed.revoke();
+  write("current", "after sign-in");
+  duplicate.revoke();
+  expect(renderHook(() => useCommentDrafts("a1", "alice")).result.current.get("current")).toBe(
+    "after sign-in",
+  );
 });

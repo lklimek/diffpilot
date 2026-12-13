@@ -20,9 +20,100 @@ const LEFT_IN_FLIGHT = "the page was left before GitHub answered.";
 /** Delay of the storage write after the last change. */
 export const DRAFT_WRITE_MS = 300;
 
-// Bumped by `clearCommentDrafts`: stores from before it no longer write.
-const generations = new Map<string, number>();
-const generationOf = (login: string | null) => (login === null ? 0 : (generations.get(login) ?? 0));
+interface DraftNamespace {
+  name: string;
+  index: number;
+  revoked: boolean;
+}
+
+// Expiry keeps the login's drafts. Only a new reader during an explicit logout needs separate writes.
+const tabNamespaces = new Map<string, DraftNamespace[]>();
+const pendingLogouts = new Set<{ origins: DraftNamespace[]; isCurrent: () => boolean }>();
+const namespace = (login: string, index: number): DraftNamespace => ({
+  name: index ? `${login}@${index}` : login,
+  index,
+  revoked: false,
+});
+
+function activeNamespaces(login: string): DraftNamespace[] {
+  let all = tabNamespaces.get(login);
+  if (!all) {
+    const indices = new Set([0]);
+    try {
+      for (const key of Object.keys(window.sessionStorage)) {
+        const prefix = [PREFIX, POSTS_PREFIX].find((kind) => key.startsWith(kind + login + "@"));
+        if (!prefix) continue;
+        const index = key.slice(prefix.length + login.length + 1).split(".", 1)[0];
+        if (index && /^\d+$/.test(index) && Number.isSafeInteger(Number(index))) indices.add(Number(index));
+      }
+    } catch {
+      // Storage is optional; the tab still tracks its in-memory writers.
+    }
+    all = [...indices].sort((a, b) => a - b).map((index) => namespace(login, index));
+    tabNamespaces.set(login, all);
+  }
+  const visible = all.filter(
+    (owner) => ![...pendingLogouts].some((logout) => logout.origins.includes(owner) && !logout.isCurrent()),
+  );
+  if (visible.length) return visible;
+  const next = namespace(login, all.at(-1)!.index + 1);
+  all.push(next);
+  return [next];
+}
+
+/** Capture the generations covered by this request, including drafts recovered after expiry. */
+export function beginDraftLogout(login: string, isCurrent: () => boolean) {
+  const logout = { origins: activeNamespaces(login), isCurrent };
+  pendingLogouts.add(logout);
+  return {
+    revoke() {
+      if (!pendingLogouts.delete(logout)) return;
+      for (const owner of logout.origins) {
+        if (owner.revoked) continue;
+        owner.revoked = true;
+        clearDraftNamespace(owner.name);
+      }
+      const kept = tabNamespaces.get(login)?.filter((owner) => !owner.revoked);
+      if (kept?.length) tabNamespaces.set(login, kept);
+      else tabNamespaces.delete(login);
+    },
+    finish: () => pendingLogouts.delete(logout),
+  };
+}
+
+function draftStorage(login: string | null, id: AnalysisId, keyOf: typeof storageKey) {
+  if (login === null) return null;
+  const owners = activeNamespaces(login);
+  return { owner: owners.at(-1)!, keys: owners.map(({ name }) => keyOf(name, id)) };
+}
+type DraftStorage = ReturnType<typeof draftStorage>;
+
+function records(storage: DraftStorage): Record<string, unknown> {
+  const entries = Object.create(null) as Record<string, unknown>;
+  for (const key of storage?.keys ?? []) {
+    try {
+      const row: unknown = JSON.parse(window.sessionStorage.getItem(key) ?? "{}");
+      if (row && typeof row === "object" && !Array.isArray(row)) Object.assign(entries, row);
+    } catch {
+      // Damaged or inaccessible entries do not hide drafts from another generation.
+    }
+  }
+  return entries;
+}
+
+// After a failed logout or a reload before confirmation, both generations are recoverable.
+// Consolidate them on a successful write, with newer edits winning for the same target.
+function persist(storage: DraftStorage, value: string | null) {
+  if (!storage || storage.owner.revoked) return;
+  try {
+    const current = storage.keys.at(-1)!;
+    if (value === null) window.sessionStorage.removeItem(current);
+    else window.sessionStorage.setItem(current, value);
+    for (const key of storage.keys.slice(0, -1)) window.sessionStorage.removeItem(key);
+  } catch {
+    // When storage is unavailable or full, keep the page's drafts in memory.
+  }
+}
 
 interface KeptDraft {
   text: string;
@@ -96,31 +187,22 @@ function afterEdit(draft: KeptDraft, text: string): DraftSuggestion[] {
   );
 }
 
-function read(key: string | null): Map<string, KeptDraft> {
+function read(storage: DraftStorage): Map<string, KeptDraft> {
   const drafts = new Map<string, KeptDraft>();
-  if (key === null) return drafts;
-  try {
-    const raw: unknown = JSON.parse(window.sessionStorage.getItem(key) ?? "{}");
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return drafts;
-    for (const [target, value] of Object.entries(raw)) {
-      // Text-only entries are also written by older versions.
-      const entry = typeof value === "string" ? { text: value } : value;
-      if (typeof entry?.text === "string" && entry.text !== "") {
-        drafts.set(target, { text: entry.text, suggestions: readSuggestions(entry.text, entry.suggestions) });
-      }
+  for (const [target, value] of Object.entries(records(storage))) {
+    // Text-only entries are also written by older versions.
+    const entry = typeof value === "string" ? { text: value } : (value as Partial<KeptDraft> | null);
+    if (typeof entry?.text === "string" && entry.text !== "") {
+      drafts.set(target, { text: entry.text, suggestions: readSuggestions(entry.text, entry.suggestions) });
     }
-  } catch {
-    // Storage unavailable or damaged: keep this page's drafts in memory.
   }
   return drafts;
 }
 
 /**
- * Removes `login`'s comment drafts and unconfirmed posts from this tab: for an explicit sign-out of that user.
- * An ended session keeps them (the key has the login), so the same user gets them back after signing in.
+ * Retire the captured namespace and its writers on confirmed sign-out.
  */
-export function clearCommentDrafts(login: string): void {
-  generations.set(login, generationOf(login) + 1);
+function clearDraftNamespace(login: string): void {
   const own = [storageKey(login, ""), postsKey(login, "")];
   try {
     const keys = Array.from({ length: window.sessionStorage.length }, (_, i) => window.sessionStorage.key(i));
@@ -138,31 +220,26 @@ interface DraftStore extends CommentDrafts {
 }
 
 function createStore(id: AnalysisId, login: string | null): DraftStore {
-  const key = login === null ? null : storageKey(login, id);
-  const born = generationOf(login);
+  const storage = draftStorage(login, id, storageKey);
   let active = true;
-  const drafts = read(key);
+  const drafts = read(storage);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const flush = () => {
     if (timer === undefined) return;
     clearTimeout(timer);
     timer = undefined;
-    if (key === null || born !== generationOf(login)) return;
-    try {
-      const entries = Array.from(drafts, ([target, draft]) => [
-        target,
-        draft.suggestions.length ? draft : draft.text,
-      ]);
-      window.sessionStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
-    } catch {
-      // Storage unavailable or full: the drafts stay in memory for this page.
-    }
+    if (!storage || storage.owner.revoked) return;
+    const entries = Array.from(drafts, ([target, draft]) => [
+      target,
+      draft.suggestions.length ? draft : draft.text,
+    ]);
+    persist(storage, JSON.stringify(Object.fromEntries(entries)));
   };
   return {
     get: (target) => drafts.get(target)?.text ?? "",
     suggestions: (target) => drafts.get(target)?.suggestions ?? [],
     set: (target, text, ...updates) => {
-      if (!active || born !== generationOf(login)) return;
+      if (!active || storage?.owner.revoked) return;
       const current = drafts.get(target);
       if ((current?.text ?? "") === text && !updates.length) return;
       if (text === "") drafts.delete(target);
@@ -208,25 +285,18 @@ const isRequest = (value: unknown): value is CreateCommentRequest => {
   );
 };
 
-function readPosts(key: string | null): UnresolvedPosts {
-  if (key === null) return {};
-  try {
-    const raw = JSON.parse(window.sessionStorage.getItem(key) ?? "{}") as unknown;
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
-    const posts: Record<string, UnresolvedPost> = {};
-    for (const [target, value] of Object.entries(raw)) {
-      const post = value as Partial<UnresolvedPost> | null;
-      if (typeof post !== "object" || post === null || !isRequest(post.request)) continue;
-      posts[target] = {
-        request: post.request,
-        suggestions: readSuggestions(post.request.body, post.suggestions),
-        error: typeof post.error === "string" ? post.error : LEFT_IN_FLIGHT,
-      };
-    }
-    return posts;
-  } catch {
-    return {};
+function readPosts(storage: DraftStorage): UnresolvedPosts {
+  const posts: Record<string, UnresolvedPost> = {};
+  for (const [target, value] of Object.entries(records(storage))) {
+    const post = value as Partial<UnresolvedPost> | null;
+    if (typeof post !== "object" || post === null || !isRequest(post.request)) continue;
+    posts[target] = {
+      request: post.request,
+      suggestions: readSuggestions(post.request.body, post.suggestions),
+      error: typeof post.error === "string" ? post.error : LEFT_IN_FLIGHT,
+    };
   }
+  return posts;
 }
 
 /**
@@ -237,25 +307,15 @@ export function useUnresolvedPosts(
   id: AnalysisId,
   login: string | null,
 ): [UnresolvedPosts, (update: (posts: UnresolvedPosts) => UnresolvedPosts) => void] {
-  const owner = useMemo(
-    () => ({ key: login === null ? null : postsKey(login, id), born: generationOf(login) }),
-    [id, login],
-  );
-  const [state, setState] = useState(() => ({ owner, posts: readPosts(owner.key) }));
-  if (state.owner !== owner) setState({ owner, posts: readPosts(owner.key) });
+  const owner = useMemo(() => ({ storage: draftStorage(login, id, postsKey) }), [id, login]);
+  const [state, setState] = useState(() => ({ owner, posts: readPosts(owner.storage) }));
+  if (state.owner !== owner) setState({ owner, posts: readPosts(owner.storage) });
   useEffect(() => {
-    const { key, born } = state.owner;
-    if (key === null || born !== generationOf(login)) return;
-    try {
-      if (Object.keys(state.posts).length === 0) window.sessionStorage.removeItem(key);
-      else window.sessionStorage.setItem(key, JSON.stringify(state.posts));
-    } catch {
-      // Storage unavailable or full: the posts stay in memory for this page.
-    }
-  }, [state, login]);
+    persist(state.owner.storage, Object.keys(state.posts).length ? JSON.stringify(state.posts) : null);
+  }, [state]);
   const update = (change: (posts: UnresolvedPosts) => UnresolvedPosts) =>
     setState((current) =>
-      current.owner === owner && owner.born === generationOf(login)
+      current.owner === owner && !owner.storage?.owner.revoked
         ? { owner, posts: change(current.posts) }
         : current,
     );

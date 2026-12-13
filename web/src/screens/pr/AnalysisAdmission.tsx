@@ -60,7 +60,7 @@ export function LegacyAnalysisRedirect({ view }: { view?: "files" | "deps" | "pr
     return (
       <Navigate
         to={{ pathname: prPath(pr), search, hash }}
-        state={{ login: reader.login, sessionScope: reader.sessionScope, progressId: analysis.data.id }}
+        state={{ login: reader.login, streamReader: reader.streamReader, progressId: analysis.data.id }}
         replace
       />
     );

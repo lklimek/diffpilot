@@ -113,6 +113,7 @@ describe("notifyWorkDone", () => {
     vi.spyOn(api, "getBrowserSession").mockResolvedValue({
       user: { login: "alice", name: null, avatar_url: null, language: "en" },
       csrf_token: "alice-session",
+      streamReader: "alice-reader",
       sessionScope: 1,
     });
   });
@@ -123,6 +124,7 @@ describe("notifyWorkDone", () => {
     vi.mocked(api.getBrowserSession).mockResolvedValue({
       user: { login: "bob", name: null, avatar_url: null, language: "en" },
       csrf_token: "bob-session",
+      streamReader: "bob-reader",
       sessionScope: 2,
     });
     await settle(pending);
@@ -163,7 +165,12 @@ describe("notifyWorkDone", () => {
     visible = false;
     const open = vi.fn();
     await settle(notifyWorkDone(EVENT, open));
-    vi.mocked(api.getBrowserSession).mockResolvedValue({ user: null, csrf_token: null, sessionScope: 2 });
+    vi.mocked(api.getBrowserSession).mockResolvedValue({
+      user: null,
+      csrf_token: null,
+      sessionScope: 2,
+      streamReader: null,
+    });
     const shown = FakeNotification.shown[0]!;
     const click = new Event("click", { cancelable: true });
     await shown.onclick!(click);

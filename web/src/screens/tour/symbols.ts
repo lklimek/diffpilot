@@ -23,7 +23,7 @@ export function symbolLinks(
   response: SymbolResponse,
 ): SymbolResult {
   const commit = side === "base" ? pr.base_sha : pr.head_sha;
-  if (response.commit !== commit || !/^[0-9a-f]{40}$/i.test(commit) || !validRepo(pr.repo))
+  if (response.commit !== commit || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(commit) || !validRepo(pr.repo))
     throw new Error("Source revision changed");
   const repository = response.repository ?? pr.repo;
   const base =

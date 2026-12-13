@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { errorText } from "../../api/client";
 import type { HistoryKind, PrRef, RepoRef } from "../../api/generated/types";
 import { AlarmRow } from "../../components/dashboard/alarm-row/AlarmRow";
@@ -19,7 +19,7 @@ import {
   useSlackNames,
 } from "../dashboard/queries";
 import { WorkItemPathLinks } from "../dashboard/WorkItemPathLinks";
-import { LLM_USAGE_PATH } from "../shell/paths";
+import { LLM_USAGE_PATH, MY_WORK_PATH } from "../shell/paths";
 import { commentsPath, prPath, samePr } from "./paths";
 
 const EVENT_LABEL: Record<HistoryKind, string> = {
@@ -138,7 +138,16 @@ export function PrWork({ pr, now, scope }: { pr: PrRef; now: Date; scope: number
         !ready.length &&
         !excluded &&
         !events.length && (
-          <p className="text-sm text-muted">This pull request is not in your current My work snapshot.</p>
+          <p className="text-sm text-muted">
+            {snapshot?.exclusions?.next_cursor ? (
+              <>
+                This pull request may be on a later page.{" "}
+                <Link to={MY_WORK_PATH}>See all exclusions in My work</Link>.
+              </>
+            ) : (
+              "This pull request is not in your current My work snapshot."
+            )}
+          </p>
         )}
     </section>
   );

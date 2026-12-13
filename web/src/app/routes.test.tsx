@@ -4,7 +4,7 @@ import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEventSource } from "../__tests__/fake-event-source";
 import type { AnalysisSummary } from "../api/generated/types";
-import { ITEMS } from "../components/dashboard/test-fixtures";
+import { ITEMS, SUMMARY } from "../components/dashboard/test-fixtures";
 import { renderRoute, startMockServer } from "../__tests__/screen";
 import { seedFor } from "../mocks/fixtures";
 import { setScenario } from "../mocks/scenarios";
@@ -207,6 +207,41 @@ it("shows the My work alarm reason on the PR page", async () => {
   const work = within(await screen.findByRole("region", { name: "My work" }));
   const alarm = within(await work.findByRole("group", { name: "P0 alarm NC-482" }));
   expect(alarm.getByText("The maintainer is blocked on a review.")).toBeVisible();
+});
+
+it("points to more exclusions when a suppressed alarm displaces this PR from the first 200", async () => {
+  const ordinary = Array.from({ length: 200 }, (_, i) => ({
+    ...SUMMARY.snapshot!.exclusions!.items![0]!,
+    kind: "pr",
+    repo: { owner: "acme", name: "node-client" },
+    number: 283 + i,
+  }));
+  const suppressed = { ...ordinary[0], number: 483, p0_suppressed: true };
+  server.use(
+    http.get("/api/v1/dashboard", () =>
+      HttpResponse.json({
+        ...SUMMARY,
+        mentions: [],
+        snapshot: {
+          ...SUMMARY.snapshot,
+          awaiting: [],
+          ready_to_merge: [],
+          history: [],
+          exclusions: {
+            total: 201,
+            counts: [],
+            items: [...ordinary.slice(0, 199), suppressed],
+            next_cursor: "page-two",
+          },
+        },
+      }),
+    ),
+    http.get("/api/v1/dashboard/items", () => HttpResponse.json({ items: [], next_cursor: null })),
+  );
+  renderRoute("/pr/acme/node-client/482");
+  const work = within(await screen.findByRole("region", { name: "My work" }));
+  expect(await work.findByRole("link", { name: /exclusions/i })).toHaveAttribute("href", "/");
+  expect(work.queryByText(/not in your current My work snapshot/)).toBeNull();
 });
 
 it("keeps My work PR details behind the PR page's own access check", async () => {

@@ -368,6 +368,8 @@ export function createApiClient(baseUrl = "") {
       await new Promise((resolve) => setTimeout(resolve, retryAfterMs(response)));
       response = await send(name, options, requestCsrf());
     }
+    // A logout confirmation belongs to the session that sent it, even after a replacement was verified.
+    if (name === "authLogout" && response.status === 204) return response;
     if (scoped) {
       requestCsrf();
       if (response.status === 401) {
@@ -432,7 +434,7 @@ export function createApiClient(baseUrl = "") {
     lastSessionRead = Math.max(lastSessionRead, read);
     streamReader = reader;
     if (changed) changeSession(me.csrf_token);
-    return { ...me, sessionScope };
+    return { ...me, sessionScope, streamReader: reader };
   }
 
   function streamPath(name: RouteName, scope: number, params?: Record<string, string>) {
@@ -463,10 +465,11 @@ export function createApiClient(baseUrl = "") {
     listMyPrs: (query: PrHistoryQuery, sessionScope: number, signal?: AbortSignal) =>
       optional<PrHistory>("listMyPrs", { query: definedParams(query), signal, sessionScope }),
     /** Retires this reader on confirmed logout, before checking who is signed in next. */
-    logout: async (body: LogoutRequest, sessionScope: number, onRevoked: () => void) => {
-      await call<void>("authLogout", { body, sessionScope });
-      requireSessionScope(sessionScope);
+    logout: async (body: LogoutRequest, scope: number, onRevoked: () => void) => {
+      const response = await request("authLogout", { body, sessionScope: scope });
+      if (response.status !== 204) throw await errorOf(response);
       onRevoked();
+      if (sessionScope !== scope) return;
       lastSessionRead = ++sessionRead;
       changeSession(undefined);
       // The POST already succeeded. Leave the reader unknown if the separate profile check fails.
