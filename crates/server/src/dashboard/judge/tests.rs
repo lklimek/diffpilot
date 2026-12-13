@@ -3942,6 +3942,25 @@ async fn reset_counts_from_reset_time_and_logs() {
 }
 
 #[tokio::test]
+async fn capped_usage_follows_public_assessments_published_after_the_scan() {
+    let h = harness().await;
+    sent_earlier(&h, "u2", DAILY_CAP).await;
+    let snap = snapshot(prs(2), vec![], vec![]);
+    let run = h.rank("u2", &snap).await;
+    h.ranked("u2", run).await;
+    assert_eq!(
+        capped_count(&h.state, DEFAULT_TENANT, "u2").await.unwrap(),
+        2
+    );
+    h.rank_all("u1", &snapshot(prs(1), vec![], vec![])).await;
+    assert!(h.judgements("u2", &snap).await.contains_key(&key(1)));
+    assert_eq!(
+        capped_count(&h.state, DEFAULT_TENANT, "u2").await.unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn usage_resets_at_local_midnight() {
     let mut h = harness().await;
     let at = "2026-03-29T00:10:00Z".parse().expect("time");

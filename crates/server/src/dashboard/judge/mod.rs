@@ -2023,15 +2023,27 @@ async fn judgements(
         .filter(|c| c.asked())
         .map(|c| (&c.item.key, c))
         .collect();
+    project_judgements(state, scope, snapshot, language, &candidates, &asked).await
+}
+
+/// Apply the same reader, language and source checks to the work list and the usage count.
+async fn project_judgements(
+    state: &AppState,
+    scope: &Scope,
+    snapshot: &Snapshot,
+    language: LlmLanguage,
+    candidates: &[Candidate<'_>],
+    asked: &HashMap<&ItemKey, &Candidate<'_>>,
+) -> Result<HashMap<ItemKey, ItemJudgement>, DbError> {
     let keys: Vec<ItemKey> = asked.keys().map(|key| (*key).clone()).collect();
     let stored = state
         .db
         .dashboard()
         .judgements(&scope.tenant_id, &scope.user_id, &keys)
         .await?;
-    let observed = shared::public_observations(snapshot, &candidates);
+    let observed = shared::public_observations(snapshot, candidates);
     let invalid =
-        shared::invalid_imports(state, scope, &candidates, &stored, &observed, None).await?;
+        shared::invalid_imports(state, scope, candidates, &stored, &observed, None).await?;
     let mut applying = HashMap::new();
     let family_keys: Vec<_> = asked
         .values()
@@ -2061,7 +2073,7 @@ async fn judgements(
         })
         .map(|r| (r.item_key.clone(), r))
         .collect();
-    for (&key, c) in &asked {
+    for (&key, c) in asked {
         if let Some(n) = &c.neutral
             && stored
                 .get(key)
@@ -2433,39 +2445,22 @@ pub(crate) async fn capped_count(
     let capped_candidates: HashMap<_, _> = candidates
         .iter()
         .filter(|candidate| candidate.asked() && capped.contains(&candidate.item.key))
-        .map(|c| (c.item.key.clone(), c))
+        .map(|c| (&c.item.key, c))
         .collect();
-    let keys: Vec<_> = capped_candidates.keys().cloned().collect();
-    let mut judged = state.db.dashboard().judgements(tenant, user, &keys).await?;
-    let invalid = shared::invalid_imports(
+    let scope = Scope {
+        tenant_id: tenant.into(),
+        user_id: user.into(),
+    };
+    let judged = project_judgements(
         state,
-        &Scope {
-            tenant_id: tenant.into(),
-            user_id: user.into(),
-        },
+        &scope,
+        &snapshot,
+        language,
         &candidates,
-        &judged,
-        &shared::public_observations(&snapshot, &candidates),
-        None,
+        &capped_candidates,
     )
     .await?;
-    judged.retain(|row| {
-        capped_candidates.get(&row.item_key).is_some_and(|c| {
-            shared::usable_record_at(
-                c,
-                row,
-                invalid.verified_repository(&row.item_key, state.dashboard.now()),
-            )
-        })
-    });
-    Ok(count(
-        keys.len().saturating_sub(
-            judged
-                .iter()
-                .filter(|r| !invalid.affected.contains(&r.item_key) && body_of(r).is_some())
-                .count(),
-        ),
-    ))
+    Ok(count(capped_candidates.len().saturating_sub(judged.len())))
 }
 
 /// Deletes judgements not seen for [`JUDGEMENT_RETENTION_DAYS`]; a failure only delays it to the next ranking.
