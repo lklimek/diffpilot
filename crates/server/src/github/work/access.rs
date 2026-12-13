@@ -1103,7 +1103,7 @@ mod tests {
             "alice",
             [(
                 ItemRef::new("acme", "unrelated", 1).unwrap(),
-                99,
+                Some(99),
                 Some("PRIVATE"),
             )]
             .into_iter(),
@@ -1114,7 +1114,7 @@ mod tests {
             db.clone(),
             "second",
             "alice",
-            [(sibling.clone(), 42, Some("PRIVATE"))].into_iter(),
+            [(sibling.clone(), Some(42), Some("PRIVATE"))].into_iter(),
             std::iter::empty(),
         );
         let sibling_key = sibling.pr_key().unwrap();
