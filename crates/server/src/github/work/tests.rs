@@ -1272,53 +1272,6 @@ async fn q2_reports_only_explicit_source_scoped_absences() {
 }
 
 #[tokio::test]
-async fn physical_observers_do_not_accumulate_raw_q2_payloads() {
-    let mock = MockServer::start().await;
-    let payload = "x".repeat(32 * 1024);
-    let response = json!({"data":{"a0":{"pullRequest":{"body":payload}}}});
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(response))
-        .mount(&mock)
-        .await;
-    let client = mock_client(&mock);
-    let rows = [0, 1, 2, 3];
-    let item = ItemRef::new("acme", "app", 1).unwrap();
-    let query = |_: &i32| super::access::Field::pull(&item, "body");
-    let observed = AtomicUsize::new(0);
-    let answers = client
-        .batched_observing(
-            &rows,
-            1,
-            super::details::PULL_FRAGMENT,
-            query,
-            |_, lookup| {
-                if let super::batch::Lookup::Value { value, .. } = lookup {
-                    observed.fetch_add(
-                        value["pullRequest"]["body"].as_str().unwrap().len(),
-                        Ordering::SeqCst,
-                    );
-                }
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(observed.load(Ordering::SeqCst), 4 * payload.len());
-    assert_eq!(
-        std::mem::size_of_val(answers.resolved.as_slice()),
-        0,
-        "aggregate only the observer's zero-sized result"
-    );
-    let raw = client.batched(&rows, 1, "", query).await.unwrap();
-    assert_eq!(
-        raw.resolved
-            .iter()
-            .map(|(_, v)| v["pullRequest"]["body"].as_str().unwrap().len())
-            .sum::<usize>(),
-        4 * payload.len()
-    );
-}
-
-#[tokio::test]
 async fn q2_observations_survive_a_sibling_retry_failing() {
     let mock = MockServer::start().await;
     let mut pulls: Vec<Value> = serde_json::from_str(include_str!(

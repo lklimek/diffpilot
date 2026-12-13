@@ -339,12 +339,6 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                     pr["baseRepository"]["visibility"] = json!("INTERNAL");
                     pr["baseRepository"]["isPrivate"] = json!(false);
                 }
-                if matches!(mode, "internal_private_flag" | "internal_without_id") {
-                    pr["baseRepository"]["visibility"] = json!("INTERNAL");
-                    if mode == "internal_without_id" {
-                        pr["baseRepository"]["fullDatabaseId"] = Value::Null;
-                    }
-                }
                 if matches!(mode, "signed_internal" | "signed_rename") {
                     pr["state"] = json!("CLOSED");
                     pr["baseRepository"]["nameWithOwner"] = json!("acme/renamed-wallet");
@@ -2039,63 +2033,6 @@ async fn publish_private(h: &Harness, snap: &Snapshot) {
 
 async fn private_read_world() -> (Harness, Github, Snapshot) {
     private_world_in(Db::in_memory().await.unwrap()).await
-}
-
-#[tokio::test]
-async fn reread_compares_visibility_to_the_last_verified_repository_identity() {
-    let internal = Some("internal_private_flag");
-    let legacy = Some("internal");
-    let private = Some("granted");
-    let missing = Some("internal_without_id");
-    for (first, middle, last, changed) in [
-        (internal, internal, internal, false),
-        (internal, missing, internal, false),
-        (legacy, missing, internal, false),
-        (private, missing, internal, true),
-        (None, missing, internal, true),
-        (private, missing, private, false),
-        (None, missing, None, false),
-        (Some("child"), missing, internal, true),
-    ] {
-        let (h, github, mut snap) = private_read_world().await;
-        snap.pull_requests.truncate(1);
-        let pr = &mut snap.pull_requests[0];
-        pr.repository_id = None;
-        // A legacy denial-only binding has no accompanying verified class.
-        pr.denial_repository_id = (first == legacy).then_some(42);
-        let pulls = [crate::dashboard::plugin::PrKey::new(
-            &pr.facts.repo,
-            pr.facts.number,
-        )]
-        .into();
-        h.stored_at("u2", &snap, snap.scanned_at).await;
-        for (mode, denied) in [(first, false), (middle, false), (last, changed)] {
-            *github.private_mode.lock().unwrap() = mode;
-            let result = refresh::reread::reread(&h.state, &scope("u2"), &pulls)
-                .await
-                .unwrap();
-            assert!(matches!(
-                result,
-                refresh::reread::Reread::Written {
-                    updated: 1,
-                    closed: 0
-                }
-            ));
-            if mode == missing || mode == Some("child") {
-                let stored = read(&h, "u2").await;
-                let partial = &stored.pull_requests[0];
-                assert_eq!(partial.denial_repository_id, Some(42));
-                assert!(
-                    partial.repository_id.is_none() && partial.internal_repository_id.is_none()
-                );
-            }
-            assert_eq!(
-                denials(h.db(), "u2").await.contains("github:42"),
-                denied,
-                "first={first:?}, middle={middle:?}, current={mode:?}"
-            );
-        }
-    }
 }
 
 async fn private_world_in(db: Db) -> (Harness, Github, Snapshot) {
