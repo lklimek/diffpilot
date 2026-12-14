@@ -52,6 +52,8 @@ pub enum GithubError {
 /// A pull request as fetched from GitHub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GithubPull {
+    /// Validated head repository from GitHub, absent if the fork was removed.
+    pub head_source: Option<RepoRef>,
     /// Additions plus deletions and changed files, from the same REST response when available.
     pub size: Option<(u64, u32)>,
     /// The pull request at its current head.
@@ -101,6 +103,13 @@ struct Account {
 #[derive(Deserialize)]
 struct PullSide {
     sha: String,
+    repo: Option<HeadRepo>,
+}
+
+#[derive(Deserialize)]
+struct HeadRepo {
+    owner: Account,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -239,6 +248,14 @@ pub async fn get_pull(
         });
     }
     Ok(GithubPull {
+        head_source: pull
+            .head
+            .repo
+            .map(|head| RepoRef {
+                owner: head.owner.login,
+                name: head.name,
+            })
+            .filter(is_valid_repo),
         size: pull
             .additions
             .zip(pull.deletions)

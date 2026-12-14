@@ -89,6 +89,9 @@ pub enum AnalysisApiError {
     /// The path is not a file in the pinned tree of that side.
     #[error("the file is not in the analysed commit")]
     FileNotFound,
+    /// Source resolution was interrupted before the candidates were verified.
+    #[error("Rust definition search exceeded its processing budget")]
+    SymbolBudget,
     /// The pre-pass could not be computed.
     #[error("the pre-pass is not available")]
     Prepass(#[source] PrepassRunError),
@@ -195,6 +198,7 @@ impl From<LinesError> for AnalysisApiError {
             LinesError::Mirror(error) => Self::Mirror(error),
             LinesError::FileNotFound => Self::FileNotFound,
             LinesError::NotRendered => Self::NotRendered,
+            LinesError::SymbolBudget => Self::SymbolBudget,
             LinesError::Prepass(error) => Self::Prepass(error),
         }
     }
@@ -226,6 +230,7 @@ impl ApiErrorSource for AnalysisApiError {
                 ApiErrorCode::Conflict
             }
             Self::NotRendered => ApiErrorCode::NotRendered,
+            Self::SymbolBudget => ApiErrorCode::Unavailable,
             Self::NotFinished => ApiErrorCode::AnalysisNotFinished,
             Self::InvalidRange
             | Self::InvalidPath
@@ -278,6 +283,7 @@ impl ApiErrorSource for AnalysisApiError {
             Self::InvalidPath => "The file path is not valid.",
             Self::InvalidRepository => "The repository or pull request number is not valid.",
             Self::FileNotFound => "The file is not in the analysed commit.",
+            Self::SymbolBudget => "Source lookup could not finish within its processing budget.",
             Self::NotRendered => {
                 "This file is generated or binary; it is not shown and was not given to the agent."
             }

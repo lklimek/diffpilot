@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SymbolQuery",
+  "description": "A position in code from a particular analysis or manual review.",
+  "type": "object",
+  "properties": {
+    "path": {
+      "description": "Repository-relative path on the displayed side.",
+      "type": "string"
+    },
+    "side": {
+      "description": "Revision of the displayed row.",
+      "$ref": "#/$defs/LineSide"
+    },
+    "line": {
+      "description": "One-based source line.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "column": {
+      "description": "Zero-based UTF-8 byte column.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "path",
+    "side",
+    "line",
+    "column"
+  ],
+  "$defs": {
+    "LineSide": {
+      "description": "Commit a line number refers to. Head is the common case (final code); base only for code that no longer\nexists at the head commit (a deleted file, an emptied file, removed lines without a head line to anchor to).",
+      "oneOf": [
+        {
+          "description": "Lines of the head commit.",
+          "type": "string",
+          "const": "head"
+        },
+        {
+          "description": "Lines of the base commit (removed code).",
+          "type": "string",
+          "const": "base"
+        }
+      ]
+    }
+  }
+}

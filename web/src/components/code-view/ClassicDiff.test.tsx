@@ -166,3 +166,18 @@ describe("ClassicDiff", () => {
     expect(row.className).toMatch(/(^|\s)items-center(\s|$)/);
   });
 });
+
+it("inspects removed and added symbols at their exact side and byte column", async () => {
+  const lookup = vi.fn(async () => ({ precise: false, candidates: [] }));
+  render(<ClassicDiff diff={diff} symbolLookup={lookup} />);
+  const region = screen.getByRole("region");
+  region.focus();
+  await userEvent.keyboard("{F2}");
+  expect(screen.getAllByRole("button", { name: "Inspect send" })[0]).toHaveFocus();
+  expect(lookup).not.toHaveBeenCalled();
+  await userEvent.keyboard("{Enter}{Escape}{ArrowRight}{Enter}");
+  expect(lookup.mock.calls).toEqual([
+    ["base", 54, 4, false],
+    ["head", 97, 10, false],
+  ]);
+});

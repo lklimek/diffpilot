@@ -3,6 +3,9 @@
 //! served from a `file://` clone base.
 #![expect(clippy::expect_used, reason = "test helpers outside #[test] functions")]
 
+#[path = "support/diff_count.rs"]
+mod diff_count;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1087,6 +1090,109 @@ async fn files_own_every_changed_line_once_and_agree_with_the_tour() {
 }
 
 #[tokio::test]
+async fn renewed_manual_admission_joins_an_inflight_diff_after_ttl() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use tracing_subscriber::prelude::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    // Pause the elected diff on its own runtime while the reader's clock and authorization advance.
+    struct Gate(Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Gate {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "diffpilot::pr_diff"
+                && let Some((started, release)) = self.0.lock().unwrap().take()
+            {
+                started.send(()).unwrap();
+                release
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("reader reauthorized");
+            }
+        }
+    }
+
+    let remote = MockServer::start().await;
+    let mut h = Harness::new().await;
+    Arc::get_mut(&mut h.state.config).unwrap().github.api_url =
+        format!("{}/api", remote.uri()).parse().unwrap();
+    h.github_tokens(ALICE.1).await;
+    let mut pull = read_json(&fixtures().join("github/rest/pull.json"))["response"].clone();
+    let route = || {
+        Mock::given(method("GET"))
+            .and(path("/api/repos/acme/node-client/pulls/482"))
+            .and(header("authorization", "Bearer ghu_test_u-alice"))
+    };
+    route()
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pull))
+        .expect(1)
+        .mount(&remote)
+        .await;
+    let h = Arc::new(h);
+    let url = "/api/v1/prs/acme/node-client/482/files";
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let (release, resumed) = mpsc::channel();
+    let (done, checking) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let first = tokio::task::spawn_blocking({
+        let h = h.clone();
+        move || {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(Gate(Mutex::new(Some((started, resumed))))),
+            );
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    done.send(h.get(url).await).unwrap();
+                    let _ = finished.await;
+                })
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    remote.verify().await;
+    remote.reset().await;
+    pull["title"] = json!("Current title from the renewed admission");
+    route()
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pull))
+        .expect(1)
+        .mount(&remote)
+        .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let stale = format!(
+        "{url}/symbol?base_sha={}&head_sha={}&path=src/rpc/client.rs&side=head&line=95&column=28",
+        h.pr.base_sha.0,
+        "0".repeat(40)
+    );
+    assert_eq!(h.get(&stale).await.0, StatusCode::CONFLICT);
+    remote.verify().await;
+    release.send(()).unwrap();
+    assert_eq!(checking.await.unwrap().0, StatusCode::OK);
+    let (diffs, _guard) = diff_count::DiffReads::capture();
+    let (status, review) = h.get(url).await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    finish.send(()).unwrap();
+    first.await.unwrap();
+    assert_eq!(review["pr"]["title"], pull["title"]);
+    assert_eq!(
+        diffs.count(),
+        0,
+        "renewal must join the running immutable preparation"
+    );
+}
+
+#[tokio::test]
 async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1100,15 +1206,17 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
         .parse()
         .expect("fixture API URL");
     h.github_tokens(ALICE.1).await;
-    let pull = read_json(&fixtures().join("github/rest/pull.json"));
+    let mut pull = read_json(&fixtures().join("github/rest/pull.json"));
+    pull["response"]["head"]["repo"]["owner"]["login"] = serde_json::json!("fork-reader");
     Mock::given(method("GET"))
         .and(path("/api/repos/acme/node-client/pulls/482"))
         .and(header("authorization", "Bearer ghu_test_u-alice"))
         .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
-        .expect(1)
+        .expect(2)
         .mount(&remote)
         .await;
 
+    let (diffs, _capture) = diff_count::DiffReads::capture();
     let url = "/api/v1/prs/acme/node-client/482/files";
     let (status, result) = h.get(url).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -1128,6 +1236,22 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     let (status, code) = h.get(&format!("{url}/lines?{query}")).await;
     assert_eq!(status, StatusCode::OK, "{code}");
     assert_eq!(code["lines"].as_array().expect("lines").len(), 8);
+    let symbol_query = format!(
+        "base_sha={}&head_sha={}&path=src%2Frpc%2Fclient.rs&side=head&line=95&column=28",
+        result.pr.base_sha.0, result.pr.head_sha.0
+    );
+    let symbol = format!("{url}/symbol?{symbol_query}");
+    let (status, definition) = h.get(&symbol).await;
+    assert_eq!(status, StatusCode::OK, "{definition}");
+    assert_eq!(definition["repository"]["owner"], "fork-reader");
+    assert_eq!(definition["commit"], result.pr.head_sha.0);
+    assert_eq!(definition["precise"], true);
+    assert_eq!(definition["candidates"][0]["line"], 113);
+    assert_eq!(definition["candidates"][0]["in_files"], true);
+    let (status, _) = h
+        .get(&symbol.replace(&result.pr.head_sha.0, &"0".repeat(40)))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     let (status, diff) = h.get(&format!("{url}/diff?{query}")).await;
     assert_eq!(status, StatusCode::OK, "{diff}");
     assert!(!diff["hunks"].as_array().expect("hunks").is_empty());
@@ -1208,6 +1332,71 @@ async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     let (status, manual) = h.get(url).await;
     assert_eq!(status, StatusCode::OK, "{manual}");
     assert_eq!(manual["analysis_id"], json!(ready));
+    let analysis_symbol = format!(
+        "/api/v1/analyses/{ready}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28"
+    );
+    assert_eq!(h.get(&analysis_symbol).await.1["precise"], true);
+    for number in 483..487 {
+        let mut other = pull["response"].clone();
+        other["number"] = json!(number);
+        Mock::given(method("GET"))
+            .and(path(format!("/api/repos/acme/node-client/pulls/{number}")))
+            .and(header("authorization", "Bearer ghu_test_u-alice"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(other))
+            .expect(1)
+            .mount(&remote)
+            .await;
+        assert_eq!(
+            h.get(&format!("/api/v1/prs/acme/node-client/{number}/files"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let warm = diffs.count();
+    assert_eq!(
+        h.get(&analysis_symbol).await.1["candidates"][0]["line"],
+        113
+    );
+    assert_eq!(
+        diffs.count(),
+        warm,
+        "ordinary manual Files reads must not evict a navigation view"
+    );
+    let before = diffs.count();
+    assert!(before > 0);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let (status, again) = h.get(&symbol).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, definition);
+    assert_eq!(
+        diffs.count(),
+        before,
+        "renewed GitHub admission reuses immutable visibility"
+    );
+    assert_eq!(h.get(&symbol).await.1, definition);
+    assert_eq!(
+        h.send("GET", &symbol, Some(BOB), false, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    remote.verify().await;
+    remote.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/repos/acme/node-client/pulls/482"))
+        .and(header("authorization", "Bearer ghu_test_u-alice"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&remote)
+        .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let (status, denied) = h.get(&symbol).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    assert!(denied.get("candidates").is_none());
+    assert_eq!(diffs.count(), before);
 }
 
 #[tokio::test]

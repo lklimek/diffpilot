@@ -28,6 +28,56 @@ impl Db {
 }
 
 impl PullRequests<'_> {
+    /// Record source availability for this exact PR head, ordered by when the GitHub read started.
+    pub async fn record_head_source(
+        &self,
+        tenant: &str,
+        id: i64,
+        sha: &CommitSha,
+        repo: Option<&RepoRef>,
+        read_at: Timestamp,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO pr_head_sources (tenant_id, pull_request_id, head_sha, owner, name, available, read_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (tenant_id, pull_request_id, head_sha) DO UPDATE SET
+                 owner = COALESCE(excluded.owner, owner), name = COALESCE(excluded.name, name),
+                 available = excluded.available, read_at = excluded.read_at
+             WHERE excluded.read_at > read_at OR (excluded.read_at = read_at AND excluded.available < available)",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(&sha.0)
+        .bind(repo.map(|r| &r.owner))
+        .bind(repo.map(|r| &r.name))
+        .bind(repo.is_some())
+        .bind(format!("{:.9}", read_at.get()))
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Use historical provenance only while the latest PR observation confirms the same available repository.
+    pub async fn head_source(
+        &self,
+        tenant: &str,
+        id: i64,
+        sha: &CommitSha,
+    ) -> Result<Option<RepoRef>, DbError> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT h.owner, h.name FROM pr_head_sources h JOIN (
+                 SELECT owner, name, available FROM pr_head_sources WHERE tenant_id=?1 AND pull_request_id=?2
+                 ORDER BY read_at DESC, available LIMIT 1
+             ) latest ON latest.available=1 AND latest.owner=h.owner COLLATE NOCASE AND latest.name=h.name COLLATE NOCASE
+             WHERE h.tenant_id=?1 AND h.pull_request_id=?2 AND h.head_sha=?3 AND h.available=1",
+        )
+        .bind(tenant).bind(id)
+        .bind(&sha.0)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row.map(|(owner, name)| RepoRef { owner, name }))
+    }
+
     /// Stores the pull request as GitHub reports it now (title, author, base and head); returns its row id.
     pub async fn upsert(
         &self,
@@ -486,6 +536,68 @@ mod tests {
             .await
             .expect("update");
         assert_eq!(first, second);
+        crate::repo::analyses::testing::seed_tenant(&db, "other")
+            .await
+            .unwrap();
+        let strict: i64 =
+            sqlx::query_scalar("SELECT strict FROM pragma_table_list WHERE name='pr_head_sources'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(strict, 1);
+        let fork = RepoRef {
+            owner: "ana".into(),
+            name: "fork".into(),
+        };
+        let requests = db.pull_requests();
+        requests
+            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, Some(&fork), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source("other", first, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            requests
+                .record_head_source("other", first, &pr("a").head_sha, Some(&fork), now)
+                .await
+                .is_err()
+        );
+        assert!(
+            requests
+                .record_head_source("other", first, &pr("a").head_sha, None, now)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, second, &pr("b").head_sha)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            Some(fork)
+        );
+        requests
+            .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, None, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

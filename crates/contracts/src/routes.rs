@@ -232,6 +232,15 @@ pub const RETRY_ANALYSIS: Route = route(
 pub const GET_TOUR: Route = route("getTour", Get, "/api/v1/analyses/{id}/tour", READ);
 /// Head lines by range.
 pub const GET_LINES: Route = route("getLines", Get, "/api/v1/analyses/{id}/lines", READ);
+/// Rust callable at a position in this analysis.
+pub const GET_SYMBOL: Route = route("getSymbol", Get, "/api/v1/analyses/{id}/symbol", READ);
+/// Rust callable in a pinned manual Files review.
+pub const GET_PR_SYMBOL: Route = route(
+    "getPrSymbol",
+    Get,
+    "/api/v1/prs/{owner}/{name}/{number}/files/symbol",
+    READ,
+);
 /// Classic diff by range.
 pub const GET_DIFF: Route = route("getDiff", Get, "/api/v1/analyses/{id}/diff", READ);
 /// The user's review state.
@@ -947,6 +956,8 @@ pub const ROUTES: &[Route] = &[
     RETRY_ANALYSIS,
     GET_TOUR,
     GET_LINES,
+    GET_SYMBOL,
+    GET_PR_SYMBOL,
     GET_DIFF,
     GET_REVIEW_STATE,
     PUT_REVIEW_STATE,

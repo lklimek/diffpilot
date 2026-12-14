@@ -3,6 +3,9 @@
 //! `JobExecutor` returning the fixture agent outputs, and the tour and lines endpoints.
 #![expect(clippy::expect_used, reason = "test helpers outside #[test] functions")]
 
+#[path = "support/diff_count.rs"]
+mod diff_count;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -794,10 +797,21 @@ impl Harness {
 
     /// Like [`Harness::seed_analysis`], at another head commit when given.
     async fn seed_analysis_at(&self, head: Option<String>) -> AnalysisId {
-        let pr: PrSummary = serde_json::from_value(
+        self.seed_numbered_analysis(head, None).await
+    }
+
+    async fn seed_numbered_analysis(
+        &self,
+        head: Option<String>,
+        number: Option<u32>,
+    ) -> AnalysisId {
+        let mut pr: PrSummary = serde_json::from_value(
             read_json(&fixtures().join("api-seed/default/pr-resolve.json"))["pr"].clone(),
         )
         .expect("PrSummary");
+        if let Some(number) = number {
+            pr.number = number;
+        }
         let repo = self
             .state
             .db
@@ -2216,6 +2230,95 @@ async fn analysing_all_remaining_flows_reruns_a_rejected_stored_flow() {
 }
 
 #[tokio::test]
+async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
+    let h = harness().await;
+    let id = h.seed_analysis().await;
+    let url =
+        format!("/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28");
+    let (count, _capture) = diff_count::DiffReads::capture();
+    let next = url.replace("line=95&column=28", "line=113&column=7");
+    let report_memory = |phase: &str| {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for field in status
+                .lines()
+                .filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:"))
+            {
+                println!("authenticated symbol endpoint {phase} {field}");
+            }
+        }
+    };
+    report_memory("seeded");
+    let start = std::time::Instant::now();
+    let ((status, symbol), (second, other)) = tokio::join!(h.get(&url), h.get(&next));
+    let cold_pair = start.elapsed();
+    report_memory("after_cold_pair");
+    assert_eq!(second, StatusCode::OK, "{other}");
+    let start = std::time::Instant::now();
+    assert_eq!(h.get(&url).await.1, symbol);
+    println!(
+        "authenticated symbol endpoint cold_pair_us={} warm_us={} diff_reads={}",
+        cold_pair.as_micros(),
+        start.elapsed().as_micros(),
+        count.count()
+    );
+    report_memory("after_warm");
+    assert_eq!(
+        count.count(),
+        1,
+        "two cold positions and a warm repeat share one PR diff preparation"
+    );
+    assert_eq!(status, StatusCode::OK, "{symbol}");
+    assert_eq!(
+        symbol["candidates"][0]["label"],
+        "rpc::client::RpcClient::build_request"
+    );
+    assert_eq!(symbol["candidates"][0]["line"], 113);
+    assert!(
+        symbol["candidates"][0]["documentation"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP request")
+    );
+    for invalid in [
+        url.replace("src/rpc/client.rs", "src/rpc/client.ts"),
+        url.replace("src/rpc/client.rs", "src/rpc/client.RS"),
+        url.replace("src/rpc/client.rs", "../escape.rs"),
+        url.replace("line=95", "line=0"),
+        url.replace("column=28", "column=2000000"),
+    ] {
+        assert_eq!(h.get(&invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn five_analysis_views_evict_the_least_recently_read_revision() {
+    let h = harness().await;
+    let (count, _capture) = diff_count::DiffReads::capture();
+    let mut urls = Vec::new();
+    for number in 1..=5 {
+        let id = h.seed_numbered_analysis(None, Some(number)).await;
+        urls.push(format!(
+            "/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28"
+        ));
+    }
+    for (index, expected) in [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (0, 4),
+        (4, 5),
+        (0, 5),
+        (1, 6),
+    ] {
+        let (status, found) = h.get(&urls[index]).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["candidates"][0]["line"], 113);
+        assert_eq!(count.count(), expected);
+    }
+}
+
+#[tokio::test]
 async fn lines_caps_the_range() {
     let h = harness().await;
     let id = h.seed_analysis().await;
@@ -2332,6 +2435,8 @@ async fn unauthenticated_requests_get_401() {
     let id = h.seed_analysis().await;
     for (method, uri) in [
         ("GET", format!("/api/v1/analyses/{id}")),
+        ("GET",format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side=head&line=1&column=3")),
+        ("GET","/api/v1/prs/acme/node-client/482/files/symbol?path=src/lib.rs&side=head&line=1&column=3".to_owned()),
         ("GET", format!("/api/v1/analyses/{id}/tour")),
         (
             "GET",
@@ -2457,7 +2562,11 @@ async fn other_tenants_analysis_is_not_found() {
         )
         .await
         .expect("session");
+    let symbol =
+        format!("/api/v1/analyses/{id}/symbol?path=src/rpc/client.rs&side=head&line=95&column=28");
+    assert_eq!(h.get(&symbol).await.0, StatusCode::OK);
     for (method, uri) in [
+        ("GET", symbol),
         ("GET", format!("/api/v1/analyses/{id}")),
         ("GET", format!("/api/v1/analyses/{id}/tour")),
         (

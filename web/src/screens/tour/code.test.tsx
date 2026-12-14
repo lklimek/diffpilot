@@ -4,10 +4,13 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
+import fileSeed from "../../mocks/files-482.json";
+import { seedFor } from "../../mocks/fixtures";
 import { startMockServer } from "../../__tests__/screen";
-import type { LinesResponse, RangeQuery } from "../../api/generated/types";
+import type { AnalysisSummary, FilesResponse, LinesResponse, RangeQuery } from "../../api/generated/types";
 import {
   ChunkedCode,
+  DiffCode,
   FileDiffCode,
   MAX_RANGE_LINES,
   RangeCode,
@@ -181,4 +184,47 @@ describe("the line being commented on", () => {
     expect(within(a).getByText(/commenting on this line/)).toBeInTheDocument();
     expect(within(b).queryByText(/commenting on this line/)).toBeNull();
   });
+});
+
+it("looks up the base Rust path of a rename using its UTF-8 byte column", async () => {
+  const { pr, id } = seedFor("default", "analysis") as AnalysisSummary;
+  const { files } = fileSeed as FilesResponse;
+  const file = { ...files[0]!, path: "new.txt", old_path: "old.rs" };
+  const seen: URLSearchParams[] = [];
+  server.use(
+    http.get("/api/v1/analyses/:id/diff", () =>
+      HttpResponse.json({
+        path: file.path,
+        side: "head",
+        hunks: [
+          {
+            header: "@@ -7 +8 @@",
+            lines: [
+              { kind: "removed", old_line: 7, new_line: null, text: "/* Ł */ old();", eol: null },
+              { kind: "added", old_line: null, new_line: 8, text: "new();", eol: null },
+            ],
+          },
+        ],
+      }),
+    ),
+    http.get("/api/v1/analyses/:id/symbol", ({ request }) => {
+      seen.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ commit: pr.base_sha, repository: pr.repo, precise: false, candidates: [] });
+    }),
+  );
+  show(
+    <DiffCode
+      comments={{ ...ctx(), pr, files: [file] }}
+      revision={id}
+      query={{ path: file.path, side: "head", from: 8, to: 8 }}
+    />,
+  );
+  const old = await screen.findByRole("button", { name: "Inspect old" });
+  expect(screen.queryByRole("button", { name: "Inspect new" })).toBeNull();
+  old.focus();
+  await userEvent.keyboard("{Enter}");
+  await screen.findByText(/no .*definition/i);
+  expect(seen.map((q) => [q.get("path"), q.get("side"), q.get("line"), q.get("column")])).toEqual([
+    ["old.rs", "base", "7", "9"],
+  ]);
 });

@@ -36,6 +36,9 @@ pub enum LinesError {
     /// The pre-pass lists the file side as never rendered (generated or binary).
     #[error("the file is not rendered")]
     NotRendered,
+    /// The source resolver could not finish within its admitted work budget.
+    #[error("Rust definition search exceeded its processing budget")]
+    SymbolBudget,
     /// The pre-pass could not be computed or read.
     #[error("the pre-pass is not available")]
     Prepass(#[from] PrepassRunError),

@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ManualSymbolQuery",
+  "description": "A position bound to both commits of a manual review.",
+  "type": "object",
+  "properties": {
+    "base_sha": {
+      "description": "Displayed merge base.",
+      "$ref": "#/$defs/CommitSha"
+    },
+    "head_sha": {
+      "description": "Displayed PR head.",
+      "$ref": "#/$defs/CommitSha"
+    },
+    "path": {
+      "description": "Repository-relative path on the displayed side.",
+      "type": "string"
+    },
+    "side": {
+      "description": "Revision of the displayed row.",
+      "$ref": "#/$defs/LineSide"
+    },
+    "line": {
+      "description": "One-based source line.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "column": {
+      "description": "Zero-based UTF-8 byte column.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "base_sha",
+    "head_sha",
+    "path",
+    "side",
+    "line",
+    "column"
+  ],
+  "$defs": {
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    },
+    "LineSide": {
+      "description": "Commit a line number refers to. Head is the common case (final code); base only for code that no longer\nexists at the head commit (a deleted file, an emptied file, removed lines without a head line to anchor to).",
+      "oneOf": [
+        {
+          "description": "Lines of the head commit.",
+          "type": "string",
+          "const": "head"
+        },
+        {
+          "description": "Lines of the base commit (removed code).",
+          "type": "string",
+          "const": "base"
+        }
+      ]
+    }
+  }
+}

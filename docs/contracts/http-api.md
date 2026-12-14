@@ -125,6 +125,49 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   can wait for Initial analysis. A per-flow selection overrides that reader's all-flows choice. Withdrawing
   a selection affects unclaimed jobs only after other readers' and Watch requests are checked. Starts and
   withdrawals use the same runner queue and admission controls as their section actions.
+- **Rust definitions** are available on demand at `GET /api/v1/analyses/{id}/symbol` and
+  `GET /api/v1/prs/{owner}/{name}/{number}/files/symbol`. Both accept `path`, `side`, a one-based `line`
+  and zero-based UTF-8 byte `column`. The manual route also checks the displayed `base_sha` and `head_sha`.
+  The response identifies the commit and the sorted source candidates with qualified names, exact positions,
+  signatures, outer Rustdoc and Files visibility. An empty set means unresolved. A single candidate permits
+  direct navigation only when `precise` is true. Source Markdown is untrusted. Legacy or deleted head
+  repositories may be absent, in which case the UI links through the base repository at the same commit.
+  An authenticated lookup reads at most 1 MiB per file plus 2 MiB of related modules. Two lookups may run
+  concurrently. The resolver builds one Rust syntax tree at a time. An admitted operation holds its
+  slot through completion if its reader disconnects.
+  Concurrent requests for the same analysis revision share preparation. The application retains the
+  changed Rust paths and their visibility for the four most recently inspected analysis or manual revisions.
+  Opening the manual file list alone does not occupy a navigation entry.
+  After 60 seconds Manual Files verifies the PR again with the reader's GitHub credentials. A verified
+  matching tenant, PR, repository, base tip and head can join an in-flight preparation or reuse cached
+  visibility without another diff. PR metadata still comes from the current admission.
+  Cold preparation uses the normal diff limits (64 MiB output and 120 seconds) and up to 128 MiB of
+  blob reads when the prepass is missing. Only the elected manual preparation reserves a worker.
+  It returns 503 if a worker is unavailable for 60 seconds.
+  The resolver caches completed searches by mirror, commit and position. Both routes omit hidden
+  definitions, including their signatures and Rustdoc. Parsing and semantic traversal share two
+  seconds of processing time across source files, up to 240,000 work units and a semantic depth limit
+  of 48. Time waiting for Git or parser admission between phases does not consume that processing
+  budget. If candidate verification exhausts that budget, the route returns 503 and a later request
+  can retry the same position.
+  Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
+  supported, including simple block-local type aliases. An associated call matches the implementation
+  owner resolved in the implementation's own scope. Dot calls require a declared self receiver. A direct target requires the receiver
+  expression type to match the inherent method's receiver. Automatic borrowing or dereferencing may
+  bring an uninspected trait into play, so such methods remain possible targets. Destructured
+  bindings need independent evidence of the field's type. A disabled local shadow is skipped.
+  A conditional shadow and its fallback must agree on the receiver for a direct jump.
+  An unconstrained inherent impl covering every type parameter of a proven, non-defaulted type
+  can resolve directly, including through `Self`. Trait dispatch, generic specialization and implementations
+  outside the inspected modules can remain unresolved. Direct declarations take precedence over a
+  wildcard in the same scope. Known inactive definitions are omitted. Alternative feature-gated
+  declarations can appear as possible destinations. A derive-only conditional attribute keeps its
+  declaration eligible. Conditional module edges, a nearer wildcard, macros,
+  external crates, custom module paths and unknown types can leave a call unresolved.
+  Hover over a callable in Files or Flows, including visible removed lines and the classic diff, for its
+  signature and documentation. Ctrl/Cmd-click opens its
+  definition in a new tab. From the code region or a line action, F2 focuses its first symbol. Left and
+  Right move between symbols. Enter requests details, and Enter again focuses the first candidate link.
 - **Ranges** (`lines`, `diff`): query `path`, `side` (`head` | `base`), `from`, `to`; `1 ≤ from ≤ to`,
   `to − from + 1 ≤ RangeQuery::MAX_LINES` (2000) else `range_too_large`; `to` is clamped to the file. The API
   never serves whole files (brief §7). `side=base` serves the base commit (deleted or emptied files, removed

@@ -32,6 +32,9 @@ import { FLAG_LOOK, strongestFlag } from "../flag/flags";
 import { CHANGE_LOOK, changeLineText, flagBar, REMARK_LOOK } from "./changeLook";
 import { foldRuns, type Piece } from "./fold";
 import { buildSegments, type Segment, type Row } from "./rows";
+import { RUST_SYMBOL_KEYS } from "../help/shortcuts";
+import { rustSymbolRows } from "./rustSymbolCode";
+import { SymbolText, type SymbolLookup } from "./Symbols";
 import { CodeText, useTokens } from "./tokens";
 import { hiddenLines } from "./visibility";
 import { LineGithub, type LineGithubLink } from "./LineGithub";
@@ -57,6 +60,7 @@ export interface CodeViewProps {
   /** Reveal this line when this range opens, without stealing keyboard focus. */
   revealLine?: number;
   githubLine?: LineGithubLink;
+  symbolLookup?: SymbolLookup;
   /** Client-loaded context rendered in the same grid as the step's lines. */
   before?: readonly { lines: LinesResponse; kind: "expanded" | "leading" }[];
   after?: readonly { lines: LinesResponse; kind: "expanded" | "leading" }[];
@@ -178,6 +182,8 @@ interface LineContext {
   touchKey: string | null;
   onTouchLine: (key: string) => void;
   githubLine?: LineGithubLink;
+  symbolLookup?: SymbolLookup;
+  symbolRows?: ReadonlyMap<string, string>;
   onLineAction?: (target: CommentTarget, how: { extend: boolean }) => void;
   onAskLine?: (target: CommentTarget) => void;
   askStatus?: AskStatusAtLine;
@@ -417,7 +423,18 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
           )}
         </span>
         <code className="pr-4 whitespace-pre">
-          <CodeText text={text} tokens={tokens} />
+          {ctx.symbolLookup ? (
+            <SymbolText
+              code={ctx.symbolRows?.get(key)}
+              text={text}
+              tokens={tokens}
+              side={side}
+              line={line}
+              lookup={ctx.symbolLookup}
+            />
+          ) : (
+            <CodeText text={text} tokens={tokens} />
+          )}
           {commenting && (
             <span className="ml-2.5 font-sans text-[11.5px] font-bold text-accent">
               ✎ commenting on this line
@@ -723,6 +740,27 @@ export function AskLineButton({
 // Arrow keys, Home and End move between line actions (comment, or Ask): one tab stop for all lines.
 export function moveLineFocus(event: KeyboardEvent<HTMLElement>) {
   const target = event.target as HTMLElement;
+  const view = event.currentTarget;
+  if (
+    event.key === "F2" &&
+    view.contains(target) &&
+    !target.closest("input,textarea,[contenteditable=true]")
+  ) {
+    const scope = target.closest("[data-line],[data-diff-line]") ?? view;
+    const first = scope.querySelector<HTMLElement>("[data-rust-symbol]");
+    if (first) {
+      event.preventDefault();
+      first.focus();
+    }
+    return;
+  }
+  if (target.hasAttribute("data-rust-symbol") && ["ArrowRight", "ArrowLeft"].includes(event.key)) {
+    const symbols = [...view.querySelectorAll<HTMLElement>("[data-rust-symbol]")];
+    const next = symbols.indexOf(target) + (event.key === "ArrowRight" ? 1 : -1);
+    event.preventDefault();
+    symbols[next]?.focus();
+    return;
+  }
   const kind =
     "lineAction" in target.dataset
       ? "[data-line-action]"
@@ -751,6 +789,7 @@ export function CodeView({
   hideContextChanges = true,
   revealLine,
   githubLine,
+  symbolLookup,
   before = NO_CONTEXT,
   after = NO_CONTEXT,
   beforeControl,
@@ -830,6 +869,19 @@ export function CodeView({
       ...after.map((range) => range.lines.lines),
     ],
     [lines, before, after],
+  );
+  const symbolRows = useMemo(
+    () =>
+      symbolLookup &&
+      rustSymbolRows(
+        [
+          lines,
+          ...before.map((r) => r.lines),
+          ...after.map((r) => r.lines),
+          ...lines.deleted.map((b) => ({ side: "base" as const, from: b.base_start, lines: b.lines })),
+        ].filter((r) => symbolLookup.supports?.(r.side) !== false),
+      ),
+    [symbolLookup, lines, before, after],
   );
   const fragmentTokens = useTokens(highlight, lines.path, fragments);
   const tokens = fragmentTokens?.[0];
@@ -949,6 +1001,8 @@ export function CodeView({
     touchKey,
     onTouchLine: setTouchKey,
     githubLine,
+    symbolLookup,
+    symbolRows,
     onShowInInspector,
     onAskRemark,
     unrated: band === null,
@@ -1112,6 +1166,8 @@ export function CodeView({
       ref={view}
       role="region"
       aria-label={label}
+      aria-description={symbolLookup ? RUST_SYMBOL_KEYS : undefined}
+      aria-keyshortcuts={symbolLookup ? "F2" : undefined}
       tabIndex={0}
       data-kind={kind}
       onKeyDown={moveLineFocus}

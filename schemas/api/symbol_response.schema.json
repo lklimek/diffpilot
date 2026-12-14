@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SymbolResponse",
+  "description": "Source evidence for a symbol, sorted by path, line and column.",
+  "type": "object",
+  "properties": {
+    "commit": {
+      "description": "Commit actually read for all candidates.",
+      "$ref": "#/$defs/CommitSha"
+    },
+    "repository": {
+      "description": "Verified repository for a GitHub permalink. May be missing for old head snapshots.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RepoRef"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "precise": {
+      "description": "False for an untyped receiver or an incomplete candidate set.",
+      "type": "boolean"
+    },
+    "candidates": {
+      "description": "Empty when no callable definition can be confirmed.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SymbolCandidate"
+      }
+    }
+  },
+  "required": [
+    "commit",
+    "precise",
+    "candidates"
+  ],
+  "$defs": {
+    "CommitSha": {
+      "description": "A full 40-character hexadecimal git commit id.",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "A GitHub repository.",
+      "type": "object",
+      "properties": {
+        "owner": {
+          "description": "Owner (user or organisation) login.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Repository name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ]
+    },
+    "SymbolCandidate": {
+      "description": "A definition from the immutable source tree.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Path on the requested revision.",
+          "type": "string"
+        },
+        "line": {
+          "description": "One-based line of the definition name.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "column": {
+          "description": "Zero-based UTF-8 byte column.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "label": {
+          "description": "Qualified name or containing type.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Source signature without the function body.",
+          "type": "string"
+        },
+        "documentation": {
+          "description": "Untrusted source Markdown, empty if undocumented.",
+          "type": "string"
+        },
+        "in_files": {
+          "description": "Whether this review's Files view can render the definition.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "line",
+        "column",
+        "label",
+        "signature",
+        "documentation",
+        "in_files"
+      ]
+    }
+  }
+}

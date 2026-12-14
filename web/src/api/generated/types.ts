@@ -5534,6 +5534,35 @@ from: number,
 to: number, };
 
 /**
+ * A position bound to both commits of a manual review.
+ */
+export type ManualSymbolQuery = {
+/**
+ * Displayed merge base.
+ */
+base_sha: CommitSha,
+/**
+ * Displayed PR head.
+ */
+head_sha: CommitSha,
+/**
+ * Repository-relative path on the displayed side.
+ */
+path: string,
+/**
+ * Revision of the displayed row.
+ */
+side: LineSide,
+/**
+ * One-based source line.
+ */
+line: number,
+/**
+ * Zero-based UTF-8 byte column.
+ */
+column: number, };
+
+/**
  * An internal mark and any subsequent undo, as shown in the decision log.
  */
 export type MarkLogEntry = {
@@ -8780,6 +8809,81 @@ export type SummaryQuery = {
  * List the excluded items (`snapshot.exclusions.items`); without it only their counts are sent.
  */
 excluded?: boolean, };
+
+/**
+ * A definition from the immutable source tree.
+ */
+export type SymbolCandidate = {
+/**
+ * Path on the requested revision.
+ */
+path: string,
+/**
+ * One-based line of the definition name.
+ */
+line: number,
+/**
+ * Zero-based UTF-8 byte column.
+ */
+column: number,
+/**
+ * Qualified name or containing type.
+ */
+label: string,
+/**
+ * Source signature without the function body.
+ */
+signature: string,
+/**
+ * Untrusted source Markdown, empty if undocumented.
+ */
+documentation: string,
+/**
+ * Whether this review's Files view can render the definition.
+ */
+in_files: boolean, };
+
+/**
+ * A position in code from a particular analysis or manual review.
+ */
+export type SymbolQuery = {
+/**
+ * Repository-relative path on the displayed side.
+ */
+path: string,
+/**
+ * Revision of the displayed row.
+ */
+side: LineSide,
+/**
+ * One-based source line.
+ */
+line: number,
+/**
+ * Zero-based UTF-8 byte column.
+ */
+column: number, };
+
+/**
+ * Source evidence for a symbol, sorted by path, line and column.
+ */
+export type SymbolResponse = {
+/**
+ * Commit actually read for all candidates.
+ */
+commit: CommitSha,
+/**
+ * Verified repository for a GitHub permalink. May be missing for old head snapshots.
+ */
+repository: RepoRef | null,
+/**
+ * False for an untyped receiver or an incomplete candidate set.
+ */
+precise: boolean,
+/**
+ * Empty when no callable definition can be confirmed.
+ */
+candidates: Array<SymbolCandidate>, };
 
 /**
  * Immutable thread policy; resend its full configuration on start, fork and resume.

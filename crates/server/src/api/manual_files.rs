@@ -21,6 +21,7 @@ use contracts::api::files::{
 use contracts::api::line_annotations::{
     LineAnnotations, LineAnnotationsQuery, SetLineAnnotationsRequest,
 };
+use contracts::api::navigation::{ManualSymbolQuery, SymbolQuery, SymbolResponse};
 use contracts::api::tour::{GithubThread, ThreadsStatus};
 use contracts::common::{PrRef, RepoRef};
 use contracts::ids::UserId;
@@ -134,6 +135,7 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(GET_PR_FILES.path, get(list))
         .route(GET_PR_FILE_LINES.path, get(code))
+        .route(contracts::routes::GET_PR_SYMBOL.path, get(symbol))
         .route(GET_PR_FILE_DIFF.path, get(diff))
         .route(SET_PR_FILE_VIEWED.path, put(set_viewed))
         .route(GET_PR_PENDING_REVIEW.path, get(pending))
@@ -302,7 +304,8 @@ async fn list(
             review = current;
         }
     }
-    let mut files = files::project_manual(&review.files, &review.prepass);
+    let source = review.source();
+    let mut files = files::project_manual(source.files, source.prepass);
     for file in &mut files {
         file.viewed = viewed.files.get(&file.path).copied();
     }
@@ -332,7 +335,7 @@ async fn set_viewed(
         &state,
         &session.user_id,
         &review.pr,
-        &review.files,
+        review.source().files,
         &request.change.path,
         request.change.viewed,
     )
@@ -512,6 +515,7 @@ async fn range(
         return Err(failure(ManualError::RevisionChanged));
     }
     if !review
+        .source()
         .files
         .iter()
         .any(|file| file.path_on(range.side) == Some(range.path.as_str()))
@@ -545,4 +549,63 @@ async fn diff(
         .await
         .map(Json)
         .map_err(|error| failure(DiffApiError::from(error)))
+}
+
+async fn symbol(
+    State(state): State<AppState>,
+    ScopedReadSession(session): ScopedReadSession,
+    path: PrPath,
+    query: Result<Query<ManualSymbolQuery>, QueryRejection>,
+) -> ResultApi<Json<SymbolResponse>> {
+    let pr = subject(path)?;
+    let Query(query) = query.map_err(|e| failure(AnalysisApiError::from(e)))?;
+    let q = SymbolQuery {
+        path: query.path,
+        side: query.side,
+        line: query.line,
+        column: query.column,
+    };
+    super::lines::check_position(&q).map_err(failure)?;
+    let admitted = state
+        .manual_reviews
+        .admit(&state, &session, &pr)
+        .await
+        .map_err(failure)?;
+    if admitted.pr.head_sha != query.head_sha {
+        return Err(failure(ManualError::RevisionChanged));
+    }
+    let (turn, permit) =
+        crate::pipeline::navigation::reserve_after(admitted.symbol_turn(&state.navigation_views))
+            .await
+            .map_err(|e| failure(AnalysisApiError::from(e)))?;
+    crate::pipeline::navigation::finish(permit.clone(), async move {
+        let view = state
+            .manual_reviews
+            .symbol_view(&state, &admitted, turn)
+            .await
+            .map_err(failure)?;
+        if view.base_sha != query.base_sha {
+            return Err(failure(ManualError::RevisionChanged));
+        }
+        let mut pr = admitted.pr.clone();
+        pr.base_sha = view.base_sha.clone();
+        let repo =
+            super::lines::symbol_repo(&state, &session.tenant_id, admitted.pr_id, &pr, q.side)
+                .await
+                .map_err(failure)?;
+        crate::pipeline::navigation::read(
+            &view.mirror,
+            &pr,
+            &view.visibility,
+            q,
+            repo,
+            true,
+            permit,
+        )
+        .await
+        .map(Json)
+        .map_err(|e| failure(AnalysisApiError::from(e)))
+    })
+    .await
+    .map_err(|e| failure(AnalysisApiError::from(e)))?
 }

@@ -12,6 +12,9 @@ import type {
 import { CommentMarker, CommentPanel, commentsByLine, lineKey, lineName } from "../comment/LineComments";
 import type { Highlight, Token } from "./highlight";
 import { CodeText, useTokens } from "./tokens";
+import { SymbolText, type SymbolLookup } from "./Symbols";
+import { rustSymbolRows } from "./rustSymbolCode";
+import { RUST_SYMBOL_KEYS } from "../help/shortcuts";
 import { CHANGE_LOOK, changeLineText } from "./changeLook";
 import { AskLineButton, moveLineFocus, selectedTarget } from "./CodeView";
 import { LineGithub, type LineGithubLink } from "./LineGithub";
@@ -23,6 +26,7 @@ import type { AskStatusAtLine } from "../ask/lineStatus";
 export interface ClassicDiffProps {
   /** The diff of a range (`GET …/diff`). */
   diff: DiffResponse;
+  symbolLookup?: SymbolLookup;
   githubLine?: LineGithubLink;
   /** Syntax colouring, as in the code view. */
   highlight?: Highlight;
@@ -99,6 +103,9 @@ function ending(line: DiffLine): string | null {
 
 function Hunk({
   hunk,
+  lookup,
+  symbolRows,
+  side,
   tokens,
   comments,
   ask,
@@ -106,6 +113,9 @@ function Hunk({
   relocations,
 }: {
   hunk: DiffHunk;
+  side: LineSide;
+  lookup?: SymbolLookup;
+  symbolRows?: ReadonlyMap<string, string>;
   tokens: Token[][] | undefined;
   comments: Comments;
   ask?: AskLines;
@@ -121,6 +131,9 @@ function Hunk({
         const mine = lineComments(l, comments);
         const open = mine !== null && comments.open.has(mine[0]);
         const at = askRef(l);
+        const symbolSide =
+          l.kind === "context" && l.old_line !== null && l.new_line !== null ? side : at?.side;
+        const symbolLine = symbolSide === "base" ? l.old_line : l.new_line;
         const explanation = at && l.kind !== "context" ? lineAnnotations?.get(at.key) : undefined;
         const askStatus = at ? ask?.status?.(at.side, at.line) : undefined;
         const github = at && ask?.githubLine?.(at.side, at.line, l.kind !== "context");
@@ -188,7 +201,18 @@ function Hunk({
                 <span className="sr-only">{l.kind === "context" ? kind.text : changeLineText(l.kind)}</span>
               </span>
               <code className="pr-4 whitespace-pre">
-                <CodeText text={l.text} tokens={tokens?.[i]} />
+                {lookup && symbolSide && symbolLine !== null ? (
+                  <SymbolText
+                    code={symbolRows?.get(lineKey(symbolSide, symbolLine))}
+                    text={l.text}
+                    tokens={tokens?.[i]}
+                    side={symbolSide}
+                    line={symbolLine}
+                    lookup={lookup}
+                  />
+                ) : (
+                  <CodeText text={l.text} tokens={tokens?.[i]} />
+                )}
                 {eol && <span className="ml-2 font-sans text-[11px] text-muted select-none">({eol})</span>}
                 {l.new_line !== null && relocations?.get(lineKey("head", l.new_line))}
                 {mine && (
@@ -224,6 +248,7 @@ function Hunk({
 /** Classic diff of a range: hunks with old and new line numbers; removed and added lines named for screen readers. */
 export function ClassicDiff({
   diff,
+  symbolLookup,
   githubLine,
   highlight,
   comments = [],
@@ -253,6 +278,17 @@ export function ClassicDiff({
   // One highlight call (one budget) for all hunks.
   const fragments = useMemo(() => diff.hunks.map((h) => h.lines.map((l) => l.text)), [diff]);
   const tokens = useTokens(highlight, diff.path, fragments);
+  const symbolRows = useMemo(() => {
+    if (!symbolLookup) return;
+    return rustSymbolRows(
+      diff.hunks.flatMap((h) =>
+        h.lines.flatMap((l) => [
+          ...(l.old_line === null ? [] : [{ side: "base" as const, from: l.old_line, lines: [l.text] }]),
+          ...(l.new_line === null ? [] : [{ side: "head" as const, from: l.new_line, lines: [l.text] }]),
+        ]),
+      ),
+    );
+  }, [diff, symbolLookup]);
   const keys = diff.hunks.flatMap((h) => h.lines.flatMap((l) => askRef(l)?.key ?? []));
   const ask: AskLines | undefined =
     onAskLine || githubLine || askStatus
@@ -269,6 +305,8 @@ export function ClassicDiff({
     <div
       role="region"
       aria-label={`Classic diff of ${diff.path}`}
+      aria-description={symbolLookup ? RUST_SYMBOL_KEYS : undefined}
+      aria-keyshortcuts={symbolLookup ? "F2" : undefined}
       data-code-path={diff.path}
       tabIndex={0}
       onKeyDown={moveLineFocus}
@@ -280,6 +318,9 @@ export function ClassicDiff({
           <Hunk
             key={hunk.header}
             hunk={hunk}
+            side={diff.side}
+            lookup={symbolLookup}
+            symbolRows={symbolRows}
             tokens={tokens?.[i] ?? undefined}
             comments={shared}
             ask={ask}
