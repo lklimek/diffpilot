@@ -1036,9 +1036,10 @@ POST requires session + CSRF and returns `DeviceLink`; DELETE requires session +
 explicit gateway unlink. Both GET routes require a session; status returns `CredentialStatus`, while link
 polling returns the staged view (an existing usable credential remains usable during replacement).
 Unsupported modes and extra secret/base-URL fields are rejected before contacting the gateway.
-Both views include safe D13 telemetry: gateway link time and observed primary/secondary plan percentage/reset
-windows, plus server-computed payer UTC today/month usage and claimed/running container identities. Missing
-observations remain null. Link polling also returns the current public `challenge` for reload/navigation recovery;
+Both views include gateway link time, the last primary and secondary plan samples, server-computed payer UTC
+today/month usage and claimed/running container identities. Each window exposes `used_percent`, `resets_at`,
+and optional, nullable `window_minutes` and `observed_at` from the same observation. Older gateways may omit
+both new fields. Link polling also returns the current public `challenge` for reload/navigation recovery;
 a read never starts a device flow. See [the approved W6 amendments](containers.md#w6-approved-account-status-and-conditional-settings-amendments).
 
 The server connects through `SR_GATEWAY_ADMIN_URL` and the dedicated credentials scope

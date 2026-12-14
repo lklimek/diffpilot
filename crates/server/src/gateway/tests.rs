@@ -900,11 +900,14 @@ async fn usage_limit_body_and_headers_are_preserved_and_pause_is_stored() {
             ResponseTemplate::new(429)
                 .set_body_json(&body)
                 .insert_header("x-codex-primary-used-percent", "100")
+                .insert_header("x-codex-primary-window-minutes", "300")
+                .insert_header("x-codex-primary-reset-at", reset.to_string())
                 .insert_header("retry-after", "100"),
         )
         .expect(1)
         .mount(&up)
         .await;
+    let before = Timestamp::now();
     let response = call(
         g.model_router(),
         "POST",
@@ -928,6 +931,11 @@ async fn usage_limit_body_and_headers_are_preserved_and_pause_is_stored() {
             .as_second(),
         reset
     );
+    let sample = g.status(&u).await.unwrap().telemetry.primary.unwrap();
+    assert_eq!(sample.used_percent, Some(100.0));
+    assert_eq!(sample.window_minutes, Some(300));
+    assert_eq!(sample.resets_at.map(Timestamp::as_second), Some(reset));
+    assert!((before..=Timestamp::now()).contains(&sample.observed_at.unwrap()));
     g.shutdown().await;
 }
 
@@ -935,6 +943,14 @@ async fn usage_limit_body_and_headers_are_preserved_and_pause_is_stored() {
 async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_only() {
     let (d, up, g, u) = fixture().await;
     seed(&g, &u, bundle(now() + 3600)).await;
+    {
+        let mut tx = g.store.lock(&u).await.unwrap();
+        tx.record.observe_limits(
+            [("x-codex-primary-used-percent".into(), "80".into())].into(),
+            Timestamp::now(),
+        );
+        tx.save().unwrap();
+    }
     Mock::given(path("/api/accounts/deviceauth/usercode"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
             json!({"device_auth_id":"fake-device","user_code":"ABC-FAKE","interval":"1"}),
@@ -1018,6 +1034,7 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
     );
     let linked = g.status(&u).await.unwrap();
     assert!(linked.telemetry.linked_at.is_some());
+    assert!(linked.telemetry.primary.is_none());
     assert!(g.status_view(&u, true).await.unwrap().challenge.is_none());
     let sealed = std::fs::read(g.store.record_path(&u)).expect("sealed");
     assert!(!sealed.windows(12).any(|w| w == b"fake-refresh"));
@@ -2289,21 +2306,10 @@ async fn status_telemetry_uses_only_observed_plan_headers_and_persisted_link_tim
     tx.save().unwrap();
     drop(tx);
     let status = g.status(&u).await.unwrap();
-    assert_eq!(
-        status.telemetry.primary.as_ref().unwrap().used_percent,
-        Some(12.5)
-    );
-    assert_eq!(
-        status
-            .telemetry
-            .primary
-            .as_ref()
-            .unwrap()
-            .resets_at
-            .unwrap()
-            .as_second(),
-        1_790_003_600
-    );
+    let primary = status.telemetry.primary.as_ref().unwrap();
+    assert_eq!(primary.used_percent, Some(12.5));
+    assert_eq!(primary.resets_at.unwrap().as_second(), 1_790_003_600);
+    assert!(primary.observed_at.is_none());
     assert!(status.telemetry.secondary.is_none());
     assert!(status.telemetry.tokens_today.is_none());
     assert!(status.telemetry.live_containers.is_none());
@@ -2311,6 +2317,63 @@ async fn status_telemetry_uses_only_observed_plan_headers_and_persisted_link_tim
     for secret in ["fake-access", "fake-refresh", "fake-id", "fake-account"] {
         assert!(!json.contains(secret));
     }
+}
+
+#[tokio::test]
+async fn plan_samples_keep_each_windows_fields_and_observation_time_together() {
+    let (_dir, _up, g, u) = fixture().await;
+    seed(&g, &u, bundle(now() + 86400)).await;
+    let first = Timestamp::from_second(1_790_000_000).unwrap();
+    let second = Timestamp::from_second(1_790_000_100).unwrap();
+    let mut tx = g.store.lock(&u).await.unwrap();
+    tx.record
+        .limits
+        .insert("x-codex-secondary-used-percent".into(), "10".into());
+    tx.record.observe_limits(
+        [
+            ("x-codex-primary-used-percent".into(), "50".into()),
+            ("x-codex-primary-window-minutes".into(), "300".into()),
+        ]
+        .into(),
+        first,
+    );
+    tx.save().unwrap();
+    drop(tx);
+    let status = g.status(&u).await.unwrap();
+    let primary = status.telemetry.primary.unwrap();
+    assert_eq!(primary.observed_at, Some(first));
+    let legacy = status.telemetry.secondary.unwrap();
+    assert_eq!(legacy.used_percent, Some(10.0));
+    assert_eq!(legacy.observed_at, None);
+
+    let mut tx = g.store.lock(&u).await.unwrap();
+    tx.record.observe_limits(
+        [
+            ("x-codex-secondary-used-percent".into(), "25".into()),
+            ("x-codex-secondary-window-minutes".into(), "10080".into()),
+        ]
+        .into(),
+        second,
+    );
+    tx.save().unwrap();
+    drop(tx);
+    let status = g.status(&u).await.unwrap();
+    assert_eq!(status.telemetry.primary, Some(primary));
+    let secondary = status.telemetry.secondary.unwrap();
+    assert_eq!(secondary.observed_at, Some(second));
+    assert_eq!(secondary.window_minutes, Some(10080));
+
+    let mut tx = g.store.lock(&u).await.unwrap();
+    tx.record.observe_limits(
+        [("x-codex-primary-used-percent".into(), "70".into())].into(),
+        second,
+    );
+    tx.save().unwrap();
+    drop(tx);
+    let sample = g.status(&u).await.unwrap().telemetry.primary.unwrap();
+    assert_eq!(sample.used_percent, Some(70.0));
+    assert_eq!(sample.observed_at, Some(second));
+    assert_eq!(sample.window_minutes, None);
 }
 
 #[tokio::test]

@@ -1,14 +1,18 @@
 //! Fixed CLI-compatible device linking, bounded refresh and explicit unlink.
 
-use super::{Error, Gateway, now};
+use super::{Error, Gateway, now, store::Record};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::{
-    gateway::{CredentialMode, CredentialState, CredentialStatus, DeviceLink, RelinkReason},
+    gateway::{
+        CredentialMode, CredentialState, CredentialStatus, DeviceLink, PlanUsage, RelinkReason,
+    },
     ids::UserId,
+    time::Timestamp,
 };
 use secrecy::{ExposeSecret, SecretString, zeroize::Zeroize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub(super) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const VERIFY_URL: &str = "https://auth.openai.com/codex/device";
@@ -111,8 +115,8 @@ impl Gateway {
                 linked_at: r
                     .linked_at
                     .and_then(contracts::time::Timestamp::from_second),
-                primary: plan_usage(&r.limits, "primary"),
-                secondary: plan_usage(&r.limits, "secondary"),
+                primary: r.plan_window("primary"),
+                secondary: r.plan_window("secondary"),
                 ..Default::default()
             },
             challenge: (staged && linking).then(|| r.challenge.clone()).flatten(),
@@ -315,7 +319,7 @@ impl Gateway {
                     tx.record.bundle = Some(bundle);
                     tx.record.linked_at = Some(now());
                     tx.record.challenge = None;
-                    tx.record.limits.clear();
+                    tx.record.clear_limits();
                     tx.record.resets_at = None;
                     tx.record.reason = None;
                     tx.record.inflight = false;
@@ -353,7 +357,7 @@ impl Gateway {
         tx.record.link_attempt = None;
         tx.record.challenge = None;
         tx.record.linked_at = None;
-        tx.record.limits.clear();
+        tx.record.clear_limits();
         for (id, key) in tx.record.keys.iter_mut().filter(|(_, key)| !key.revoked) {
             key.revoked = true;
             self.store.retire_key(id)?;
@@ -704,10 +708,41 @@ fn expiry(value: &Value, access: &str) -> Option<(i64, Option<i64>)> {
     Some((expires_at, earliest_refresh_at))
 }
 
+impl Record {
+    fn plan_window(&self, window: &str) -> Option<PlanUsage> {
+        self.plan_windows.get(window).cloned().or_else(|| {
+            // Records written before observation timestamps retain their raw header sample.
+            plan_usage(&self.limits, window, None)
+        })
+    }
+
+    fn clear_limits(&mut self) {
+        self.limits.clear();
+        self.plan_windows.clear();
+    }
+
+    pub(super) fn observe_limits(&mut self, limits: BTreeMap<String, String>, at: Timestamp) {
+        for window in ["primary", "secondary"] {
+            let previous = self.plan_window(window);
+            let current = plan_usage(&limits, window, Some(at)).filter(|_| {
+                previous
+                    .as_ref()
+                    .and_then(|p| p.observed_at)
+                    .is_none_or(|t| t <= at)
+            });
+            if let Some(sample) = current.or(previous) {
+                self.plan_windows.insert(window.to_owned(), sample);
+            }
+        }
+        self.limits = limits;
+    }
+}
+
 fn plan_usage(
-    limits: &std::collections::BTreeMap<String, String>,
+    limits: &BTreeMap<String, String>,
     window: &str,
-) -> Option<contracts::gateway::PlanUsage> {
+    observed_at: Option<Timestamp>,
+) -> Option<PlanUsage> {
     let used_percent = limits
         .get(&format!("x-codex-{window}-used-percent"))
         .and_then(|v| v.parse::<f64>().ok())
@@ -716,8 +751,14 @@ fn plan_usage(
         .get(&format!("x-codex-{window}-reset-at"))
         .and_then(|v| v.parse().ok())
         .and_then(contracts::time::Timestamp::from_second);
-    (used_percent.is_some() || resets_at.is_some()).then_some(contracts::gateway::PlanUsage {
+    let window_minutes = limits
+        .get(&format!("x-codex-{window}-window-minutes"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|minutes| *minutes > 0);
+    (used_percent.is_some() || resets_at.is_some()).then_some(PlanUsage {
         used_percent,
         resets_at,
+        window_minutes,
+        observed_at,
     })
 }

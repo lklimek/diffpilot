@@ -257,8 +257,10 @@ model repair. Flow tests pin both strict-schema and relink failures to a single 
 
 Coordinator-approved D13 completion (2026-11-24): `CredentialStatus.telemetry` is secret-free. The gateway
 reports `linked_at` only after committing the current link (refresh never changes it), and primary/secondary
-`used_percent` and `resets_at` only from observed `x-codex-{primary,secondary}-{used-percent,reset-at}` headers.
-Missing observations remain null; Settings says “not reported yet”. Relinking clears old plan observations.
+`used_percent`, `resets_at` and optional `window_minutes` from the matching response headers
+(`x-codex-{primary,secondary}-{used-percent,reset-at,window-minutes}`). Each window retains one response's
+fields together with its gateway receipt time (`observed_at`). A response without that window preserves its
+last sample. Missing fields are nullable. Older records have no observation time. Relinking clears both windows.
 No probe, login, refresh or token export is used to populate telemetry.
 
 The server adds `tokens_today` and `tokens_month` for the signed-in payer across memberships, using UTC calendar

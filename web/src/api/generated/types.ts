@@ -6320,7 +6320,15 @@ used_percent: number | null,
 /**
  * Absolute reset time supplied by the backend.
  */
-resets_at: string | null, };
+resets_at: string | null,
+/**
+ * Duration in minutes reported for this window.
+ */
+window_minutes?: number | null,
+/**
+ * Gateway receipt time of this window's response headers.
+ */
+observed_at?: string | null, };
 
 /**
  * An effect a decision would get ("What happens next", the confirmation list); not stored.
