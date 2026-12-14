@@ -929,17 +929,18 @@ mod tests {
 
     #[test]
     fn complete_q2_repository_transition_fences_unqueried_old_siblings() {
-        for (id, name, class, signed, changes) in [
-            (88, "Acme/Wallet", "PRIVATE", None, true),
-            (42, "Acme/Wallet", "INTERNAL", Some(42), true),
-            (42, "Acme/Renamed", "PRIVATE", Some(42), true),
-            (42, "Acme/Renamed", "PRIVATE", None, true),
-            (42, "Acme/Renamed", "PUBLIC", None, true),
-            (77, "Acme/Unrelated", "PRIVATE", None, false),
-            (42, "Acme/Wallet", "PRIVATE", None, false),
-            (88, "Acme/Wallet", "PRIVATE", Some(42), false),
-            (88, "Acme/Wallet", "PRIVATE", Some(88), true),
-            (88, "Acme/Unrelated", "PRIVATE", Some(88), false),
+        for (id, name, class, private, signed, changes) in [
+            (88, "Acme/Wallet", "PRIVATE", true, None, true),
+            (42, "Acme/Wallet", "INTERNAL", false, Some(42), true),
+            (42, "Acme/Wallet", "INTERNAL", true, Some(42), true),
+            (42, "Acme/Renamed", "PRIVATE", true, Some(42), true),
+            (42, "Acme/Renamed", "PRIVATE", true, None, true),
+            (42, "Acme/Renamed", "PUBLIC", false, None, true),
+            (77, "Acme/Unrelated", "PRIVATE", true, None, false),
+            (42, "Acme/Wallet", "PRIVATE", true, None, false),
+            (88, "Acme/Wallet", "PRIVATE", true, Some(42), false),
+            (88, "Acme/Wallet", "PRIVATE", true, Some(88), true),
+            (88, "Acme/Unrelated", "PRIVATE", true, Some(88), false),
         ] {
             let a = ItemRef::parse("Acme/Wallet", 1).unwrap();
             let b = ItemRef::parse("Acme/Wallet", 2).unwrap();
@@ -959,7 +960,7 @@ mod tests {
                     .insert((repo_name(&lookup.repo).to_ascii_lowercase(), 2), signed);
             }
             let data = json!({"pullRequest":{"number":2,"baseRepository":{"nameWithOwner":name,
-                "fullDatabaseId":id,"visibility":class,"isPrivate":class=="PRIVATE"}}});
+                "fullDatabaseId":id,"visibility":class,"isPrivate":private}}});
             let mut receipt = Receipt::default();
             bindings.observe(
                 (1, Some(12), 2),
@@ -995,6 +996,38 @@ mod tests {
                     Some(13)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn partial_privacy_observation_preserves_an_internal_identity() {
+        let item = ItemRef::new("Acme", "Wallet", 100).unwrap();
+        for (class, visibility, private, changes) in [
+            ("INTERNAL", None, false, false),
+            ("INTERNAL", None, true, false),
+            ("INTERNAL", Some("INTERNAL"), false, false),
+            ("INTERNAL", Some("INTERNAL"), true, false),
+            ("PUBLIC", None, true, true),
+            ("PRIVATE", None, false, true),
+        ] {
+            let mut bindings = Bindings::default();
+            bindings.bind(&item, 42, Some(class), None);
+            let mut receipt = Receipt::default();
+            bindings.observe(
+                (1, None, 2),
+                &item.repo,
+                None,
+                &json!({"id":"node", "nameWithOwner":"Acme/Wallet", "visibility":visibility, "isPrivate":private}),
+                Evidence::Complete,
+                &mut receipt,
+            );
+            assert_eq!(
+                receipt
+                    .denied
+                    .contains(&PrivateSource::Repository(42).marker()),
+                changes,
+                "{class} {visibility:?} {private}"
+            );
         }
     }
 

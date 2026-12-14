@@ -891,15 +891,16 @@ async fn invalid_logins_and_repositories_never_reach_a_search() {
 async fn public_catalogue_requires_matching_identity_and_visibility_on_the_catalogue_read() {
     let server = MockServer::start().await;
     let client = mock_client(&server);
-    for (visibility, name, id, next, ok) in [
-        ("PUBLIC", "acme/app", 41, false, true),
-        ("PRIVATE", "acme/app", 41, false, false),
-        ("INTERNAL", "acme/app", 41, false, false),
-        ("PUBLIC", "acme/redirect", 41, false, false),
-        ("PUBLIC", "acme/app", 99, false, false),
-        ("PUBLIC", "acme/app", 41, true, false),
+    for (visibility, private, name, id, next, ok) in [
+        ("PUBLIC", false, "acme/app", 41, false, true),
+        ("PRIVATE", true, "acme/app", 41, false, false),
+        ("INTERNAL", false, "acme/app", 41, false, false),
+        ("INTERNAL", true, "acme/app", 41, false, false),
+        ("PUBLIC", false, "acme/redirect", 41, false, false),
+        ("PUBLIC", false, "acme/app", 99, false, false),
+        ("PUBLIC", false, "acme/app", 41, true, false),
     ] {
-        let source = json!({"nameWithOwner":name,"fullDatabaseId":id,"visibility":visibility,"isPrivate":visibility=="PRIVATE",
+        let source = json!({"nameWithOwner":name,"fullDatabaseId":id,"visibility":visibility,"isPrivate":private,
             "releases":{"pageInfo":{"hasNextPage":next},"nodes":[{"tagName":"stable","isDraft":false,"isPrerelease":false},{"tagName":"draft","isDraft":true,"isPrerelease":false}]},
             "milestones":{"pageInfo":{"hasNextPage":false},"nodes":[{"title":"shipping"}]}});
         let _only = Mock::given(method("POST"))
@@ -1269,6 +1270,53 @@ async fn q2_reports_only_explicit_source_scoped_absences() {
         [rows[0].clone(), rows[1].clone(), rows[3].clone()]
     );
     assert_eq!(read.into_result().unwrap().notes.len(), rows.len());
+}
+
+#[tokio::test]
+async fn physical_observers_do_not_accumulate_raw_q2_payloads() {
+    let mock = MockServer::start().await;
+    let payload = "x".repeat(32 * 1024);
+    let response = json!({"data":{"a0":{"pullRequest":{"body":payload}}}});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .mount(&mock)
+        .await;
+    let client = mock_client(&mock);
+    let rows = [0, 1, 2, 3];
+    let item = ItemRef::new("acme", "app", 1).unwrap();
+    let query = |_: &i32| super::access::Field::pull(&item, "body");
+    let observed = AtomicUsize::new(0);
+    let answers = client
+        .batched_observing(
+            &rows,
+            1,
+            super::details::PULL_FRAGMENT,
+            query,
+            |_, lookup| {
+                if let super::batch::Lookup::Value { value, .. } = lookup {
+                    observed.fetch_add(
+                        value["pullRequest"]["body"].as_str().unwrap().len(),
+                        Ordering::SeqCst,
+                    );
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(observed.load(Ordering::SeqCst), 4 * payload.len());
+    assert_eq!(
+        std::mem::size_of_val(answers.resolved.as_slice()),
+        0,
+        "aggregate only the observer's zero-sized result"
+    );
+    let raw = client.batched(&rows, 1, "", query).await.unwrap();
+    assert_eq!(
+        raw.resolved
+            .iter()
+            .map(|(_, v)| v["pullRequest"]["body"].as_str().unwrap().len())
+            .sum::<usize>(),
+        4 * payload.len()
+    );
 }
 
 #[tokio::test]
