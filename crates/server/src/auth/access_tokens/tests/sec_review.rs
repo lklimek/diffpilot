@@ -7,7 +7,7 @@ use contracts::ids::JobId;
 use contracts::job::protocol::{ClaimRequest, ClaimResponse};
 use contracts::job::spec::JobPriority;
 use contracts::time::Timestamp;
-use db::repo::analyses::testing::{judge_spec, seed_ranking_refresh};
+use db::repo::analyses::testing::{reserved_judge_spec, seed_ranking_refresh};
 use db::repo::jobs::JobStage;
 
 use super::*;
@@ -19,7 +19,9 @@ async fn claimed_job_token(state: &AppState) -> String {
     state
         .executor
         .submit(JobRequest {
-            spec: judge_spec(refresh),
+            spec: reserved_judge_spec(&state.db, refresh)
+                .await
+                .expect("reserved judge job"),
             priority: JobPriority::Interactive,
             stage: JobStage::Judge { refresh, batch: 1 },
             generation: 0,

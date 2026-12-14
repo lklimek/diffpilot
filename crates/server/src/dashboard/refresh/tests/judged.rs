@@ -88,14 +88,14 @@ fn serve_with(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let now = Timestamp::now();
+            let now = state.dashboard.now();
             let job = state
                 .db
                 .jobs()
                 .claim(ClaimParams {
                     payer_ids: &[CREDENTIAL_ID.to_owned()],
                     job_token_hash: b"hash",
-                    lease_until: now + SignedDuration::from_hours(1),
+                    lease_until: Timestamp::now() + SignedDuration::from_hours(1),
                     now,
                 })
                 .await

@@ -23,8 +23,10 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transaction};
 
 mod shared;
-pub(super) use shared::PendingDenials;
-pub use shared::{PrivateImport, PrivateProof, PrivateSource, Publication, SharedPrAssessment};
+pub(super) use shared::{PendingDenials, reserved_sources_current};
+pub use shared::{
+    PrivateImport, PrivateProof, PrivateSource, PublicProof, Publication, SharedPrAssessment,
+};
 
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
 use super::{Db, write_tx};
@@ -325,6 +327,7 @@ pub struct SendCaps {
 /// Reader generation, target markers, and proof deadline check at write admission.
 pub type SendProof<'a> = (
     &'a std::collections::BTreeMap<i64, Vec<String>>,
+    Option<Timestamp>,
     &'a (dyn Fn() -> bool + Sync),
 );
 
@@ -1353,17 +1356,11 @@ impl Dashboard<'_> {
         let Some(sent) = current else {
             return Ok(SendReservation::Stale);
         };
-        if let Some((groups, unexpired)) = send.private_sources {
-            for (floor, keys) in groups {
-                if !shared::sources_current(&mut tx, self.pending, tenant_id, user_id, *floor, keys)
-                    .await?
-                {
-                    return Ok(SendReservation::SourcesChanged);
-                }
-            }
-            if !unexpired() {
-                return Ok(SendReservation::SourcesChanged);
-            }
+        if let Some((groups, _, unexpired)) = send.private_sources
+            && (!shared::groups_current(&mut tx, self.pending, tenant_id, user_id, groups).await?
+                || !unexpired())
+        {
+            return Ok(SendReservation::SourcesChanged);
         }
         let items = i64::from(send.items);
         if caps
@@ -1377,8 +1374,8 @@ impl Dashboard<'_> {
             return Ok(SendReservation::OverDailyCap);
         }
         sqlx::query(
-            "INSERT INTO dashboard_sends (tenant_id, user_id, refresh_id, attempt, items, job_id, sent_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO dashboard_sends (tenant_id, user_id, refresh_id, attempt, items, job_id, sent_at, source_proof)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(tenant_id)
         .bind(user_id)
@@ -1387,6 +1384,7 @@ impl Dashboard<'_> {
         .bind(items)
         .bind(send.job_id.to_string())
         .bind(ts(send.sent_at))
+        .bind(serde_json::to_string(&send.private_sources.map(|(groups, expiry, _)| (groups, expiry)))?)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1563,7 +1561,19 @@ impl Dashboard<'_> {
         let update =
             ranking_update(&mut tx, tenant_id, user_id, id, attempt, write.counts, rows).await?;
         if update == RankingUpdate::Applied {
-            shared::save(self.pending, &mut tx, tenant_id, user_id, write.shared, now).await?;
+            let public_batch = write.shared.iter().any(|a| a.family.starts_with("public-"));
+            let admitted = if public_batch {
+                if let Some(job) = write.judgements.first().and_then(|j| j.job_id) {
+                    reserved_sources_current(&mut tx, self.pending, job, &now, true).await?
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if admitted {
+                shared::save(self.pending, &mut tx, tenant_id, user_id, write.shared, now).await?;
+            }
             for judgement in write.judgements {
                 upsert_judgement(&mut tx, tenant_id, user_id, judgement).await?;
             }
@@ -4090,6 +4100,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_denial_blocks_public_projection_and_import_of_an_earlier_lookup() {
+        let db = db().await;
+        let dash = db.dashboard();
+        let mut row = judgement(1, "public-v3-synthetic", at(0));
+        row.item_key = ItemKey::parse("acme~pr~pr~1").unwrap();
+        let source = SharedPrAssessment {
+            version: Default::default(),
+            item_key: row.item_key.clone(),
+            family: row.input_fingerprint.clone(),
+            variant: "en".into(),
+            body: row.body.clone(),
+            model: row.model.clone(),
+            judged_at: at(0),
+        };
+        let mut tx = write_tx(&db.pool).await.unwrap();
+        shared::save(
+            &db.pending_denials,
+            &mut tx,
+            T,
+            "u1",
+            std::slice::from_ref(&source),
+            || at(1),
+        )
+        .await
+        .unwrap();
+        upsert_judgement(&mut tx, T, "u2", &row).await.unwrap();
+        tx.commit().await.unwrap();
+        let proof = PublicProof {
+            generation: 0,
+            repository: Some(42),
+        };
+        let keys = [(&source.item_key, source.family.as_str(), Some(proof))];
+        let version = dash.shared_pr_assessments(T, "u2", &keys).await.unwrap()[0].version;
+        let held = write_tx(&db.pool).await.unwrap();
+        let writer = db.queue_source_denials(T, "u2", [PrivateSource::Pull(42, 1).marker()].into());
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        held.commit().await.unwrap();
+        assert!(
+            dash.shared_pr_assessments(T, "u2", &keys)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut replacement = row.clone();
+        replacement.job_id = None;
+        assert!(
+            dash.import_assessments(T, "u2", None, &[(version, replacement)], || at(2))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            dash.judgements(T, "u2", std::slice::from_ref(&source.item_key))
+                .await
+                .unwrap(),
+            [row]
+        );
+    }
+
+    #[tokio::test]
     async fn private_writes_require_current_publication_evidence_after_sqlite_admission() {
         let dir = tempfile::tempdir().unwrap();
         let db = file_backed(dir.path()).await.unwrap();
@@ -4113,6 +4184,7 @@ mod tests {
             version: Publication {
                 id: 0,
                 proof: Some(proof),
+                ..Default::default()
             },
             item_key: row.item_key.clone(),
             family: row.input_fingerprint.clone(),
@@ -4142,6 +4214,7 @@ mod tests {
         let version = Publication {
             id: current,
             proof: Some(proof),
+            ..Default::default()
         };
         let rows = [(version, row.clone())];
         let time = std::cell::Cell::new(at(9));
@@ -4149,7 +4222,7 @@ mod tests {
         let unexpired = || valid.load(std::sync::atomic::Ordering::SeqCst);
         let markers = [(0, vec![PrivateSource::Pull(42, 1).marker()])].into();
         let guarded = JudgeSend {
-            private_sources: Some((&markers, &unexpired)),
+            private_sources: Some((&markers, None, &unexpired)),
             ..send(1, at(9), at(0))
         };
         let held = write_tx(&db.pool).await.unwrap();
@@ -4200,7 +4273,7 @@ mod tests {
         let independent = PrivateSource::Pull(99, 1).marker();
         let groups = [(floor, vec![marker.clone()]), (0, vec![independent])].into();
         let grant = JudgeSend {
-            private_sources: Some((&groups, &|| true)),
+            private_sources: Some((&groups, None, &|| true)),
             ..send(2, at(9), at(0))
         };
         let held = write_tx(&db.pool).await.unwrap();
@@ -4237,6 +4310,7 @@ mod tests {
                     generation,
                     ..proof
                 }),
+                ..Default::default()
             };
             !dash
                 .import_assessments(tenant, user, None, &[(version, row.clone())], || at(1))

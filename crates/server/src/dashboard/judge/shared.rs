@@ -18,7 +18,7 @@ use contracts::{
 use db::{
     error::DbError,
     repo::dashboard::{
-        PrivateProof, Publication, SharedPrAssessment, StoredJudgement, TargetProof,
+        PrivateProof, PublicProof, Publication, SharedPrAssessment, StoredJudgement, TargetProof,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ pub(super) struct Neutral {
     pub model: ModelChoice,
     pub confirmed_public: bool,
     private_repository: Option<i64>,
+    public_repository: Option<i64>,
 }
 
 impl Neutral {
@@ -43,6 +44,7 @@ impl Neutral {
         profile: &str,
         confirmed_public: bool,
         private_repository: Option<i64>,
+        public_repository: Option<i64>,
     ) -> Result<Self, DbError> {
         let facts = hex::encode(Sha256::digest(serde_json::to_vec(&item)?));
         // Do not accept assessments from before public-only publication or across a visibility change.
@@ -62,6 +64,7 @@ impl Neutral {
             model: model.clone(),
             confirmed_public,
             private_repository,
+            public_repository,
         })
     }
 
@@ -74,6 +77,17 @@ impl Neutral {
         previous
             .zip(self.family.rsplit_once('.'))
             .is_some_and(|((_, old), (_, current))| old != current)
+    }
+
+    pub fn lookup_key(&self, generation: i64) -> (&ItemKey, &str, Option<PublicProof>) {
+        (
+            &self.item.key,
+            &self.family,
+            self.confirmed_public.then_some(PublicProof {
+                generation,
+                repository: self.public_repository,
+            }),
+        )
     }
 
     pub fn is_private(&self) -> bool {
@@ -131,6 +145,7 @@ pub(super) fn prepare(
                 pr.repository_id.filter(|_| {
                     pr.private && !pr.confirmed_public && c.item.facts.release_context.is_none()
                 }),
+                pr.binding(),
             )?);
         }
     }
@@ -168,7 +183,7 @@ pub(super) struct InvalidImports {
 }
 
 /// Recheck the sources from the original assessment before using a stored reader copy.
-pub(super) async fn invalid_private_imports(
+pub(super) async fn invalid_imports(
     state: &AppState,
     scope: &Scope,
     candidates: &[Candidate<'_>],
@@ -197,7 +212,36 @@ pub(super) async fn invalid_private_imports(
             invalid.affected.insert(row.item_key.clone());
         }
     }
-    let Some(floor) = admissions.iter().map(|(_, a)| a.generation).min() else {
+    let current: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|c| Some((&c.item.key, c.neutral.as_ref()?)))
+        .collect();
+    let mut public = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|r| r.job_id.is_none() && r.input_fingerprint.starts_with("public-v3-"))
+    {
+        let proof = row
+            .body
+            .get("public_import")
+            .and_then(|v| PublicProof::deserialize(v).ok());
+        if let Some(proof) = proof.filter(|p| {
+            p.generation >= 0
+                && current
+                    .get(&row.item_key)
+                    .is_some_and(|n| n.confirmed_public && n.public_repository == p.repository)
+        }) {
+            public.push((&row.item_key, proof));
+        } else {
+            invalid.affected.insert(row.item_key.clone());
+        }
+    }
+    let Some(floor) = admissions
+        .iter()
+        .map(|(_, a)| a.generation)
+        .chain(public.iter().map(|(_, p)| p.generation))
+        .min()
+    else {
         return Ok(invalid);
     };
     let versions = state
@@ -205,13 +249,16 @@ pub(super) async fn invalid_private_imports(
         .dashboard()
         .denial_versions(&scope.tenant_id, &scope.user_id, floor)
         .await?;
-    let current: HashMap<_, _> = candidates
-        .iter()
-        .filter_map(|c| {
-            let n = c.neutral.as_ref()?;
-            Some((&c.item.key, (n.private_repository?, n.family.as_str())))
-        })
-        .collect();
+    for (key, proof) in public {
+        if proof
+            .markers(key)
+            .iter()
+            .any(|k| versions.get(k).is_some_and(|g| *g > proof.generation))
+        {
+            invalid.affected.insert(key.clone());
+            invalid.denied_targets.insert(key.clone());
+        }
+    }
     for (target, admission) in admissions {
         for (key, family) in &admission.sources {
             let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) = (
@@ -223,11 +270,17 @@ pub(super) async fn invalid_private_imports(
             };
             let denied = source_markers(key, id, number)
                 .iter()
+                .chain(std::iter::once(
+                    &db::repo::dashboard::PrivateSource::SignIn.marker(),
+                ))
                 .any(|k| versions.get(k).is_some_and(|g| *g > admission.generation));
             if denied && key == target {
                 invalid.denied_targets.insert(target.clone());
             }
-            let Some(&(current_id, actual)) = current.get(key) else {
+            let Some((current_id, actual)) = current
+                .get(key)
+                .and_then(|n| Some((n.private_repository?, n.family.as_str())))
+            else {
                 invalid.affected.insert(target.clone());
                 continue;
             };
@@ -462,11 +515,23 @@ impl PrivateAccess {
             && queued.source.1.iter().all(|m| markers.contains(m))
     }
 
+    pub fn still_public(&self, queued: &super::Queued) -> bool {
+        let key = &queued.item.key;
+        self.targets.get(key).is_some_and(|t| {
+            t.evidence == Evidence::Public
+                && queued
+                    .neutral
+                    .as_ref()
+                    .is_some_and(|n| n.family == t.family)
+        }) && queued.source.1 == self.paid_markers(key, None)
+            && !self.denied_targets.contains(key)
+    }
+
     pub fn paid_markers(&self, key: &ItemKey, proof: Option<&TargetProof>) -> Vec<String> {
         let Some(target) = self.targets.get(key) else {
             return Vec::new();
         };
-        match (
+        let mut keys = match (
             proof.map(|p| p.repository_id).or(target.binding),
             key.target(),
         ) {
@@ -474,7 +539,11 @@ impl PrivateAccess {
                 source_markers(key, id, number).into()
             }
             _ => vec![key.as_str().to_owned()],
+        };
+        if target.evidence != Evidence::Public {
+            keys.push(db::repo::dashboard::PrivateSource::SignIn.marker());
         }
+        keys
     }
 
     pub fn renew_versions(&mut self, versions: BTreeMap<String, i64>) {
@@ -652,6 +721,20 @@ impl PrivateAccess {
             match refresh::reread::assessment_sources(state, scope, snapshot, &needed).await {
                 Ok(current) => Some(current),
                 Err(crate::github::work::WorkError::Observation(error)) => return Err(error),
+                Err(error) if error.sign_in_required() => {
+                    for answers in hits.values_mut() {
+                        answers.retain(|a| {
+                            if is_private(a) {
+                                invalid.affected.insert(a.item_key.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    invalid.denied_targets.extend(needed);
+                    return Ok(invalid);
+                }
                 Err(_) => None,
             };
         if let Some(current) = current {
@@ -749,11 +832,15 @@ pub(super) type Answers = HashMap<ItemKey, Vec<SharedPrAssessment>>;
 
 pub(super) async fn lookup(
     db: &db::repo::Db,
-    tenant: &str,
-    keys: &[(&ItemKey, &str)],
+    scope: &Scope,
+    keys: &[(&ItemKey, &str, Option<PublicProof>)],
 ) -> Result<Answers, DbError> {
     let mut result = Answers::new();
-    for answer in db.dashboard().shared_pr_assessments(tenant, keys).await? {
+    for answer in db
+        .dashboard()
+        .shared_pr_assessments(&scope.tenant_id, &scope.user_id, keys)
+        .await?
+    {
         result
             .entry(answer.item_key.clone())
             .or_default()

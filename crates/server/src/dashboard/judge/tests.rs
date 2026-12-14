@@ -266,8 +266,9 @@ async fn harness_with_db(url: &str, db: Db) -> Harness {
         .with_env_filter("warn,server=debug")
         .try_init();
     let mut config = test_config();
-    // Nothing may reach GitHub: a refresh started here fails before its first call (no sign-in).
+    // Both GitHub endpoints stay on the fixture server, including token refresh after a 401.
     config.github.api_url = url::Url::parse(url).expect("url");
+    config.github.oauth_url = config.github.api_url.clone();
     config.github_webhook_secret = Some("synthetic-webhook-secret-long-enough".into());
     add_user(&db, "u1", "alice", 11).await;
     add_user(&db, "u2", "bob", 22).await;
@@ -573,14 +574,14 @@ impl Harness {
     async fn claim_for(&self, user: &str) -> JobRecord {
         let claimed = tokio::time::timeout(WAIT, async {
             loop {
-                let now = Timestamp::now();
+                let now = self.state.dashboard.now();
                 let job = self
                     .db()
                     .jobs()
                     .claim(ClaimParams {
                         payer_ids: &[user.to_owned()],
                         job_token_hash: b"hash",
-                        lease_until: now + SignedDuration::from_hours(1),
+                        lease_until: Timestamp::now() + SignedDuration::from_hours(1),
                         now,
                     })
                     .await
@@ -702,14 +703,14 @@ impl Harness {
         let served = tokio::time::timeout(WAIT, async {
             let (mut sent, mut jobs) = (0, 0);
             loop {
-                let now = Timestamp::now();
+                let now = self.state.dashboard.now();
                 let job = self
                     .db()
                     .jobs()
                     .claim(ClaimParams {
                         payer_ids: &[CREDENTIAL_ID.to_owned()],
                         job_token_hash: b"hash",
-                        lease_until: now + SignedDuration::from_hours(1),
+                        lease_until: Timestamp::now() + SignedDuration::from_hours(1),
                         now,
                     })
                     .await
@@ -3211,7 +3212,7 @@ async fn paused_judge_tokens_survive_a_retry_then_cancellation() {
     .await;
     h.db()
         .llm_credentials()
-        .pause(CREDENTIAL_ID, Timestamp::now())
+        .pause(CREDENTIAL_ID, h.state.dashboard.now())
         .await
         .expect("reset payer pause");
     h.db()
@@ -4336,6 +4337,7 @@ async fn localization_click_reuses_an_exact_answer_at_the_daily_limit() {
 #[tokio::test]
 async fn cold_public_prs_pack_across_repositories_and_unknown_visibility_is_isolated() {
     let h = harness().await;
+    webhook::sign_in(&h, "u1").await;
     let mut inputs = prs(4);
     for (index, pr) in inputs.iter_mut().enumerate() {
         pr.facts.repo = repo(&format!("repo-{index}"));
@@ -4748,6 +4750,7 @@ async fn pending_private_items_use_the_existing_user_batch_without_importing_for
 #[tokio::test]
 async fn private_projection_never_imports_new_text_on_a_localization_click() {
     let h = harness().await;
+    webhook::sign_in(&h, "u2").await;
     produce_private_batch(&h).await;
     let pair = private_pair(h.state.dashboard.now());
     h.language("u2", LlmLanguage::Pl).await;
@@ -5102,4 +5105,85 @@ async fn ranking_effort_change_invalidates_the_assessment_without_reporting_chan
         view.items[0].item.judgement.unwrap().outdated_because,
         Some(OutdatedBecause::FactsChanged)
     );
+}
+
+#[tokio::test]
+async fn source_access_claim_checks_reserved_inputs() {
+    for (expired, reclaimed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let h = harness().await;
+        let snap = private_pair(h.state.dashboard.now());
+        let refresh = h.rank_private("u1", &snap).await;
+        tokio::time::timeout(WAIT, async {
+            while h.jobs(refresh).await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if reclaimed {
+            let job = h.claim_for("u1").await;
+            h.db()
+                .jobs()
+                .release_claim(job.id, job.attempt, snap.scanned_at)
+                .await
+                .unwrap();
+        }
+        let now = if expired {
+            snap.scanned_at + SignedDuration::from_secs(600)
+        } else {
+            h.db()
+                .queue_source_denials(DEFAULT_TENANT, "u1", ["github:42#202".into()].into())
+                .await
+                .unwrap()
+                .unwrap();
+            snap.scanned_at
+        };
+        let claimed = h
+            .db()
+            .jobs()
+            .claim(ClaimParams {
+                payer_ids: &["u1".into()],
+                job_token_hash: b"test",
+                now,
+                lease_until: now + SignedDuration::from_secs(60),
+            })
+            .await
+            .unwrap();
+        assert!(claimed.is_none());
+        assert_eq!(h.sent_since(snap.scanned_at).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn source_access_ended_github_signin_fences_paid_localization() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    for rejected in [false, true] {
+        let github = MockServer::start().await;
+        let requests = if rejected { 2 } else { 0 };
+        Mock::given(path("/graphql"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(requests)
+            .mount(&github)
+            .await;
+        Mock::given(path("/login/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"access_token":"refreshed", "refresh_token":"refresh2",
+                "expires_in":3600,"refresh_token_expires_in":86400}),
+            ))
+            .expect(u64::from(rejected))
+            .mount(&github)
+            .await;
+        let h = harness_with_url(&github.uri()).await;
+        if rejected {
+            webhook::sign_in(&h, "u2").await;
+        }
+        produce_private_batch(&h).await;
+        let pair = private_pair(h.state.dashboard.now());
+        h.language("u2", LlmLanguage::Pl).await;
+        let refresh = h.rank_private("u2", &pair).await;
+        h.ranked("u2", refresh).await;
+        assert_eq!(h.localize("u2", key(201)).await, StatusCode::NOT_FOUND);
+        assert!(h.jobs(refresh).await.is_empty());
+        assert!(!h.judgements("u2", &pair).await.contains_key(&key(202)));
+    }
 }

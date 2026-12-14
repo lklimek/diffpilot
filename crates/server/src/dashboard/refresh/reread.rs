@@ -120,6 +120,15 @@ pub(crate) async fn assessment_sources(
                 .filter(|(_, p)| !p.incomplete),
         );
         if let Some(error) = read.error {
+            if error.sign_in_required() {
+                let marker = db::repo::dashboard::PrivateSource::SignIn.marker();
+                state
+                    .db
+                    .queue_source_denials(&scope.tenant_id, &scope.user_id, [marker].into())
+                    .await
+                    .map_err(|_| WorkError::Interrupted)??;
+                return Err(error);
+            }
             if matches!(error, WorkError::Observation(_)) {
                 return Err(error);
             }

@@ -59,6 +59,8 @@ impl Db {
 /// A private GitHub source independent of the repository's spelling.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum PrivateSource {
+    /// A terminal rejection of this reader's GitHub sign-in.
+    SignIn,
     /// An immutable repository ID across all PRs and spellings.
     Repository(i64),
     /// A PR number in an immutable repository.
@@ -68,6 +70,7 @@ impl PrivateSource {
     /// Disjoint from canonical dashboard item keys in the existing denial store.
     pub fn marker(self) -> String {
         match self {
+            Self::SignIn => "github:sign-in".to_owned(),
             Self::Repository(id) => format!("github:{id}"),
             Self::Pull(id, n) => format!("github:{id}#{n}"),
         }
@@ -90,6 +93,31 @@ pub struct Publication {
     pub id: i64,
     /// Required for private imports and submissions.
     pub proof: Option<PrivateProof>,
+    /// Reader snapshot admitting a public cache hit.
+    pub public: Option<PublicProof>,
+}
+
+/// The reader's snapshot floor and repository binding for a public PR.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PublicProof {
+    /// Denial generation captured before the GitHub read.
+    pub generation: i64,
+    /// Optional immutable repository identity from the same observation.
+    pub repository: Option<i64>,
+}
+
+impl PublicProof {
+    /// Canonical item and any bound repository/pull markers covered by the reader's proof.
+    pub fn markers(self, key: &ItemKey) -> Vec<String> {
+        let mut keys = vec![key.as_str().to_owned()];
+        if let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) =
+            (self.repository, key.target())
+        {
+            keys.push(PrivateSource::Repository(id).marker());
+            keys.push(PrivateSource::Pull(id, number).marker());
+        }
+        keys
+    }
 }
 
 type PrivateSources = BTreeMap<ItemKey, String>;
@@ -228,6 +256,21 @@ impl Dashboard<'_> {
             let publication: Option<(String,String)> = sqlx::query_as("SELECT family,body FROM dashboard_shared_pr_assessments WHERE tenant_id=? AND item_key=? AND publication_id=?")
                 .bind(tenant).bind(row.item_key.as_str()).bind(version.id).fetch_optional(&mut *tx).await?;
             if let Some((family, body)) = publication
+                && (!family.starts_with("public-")
+                    || match version.public {
+                        Some(proof) => {
+                            sources_current(
+                                &mut tx,
+                                self.pending,
+                                tenant,
+                                user,
+                                proof.generation,
+                                &proof.markers(&row.item_key),
+                            )
+                            .await?
+                        }
+                        None => false,
+                    })
                 && let Some(sources) = admitted_sources(
                     &mut tx,
                     self.pending,
@@ -240,6 +283,12 @@ impl Dashboard<'_> {
                 .await?
             {
                 let mut row = row.clone();
+                if let Some(proof) = version.public {
+                    let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
+                        column: "dashboard_judgements.body",
+                    })?;
+                    body.insert("public_import".into(), serde_json::to_value(proof)?);
+                }
                 if let Some(proof) = version.proof {
                     let body = row.body.as_object_mut().ok_or(DbError::Corrupt {
                         column: "dashboard_judgements.body",
@@ -272,32 +321,56 @@ impl Dashboard<'_> {
     pub async fn shared_pr_assessments(
         &self,
         tenant: &str,
-        keys: &[(&ItemKey, &str)],
+        user: &str,
+        keys: &[(&ItemKey, &str, Option<PublicProof>)],
     ) -> Result<Vec<SharedPrAssessment>, DbError> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query("SELECT a.* FROM json_each(?) k JOIN dashboard_shared_pr_assessments a
-             ON a.tenant_id=? AND a.item_key=json_extract(k.value, '$[0]') AND a.family=json_extract(k.value, '$[1]')
+        let requested: Vec<_> = keys
+            .iter()
+            .map(|(key, family, proof)| (key, family, proof, proof.map(|p| p.markers(key))))
+            .collect();
+        let mut waiting = self.pending.current(tenant, user);
+        let rows = sqlx::query("SELECT a.*,json_extract(k.value, '$[2]') AS public_proof
+             FROM json_each(?1) k JOIN dashboard_shared_pr_assessments a
+             ON a.tenant_id=?2 AND a.item_key=json_extract(k.value, '$[0]') AND a.family=json_extract(k.value, '$[1]')
+             WHERE a.family NOT LIKE 'public-%' OR (
+                json_extract(k.value,'$[2]') IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM dashboard_private_pr_denials d
+                    WHERE d.tenant_id=?2 AND d.user_id=?3 AND d.generation>json_extract(k.value,'$[2].generation')
+                      AND d.item_key IN (SELECT value FROM json_each(k.value,'$[3]'))))
              ORDER BY a.judged_at DESC, a.variant")
-            .bind(serde_json::to_string(keys)?).bind(tenant).fetch_all(self.pool).await?;
-        rows.iter()
-            .map(|row| {
-                Ok(SharedPrAssessment {
-                    version: Publication {
-                        id: row.try_get("publication_id")?,
-                        proof: None,
-                    },
-                    item_key: ItemKey::parse(&row.try_get::<String, _>("item_key")?)
-                        .map_err(|_| DbError::Corrupt { column: "item_key" })?,
-                    family: row.try_get("family")?,
-                    variant: row.try_get("variant")?,
-                    body: json_column(row, "body")?,
-                    model: row.try_get("model")?,
-                    judged_at: parse_ts(&row.try_get::<String, _>("judged_at")?, "judged_at")?,
-                })
-            })
-            .collect()
+            .bind(serde_json::to_string(&requested)?).bind(tenant).bind(user).fetch_all(self.pool).await?;
+        waiting.extend(self.pending.current(tenant, user));
+        let mut answers = Vec::new();
+        for row in &rows {
+            let item_key = ItemKey::parse(&row.try_get::<String, _>("item_key")?)
+                .map_err(|_| DbError::Corrupt { column: "item_key" })?;
+            let family: String = row.try_get("family")?;
+            let public: Option<PublicProof> = row
+                .try_get::<Option<String>, _>("public_proof")?
+                .map(|s| serde_json::from_str(&s))
+                .transpose()?;
+            if public.is_some_and(|p| p.markers(&item_key).iter().any(|k| waiting.contains_key(k)))
+            {
+                continue;
+            }
+            answers.push(SharedPrAssessment {
+                version: Publication {
+                    id: row.try_get("publication_id")?,
+                    proof: None,
+                    public,
+                },
+                item_key,
+                family,
+                variant: row.try_get("variant")?,
+                body: json_column(row, "body")?,
+                model: row.try_get("model")?,
+                judged_at: parse_ts(&row.try_get::<String, _>("judged_at")?, "judged_at")?,
+            });
+        }
+        Ok(answers)
     }
 }
 
@@ -333,7 +406,10 @@ async fn admitted_sources(
         return Ok(None);
     }
     let prefix = format!("private-v1-{id}-");
-    let mut keys = BTreeSet::from([PrivateSource::Repository(id).marker()]);
+    let mut keys = BTreeSet::from([
+        PrivateSource::SignIn.marker(),
+        PrivateSource::Repository(id).marker(),
+    ]);
     for (key, family) in &manifest.sources {
         let contracts::api::dashboard::ItemTarget::PullRequest { number, .. } = key.target() else {
             return Ok(None);
@@ -371,6 +447,66 @@ pub(super) async fn sources_current(
     .await?;
     let waiting = pending.current(tenant, user);
     Ok(latest <= generation && keys.iter().all(|key| !waiting.contains_key(key)))
+}
+
+/// Check the floors of all original inputs in one database read and one pending-denial snapshot.
+pub(super) async fn groups_current(
+    tx: &mut Transaction<'static, Sqlite>,
+    pending: &PendingDenials,
+    tenant: &str,
+    user: &str,
+    groups: &BTreeMap<i64, Vec<String>>,
+) -> Result<bool, DbError> {
+    if groups.is_empty() {
+        return Ok(true);
+    }
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM json_each(?1) floor JOIN json_each(floor.value) marker
+         JOIN dashboard_private_pr_denials d ON d.tenant_id=?2 AND d.user_id=?3 AND d.item_key=marker.value
+         WHERE d.generation>CAST(floor.key AS INTEGER))",
+    ).bind(serde_json::to_string(groups)?).bind(tenant).bind(user).fetch_one(&mut **tx).await?;
+    let waiting = pending.current(tenant, user);
+    Ok(!revoked && groups.values().flatten().all(|k| !waiting.contains_key(k)))
+}
+
+/// Evidence captured at reservation, rechecked before releasing a prompt or publishing its result.
+pub(in crate::repo) async fn reserved_sources_current(
+    tx: &mut Transaction<'static, Sqlite>,
+    pending: &PendingDenials,
+    job: JobId,
+    now: impl Fn() -> Timestamp,
+    require_reservation: bool,
+) -> Result<bool, DbError> {
+    let row = sqlx::query(
+        "SELECT s.tenant_id,s.user_id,s.source_proof, s.released_at IS NULL AND s.refresh_id=j.refresh_id
+             AND s.attempt=j.round AND s.user_id=j.payer_id AND s.tenant_id=j.tenant_id AS eligible
+         FROM dashboard_sends s JOIN jobs j ON s.job_id=j.id WHERE s.job_id=?",
+    )
+    .bind(job.to_string())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(!require_reservation);
+    };
+    if !row.try_get::<bool, _>("eligible")? {
+        return Ok(false);
+    }
+    let Some(raw) = row.try_get::<Option<String>, _>("source_proof")? else {
+        return Ok(false);
+    };
+    type Manifest = (BTreeMap<i64, Vec<String>>, Option<Timestamp>);
+    let Some((groups, expiry)) = serde_json::from_str::<Option<Manifest>>(&raw)? else {
+        return Ok(!require_reservation);
+    };
+    Ok(groups_current(
+        tx,
+        pending,
+        row.try_get("tenant_id")?,
+        row.try_get("user_id")?,
+        &groups,
+    )
+    .await?
+        && expiry.is_none_or(|at| now() < at))
 }
 
 pub(super) async fn save(

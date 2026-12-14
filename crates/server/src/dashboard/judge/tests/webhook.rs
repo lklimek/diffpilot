@@ -571,7 +571,7 @@ async fn setup_with_db(
     (h, github)
 }
 
-async fn sign_in(h: &Harness, user: &str) {
+pub(super) async fn sign_in(h: &Harness, user: &str) {
     let lock = lock_user(user).await;
     store_sign_in_tokens(
         &h.state,
@@ -3761,7 +3761,7 @@ async fn assert_reservation_revoked(h: &Harness, run: RefreshId, floor: i64, mar
             run,
             0,
             JudgeSend {
-                private_sources: Some((&[(floor, vec![marker.into()])].into(), &|| true)),
+                private_sources: Some((&[(floor, vec![marker.into()])].into(), None, &|| true)),
                 job_id: JobId::new_random(),
                 items: 1,
                 sent_at: now(),
@@ -4199,4 +4199,69 @@ async fn changed_private_sibling_blocks_in_flight_publication_on_incomplete_read
     assert_eq!(h.ranked("u1", id).await.judged, 2);
     assert_eq!(h.judgements("u1", &snap).await.len(), 3);
     assert_eq!(publication(&h).await, watermark);
+}
+
+#[tokio::test]
+async fn source_access_publish_checks_all_public_batch_inputs() {
+    let (h, github) = setup("alice", 1, 5000).await;
+    let snap = snapshot(vec![pr(201, "Target"), pr(202, "Sibling")], vec![], vec![]);
+    let refresh = h.rank("u1", &snap).await;
+    let (job, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    *github.private_mode.lock().unwrap() = Some("partial");
+    missing_private_sibling(&h, "u1", "plugin").await;
+    h.complete(&job, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u1", refresh).await.judged, 2);
+    assert_eq!(h.judgements("u1", &snap).await.len(), 2);
+    assert!(h.judgements("u2", &snap).await.is_empty());
+}
+
+#[tokio::test]
+async fn source_access_reader_checks_public_shared_hits() {
+    let (h, github) = setup("alice", 1, 5000).await;
+    let snap = snapshot(vec![pr(202, "Target")], vec![], vec![]);
+    h.rank_all("u1", &snap).await;
+    h.stored("u2", &snap).await;
+    *github.private_mode.lock().unwrap() = Some("partial");
+    missing_private_sibling(&h, "u2", "plugin").await;
+    let stale = read(&h, "u2").await;
+    assert!(stale.pull_requests[0].confirmed_public);
+    assert!(h.judgements("u2", &stale).await.is_empty());
+    h.localize("u2", key(202)).await;
+    let imported = h
+        .db()
+        .dashboard()
+        .judgements(DEFAULT_TENANT, "u2", &[key(202)])
+        .await
+        .unwrap();
+    assert!(imported.is_empty());
+    assert!(h.judgements("u1", &snap).await.contains_key(&key(202)));
+}
+
+#[tokio::test]
+async fn source_access_revocation_hides_a_previously_imported_public_answer() {
+    let (h, github) = setup("alice", 1, 5000).await;
+    let snap = snapshot(vec![pr(202, "Target")], vec![], vec![]);
+    h.rank_all("u1", &snap).await;
+    let refresh = h.rank("u2", &snap).await;
+    assert_eq!(h.ranked("u2", refresh).await.reused, 1);
+    let rows = h
+        .db()
+        .dashboard()
+        .judgements(DEFAULT_TENANT, "u2", &[key(202)])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].job_id.is_none());
+    assert!(h.judgements("u2", &snap).await.contains_key(&key(202)));
+
+    *github.private_mode.lock().unwrap() = Some("partial");
+    missing_private_sibling(&h, "u2", "plugin").await;
+    let stale = read(&h, "u2").await;
+    assert!(stale.pull_requests[0].confirmed_public);
+    assert!(h.judgements("u2", &stale).await.is_empty());
+    assert!(h.localize("u2", key(202)).await.is_client_error());
+    assert!(h.jobs(refresh).await.is_empty());
+    assert!(h.judgements("u2", &stale).await.is_empty());
+    assert!(h.judgements("u1", &snap).await.contains_key(&key(202)));
 }

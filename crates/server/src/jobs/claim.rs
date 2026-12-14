@@ -798,7 +798,9 @@ mod tests {
         let refresh = db::repo::analyses::testing::seed_ranking_refresh(&s.db)
             .await
             .expect("refresh");
-        let mut spec = db::repo::analyses::testing::judge_spec(refresh);
+        let mut spec = db::repo::analyses::testing::reserved_judge_spec(&s.db, refresh)
+            .await
+            .expect("reserved judge job");
         spec.skills = vec!["severity".to_owned()];
         let job = QueueExecutor::new(s.db.clone(), ProgressHub::default())
             .submit(crate::jobs::executor::JobRequest {

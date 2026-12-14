@@ -1087,6 +1087,38 @@ pub mod testing {
         }
     }
 
+    /// Reserves a synthetic single-item judge job with no GitHub sources for a runner claim.
+    pub async fn reserved_judge_spec(db: &Db, refresh: RefreshId) -> Result<JobSpec, DbError> {
+        use crate::repo::dashboard::{JudgeSend, SendCaps, SendReservation};
+
+        let spec = judge_spec(refresh);
+        let now = contracts::time::Timestamp::now();
+        let reservation = db
+            .dashboard()
+            .reserve_sends(
+                DEFAULT_TENANT,
+                &spec.payer.0,
+                refresh,
+                0,
+                JudgeSend {
+                    private_sources: Some((&Default::default(), None, &|| true)),
+                    job_id: spec.job_id,
+                    items: 1,
+                    sent_at: now,
+                    day_start: now,
+                },
+                SendCaps {
+                    per_refresh: None,
+                    per_day: 120,
+                },
+            )
+            .await?;
+        match reservation {
+            SendReservation::Reserved => Ok(spec),
+            _ => Err(DbError::Conflict),
+        }
+    }
+
     /// A `verify_comments` spec for `pass` of PR #482 (id 1) without credentials, running with [`CREDENTIAL`].
     pub fn verify_spec(pass: PassId) -> JobSpec {
         let base = job_spec(AnalysisId::new_random(), JobKind::VerifyComments);

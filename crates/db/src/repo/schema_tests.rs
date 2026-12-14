@@ -2572,7 +2572,7 @@ async fn migrations_upgrade_v13_db_in_place() {
     let sends: Vec<(String, i64, i64, bool)> = sqlx::query_as(
         "SELECT s.refresh_id, s.attempt, s.items,
                 s.sent_at = r.started_at AND s.tenant_id = r.tenant_id AND s.user_id = r.user_id
-                AND s.job_id IS NULL AND s.released_at IS NULL
+                AND s.job_id IS NULL AND s.released_at IS NULL AND s.source_proof IS NULL
            FROM dashboard_sends s JOIN dashboard_refreshes r ON r.id = s.refresh_id",
     )
     .fetch_all(&db.pool)
