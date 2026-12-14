@@ -48,6 +48,9 @@ const OTHER_FAILURE: &str =
 /// A settings request failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsApiError {
+    /// Invalid or rejected personal key.
+    #[error("invalid manual provider configuration")]
+    InvalidSub2ApiKey,
     /// The deployment has no credentials administration connection.
     #[error("the Codex gateway is not configured")]
     GatewayNotConfigured,
@@ -60,6 +63,9 @@ pub enum SettingsApiError {
     /// Malformed JSON body, or a value outside the allowed list.
     #[error("the request body is not valid")]
     Json(#[from] JsonRejection),
+    /// Malformed connection generation.
+    #[error("the request query is not valid")]
+    Query(#[from] axum::extract::rejection::QueryRejection),
     /// Malformed path.
     #[error("the path is not valid")]
     Path(#[from] PathRejection),
@@ -83,13 +89,20 @@ pub enum SettingsApiError {
 impl ApiErrorSource for SettingsApiError {
     fn code(&self) -> ApiErrorCode {
         match self {
+            Self::Gateway(crate::gateway::client::Error::Http(e))
+                if e.status() == Some(StatusCode::CONFLICT) =>
+            {
+                ApiErrorCode::Conflict
+            }
             Self::GatewayNotConfigured | Self::Gateway(_) => ApiErrorCode::Unavailable,
             Self::Auth(error) => error.code(),
             Self::Json(rejection) => rejection.code(),
+            Self::Query(rejection) => rejection.code(),
             Self::Path(rejection) => rejection.code(),
-            Self::InvalidRepository | Self::InvalidModel | Self::InvalidOwners => {
-                ApiErrorCode::InvalidRequest
-            }
+            Self::InvalidSub2ApiKey
+            | Self::InvalidRepository
+            | Self::InvalidModel
+            | Self::InvalidOwners => ApiErrorCode::InvalidRequest,
             Self::NotKnownYet => ApiErrorCode::AnalysisNotFinished,
             Self::Db(error) => error.code(),
         }
@@ -97,13 +110,22 @@ impl ApiErrorSource for SettingsApiError {
 
     fn public_message(&self) -> Cow<'static, str> {
         match self {
+            Self::Gateway(crate::gateway::client::Error::Http(e))
+                if e.status() == Some(StatusCode::CONFLICT) =>
+            {
+                Cow::Borrowed("Your provider changed. Check the current connection and try again.")
+            }
             Self::GatewayNotConfigured | Self::Gateway(_) => {
                 Cow::Borrowed("The Codex connection is unavailable. Try again later.")
             }
             Self::Auth(error) => error.public_message(),
             Self::Json(rejection) => rejection.public_message(),
+            Self::Query(rejection) => rejection.public_message(),
             Self::Path(rejection) => rejection.public_message(),
             Self::Db(error) => error.public_message(),
+            Self::InvalidSub2ApiKey => Cow::Borrowed(
+                "Check your API key, optional headers and administrator-approved API base URL.",
+            ),
             Self::InvalidModel => Cow::Borrowed("Choose a model from the available list."),
             Self::InvalidRepository => Cow::Borrowed("The repository name is not valid."),
             Self::InvalidOwners => Cow::Borrowed(

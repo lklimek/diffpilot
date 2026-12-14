@@ -1,6 +1,11 @@
 # ADR-003: LLM credential handling and usage limits
 
-## v1.3 container amendment (2026-11-24)
+## Personal provider amendment
+
+[ADR-025](ADR-025-container-runtime.md) supersedes the plan-only restriction below. A payer can
+submit a personal Responses API key through Settings. Only the gateway persists that key.
+
+## Historical v1.3 container amendment (2026-11-24)
 
 Each payer links a ChatGPT plan through Settings and the gateway; `mode: chatgpt_plan` is the only mode.
 No API-key mode, paid fallback, CLI login, host credential import or worker credential copy exists. Linking may

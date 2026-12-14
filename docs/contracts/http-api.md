@@ -118,18 +118,18 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   409 `pr_head_changed`. Pending comments are private to the GitHub user until they submit the review there.
   Creation preserves idempotency per user and request key across retries.
 - **Draft translation** takes `{"text":"…"}` and returns the English draft in the same shape. An
-  already-English draft comes back byte-for-byte. The signed-in reader's linked Codex plan pays for
+  already-English draft comes back byte-for-byte. The signed-in reader's selected LLM provider pays for
   sending the draft to the model provider via the gateway. The tool-free worker uses an ephemeral thread.
   The server holds the draft and answer in memory for the request. SQLite retains job and usage metadata.
   Translation does not post a GitHub comment.
   - 400 for malformed JSON, a blank draft, or more than 65,536 Unicode scalar values.
   - 401 for a missing session and 403 for a failed CSRF check.
-  - 409 for a missing or unusable linked plan or another translation awaiting admission, execution or cancellation for the same payer.
-  - 429 when the payer's plan is paused by a usage limit. The request ends with any reported usage counted. A new translation may be requested after reset.
+  - 409 for a missing or unusable selected provider or another translation awaiting admission, execution or cancellation for the same payer.
+  - 429 when the payer's provider is paused by a usage limit. The request ends with any reported usage counted. A new translation may be requested after reset.
   - 503 when the 55-second request budget, including queue time, or the 45-second run limit expires.
     A disconnect or timeout cancels pending work. A claimed attempt holds its slot until it ends or its lease expires.
   - 500 when translation fails, including a response that changes protected Markdown or references.
-- **Line annotations** are generated only on request. The linked Codex plan of the admitting reader pays
+- **Line annotations** are generated only on request. The selected LLM provider of the admitting reader pays
   for bounded jobs that explain changed lines on each side of the diff. The worker receives source excerpts
   and uses a workspace without model tools or repository access. Results are shared for the same PR, merge
   base, head, and language. The server validates each line anchor against its batch. A retry preserves the
@@ -1041,7 +1041,7 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | RC4 | GET | `…/comments/items` | read | `ItemsQuery` | `CommentItem[]`; `first_seen_head` is the head of diffpilot's first read, `written` (`Written { round?, commit?, at }`) where GitHub says the comment was written, from the latest read: for a comment of a round's own review that round with its head and end; for any other its review's commit (absent for a PR comment) and the review's submission or the comment's creation (absent when that read gives no time, or for a read stored before it was kept) |
 | RC5 | GET | `…/comments/items/{item}/context` | read | `ContextQuery` | `CodeContext` |
 | RC18 | GET | `…/comments/threads/{thread}` | session | GitHub review thread node ID | `GithubThreadDetail` with the original submitted comments and the exact mapped C-number when present |
-| RC6 | POST | `…/comments/items/{item}/assess` | session_csrf | – | 202; 409 `conflict` while a pass is live; 429 `AssessmentAdmissionFailure::AssessmentDailyLimit { resets_at }` at 80 admitted UTC daily passes; 409 `credential_missing` without a usable linked plan |
+| RC6 | POST | `…/comments/items/{item}/assess` | session_csrf | – | 202; 409 `conflict` while a pass is live; 429 `AssessmentAdmissionFailure::AssessmentDailyLimit { resets_at }` at 80 admitted UTC daily passes; 409 `credential_missing` without a usable selected provider |
 | C20 | POST | `…/comments/assess` | session_csrf | – | 202 if a pass is queued, 204 if the request creates no pass. Uses the same admission rules as RC6. |
 | C11 | POST | `…/comments/visit` | session_csrf | – | 204; advances the visit cursor once on Comments entry |
 | CA1 | GET | `/api/v1/settings/comment-assessment` | read | – | `AssessmentSettings`: primary/A-B configuration and remaining/reset quota |
@@ -1141,7 +1141,19 @@ including zero-point source versions. `CommentItem.point` identifies a grounded 
 `duplicate_of` preserves independent item identities. Assessments add `already_fixed`, nullable `pre_existing`,
 `evidence_text` and attributed `recorded_decision`; absent code/fix-size stay nullable.
 
-Common gateway `CredentialStatus` uses singleton `mode: chatgpt_plan`; `LinkCredential` accepts no secrets,
+`PUT /api/v1/settings/codex/sub2api` requires session and CSRF. Send over HTTPS
+`{"base_url":"https://api.openai.com/v1","api_key":"…","headers":[{"name":"X-Example","value":"demo"}],"link_generation":0}`.
+The session fixes the payer. The gateway requires an exact match in `SR_GATEWAY_MANUAL_ENDPOINTS`.
+Keys contain 4–512 ASCII letters, digits or `-_.~`. Omitting both optional fields selects the legacy Sub2API
+endpoint and actor header and requires an `sk-` prefix. Status exposes the URL in `label` and the header
+count in `telemetry.provider_header_count`. The gateway checks access to the model catalog before replacing
+the current credential. The response is 204 on success, 400 on malformed or rejected keys, or an availability
+error when the provider or gateway is unavailable. Re-read status after an ambiguous failure.
+Send the observed link generation (zero when absent) in the PUT body and as the `link_generation`
+query parameter on DELETE. A stale generation returns 409. Legacy plan DELETE requests can omit it.
+DELETE removes a personal key locally. It does not revoke it with the provider.
+
+Common gateway `CredentialStatus` uses `mode: chatgpt_plan` or `sub2api`; `LinkCredential` accepts no secrets,
 API keys or base URLs. Routes for `GET`/`DELETE /api/v1/settings/codex` and
 `POST`/`GET /api/v1/settings/codex/link` use the signed-in user, never a caller-supplied payer.
 GET status and link polling synchronize canonical gateway status to the secret-free credential repository.

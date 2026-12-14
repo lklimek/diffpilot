@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sub2ApiKey",
+  "description": "Write-only personal key. The gateway checks the endpoint against operator policy.",
+  "type": "object",
+  "properties": {
+    "api_key": {
+      "description": "Forwarded only to the scoped gateway, never returned.",
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 512,
+      "pattern": "^[a-zA-Z0-9._~-]+$"
+    },
+    "base_url": {
+      "description": "Exact provider root, without a trailing slash. Absent for legacy clients.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 512,
+      "pattern": "^https://[a-zA-Z0-9:/._-]*[a-zA-Z0-9:._-]$"
+    },
+    "headers": {
+      "description": "Optional provider headers for catalog and inference requests.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/ProviderHeader"
+      },
+      "maxItems": 8
+    },
+    "link_generation": {
+      "description": "Link observed by the user, zero before the first link.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "api_key",
+    "link_generation"
+  ],
+  "if": {
+    "properties": {
+      "base_url": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "base_url"
+    ]
+  },
+  "else": {
+    "properties": {
+      "api_key": {
+        "pattern": "^sk-"
+      },
+      "headers": {
+        "type": "null"
+      }
+    }
+  },
+  "$defs": {
+    "ProviderHeader": {
+      "description": "Optional provider metadata. Header values are write-only.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Provider extension header name.",
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9-]+$"
+        },
+        "value": {
+          "description": "Printable ASCII value without line breaks.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[ -~]+$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value"
+      ]
+    }
+  }
+}

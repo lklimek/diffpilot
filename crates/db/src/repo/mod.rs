@@ -448,6 +448,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "pending_quota_sync",
         include_str!("../../migrations/0061_pending_quota_sync.sql"),
     ),
+    (
+        62,
+        "sub2api",
+        include_str!("../../migrations/0062_sub2api.sql"),
+    ),
 ];
 
 /// Starts a transaction that may write: `BEGIN IMMEDIATE` takes the write lock at once and waits on the busy

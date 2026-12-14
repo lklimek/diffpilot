@@ -28,6 +28,10 @@ export const assessmentHandlers = [
   }),
   route("getAssessmentComparison", () => HttpResponse.json(assessmentComparison)),
   route("getCodex", () => HttpResponse.json(codex)),
+  route("setSub2Api", () => {
+    codex = { ...unlinkedCodex, mode: "sub2api", state: "linked", relink_reason: null };
+    return new HttpResponse(null, { status: 204 });
+  }),
   route("linkCodex", () => {
     polls = 0;
     codex = { ...unlinkedCodex, state: "linking", relink_reason: null };

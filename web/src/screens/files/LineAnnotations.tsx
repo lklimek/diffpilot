@@ -50,7 +50,7 @@ export function LineAnnotationsControls({ work }: { work: ReturnType<typeof useF
           tip={
             unavailable
               ? "Checking annotation status."
-              : "Requests explanations for added and removed lines across the whole pull request. Uses your linked Codex plan."
+              : "Requests explanations for added and removed lines across the whole pull request. Uses your selected LLM provider."
           }
         >
           <button

@@ -1,10 +1,11 @@
-//! Plan-only Codex gateway; credentials and refresh coordination never enter the application database.
+//! Per-payer Codex gateway; credentials and refresh coordination never enter the application database.
 
 mod auth;
 pub mod client;
 mod http;
 mod proxy;
 mod store;
+mod sub2api;
 
 use crate::secrets::{TokenCipher, random_token};
 use axum::{
@@ -47,6 +48,9 @@ pub enum Error {
     /// Lock ownership could not be acquired.
     #[error("gateway lock task failed")]
     Join(#[source] tokio::task::JoinError),
+    /// The caller confirmed a different link.
+    #[error("provider connection changed")]
+    LinkChanged,
     /// No valid local virtual key.
     #[error("invalid_virtual_key")]
     Key,
@@ -108,6 +112,7 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         self.log_storage();
         let (status, code) = match &self {
+            Self::LinkChanged => (StatusCode::CONFLICT, "link_changed"),
             Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "gateway_busy"),
             Self::Key => (StatusCode::UNAUTHORIZED, "invalid_virtual_key"),
             Self::Unlinked => (StatusCode::FORBIDDEN, "credential_unlinked"),
@@ -145,9 +150,32 @@ struct Upstream {
     revoke_client: reqwest::Client,
     auth: String,
     backend: String,
+    sub2api: String,
+    manual_endpoints: Vec<String>,
 }
 
 impl Upstream {
+    fn parse_endpoints(value: &str) -> Result<Vec<String>, Error> {
+        if value.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        value
+            .split(',')
+            .map(str::trim)
+            .map(|root| {
+                if contracts::gateway::Sub2ApiKey::valid_root(root)
+                    && reqwest::Url::parse(root).is_ok_and(|url| {
+                        url.has_host() && url.as_str().trim_end_matches('/') == root
+                    })
+                {
+                    Ok(root.to_owned())
+                } else {
+                    Err(Error::ConfigurationSetting("SR_GATEWAY_MANUAL_ENDPOINTS"))
+                }
+            })
+            .collect()
+    }
+
     fn new(auth: &str, backend: &str) -> Result<Self, Error> {
         let client = |timeout| {
             reqwest::Client::builder()
@@ -163,6 +191,12 @@ impl Upstream {
             revoke_client: client(Duration::from_secs(10))?,
             auth: auth.into(),
             backend: backend.into(),
+            sub2api: "https://sub2api.manago.cloud/v1".into(),
+            manual_endpoints: Self::parse_endpoints(
+                &std::env::var("SR_GATEWAY_MANUAL_ENDPOINTS").unwrap_or_else(|_| {
+                    "https://api.openai.com/v1,https://sub2api.manago.cloud/v1".into()
+                }),
+            )?,
         })
     }
 }
@@ -270,10 +304,19 @@ impl Gateway {
         while tasks.join_next().await.is_some() {}
     }
 
+    fn eligible(&self, record: &store::Record) -> bool {
+        record.connected()
+            && (record.sub2api.is_none()
+                || self
+                    .upstream
+                    .endpoint(record.manual_endpoint.as_ref())
+                    .is_ok())
+    }
+
     async fn mint(&self, container: &ContainerId) -> Result<MintedKey, Error> {
         let user = payer(container);
         let mut tx = self.store.lock(user).await?;
-        if tx.record.bundle.is_none() || tx.record.reason.is_some() {
+        if !self.eligible(&tx.record) || tx.record.reason.is_some() {
             return Err(Error::Unlinked);
         }
         tx.key_capacity()?;
@@ -374,6 +417,11 @@ impl Gateway {
             Duration::from_secs(5400),
         )?;
         gateway.upstream = Upstream::new(url, url)?;
+        gateway.upstream.sub2api = url.into();
+        gateway
+            .upstream
+            .manual_endpoints
+            .push(gateway.upstream.sub2api.clone());
         Ok(gateway)
     }
 }

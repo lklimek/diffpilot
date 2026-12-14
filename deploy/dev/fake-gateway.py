@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Loopback-only, token-free plan gateway for the isolated dev/e2e stack."""
+"""Loopback-only, fake-only provider gateway for the isolated dev/e2e stack."""
 
 import hmac
 import json
@@ -37,7 +37,8 @@ class Admin(BaseHTTPRequestHandler):
             return
         user = unquote(parts[3])
         linking = len(parts) == 5 and parts[4] == "link"
-        if len(parts) == 5 and not linking:
+        personal = len(parts) == 5 and parts[4] == "sub2api"
+        if len(parts) == 5 and not linking and not personal:
             self.reply(404)
             return
         status = self.states.setdefault(user, {
@@ -49,25 +50,42 @@ class Admin(BaseHTTPRequestHandler):
             self.reply(413)
             return
         body = json.loads(self.rfile.read(length)) if length else None
-        if self.command == "POST" and linking:
+        generation = status.get("telemetry", {}).get("link_generation", 0)
+        if personal:
+            if self.command != "PUT" or not isinstance(body, dict) or body.get("api_key") != "sk-fake-only":
+                self.reply(400)
+                return
+            if body.get("link_generation") != generation:
+                self.reply(409)
+                return
+            status.update(mode="sub2api", state="linked", relink_reason=None, label=None, plan=None,
+                          telemetry={"link_generation": generation + 1})
+            self.reply(204)
+        elif self.command == "POST" and linking:
             if body != {"mode": "chatgpt_plan"}:
                 self.reply(400)
                 return
-            status.update(state="linked" if status["state"] == "linked" else "linking", relink_reason=None)
+            status.update(state="linking", relink_reason=None)
             self.reply(200, {"user_code": "FAKE-PLAN", "verification_url": "http://127.0.0.1/fake-device",
                              "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()})
         elif self.command == "GET":
             if linking and status["state"] == "linking":
-                status.update(state="linked", label="Fake payer", plan="fake")
+                status.update(mode="chatgpt_plan", state="linked", label="Fake payer", plan="fake",
+                              telemetry={"link_generation": generation + 1})
             self.reply(200, status)
-        elif self.command == "DELETE" and not linking and body == {"user": user}:
-            self.states.pop(user, None)
+        elif self.command == "DELETE" and not linking and isinstance(body, dict) and body.get("user") == user:
+            if body.get("link_generation", generation if status["mode"] == "chatgpt_plan" else None) != generation:
+                self.reply(409)
+                return
+            status.update(mode="chatgpt_plan", state="relink_needed", relink_reason="terminal",
+                          label=None, plan=None, telemetry={"link_generation": generation + 1})
             self.reply(204)
         else:
             self.reply(400)
 
     do_GET = handle_admin
     do_POST = handle_admin
+    do_PUT = handle_admin
     do_DELETE = handle_admin
 
 

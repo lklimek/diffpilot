@@ -813,6 +813,6 @@ states, wording, Playwright and axe.
 
 ### v1.3 implementation status
 
-See §5.4 and ADR-025. KL1-A is closed (plan-only); both assessment methods ship, with primary-only effects and
+See §5.4 and ADR-025. KL1-A originally shipped with plan-only login (later extended to Responses API); both assessment methods ship, with primary-only effects and
 80 logical passes/payer/UTC day. W10 is dropped: settings carry over through in-place 0030. Historical v1
 work packages and spike commands above are archival; their exec/credential-copy procedures are superseded.

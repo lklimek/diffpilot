@@ -81,7 +81,7 @@ const HELP = {
   llm_model: {
     section: "LLM & usage",
     title: "Model",
-    what: "The model used by jobs paid for by your linked plan, including analyses, Ask answers, comment assessments and My work ranking.",
+    what: "The model used by jobs billed to your selected provider, including analyses, Ask answers, comment assessments and My work ranking.",
     when: "Each job reads your current choice when it enters the queue.",
     empty: "The installation's saved model, or Sol 6.1 if it has no saved selection.",
     limits: "One of the listed models.",
@@ -90,7 +90,7 @@ const HELP = {
   llm_effort: {
     section: "LLM & usage",
     title: "Reasoning effort",
-    what: "How much the model reasons in analysis and comment assessment jobs paid for by your linked plan.",
+    what: "How much the model reasons in analysis and comment assessment jobs billed to your selected provider.",
     when: "Each new analysis and comment assessment job reads it.",
     empty: "The installation's saved effort, or high if it has no saved selection.",
     limits: "Low, medium or high. Higher effort can take longer.",
@@ -117,7 +117,7 @@ const HELP = {
   llm_job_slots: {
     section: "LLM & usage",
     title: "Concurrent LLM jobs",
-    what: "How many jobs can run at once on your linked plan.",
+    what: "How many jobs can run at once with your selected provider.",
     when: "Each claim checks your current limit. Active jobs finish normally when you lower it.",
     empty: "One slot until you change it.",
     limits:

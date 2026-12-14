@@ -234,11 +234,11 @@ async fn failed_persistence_after_exchange_never_publishes_replacement() {
     g.store
         .fail_after_marker
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Io(_))));
     g.store
         .fail_after_marker
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    assert!(g.access(&u, None).await.is_err());
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
     assert_eq!(
         g.status(&u).await.expect("status").relink_reason,
         Some(RelinkReason::Quarantined)
@@ -265,7 +265,7 @@ async fn key_rotation_is_local_and_explicit_unlink_revokes_only_its_payer() {
         .expect(1)
         .mount(&up)
         .await;
-    g.unlink(&u).await.expect("best effort unlink");
+    g.unlink(&u, None).await.expect("best effort unlink");
     assert!(g.access(&other, None).await.is_ok());
     assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
@@ -958,6 +958,33 @@ async fn usage_limit_response(relink: bool) {
     g.shutdown().await;
 }
 
+async fn mock_device_login(up: &MockServer) {
+    Mock::given(path("/api/accounts/deviceauth/usercode"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"device_auth_id":"fake-device","user_code":"ABC-FAKE","interval":"1"}),
+        ))
+        .expect(1)
+        .mount(up)
+        .await;
+    Mock::given(path("/api/accounts/deviceauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"authorization_code":"fake-code","code_verifier":"fake-pkce"}),
+            ),
+        )
+        .expect(1)
+        .mount(up)
+        .await;
+    Mock::given(path("/oauth/token"))
+        .and(wiremock::matchers::body_string_contains(
+            "grant_type=authorization_code",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_json("fake-refresh-1")))
+        .expect(1)
+        .mount(up)
+        .await;
+}
+
 #[tokio::test]
 async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_only() {
     let (d, up, g, u) = fixture().await;
@@ -976,30 +1003,7 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
         );
         tx.save().unwrap();
     }
-    Mock::given(path("/api/accounts/deviceauth/usercode"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!({"device_auth_id":"fake-device","user_code":"ABC-FAKE","interval":"1"}),
-        ))
-        .expect(1)
-        .mount(&up)
-        .await;
-    Mock::given(path("/api/accounts/deviceauth/token"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(
-                json!({"authorization_code":"fake-code","code_verifier":"fake-pkce"}),
-            ),
-        )
-        .expect(1)
-        .mount(&up)
-        .await;
-    Mock::given(path("/oauth/token"))
-        .and(wiremock::matchers::body_string_contains(
-            "grant_type=authorization_code",
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(token_json("fake-refresh-1")))
-        .expect(1)
-        .mount(&up)
-        .await;
+    mock_device_login(&up).await;
     let response = call(
         g.admin_router(),
         "POST",
@@ -1108,7 +1112,7 @@ async fn unlink_during_device_start_cannot_resurrect_connection() {
     })
     .await
     .expect("request");
-    g.unlink(&u).await.expect("unlink");
+    g.unlink(&u, None).await.expect("unlink");
     assert!(!task.await.expect("link task"));
     assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
@@ -1172,7 +1176,7 @@ async fn replica_unlink_fences_a_pending_device_link() {
         .await;
     g.begin_link(&u).await.expect("start");
     let other = Gateway::for_test(d.path(), &up.uri()).expect("replica");
-    other.unlink(&u).await.expect("unlink");
+    other.unlink(&u, None).await.expect("unlink");
     tokio::time::sleep(Duration::from_millis(1300)).await;
     assert!(g.access(&u, None).await.is_err());
     g.shutdown().await;
@@ -2578,7 +2582,7 @@ async fn late_quota(change: Change) {
                     .expect(1)
                     .mount(&upstream)
                     .await;
-                g.unlink(&user).await.unwrap();
+                g.unlink(&user, None).await.unwrap();
                 1
             }
         };
@@ -2649,4 +2653,401 @@ async fn same_link_quota_never_shortens_an_existing_pause() {
         Some(reset)
     );
     g.shutdown().await;
+}
+
+#[tokio::test]
+async fn sub2api_validates_before_replacing_and_isolates_the_payer() {
+    use wiremock::matchers::header;
+    let (dir, plan, _, u) = fixture().await;
+    let up = MockServer::start().await;
+    let gateway = || {
+        let mut gateway = Gateway::for_test(dir.path(), &plan.uri()).unwrap();
+        gateway.upstream.sub2api = up.uri();
+        gateway
+            .upstream
+            .manual_endpoints
+            .push(gateway.upstream.sub2api.clone());
+        Arc::new(gateway)
+    };
+    let g = gateway();
+    seed(&g, &u, bundle(now() + 3600)).await;
+    let container = ContainerId::Judge { payer: u.clone() };
+    let old = g.mint(&container).await.unwrap();
+    let route = "/admin/credentials/payer-1/sub2api";
+    for (name, template, expected) in [
+        (
+            "sk-rejected",
+            ResponseTemplate::new(401),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "sk-malformed",
+            ResponseTemplate::new(200).set_body_json(json!({"data":[null]})),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "sk-oversize",
+            ResponseTemplate::new(200).set_body_bytes(vec![0; 4 * 1024 * 1024 + 1]),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        Mock::given(path("/models"))
+            .and(header("authorization", format!("Bearer {name}")))
+            .respond_with(template)
+            .expect(1)
+            .mount(&up)
+            .await;
+        assert_eq!(
+            call(
+                g.admin_router(),
+                "PUT",
+                route,
+                &"c".repeat(32),
+                json!({"api_key":name,"link_generation":0})
+            )
+            .await
+            .status(),
+            expected
+        );
+        assert!(g.authenticate(old.key.expose()).await.is_ok());
+    }
+    let key = json!({"api_key":"sk-test-only","link_generation":0});
+    assert_eq!(
+        call(g.admin_router(), "PUT", route, &"k".repeat(32), key.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    Mock::given(path("/models"))
+        .and(method("GET"))
+        .and(header("authorization", "Bearer sk-test-only"))
+        .and(header(
+            "x-openai-actor-authorization",
+            "local-image-extension",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"gpt-6.1-sol"}]})),
+        )
+        .expect(3)
+        .mount(&up)
+        .await;
+    assert!(
+        !call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
+            json!({"api_key":"sk-invalid","link_generation":0})
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    assert!(g.authenticate(old.key.expose()).await.is_ok());
+    assert_eq!(
+        call(g.admin_router(), "PUT", route, &"c".repeat(32), key)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(g.authenticate(old.key.expose()).await.is_err());
+    let status = serde_json::to_value(g.status(&u).await.unwrap()).unwrap();
+    assert_eq!(status["mode"], "sub2api");
+    assert_eq!(status["state"], "linked");
+    assert!(!status.to_string().contains("sk-test-only"));
+    let sealed = std::fs::read(g.store.record_path(&u)).unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("sk-test-only"));
+    drop(g);
+    let g = gateway();
+    assert!(
+        g.mint(&ContainerId::Judge {
+            payer: UserId("other".into())
+        })
+        .await
+        .is_err()
+    );
+    let minted = g.mint(&container).await.unwrap();
+    let token = minted.key.expose();
+    let response = call(g.model_router(), "GET", "/v1/models", token, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let generation = g.status(&u).await.unwrap().telemetry.link_generation;
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
+            json!({"api_key":"sk-stale","link_generation":0})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
+            json!({"api_key":"sk-test-only","link_generation":1})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        g.status(&u).await.unwrap().telemetry.link_generation,
+        generation
+    );
+    let body = completed("sub2api-1");
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .and(header("authorization", "Bearer sk-test-only"))
+        .and(header(
+            "x-openai-actor-authorization",
+            "local-image-extension",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        token,
+        json!({"model":"gpt-6.1-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(collect(response).await.as_ref(), body.as_bytes());
+    assert_eq!(
+        g.usage(&u, Some(&minted.id))
+            .await
+            .unwrap()
+            .usage
+            .input_tokens,
+        10
+    );
+    assert!(matches!(
+        g.unlink(&u, Some(0)).await,
+        Err(Error::LinkChanged)
+    ));
+    assert!(g.authenticate(token).await.is_ok());
+    Mock::given(path("/models"))
+        .and(header("authorization", "Bearer sk-replacement"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"models":[{"slug":"gpt-6.1-sol"}]})),
+        )
+        .expect(1)
+        .mount(&up)
+        .await;
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "PUT",
+            route,
+            &"c".repeat(32),
+            json!({"api_key":"sk-replacement","link_generation":generation})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(g.authenticate(token).await.is_err());
+    let replacement = g.mint(&container).await.unwrap();
+    assert!(g.authenticate(replacement.key.expose()).await.is_ok());
+    assert!(plan.received_requests().await.unwrap().is_empty());
+    mock_device_login(&plan).await;
+    g.begin_link(&u).await.unwrap();
+    assert!(g.authenticate(replacement.key.expose()).await.is_ok());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while g.status(&u).await.unwrap().mode == contracts::gateway::CredentialMode::Sub2api {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("switch to plan");
+    assert!(g.authenticate(replacement.key.expose()).await.is_err());
+    Mock::given(path("/responses"))
+        .and(header("authorization", "Bearer fake-access-1"))
+        .and(header("chatgpt-account-id", "fake-account"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(completed("plan-after-personal")))
+        .expect(1)
+        .mount(&plan)
+        .await;
+    let plan_key = g.mint(&container).await.unwrap();
+    let result = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        plan_key.key.expose(),
+        json!({"store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let _ = collect(result).await;
+    assert!(matches!(
+        g.unlink(&u, generation).await,
+        Err(Error::LinkChanged)
+    ));
+    assert!(g.authenticate(plan_key.key.expose()).await.is_ok());
+    assert!(g.authenticate(token).await.is_err());
+    for req in up.received_requests().await.unwrap() {
+        assert!(!req.headers.contains_key("chatgpt-account-id"));
+        assert!(!req.url.path().contains("oauth"));
+    }
+}
+
+#[tokio::test]
+async fn sub2api_removal_is_local_and_requires_the_observed_generation() {
+    let (_dir, up, g, u) = fixture().await;
+    let mut tx = g.store.lock(&u).await.unwrap();
+    tx.record.sub2api = Some("sk-fake-only".into());
+    tx.commit_link(Some(200), None).unwrap();
+    drop(tx);
+    let key = g
+        .mint(&ContainerId::Judge { payer: u.clone() })
+        .await
+        .unwrap();
+    assert!(matches!(g.unlink(&u, None).await, Err(Error::LinkChanged)));
+    assert!(g.authenticate(key.key.expose()).await.is_ok());
+    g.unlink(&u, Some(1)).await.unwrap();
+    assert!(g.authenticate(key.key.expose()).await.is_err());
+    assert_eq!(
+        g.status(&u).await.unwrap().state,
+        CredentialState::RelinkNeeded
+    );
+    assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn manual_endpoint_is_payer_scoped_and_rechecked_after_restart() {
+    let (dir, up, g, u) = fixture().await;
+    let url = "https://provider.example/v1";
+    let route = "/admin/credentials/payer-1/sub2api";
+    let command = json!({"base_url":url,"headers":[],"api_key":"fake-only","link_generation":0});
+    assert_eq!(
+        call(g.admin_router(), "PUT", route, &"c".repeat(32), command)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(up.received_requests().await.unwrap().is_empty());
+    let mut tx = g.store.lock(&u).await.unwrap();
+    tx.record.sub2api = Some("fake-only".into());
+    tx.record.manual_endpoint = Some(super::sub2api::Endpoint {
+        base_url: url.into(),
+        headers: vec![contracts::gateway::ProviderHeader {
+            name: "X-Test".into(),
+            value: contracts::job::access::Secret::new("private-header"),
+        }],
+    });
+    tx.commit_link(Some(200), None).unwrap();
+    drop(tx);
+    let mut allowed = Gateway::for_test(dir.path(), &up.uri()).unwrap();
+    allowed.upstream.manual_endpoints.push(url.into());
+    let status = allowed.status(&u).await.unwrap();
+    assert_eq!(status.label.as_deref(), Some(url));
+    assert_eq!(status.telemetry.provider_header_count, Some(1));
+    assert!(
+        !serde_json::to_string(&status)
+            .unwrap()
+            .contains("private-header")
+    );
+    let endpoint = allowed.access(&u, None).await.unwrap().endpoint.unwrap();
+    assert_eq!(endpoint.base_url, url);
+    let request = endpoint
+        .apply(allowed.upstream.client.get(url))
+        .build()
+        .unwrap();
+    assert_eq!(request.headers()["x-test"], "private-header");
+    assert!(
+        !request
+            .headers()
+            .contains_key("x-openai-actor-authorization")
+    );
+    assert!(matches!(g.access(&u, None).await, Err(Error::Unlinked)));
+    assert_eq!(
+        g.status(&u).await.unwrap().state,
+        CredentialState::RelinkNeeded
+    );
+    assert!(matches!(
+        g.mint(&ContainerId::Judge { payer: u }).await,
+        Err(Error::Unlinked)
+    ));
+}
+
+#[test]
+fn manual_provider_roots_are_checked_at_startup() {
+    assert!(super::Upstream::parse_endpoints("").unwrap().is_empty());
+    assert_eq!(
+        super::Upstream::parse_endpoints("https://a.example, https://b.example/v1")
+            .unwrap()
+            .len(),
+        2
+    );
+    for value in [
+        "https://",
+        "https://a.example/v1/",
+        "http://a.example",
+        "https://a.example,,https://b.example",
+    ] {
+        assert!(super::Upstream::parse_endpoints(value).is_err());
+    }
+}
+
+#[tokio::test]
+async fn manual_headers_reach_catalog_and_inference_after_restart() {
+    use wiremock::matchers::header;
+    let (dir, plan, _, u) = fixture().await;
+    let up = MockServer::start().await;
+    let gateway = || {
+        let mut g = Gateway::for_test(dir.path(), &plan.uri()).unwrap();
+        g.upstream.manual_endpoints.push(up.uri());
+        Arc::new(g)
+    };
+    let body = completed("personal-1");
+    for (route, response) in [
+        (
+            "/models",
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"gpt-6.1-sol"}]})),
+        ),
+        (
+            "/responses",
+            ResponseTemplate::new(200).set_body_bytes(body.clone()),
+        ),
+    ] {
+        Mock::given(path(route))
+            .and(header("authorization", "Bearer fake-only"))
+            .and(header("x-one", "first"))
+            .and(header("x-two", "second"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&up)
+            .await;
+    }
+    // Wiremock listens over HTTP. Exercise the validated command handler after the HTTPS check.
+    let command = serde_json::from_value(
+        json!({"base_url":up.uri(),"api_key":"fake-only","link_generation":0,
+        "headers":[{"name":"X-One","value":"first"},{"name":"X-Two","value":"second"}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        super::sub2api::connect_validated(gateway(), u.clone(), command)
+            .await
+            .unwrap(),
+        StatusCode::NO_CONTENT
+    );
+    let g = gateway();
+    let minted = g.mint(&ContainerId::Judge { payer: u }).await.unwrap();
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        minted.key.expose(),
+        json!({"model":"gpt-6.1-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(collect(response).await.as_ref(), body.as_bytes());
+    assert!(plan.received_requests().await.unwrap().is_empty());
 }

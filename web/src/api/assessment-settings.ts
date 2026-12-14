@@ -1,15 +1,35 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "./client";
+import { api, errorText } from "./client";
 import type { AssessmentConfig, PrRef } from "./generated/types";
 
 /** Safe plan status; a read never initiates a device challenge. */
 export function useCodexAccount(now: number, scope: number) {
   const client = useQueryClient();
   const link = useMutation({ mutationFn: () => api.linkCodex(scope), retry: false });
+  const [savingKey, setSavingKey] = useState(false);
+  // Never put a personal key in mutation variables or query data.
+  const connect = async (value: Parameters<typeof api.setSub2Api>[1], generation: number) => {
+    setSavingKey(true);
+    link.reset();
+    unlink.reset();
+    try {
+      await api.setSub2Api(scope, value, generation);
+      return undefined;
+    } catch (reason) {
+      return errorText(reason);
+    } finally {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["codex", scope] }),
+        client.invalidateQueries({ queryKey: ["settings"] }),
+      ]);
+      setSavingKey(false);
+    }
+  };
   const unlink = useMutation({
-    mutationFn: () => api.unlinkCodex(scope),
-    onSuccess: async () => {
+    mutationFn: (generation: number) => api.unlinkCodex(scope, generation),
+    retry: false,
+    onSettled: async () => {
       link.reset();
       await Promise.all([
         client.invalidateQueries({ queryKey: ["codex", scope] }),
@@ -22,12 +42,14 @@ export function useCodexAccount(now: number, scope: number) {
     queryFn: () => api.getCodexLink(scope),
     enabled: !link.isPending && !unlink.isPending,
     refetchInterval: (query) =>
-      (!query.state.data || query.state.data.state === "linking") &&
-      (!query.state.data?.challenge || Date.parse(query.state.data.challenge.expires_at) > now)
-        ? 2000
-        : query.state.data?.state === "linked"
-          ? 30_000
-          : false,
+      savingKey
+        ? false
+        : (!query.state.data || query.state.data.state === "linking") &&
+            (!query.state.data?.challenge || Date.parse(query.state.data.challenge.expires_at) > now)
+          ? 2000
+          : query.state.data?.state === "linked"
+            ? 30_000
+            : false,
     retry: false,
   });
   useEffect(() => {
@@ -37,7 +59,7 @@ export function useCodexAccount(now: number, scope: number) {
     status.data?.state === "linked" || status.data?.state === "relink_needed"
       ? undefined
       : (status.data?.challenge ?? link.data);
-  return { status, challenge, link, unlink };
+  return { status, challenge, link, unlink, connect, savingKey };
 }
 
 /** User configuration plus the server's current UTC quota. */

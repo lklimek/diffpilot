@@ -368,12 +368,19 @@ pub const GET_CODEX: Route = route(
     "/api/v1/settings/codex",
     RouteAuth::Session,
 );
-/// Explicitly unlink the signed-in payer's plan.
+/// Explicitly unlink the signed-in payer's provider.
 pub const DELETE_CODEX: Route = route(
     "deleteCodex",
     Delete,
     "/api/v1/settings/codex",
     RouteAuth::SessionCsrf,
+);
+/// Validate and connect a personal Responses API provider.
+pub const SET_SUB2API: Route = route(
+    "setSub2Api",
+    Put,
+    "/api/v1/settings/codex/sub2api",
+    SessionCsrf,
 );
 /// Begin plan-only device linking.
 pub const LINK_CODEX: Route = route(
@@ -1000,6 +1007,7 @@ pub const ROUTES: &[Route] = &[
     GET_CODEX,
     DELETE_CODEX,
     LINK_CODEX,
+    SET_SUB2API,
     GET_CODEX_LINK,
     SET_LANGUAGE,
     SET_CONTROLLED_OWNERS,

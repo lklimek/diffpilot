@@ -18,11 +18,18 @@ command to the worker socket. `server::gateway` owns upstream authentication and
 | CCR8 | `relink_needed` distinguishes `terminal` from `quarantined`; both become gateway 403 `credential_unlinked`, job `credential_relink`, without automatic retry. DTOs contain no real credentials. | W2/W6 |
 | CCR9 | `UnlinkCredential` alone authorizes upstream revoke. `RevokeKeys` rotation/idle-stop/retirement is strictly local. Gateway owns encrypted credentials, generation CAS, durable in-flight markers and persist-before-use outside DB. Auth tests use fakes exclusively. | W2/W7 |
 
-## Plan-only credential seam (KL1-A)
+## Per-payer credentials (CCR10)
 
 `CredentialStatus` and the database store connection state, safe relink reason, optional provider label/plan,
-payer pause and last model call, with singleton `mode: chatgpt_plan`. `LinkCredential` accepts only that mode;
-unknown fields (including API key, token and base URL) are rejected. Migration 0030 constrains mode and state.
+payer pause and last model call. Migration 0062 adds `sub2api` alongside `chatgpt_plan` and preserves existing links.
+`LinkCredential` still accepts only device login. The separate credentials-scoped
+`PUT /admin/credentials/{user}/sub2api` accepts a key, observed generation, optional base URL and provider headers.
+The gateway checks the approved endpoint’s `/models` catalog before replacing the encrypted credential
+per payer. Personal keys use bearer authentication and optional provider headers such as
+`x-openai-actor-authorization: local-image-extension` on models and Responses requests. They never enter
+device login, OAuth refresh or revocation requests. Changing provider or replacing a key retires existing
+virtual keys and resets link-specific observations. Active requests already sent can still complete.
+Worker trust, allowed tools and the local model list stay unchanged.
 W2 implements gateway device linking and W6 exposes `/settings/codex[/link]` with a disclosure that linking may
 log Codex out elsewhere. No paid fallback, secret export or guarantee of session isolation is authorized.
 A virtual key is a `Secret` delivered only to the runner for its tmpfs file; it is not an upstream credential.
@@ -234,12 +241,12 @@ question/stage, kind and absence of assessment attribution. A partial unique ind
 successful jobs for one private question/generation. Queue admission and claim use immediate write transactions;
 results and checkpoint publication retain their existing fencing. No assessment pass or daily quota row is
 created, including when the payer has already used all 80 daily assessment slots. Ask's own hourly/PR limits
-and linked-plan admission still apply. Only unapplied 0030 is amended, with its checksum re-recorded.
+and provider admission still apply. Only unapplied 0030 is amended, with its checksum re-recorded.
 
 
 ### Admission and checkpoint failures
 
-Atomic linked-plan admission returns a distinct missing-connection error, including a link lost between
+Atomic provider admission returns a distinct missing-connection error, including a link lost between
 analysis stages or before Ask submission. Analysis and Ask retain the Settings linking sentence.
 Checkpoint metadata disagreement discards only the checkpoint and logs a warning; a current attempt's answer
 is still stored. A required first-Ask compaction that is skipped or unconfirmed instead records the non-retryable
@@ -280,8 +287,8 @@ jobs; idle workers are outside this server view. The gateway never imports `db`.
 
 `GET /settings/codex/link` also returns `challenge` for the current staged flow, including its public user code,
 fixed verification URL and expiry. Reads never start a device flow. This allows navigation/reload recovery;
-provider tokens, rotation generations, device-auth IDs and PKCE material remain gateway-only. Failed/cancelled
-relink preserves the previous account. Settings offers Unlink only for a linked account; it does not offer a
+OAuth tokens, rotation generations, device-auth IDs and PKCE material remain gateway-only. Failed/cancelled
+relink preserves the previous account. Settings also allows removal of a rejected personal key; it does not offer a
 separate first-link cancellation operation.
 
 Coordinator-approved concurrency amendment: `AssessmentSettings` includes an opaque `revision` for its config.

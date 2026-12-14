@@ -177,7 +177,7 @@ pub struct LlmSelection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct LlmJobSlots {
-    /// Maximum concurrent jobs using the authenticated payer's plan.
+    /// Maximum concurrent jobs using the authenticated payer's provider.
     pub slots: NonZeroU16,
 }
 

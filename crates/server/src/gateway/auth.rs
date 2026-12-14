@@ -79,7 +79,8 @@ pub(super) struct Bundle {
 
 pub(super) struct Access {
     pub token: Token,
-    pub account: String,
+    pub account: Option<String>,
+    pub endpoint: Option<super::sub2api::Endpoint>,
     pub fedramp: bool,
     pub generation: u64,
     pub link_generation: u32,
@@ -106,13 +107,19 @@ impl Gateway {
         let r = &tx.record;
         let linking = r.link_attempt.is_some_and(|(_, at)| at > now());
         let b = r.bundle.as_ref();
-        let reason = r.reason.or(if b.is_none() {
+        let eligible = self.eligible(r);
+        let reason = r.reason.or(if !eligible {
             Some(RelinkReason::Terminal)
         } else {
             None
         });
         Ok(CredentialStatus {
             telemetry: contracts::gateway::CredentialTelemetry {
+                provider_header_count: r.sub2api.as_ref().map(|_| {
+                    r.manual_endpoint
+                        .as_ref()
+                        .map_or(1, |e| e.headers.len() as u32)
+                }),
                 link_generation: (r.link_generation != 0).then_some(r.link_generation),
                 linked_at: r
                     .linked_at
@@ -122,20 +129,30 @@ impl Gateway {
                 ..Default::default()
             },
             challenge: (staged && linking).then(|| r.challenge.clone()).flatten(),
-            mode: CredentialMode::ChatgptPlan,
-            state: if linking && (staged || b.is_none()) {
+            mode: if r.sub2api.is_some() {
+                CredentialMode::Sub2api
+            } else {
+                CredentialMode::ChatgptPlan
+            },
+            state: if linking && (staged || !eligible) {
                 CredentialState::Linking
             } else if reason.is_some() {
                 CredentialState::RelinkNeeded
             } else {
                 CredentialState::Linked
             },
-            relink_reason: if linking && (staged || b.is_none()) {
+            relink_reason: if linking && (staged || !eligible) {
                 None
             } else {
                 reason
             },
-            label: b.map(|b| b.label.clone()),
+            label: b.map(|b| b.label.clone()).or_else(|| {
+                r.sub2api.as_ref().map(|_| {
+                    r.manual_endpoint
+                        .as_ref()
+                        .map_or_else(|| self.upstream.sub2api.clone(), |e| e.base_url.clone())
+                })
+            }),
             plan: b.map(|b| b.plan.clone()),
             paused_until: r
                 .resets_at
@@ -159,8 +176,22 @@ impl Gateway {
         mut tx: super::store::Locked,
         rejected: Option<u64>,
     ) -> Result<Access, Error> {
-        if tx.record.reason.is_some() {
+        if tx.record.reason.is_some() || !tx.record.connected() {
             return Err(Error::Unlinked);
+        }
+        if let Some(key) = &tx.record.sub2api {
+            return Ok(Access {
+                token: key.clone(),
+                account: None,
+                endpoint: Some(
+                    self.upstream
+                        .endpoint(tx.record.manual_endpoint.as_ref())
+                        .map_err(|_| Error::Unlinked)?,
+                ),
+                fedramp: false,
+                generation: tx.record.generation,
+                link_generation: tx.record.link_generation,
+            });
         }
         let b = tx.record.bundle.as_ref().ok_or(Error::Unlinked)?;
         let near = now()
@@ -317,17 +348,12 @@ impl Gateway {
                     let active = links.lock().await;
                     if tx.record.link_attempt != Some((attempt, deadline)) || now() >= deadline
                         || !active.get(&user).is_some_and(|entry| entry.id == attempt) { return Err(Error::Link); }
-                    tx.record.link_attempt = None;
+                    if tx.record.sub2api.take().is_some() {
+                        store.retire_active_keys(&mut tx.record)?;
+                    }
+                    tx.record.manual_endpoint = None;
                     tx.record.bundle = Some(bundle);
-                    tx.record.linked_at = Some(now());
-                    tx.record.challenge = None;
-                    tx.record.replace_link()?;
-                    tx.record.reason = None;
-                    tx.record.inflight = false;
-                    tx.record.generation = tx.record.generation.checked_add(1).ok_or(Error::Usage)?;
-                    tx.outcome("link", "committed", status, None, id.take());
-                    tx.save()?;
-                    tx.finish_refresh()?;
+                    tx.commit_link(status,id.take())?;
                     return Ok::<_, Error>(());
                 }
             }.await;
@@ -347,9 +373,14 @@ impl Gateway {
         Ok(code)
     }
 
-    pub(super) async fn unlink(&self, user: &UserId) -> Result<(), Error> {
+    pub(super) async fn unlink(&self, user: &UserId, expected: Option<u32>) -> Result<(), Error> {
         // Lock ordering is always credential -> link attempts. A refresh cannot overlap revoke.
         let mut tx = self.store.lock(user).await?;
+        if expected.map_or(tx.record.sub2api.is_some(), |generation| {
+            generation != tx.record.link_generation
+        }) {
+            return Err(Error::LinkChanged);
+        }
         if let Some(entry) = self.links.lock().await.remove(user)
             && let Some(task) = entry.task
         {
@@ -359,10 +390,9 @@ impl Gateway {
         tx.record.challenge = None;
         tx.record.linked_at = None;
         tx.record.replace_link()?;
-        for (id, key) in tx.record.keys.iter_mut().filter(|(_, key)| !key.revoked) {
-            key.revoked = true;
-            self.store.retire_key(id)?;
-        }
+        self.store.retire_active_keys(&mut tx.record)?;
+        tx.record.sub2api = None;
+        tx.record.manual_endpoint = None;
         let bundle = tx.record.bundle.take();
         tx.record.reason = Some(RelinkReason::Terminal);
         tx.record.inflight = false;
@@ -457,7 +487,8 @@ fn model_access(record: &super::store::Record) -> Result<Access, Error> {
     let bundle = record.bundle.as_ref().ok_or(Error::Unlinked)?;
     Ok(Access {
         token: bundle.access.clone(),
-        account: bundle.account.clone(),
+        account: Some(bundle.account.clone()),
+        endpoint: None,
         fedramp: bundle.fedramp,
         generation: record.generation,
         link_generation: record.link_generation,

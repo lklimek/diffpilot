@@ -366,3 +366,118 @@ async fn codex_status_refresh_preserves_server_pause_and_typed_failure() {
     assert_eq!(call.failure, None);
     assert_eq!(call.outcome.status, LlmCallStatus::Working);
 }
+
+#[tokio::test]
+async fn sub2api_is_session_scoped_and_only_provider_status_is_mirrored() {
+    let gateway = MockServer::start().await;
+    let mut h = harness().await;
+    std::sync::Arc::get_mut(&mut h.state.config)
+        .unwrap()
+        .codex_gateway = Some(
+        crate::gateway::client::Admin::new(gateway.uri().parse().unwrap(), "fake-scope".into())
+            .unwrap(),
+    );
+    let (status, error) = h
+        .send(
+            "DELETE",
+            "/api/v1/settings/codex?link_generation=-1",
+            Some(&h.cookie),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid_request");
+    let route = "/api/v1/settings/codex/sub2api";
+    let key = json!({"api_key":"sk-test-only","link_generation":0,"base_url":"https://api.example/v1","headers":[{"name":"X-Example","value":"demo"}]});
+    for (csrf, body, expected) in [
+        (false, key.clone(), StatusCode::FORBIDDEN),
+        (
+            true,
+            json!({"api_key":"sk-test-only","link_generation":0,"user":"u2"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            true,
+            json!({"api_key":"sk-test-only","link_generation":0,"base_url":"http://other.invalid"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            true,
+            json!({"api_key":"","link_generation":0}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, result) = h
+            .send("PUT", route, Some(&h.cookie), csrf, Some(body))
+            .await;
+        assert_eq!(status, expected);
+        assert!(!result.to_string().contains("sk-test-only"));
+    }
+    assert!(gateway.received_requests().await.unwrap().is_empty());
+    Mock::given(method("PUT"))
+        .and(path("/admin/credentials/u1/sub2api"))
+        .and(header("authorization", "Bearer fake-scope"))
+        .and(wiremock::matchers::body_json(key.clone()))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/credentials/u1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"mode":"sub2api","state":"linked","label":"Sub2API"})),
+        )
+        .mount(&gateway)
+        .await;
+    let (status, _) = h.send("PUT", route, Some(&h.cookie), true, Some(key)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let status = h
+        .state
+        .db
+        .llm_credentials()
+        .status("u1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(serde_json::to_value(status.mode).unwrap(), "sub2api");
+    assert!(
+        h.state
+            .db
+            .llm_credentials()
+            .linked_payers()
+            .await
+            .unwrap()
+            .contains(&"u1".to_string())
+    );
+
+    Mock::given(method("DELETE"))
+        .and(path("/admin/credentials/u1"))
+        .and(wiremock::matchers::body_json(
+            json!({"user":"u1","link_generation":9}),
+        ))
+        .respond_with(ResponseTemplate::new(409))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    let (status, _) = h
+        .send(
+            "DELETE",
+            "/api/v1/settings/codex?link_generation=9",
+            Some(&h.cookie),
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        h.state
+            .db
+            .llm_credentials()
+            .status("u1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

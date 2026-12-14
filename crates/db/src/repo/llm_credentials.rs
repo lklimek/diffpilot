@@ -242,8 +242,8 @@ impl LlmCredentials<'_> {
         // A limit may have arrived after the replacement's snapshot but before this write.
         // Recheck the new account before releasing work instead of copying the previous pause.
         let recheck = replaced.is_some() && replaced != read.before;
-        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message,link_generation,quota_sync_due)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,relink_reason=excluded.relink_reason,
+        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message,link_generation,quota_sync_due,mode)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET mode=excluded.mode,state=excluded.state,relink_reason=excluded.relink_reason,
             plan=excluded.plan,label=excluded.label,
             paused_until=CASE WHEN excluded.paused_until IS NULL THEN llm_credentials.paused_until
                 ELSE MAX(COALESCE(llm_credentials.paused_until,excluded.paused_until),excluded.paused_until) END,
@@ -263,6 +263,7 @@ impl LlmCredentials<'_> {
             .bind(status.last_call.as_ref().and_then(|c|match &c.status {LlmCallStatus::Working=>None,LlmCallStatus::NotWorking {message}=>Some(message)}))
             .bind(generation)
             .bind(recheck.then(|| ts(Timestamp::now())))
+            .bind(crate::repo::jobs::wire_name(status.mode)?)
             .execute(&mut *tx).await?;
         Ok(())
     }
@@ -286,7 +287,10 @@ impl LlmCredentials<'_> {
                     ..Default::default()
                 },
                 challenge: None,
-                mode: contracts::gateway::CredentialMode::ChatgptPlan,
+                mode: crate::repo::jobs::parse_wire(
+                    &r.try_get::<String, _>("mode")?,
+                    "llm_credentials.mode",
+                )?,
                 state: crate::repo::jobs::parse_wire(
                     &r.try_get::<String, _>("state")?,
                     "llm_credentials.state",

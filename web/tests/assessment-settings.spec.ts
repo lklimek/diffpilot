@@ -138,3 +138,23 @@ test("Settings keeps a draft after a concurrent primary and deadline update", as
   await expect(card.getByText(/changed elsewhere/)).toHaveCount(0);
   await expectTrustWording(page);
 });
+
+test("connect and remove a personal API key on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto("/settings/llm");
+  const card = page.getByRole("region", { name: "Codex account" });
+  await card.getByLabel("Provider").selectOption({ label: "Manual configuration" });
+  await card.getByLabel("API base URL").fill("https://api.example.com/v1");
+  await card.getByRole("button", { name: "Add header" }).click();
+  await card.getByLabel("Header name 1").fill("X-Example");
+  await card.getByLabel("Header value 1").fill("fake-value");
+  await card.getByLabel("API key").fill("sk-fake-only");
+  await card.getByRole("button", { name: "Connect provider" }).click();
+  await expect(card).toContainText("Connected to manual provider.");
+  await expect(card.getByLabel("API key")).toHaveValue("");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await expectAccessible(page);
+  await card.getByRole("button", { name: "Remove API key" }).click();
+  await card.getByRole("button", { name: "Confirm removal" }).click();
+  await expect(card.getByRole("button", { name: "Link Codex account", exact: true })).toBeFocused();
+});

@@ -108,15 +108,28 @@ them, and never revokes upstream credentials. Do not run against another install
 
 ## LLM credential (Settings linking and relinking)
 
-Each payer opens Settings → Codex account → Link ChatGPT plan. Read the visible warning: linking may sign Codex
+Select Manual configuration under Settings → LLM & usage → Codex account. Enter a Responses API base URL
+and personal key, then click Connect provider. The gateway supports `https://api.openai.com/v1` and
+`https://sub2api.manago.cloud/v1` by default. For the latter, click Add header and enter
+`x-openai-actor-authorization` with value `local-image-extension`. You can supply up to eight distinct
+provider headers. Values stay hidden after saving. Enter them again when replacing the connection.
+Operators can replace these defaults with a comma-separated list of trusted HTTPS roots in
+`SR_GATEWAY_MANUAL_ENDPOINTS` (no trailing slash, credentials, query or fragment). Recreate the gateway
+to apply changes. Removed endpoints stop working for existing links. Keep request bodies out of logs.
+The default model is `gpt-6.1-sol`. Check that your selected model is available for this key. The catalog
+check does not verify inference or balance. Spending limits belong to the provider. Existing queued jobs and
+conversation history can go to the new provider. Wait for active jobs to finish before switching.
+Switching replaces the stored credential. To return, link again. To revoke a key, use the provider dashboard.
+
+For ChatGPT, select ChatGPT plan and click Link Codex account. Read the visible warning: linking may sign Codex
 out on other CLI machines; isolation from those sessions is not guaranteed. Only the owner completes the device
-flow in the browser. There is no API-key mode, credential export/import, CLI login in the runner or host-home
+flow in the browser. There is no credential export, CLI login in the runner or host-home
 mount. Automatic tests use fake auth only; operators must not run real-account auth experiments.
 
 A terminal credential failure or unknown refresh result shows relink needed; quarantine is deliberate. Relink
 through Settings rather than retrying/replaying refresh. The gateway keeps a single dedicated chain, durable
 in-flight marker and persist-before-use. Unknown outcomes stay quarantined across restart. Explicit Unlink is
-the only action that revokes upstream; worker cleanup and local key revocation do not unlink the account.
+the only action that requests upstream ChatGPT revocation; worker cleanup and local key revocation do not unlink the account.
 
 Linking and usage pauses are per user. Other users can read shared analyses, but their Ask uses their own
 payer container and a private context pack. A first same-payer Ask above 80k context waits for explicit
@@ -417,7 +430,7 @@ Every Settings option, with when it is used and an example: `docs/settings.md` (
      first visit to "My work" if none is set; without a zone the schedule does not run. Choose another zone here.
    - Save. A refused value names its field.
 2. **Refresh.** The "Refresh" button on "My work" starts a scan (about one minute) and then the ranking. A refresh
-   scans GitHub with your sign-in. New ranking jobs use the payer’s linked plan.
+   scans GitHub with your sign-in. New ranking jobs use the payer’s chosen provider.
 3. **Schedule.** The scheduler checks every minute. It runs once per local day at the set time; a run missed (server
    stopped, user not seen) is caught up once on the same local date, so the first visit after the time normally
    triggers one refresh within about a minute. A manual refresh that succeeded after the scheduled time cancels the

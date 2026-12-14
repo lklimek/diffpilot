@@ -26,7 +26,9 @@ walked step by step, with LLM analysis (container app-server) clearly separated 
 - Full fixed thread config on start/fork/resume; existing threads attach/resume before operations; CS1 cwd `/work`.
 - Server and worker checker format v3 are rebuilt together. JobSpec stays self-contained; model selection,
   fake provider and configured MemCan stay. Auth tests are fake-only; gateway lifecycle follows ADR-025.
-- KL1-A selects gateway-run ChatGPT-plan device linking only; CCR10 rejects API keys, secrets and base URLs.
+- CCR10 supports per-payer ChatGPT device linking or a personal Responses API key. Only the dedicated
+  session/CSRF PUT accepts a key. The server forwards it to the gateway for encrypted storage.
+  Only operator-approved endpoints. No automatic provider fallback or worker access to upstream credentials.
 - CCR11–CCR13 freeze dual-method assessment passes with primary-only effects and atomic 80/day UTC quota.
 - Owner decision 2026-11-23: 0030 upgrades the existing DB in place, cleaning analysis/runtime data while
   preserving settings, identity and GitHub auth (table inventory: container contracts). Codex relinking is required.

@@ -204,10 +204,19 @@ export function UsageLimitsSection({
             )
           )}
         </Tile>
-        <Tile title="Codex plan">
-          <p className="text-xs text-muted">Reported by the provider.</p>
-          <CodexPlanUsage status={codex} now={now} timeZone={rankingZone} />
-        </Tile>
+        {codex?.mode === "sub2api" ? (
+          <Tile title="Manual configuration">
+            {codex.paused_until && Date.parse(codex.paused_until) > now.getTime() && (
+              <p>Usage paused until {dateTimeText(codex.paused_until)}.</p>
+            )}
+            <p>Check your balance with your API provider.</p>
+          </Tile>
+        ) : (
+          <Tile title="Codex plan">
+            <p className="text-xs text-muted">Reported by the provider.</p>
+            <CodexPlanUsage status={codex} now={now} timeZone={rankingZone} />
+          </Tile>
+        )}
         {lastCall !== undefined && (
           <Tile title="Last LLM call">
             {lastCall ? (

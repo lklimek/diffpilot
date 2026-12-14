@@ -39,7 +39,7 @@ Revoking a token stops it at once. Sign out everywhere revokes every token.
 
 ### Model
 
-- **What:** The model used by jobs paid for by your linked plan, including analyses, Ask answers, comment assessments and My work ranking.
+- **What:** The model used by jobs billed to your selected provider, including analyses, Ask answers, comment assessments and My work ranking.
 - **When used:** Each job reads your current choice when it enters the queue.
 - **Empty or default:** The installation's saved model, or Sol 6.1 if it has no saved selection.
 - **Limits:** One of the listed models.
@@ -47,7 +47,7 @@ Revoking a token stops it at once. Sign out everywhere revokes every token.
 
 ### Reasoning effort
 
-- **What:** How much the model reasons in analysis and comment assessment jobs paid for by your linked plan.
+- **What:** How much the model reasons in analysis and comment assessment jobs billed to your selected provider.
 - **When used:** Each new analysis and comment assessment job reads it.
 - **Empty or default:** The installation's saved effort, or high if it has no saved selection.
 - **Limits:** Low, medium or high. Higher effort can take longer.
@@ -71,7 +71,7 @@ Revoking a token stops it at once. Sign out everywhere revokes every token.
 
 ### Concurrent LLM jobs
 
-- **What:** How many jobs can run at once on your linked plan.
+- **What:** How many jobs can run at once with your selected provider.
 - **When used:** Each claim checks your current limit. Active jobs finish normally when you lower it.
 - **Empty or default:** One slot until you change it.
 - **Limits:** A whole number from 1 to 65,535. Your jobs for the same pull request run one at a time, and the server's worker limit also applies.

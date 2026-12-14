@@ -343,7 +343,7 @@ impl LineAnnotationRepo<'_> {
         };
         let detail = match (state, eligible, unlinked, limited) {
             (LineAnnotationsState::Queued, false, true, _) => {
-                Some("Waiting for a linked Codex plan.")
+                Some("Waiting for a connected LLM provider.")
             }
             (LineAnnotationsState::Queued, false, false, true) => {
                 Some("Waiting for the Codex usage limit to reset.")

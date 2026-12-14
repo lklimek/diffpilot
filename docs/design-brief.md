@@ -106,7 +106,7 @@ can judge the PR at project scale, not only line by line.
 | Language | UI English. LLM texts in the user's configured language (default English). |
 | Languages of code | Any, LLM-only. Built-in `generic` tech plugin (path globs and line regexes). |
 | PR size | No limit. Huge PRs (10k+ lines) are split into many agent runs; long runtime is acceptable. |
-| LLM | Codex CLI on a ChatGPT Pro subscription (no 5-hour window). Installation-wide model and reasoning effort in Settings, default Sol/high (§5 Model selection). Provider trait designed for a second provider. Usage-limit pause and resume must work but are not a first-stage priority. Superseded by ADR-025: each user links their own ChatGPT plan through the Codex gateway (amendment 2026-11-26). |
+| LLM | Codex CLI on a ChatGPT Pro subscription (no 5-hour window). Installation-wide model and reasoning effort in Settings, default Sol/high (§5 Model selection). Provider trait designed for a second provider. Usage-limit pause and resume must work but are not a first-stage priority. Superseded by ADR-025: each user links their own provider through the Codex gateway (amendment 2026-11-26). |
 | Agent access | Read-only checkout, no code execution. MemCan MCP (read and write), the `claudius` plugin, GitHub's `github-mcp-server` in read-only mode with a short-lived read-only installation token, related repos as extra context. Superseded by ADR-025 and the ADR-005 amendment: a read-only `gh` with the token in a per-job file (amendment 2026-11-26). |
 | Deployment | docker compose, Portainer-compatible. Public base URL is configuration (`SR_PUBLIC_URL`; the owner's instance: `https://review.klimek.ws`). TLS is terminated by an existing reverse proxy; the server speaks HTTP behind it. |
 
@@ -399,7 +399,7 @@ returning to an interrupted review.
 - LLM status: the outcome of the most recent LLM call — "working" if it succeeded, otherwise "not working"
   with the plain error message — and the time of that call. No on-demand check. Credentials never reach the
   browser. The first Codex login is a one-time manual command in the runner container (runbook); there is no
-  login UI. Superseded by ADR-025: each user links their own ChatGPT plan in Settings (gateway device linking).
+  login UI. Superseded by ADR-025: each user links their own provider in Settings (ChatGPT device login or personal Responses API key).
 - Language of LLM texts.
 - GitHub App installation status.
 - Per repository, read-only: built-in "not analysed" rules (path globs and line regexes), related
@@ -575,8 +575,8 @@ LLM-classified (§3).
 session_id, usage}`, `resume(session_id, …)` with the same result, `cancel`; `run` and `resume` end by
 compacting the session. Credential types: `codex_chatgpt` (subscription; owner's tenant only) and
 `api_key` (required for other tenants: Anthropic forbids subscription tokens in multi-user services, OpenAI
-is unclear). See `llm-runtime.md` (Background material). Superseded by ADR-025: ChatGPT-plan linking only, no
-API keys; compaction follows the ADR-004 amendments.
+is unclear). See `llm-runtime.md` (Background material). Superseded by ADR-025: ChatGPT device login or a personal
+Responses API key; compaction follows the ADR-004 amendments.
 
 **Model selection** — a single plain Rust function in the server: job kind and context in,
 model and reasoning effort out. It reads the installation-wide Settings choice, defaulting to Sol/high.
@@ -943,8 +943,8 @@ ADR-005. Deployment: `deploy/compose.yaml`.
   thread, otherwise it uses a private context pack. Dashboard judgement (`judge_work`) runs in a separate
   answer-only container per payer. A fetch container runs `cargo fetch` for a Cargo checkout; repository code is
   never built, tested or run. The claudius tree is part of the worker image at a pinned commit.
-- **LLM credentials.** Each user links their own ChatGPT plan in Settings through gateway-run device linking;
-  API keys are rejected. Real provider credentials stay in the Codex gateway's own store. Workers hold only
+- **LLM credentials.** Each user chooses ChatGPT device login or a personal Responses API key in Settings.
+  The browser and server handle personal keys during submission. Real provider credentials stay in the Codex gateway's own store. Workers hold only
   expiring virtual model keys and reach the model through the gateway's listener on their internal network.
 - **GitHub access for the agent.** The server mints a read-only installation token per job for the PR repository
   only, valid for one hour. The worker receives it as a per-job tmpfs file used by the image's read-only `gh`

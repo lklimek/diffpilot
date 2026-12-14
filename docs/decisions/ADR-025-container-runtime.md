@@ -1,6 +1,6 @@
 # ADR-025: Per-payer containers and gateway boundary
 
-- Status: accepted, implemented container runtime; KL1-A selects ChatGPT-plan linking only.
+- Status: accepted, implemented container runtime; KL1-A amended for manual provider keys.
 - Source: [design v3.3](http://agentic/diffpilot/2026-11-23/v13-containers/design-v3.md),
   S14-1/2/3/4/5, 2026-11-23; integrated claudius 13.7.0 source pin `71096d7` (W5-authorized update from 13.5.0 `460e5fd`).
 
@@ -23,9 +23,15 @@ fork usage. Missing or stale context is recovered before deciding whether to com
 Gateway refresh uses a dedicated chain with one owner, near-expiry refresh only, durable in-flight markers
 and persist-before-use. Unknown outcome quarantines the generation and requires relink; it is never replayed.
 Only explicit unlink permits upstream revoke. Tests use fake auth endpoints/tokens; no real-account probes.
-KL1-A selects gateway-run device linking with singleton `mode: chatgpt_plan`. Link requests reject secrets,
+KL1-A originally selected gateway-run device linking with singleton `mode: chatgpt_plan`. Link requests reject secrets,
 API keys and base URLs; migration 0030 constrains mode and state. Linking may log Codex out elsewhere;
 Settings must disclose this risk. No paid fallback or secret export is authorized.
+
+The manual provider option amends KL1-A. The separate Settings key submission passes through the server
+to the credentials-scoped gateway. Only the gateway persists it, encrypted. The gateway checks the selected HTTPS root against the operator’s allowlist on connect and use.
+Migration 0062 adds the provider name to the allowed modes. One payer has one active provider, selected
+explicitly. A successful provider change retires worker keys. No automatic fallback is allowed.
+See [CCR10](../contracts/containers.md#per-payer-credentials-ccr10).
 
 Assessments retain native prompt v4 beside claudius host mode. Per-user settings freeze the primary and optional
 A/B pair at admission. Both methods share immutable input, head/base and model, but have independent job/attempt
@@ -44,8 +50,8 @@ Database code and transactions remain behind the db repository API.
 
 ## v1.5 payer preferences
 
-A model and reasoning effort, Ask effort and dashboard ranking effort belong to the user whose plan
-pays for a job. Migration 0039 adds personal overrides and retains the installation choice as a
+A model and reasoning effort, Ask effort and dashboard ranking effort belong to the user whose provider
+bills the job. Migration 0039 adds personal overrides and retains the installation choice as a
 read-only fallback. Built-in defaults apply where neither value exists. Settings writes only the
 authenticated user's requested field, across all their tenant memberships.
 

@@ -36,7 +36,7 @@ records controls and acceptance work; it does not attest an independent security
 |---|---|
 | SG1 | User GitHub tokens and App key stay server-only. |
 | SG2 | PR-repository read-only installation token, per job, ≤1 h, tmpfs file. |
-| SG3 | Real provider credentials stay gateway-only; virtual keys ≤90 min, worker networks only. |
+| SG3 | Only the gateway persists provider credentials. The browser and server handle personal keys during HTTPS submission. Disable body logging. Use virtual keys ≤90 min, worker networks only. |
 | SG4 | Workers have no engine socket, host paths, privileged mode or added capabilities. |
 | SG5 | CS1/CS3 egress only through Squid; deny LAN except configured MemCan. CS2 reaches model gateway only. |
 | SG6 | Full MemCan bearer in CS1 is accepted MC1/AR-16. |

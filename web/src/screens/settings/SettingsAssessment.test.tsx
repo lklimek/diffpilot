@@ -216,3 +216,151 @@ it("keeps edits through a conflicting primary and deadline change and reapplies 
   expect(await screen.findByRole("alert")).toHaveTextContent("Settings could not be saved.");
   expect(screen.getByLabelText("Optional A/B deadline (UTC)")).toHaveValue("2026-11-29T00:00:00Z");
 });
+
+it("sends a write-only API key for this session and shows the active provider", async () => {
+  let saved = false;
+  server.use(
+    http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
+      expect(request.headers.get("X-CSRF-Token")).toBeTruthy();
+      expect(await request.json()).toEqual({
+        base_url: "https://api.example.com/v1",
+        headers: [
+          { name: "X-One", value: "test-one" },
+          { name: "X-Two", value: "test-two" },
+        ],
+        api_key: "sk-test-only",
+        link_generation: 0,
+      });
+      saved = true;
+      return new HttpResponse(null, { status: 204 });
+    }),
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json(
+        saved ? { ...unlinkedCodex, mode: "sub2api", state: "linked", relink_reason: null } : unlinkedCodex,
+      ),
+    ),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
+  const input = screen.getByLabelText("API key");
+  expect(input).toHaveAttribute("type", "password");
+  await userEvent.type(input, "sk-test-only");
+  await userEvent.type(screen.getByLabelText("API base URL"), "https://api.example.com/v1/");
+  for (const [index, name, value] of [
+    [1, "X-One", "test-one"],
+    [2, "X-Two", "test-two"],
+  ] as const) {
+    await userEvent.click(screen.getByRole("button", { name: "Add header" }));
+    await userEvent.type(screen.getByLabelText("Header name " + index), name);
+    await userEvent.type(screen.getByLabelText("Header value " + index), value);
+  }
+  await userEvent.click(screen.getByRole("button", { name: "Add header" }));
+  await userEvent.click(screen.getByRole("button", { name: "Remove header 3" }));
+  await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
+  expect(await screen.findByText("Connected to manual provider.")).toBeVisible();
+  expect(screen.queryByDisplayValue("sk-test-only")).toBeNull();
+  expect(screen.queryByDisplayValue("test-two")).toBeNull();
+  expect(screen.queryByText("Codex plan")).toBeNull();
+});
+
+it("keeps the header limit accessible without accepting a ninth row", async () => {
+  renderRoute("/settings/llm");
+  await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
+  const add = screen.getByRole("button", { name: "Add header" });
+  for (let i = 0; i < 8; i++) await userEvent.click(add);
+  expect(add).toHaveAttribute("aria-disabled", "true");
+  await userEvent.click(add);
+  expect(add).toHaveFocus();
+  expect(screen.queryByLabelText("Header name 9")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Remove header 8" }));
+  expect(add).not.toHaveAttribute("aria-disabled");
+});
+
+it("clears a rejected key and never replays an ambiguous provider change", async () => {
+  let writes = 0;
+  server.use(
+    http.put("/api/v1/settings/codex/sub2api", () => {
+      writes++;
+      return HttpResponse.json(
+        { code: "unavailable", message: "Check connection status." },
+        { status: 503, headers: { "Retry-After": "0" } },
+      );
+    }),
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json({
+        ...unlinkedCodex,
+        mode: "chatgpt_plan",
+        label: "existing",
+        state: "linked",
+        relink_reason: null,
+      }),
+    ),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
+  await userEvent.type(screen.getByLabelText("API key"), "sk-test-only");
+  await userEvent.type(screen.getByLabelText("API base URL"), "https://api.example.com/v1/");
+  await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
+  expect(await screen.findByText("Check connection status.")).toBeVisible();
+  expect(screen.getByLabelText("API key")).toHaveValue("");
+  expect(screen.getByText(/Linked: existing/)).toBeVisible();
+  expect(writes).toBe(1);
+});
+
+it("binds removal to the confirmed provider and refreshes on conflict", async () => {
+  let changed = false;
+  server.use(
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json({
+        ...unlinkedCodex,
+        mode: changed ? "chatgpt_plan" : "sub2api",
+        label: changed ? "new account" : null,
+        state: "linked",
+        relink_reason: null,
+        telemetry: { ...unlinkedCodex.telemetry, link_generation: changed ? 10 : 9 },
+      }),
+    ),
+    http.delete("/api/v1/settings/codex", ({ request }) => {
+      expect(new URL(request.url).searchParams.get("link_generation")).toBe("9");
+      changed = true;
+      return HttpResponse.json({ code: "conflict", message: "Your provider changed." }, { status: 409 });
+    }),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.click(await screen.findByRole("button", { name: "Remove API key" }));
+  await userEvent.click(screen.getByRole("button", { name: "Confirm removal" }));
+  expect(await screen.findByText(/Linked: new account/)).toBeVisible();
+  expect(screen.getByText("Your provider changed.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Confirm removal" })).toBeNull();
+});
+
+it("reports a rejected key change after refreshing to a different personal key", async () => {
+  let generation = 9;
+  server.use(
+    http.get("/api/v1/settings/codex/link", () =>
+      HttpResponse.json({
+        ...unlinkedCodex,
+        mode: "sub2api",
+        state: "linked",
+        relink_reason: null,
+        telemetry: { ...unlinkedCodex.telemetry, link_generation: generation },
+      }),
+    ),
+    http.put("/api/v1/settings/codex/sub2api", async ({ request }) => {
+      expect(await request.json()).toEqual({
+        base_url: "https://api.example.com/v1",
+        headers: [],
+        api_key: "sk-fake-only",
+        link_generation: 9,
+      });
+      generation++;
+      return HttpResponse.json({ code: "conflict", message: "Your provider changed." }, { status: 409 });
+    }),
+  );
+  renderRoute("/settings/llm");
+  await userEvent.type(await screen.findByLabelText("API key"), "sk-fake-only");
+  await userEvent.type(screen.getByLabelText("API base URL"), "https://api.example.com/v1/");
+  await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
+  expect(await screen.findByText("Your provider changed.")).toBeVisible();
+  expect(screen.getByLabelText("API key")).toHaveValue("");
+});

@@ -2482,12 +2482,12 @@ token: AccessTokenSecret,
 access_token: AccessToken, };
 
 /**
- * The only supported credential mode; no paid fallback.
+ * Active provider. A job never falls back to another provider.
  */
-export type CredentialMode = "chatgpt_plan";
+export type CredentialMode = "chatgpt_plan" | "sub2api";
 
 /**
- * ChatGPT-plan connection state.
+ * Provider connection state.
  */
 export type CredentialState = "linking" | "linked" | "relink_needed";
 
@@ -2504,7 +2504,7 @@ telemetry: CredentialTelemetry,
  */
 challenge: DeviceLink | null,
 /**
- * Only ChatGPT-plan linking is supported.
+ * Provider currently selected by this payer.
  */
 mode: CredentialMode,
 /**
@@ -2536,6 +2536,10 @@ last_call: LlmCallOutcome | null, };
  * Safe account observations; gateway fills plan data and server fills payer job data.
  */
 export type CredentialTelemetry = {
+/**
+ * Number of provider headers. Names and values remain private.
+ */
+provider_header_count?: number,
 /**
  * Advances on account link or unlink. Token refresh keeps the same generation.
  */
@@ -3221,6 +3225,11 @@ verification_url: string,
  * Deadline of the staged attempt.
  */
 expires_at: string, };
+
+/**
+ * Device challenges are only available for the ChatGPT plan.
+ */
+export type DeviceMode = "chatgpt_plan";
 
 /**
  * A diff hunk.
@@ -5287,7 +5296,7 @@ export type LinkCredential = {
 /**
  * ChatGPT-plan linking only.
  */
-mode: CredentialMode, };
+mode: DeviceMode, };
 
 /**
  * Running and queued jobs of the reader's tenant.
@@ -5379,7 +5388,7 @@ export type LlmJobKind = "analysis" | "flow_analysis" | "ranking" | "comment_ass
  */
 export type LlmJobSlots = {
 /**
- * Maximum concurrent jobs using the authenticated payer's plan.
+ * Maximum concurrent jobs using the authenticated payer's provider.
  */
 slots: number, };
 
@@ -7133,6 +7142,19 @@ export type ProposedDecisionKind = "resolve" | "fix_here" | "reject" | "handled_
 export type ProvenanceBadge = "text_identical" | "classified_by_path" | "classified_by_line_rule" | "binary_content";
 
 /**
+ * Optional provider metadata. Header values are write-only.
+ */
+export type ProviderHeader = {
+/**
+ * Provider extension header name.
+ */
+name: string,
+/**
+ * Printable ASCII value without line breaks.
+ */
+value: string, };
+
+/**
  * Private comment Ask, scoped by `JobSpec::payer`; no assessment quota or analytic archive.
  */
 export type PullRequestAskTarget = {
@@ -8814,6 +8836,27 @@ impact: Array<ImpactRef>, };
 export type StepState = "waiting" | "running" | "done" | "failed" | "skipped";
 
 /**
+ * Write-only personal key. The gateway checks the endpoint against operator policy.
+ */
+export type Sub2ApiKey = {
+/**
+ * Forwarded only to the scoped gateway, never returned.
+ */
+api_key: string,
+/**
+ * Exact provider root, without a trailing slash. Absent for legacy clients.
+ */
+base_url?: string,
+/**
+ * Optional provider headers for catalog and inference requests.
+ */
+headers?: Array<ProviderHeader>,
+/**
+ * Link observed by the user, zero before the first link.
+ */
+link_generation: number, };
+
+/**
  * Submit a standalone comment or a GitHub comment annotation (agent token only).
  */
 export type SubmitAgentComment = {
@@ -9048,6 +9091,10 @@ export type UnexplainedReason = "too_large_for_prompt";
  * Explicit user-authorized upstream unlink; distinct from retiring a local virtual key.
  */
 export type UnlinkCredential = {
+/**
+ * Only remove the link confirmed by the user. Older clients omit this for ChatGPT.
+ */
+link_generation?: number,
 /**
  * User whose credential and local keys are unlinked.
  */
