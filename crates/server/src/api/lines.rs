@@ -95,7 +95,9 @@ async fn symbol(
     check_position(&query).map_err(failure)?;
     let summary = visible_analysis(&state, &session, id).await?;
     let permit = pipeline::navigation::reserve().await.map_err(failure)?;
-    pipeline::navigation::finish(permit.clone(), async move {
+    let resolver = state.navigation.clone();
+    let side = query.side;
+    let (view, pr, repo) = pipeline::navigation::finish(permit.clone(), async move {
         let view = state
             .navigation_views
             .get(&state, &summary)
@@ -107,23 +109,17 @@ async fn symbol(
             &session.tenant_id,
             record.pull_request_id,
             &summary.pr,
-            query.side,
+            side,
         )
         .await
         .map_err(failure)?;
-        pipeline::navigation::read(
-            &view.mirror,
-            &summary.pr,
-            &view.visibility,
-            query,
-            repo,
-            false,
-            permit,
-        )
+        ApiResult::Ok((view, summary.pr, repo))
+    })
+    .await
+    .map_err(failure)??;
+    resolver
+        .read(&view, &pr, query, repo, false, permit)
         .await
         .map(Json)
         .map_err(failure)
-    })
-    .await
-    .map_err(failure)?
 }

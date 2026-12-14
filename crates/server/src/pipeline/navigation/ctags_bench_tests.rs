@@ -9,8 +9,8 @@
 use super::NAVIGATION_RSS_BUDGET_KIB;
 use super::package::{load_blobs, prepare_manifests};
 use super::{
-    Found, Key, LinesError, LookupPermit, MAX_HITS, MIB, Visibility, finish, limits, mirror,
-    parse_in_slot, project_response, reserve, resolve,
+    Found, Key, LinesError, LookupPermit, MAX_HITS, MIB, Resolver, Visibility, finish, limits,
+    mirror, parse_in_slot, project_response, reserve,
 };
 use analysis::blob::Blob;
 use analysis::tech::plugin_for;
@@ -1210,7 +1210,8 @@ async fn proof_preserves_topology_secondary_targets_aliases_and_nominal_types() 
             line,
             column: col,
         };
-        let base = resolve(dir.path(), &sha, &q, reserve().await.unwrap())
+        let base = Resolver::new(None)
+            .resolve(dir.path(), &sha, &q, reserve().await.unwrap())
             .await
             .unwrap();
         let (hyb, _) = hybrid_resolve(dir.path(), &sha, &q, reserve().await.unwrap(), &ctx)
@@ -1666,13 +1667,47 @@ async fn real_ctags_binary_contract_suite() {
     );
     let (dir, sha) = fixture_repo();
     let cache = Arc::new(HybridCache::default());
-    let tagger = Arc::new(Tagger::real(bin, None));
+    let tagger = Arc::new(Tagger::real(bin.clone(), None));
     let q = SymbolQuery {
         path: "src/user.rs".into(),
         side: LineSide::Head,
         line: 7,
         column: 4,
     };
+    // Fail on the same position first. A healthy request must repeat discovery and proof.
+    let mut resolver = Resolver::new(Some(dir.path().join("missing")));
+    let unavailable = resolver
+        .resolve(dir.path(), &sha, &q, reserve().await.unwrap())
+        .await
+        .unwrap();
+    assert!(unavailable.definitions.is_empty());
+    resolver.bin = Some(bin.clone());
+    for (line, column, expected) in [
+        (7, 4, Some(("src/api.inc", 2, "Real inc doc."))),
+        (8, 6, Some(("src/api.inc", 4, "Raw doc."))),
+        (9, 17, Some(("src/api.inc", 4, "Raw doc."))),
+        (10, 6, Some(("src/gated.rs", 4, "Active."))),
+        (11, 6, Some(("src/user.rs", 5, ""))),
+        (12, 10, None),
+        (13, 4, None),
+    ] {
+        let query = SymbolQuery {
+            line,
+            column,
+            ..q.clone()
+        };
+        let found = resolver
+            .resolve(dir.path(), &sha, &query, reserve().await.unwrap())
+            .await
+            .unwrap();
+        let targets: Vec<_> = found
+            .definitions
+            .iter()
+            .map(|d| (d.path.as_str(), d.line, d.documentation.as_str()))
+            .collect();
+        assert_eq!(found.precise, expected.is_some(), "{line}");
+        assert_eq!(targets, expected.into_iter().collect::<Vec<_>>(), "{line}");
+    }
     let tight = HybridCtx {
         tagger: tagger.clone(),
         cache: cache.clone(),
@@ -1713,16 +1748,17 @@ fn fmt_stats(st: Option<&LookupStats>) -> String {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_platform_workload(dir: &Path, hybrid: Option<&HybridCtx>) {
+enum PlatformResolver<'a> {
+    Server(&'a Resolver),
+    Hybrid(&'a HybridCtx),
+}
+
+#[cfg(target_os = "linux")]
+async fn run_platform_workload(dir: &Path, tag: &str, resolver: PlatformResolver<'_>) {
     let (base, head) = (
         CommitSha(PLATFORM_BASE.into()),
         CommitSha(PLATFORM_HEAD.into()),
     );
-    let tag = if hybrid.is_some() {
-        "HYBRID"
-    } else {
-        "BASELINE"
-    };
     let pq = |line, column| SymbolQuery {
         path: "packages/rs-platform-wallet-ffi/src/persistence.rs".into(),
         side: LineSide::Head,
@@ -1731,15 +1767,16 @@ async fn run_platform_workload(dir: &Path, hybrid: Option<&HybridCtx>) {
     };
     let exec = async |sha: &CommitSha, q: SymbolQuery| {
         let t = Instant::now();
-        let (found, st) = match hybrid {
-            Some(ctx) => {
+        let (found, st) = match resolver {
+            PlatformResolver::Hybrid(ctx) => {
                 let (f, s) = hybrid_resolve(dir, sha, &q, reserve().await.unwrap(), ctx)
                     .await
                     .unwrap();
                 (f, Some(s))
             }
-            None => (
-                resolve(dir, sha, &q, reserve().await.unwrap())
+            PlatformResolver::Server(resolver) => (
+                resolver
+                    .resolve(dir, sha, &q, reserve().await.unwrap())
                     .await
                     .unwrap(),
                 None,
@@ -1839,9 +1876,10 @@ async fn platform_baseline_benchmark() {
         "BASELINE_CONFIG corpus={} base={PLATFORM_BASE} head={PLATFORM_HEAD}",
         dir.display()
     );
-    run_platform_workload(&dir, None).await;
+    let resolver = Resolver::new(None);
+    run_platform_workload(&dir, "BASELINE", PlatformResolver::Server(&resolver)).await;
     let s = sampler.finish();
-    let cache_len = super::CACHE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let cache_len = resolver.cache.lock().await.len();
     let budget_pass = s.aggregate_peak_rss_kib < NAVIGATION_RSS_BUDGET_KIB;
     println!(
         "BASELINE_RSS_SUMMARY {s:?} cache_entries={cache_len} budget_128mib_pass={budget_pass}"
@@ -1873,7 +1911,7 @@ async fn platform_ctags_hybrid_benchmark() {
         bin.display(),
         ctx.budget
     );
-    run_platform_workload(&dir, Some(&ctx)).await;
+    run_platform_workload(&dir, "HYBRID", PlatformResolver::Hybrid(&ctx)).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     let s = sampler.finish();
     let idxs = ctx.cache.indexes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1895,4 +1933,140 @@ async fn platform_ctags_hybrid_benchmark() {
         "128 MiB navigation aggregate RSS budget exceeded: aggregate_peak_rss_kib={} limit={NAVIGATION_RSS_BUDGET_KIB}",
         s.aggregate_peak_rss_kib
     );
+}
+
+#[tokio::test]
+async fn unavailable_ctags_does_not_publish_cross_file_results() {
+    let (dir, sha) = fixture_repo();
+    let position = SymbolQuery {
+        path: "src/user.rs".into(),
+        side: LineSide::Head,
+        line: 7,
+        column: 4,
+    };
+    let resolver = Resolver::new(Some(dir.path().join("missing")));
+    let found = resolver
+        .resolve(dir.path(), &sha, &position, reserve().await.unwrap())
+        .await
+        .unwrap();
+    assert!(found.definitions.is_empty());
+    assert!(resolver.cache.lock().await.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires DIFFPILOT_NAV_CORPUS and DIFFPILOT_CTAGS_BIN"]
+async fn platform_production_ctags_benchmark() {
+    let dir = PathBuf::from(std::env::var_os("DIFFPILOT_NAV_CORPUS").unwrap());
+    let sampler = start_rss_sampler(super::ctags::ACTIVE_PIDS.clone());
+    let resolver = Resolver::new(Some(
+        std::env::var_os("DIFFPILOT_CTAGS_BIN")
+            .expect("ctags bin")
+            .into(),
+    ));
+    run_platform_workload(&dir, "PRODUCTION", PlatformResolver::Server(&resolver)).await;
+    let summary = sampler.finish();
+    println!("PRODUCTION_RSS {summary:?}");
+    assert!(summary.child_peak_rss_kib > 0);
+    assert!(summary.aggregate_peak_rss_kib < NAVIGATION_RSS_BUDGET_KIB);
+}
+
+#[tokio::test]
+async fn disconnect_while_waiting_to_publish_leaves_the_position_uncached() {
+    let (dir, sha) = fixture_repo();
+    let resolver = Resolver::new(None);
+    let position = SymbolQuery {
+        path: "src/user.rs".into(),
+        side: LineSide::Head,
+        line: 11,
+        column: 6,
+    };
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::new(slots.clone().acquire_owned().await.unwrap());
+    let mut request = Box::pin(resolver.resolve(dir.path(), &sha, &position, permit));
+    // Let the cold read pass its cache probe, then hold publication until the caller disconnects.
+    let parser = super::PARSER.lock().await;
+    assert!(futures::poll!(&mut request).is_pending());
+    let cache = resolver.cache.lock().await;
+    drop(parser);
+    tokio::select! {
+        biased;
+        result = &mut request => panic!("unexpected early result {result:?}"),
+        permit = tokio::time::timeout(super::WAIT, slots.acquire()) => {
+            let _finished = permit.unwrap().unwrap(); // Package lookup handed back the last permit.
+        }
+    }
+    drop(request);
+    assert!(cache.is_empty());
+    drop(cache);
+    assert!(
+        resolver
+            .resolve(dir.path(), &sha, &position, reserve().await.unwrap())
+            .await
+            .unwrap()
+            .precise
+    );
+    assert_eq!(resolver.cache.lock().await.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn disconnect_during_cold_origin_read_holds_admission_until_git_finishes() {
+    let (dir, sha) = fixture_repo();
+    // The first cat-file process waits for EOF while reading this repository-local include.
+    let fifo = dir.path().join(".git/pause");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(dir.path())
+            .args(["config", "--local", "include.path", "pause"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let resolver = Resolver::new(None);
+    let position = SymbolQuery {
+        path: "src/user.rs".into(),
+        side: LineSide::Head,
+        line: 7,
+        column: 4,
+    };
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let _other = slots.acquire().await.unwrap();
+    let permit = Arc::new(slots.clone().acquire_owned().await.unwrap());
+    let mut request = Box::pin(resolver.resolve(dir.path(), &sha, &position, permit));
+    let writer = tokio::select! {
+        result = &mut request => panic!("origin read finished before opening the FIFO: {result:?}"),
+        writer = tokio::time::timeout(super::WAIT, async {
+            loop {
+                if let Ok(writer) = tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo) {
+                    break writer;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }) => writer.expect("git opened the FIFO for reading"),
+    };
+    std::fs::remove_file(fifo).unwrap();
+    drop(request);
+    assert!(
+        slots.try_acquire().is_err(),
+        "cancelled Git read still occupies its lookup slot"
+    );
+    drop(writer);
+    let (_, retry) = super::reserve_on(&slots, std::future::ready(()))
+        .await
+        .unwrap();
+    assert!(resolver.cache.lock().await.is_empty());
+    let found = resolver
+        .resolve(dir.path(), &sha, &position, retry)
+        .await
+        .unwrap();
+    assert!(found.precise);
+    assert_eq!(found.definitions[0].path, "src/api.inc");
 }
