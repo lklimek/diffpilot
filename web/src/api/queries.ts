@@ -193,7 +193,9 @@ export function useReviewSession() {
       void client.refetchQueries({ queryKey: ["me"], exact: true }, { cancelRefetch: false });
   }, [client, current, scope]);
   const reader =
-    me.data?.user && scope === current ? { login: me.data.user.login, sessionScope: current } : undefined;
+    me.data?.user && scope === current
+      ? { login: me.data.user.login, sessionScope: current, streamReader: me.data.streamReader }
+      : undefined;
   return { me, reader, isPending: me.isPending || (scope !== current && me.isFetching), error: me.error };
 }
 
@@ -857,10 +859,17 @@ export function useAccessTokenActions(scope: number) {
 }
 
 /** `POST /auth/logout`; `everywhere` also ends the other sessions and revokes the personal access tokens. */
-export const useSignOut = (onRevoked: () => void) =>
+export const useSignOut = () =>
   useMutation({
-    mutationFn: ({ everywhere, scope }: { everywhere: boolean; scope: number }) =>
-      api.logout({ everywhere }, scope, onRevoked),
+    mutationFn: ({
+      everywhere,
+      scope,
+      onRevoked,
+    }: {
+      everywhere: boolean;
+      scope: number;
+      onRevoked: () => void;
+    }) => api.logout({ everywhere }, scope, onRevoked),
   });
 
 /** Durable flow demand, background preference, resume and retry from the Tour, each refreshing the tour. */

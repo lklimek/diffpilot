@@ -3,6 +3,26 @@ import { expect, type Page } from "@playwright/test";
 /** The fixture analysis of fixtures/pr-482. */
 export const ANALYSIS_ID = "6d3a2f1e-0482-4c5e-9a7b-000000000482";
 
+/** Changes the verified /me response across reloads while retaining real browser history. */
+export async function mockHistorySession(page: Page, initial = "fixture") {
+  await page.addInitScript((initial) => {
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      const input = args[0];
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      const session = sessionStorage.getItem("test-session") ?? initial;
+      if (url.pathname !== "/api/v1/me" || session === "fixture") return response;
+      const me = await response.json();
+      const login = session === "bob" ? "bob" : "alice";
+      return Response.json(
+        { ...me, user: { ...me.user, login } },
+        { headers: { "X-Stream-Reader": session + "-reader" } },
+      );
+    };
+  }, initial);
+}
+
 /** Opens the review of the fixture analysis in a fixture state and waits for the first block. */
 export async function openTour(page: Page, state = "default"): Promise<void> {
   await page.goto(`/analyses/${ANALYSIS_ID}?state=${state}`);

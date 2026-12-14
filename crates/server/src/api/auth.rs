@@ -284,9 +284,9 @@ async fn complete_login(
     Ok(Cookie::Session.set(&session_token, SESSION_TTL, transport.https))
 }
 
-/// `POST /auth/logout`: ends this session, or with `everywhere` every session and personal access token of the
-/// user; the stored GitHub tokens end with the user's last live session (unless the dashboard schedule keeps them,
-/// ADR-020) and always with sign-out everywhere.
+/// `POST /auth/logout` ends this session. A dashboard schedule or watched PR can retain the GitHub
+/// tokens after the last live session ends (ADR-020). Sign-out everywhere ends every session,
+/// deletes the GitHub tokens and revokes the user's personal access tokens.
 async fn logout(
     State(state): State<AppState>,
     SessionCsrf(session): SessionCsrf,
@@ -308,7 +308,8 @@ async fn logout(
         return ApiFailure(error).into_response();
     }
     tracing::info!(user_id = %session.user_id, everywhere = request.everywhere, "user signed out");
-    no_content(Cookie::Session.clear(session.transport().https))
+    // A later OAuth callback may already have replaced this browser's cookie.
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Revokes every personal access token of the session's user (ADR-019 §3), before the sessions end.
@@ -320,14 +321,6 @@ async fn revoke_access_tokens(state: &AppState, session: &Session) -> Result<(),
         .await?;
     tracing::info!(target: "audit", user_id = %session.user_id, revoked, "access tokens revoked by sign-out everywhere");
     Ok(())
-}
-
-fn no_content(cookie: Option<HeaderValue>) -> Response {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    if let Some(cookie) = cookie {
-        response.headers_mut().append(SET_COOKIE, cookie);
-    }
-    response
 }
 
 /// `GET /api/v1/me`: the signed-in user and CSRF token (null for an access token), or nulls when signed out.

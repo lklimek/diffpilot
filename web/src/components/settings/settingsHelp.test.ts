@@ -56,6 +56,8 @@ describe("settings help (owner request B3)", () => {
       SETTINGS_HELP.ownership_policy.what,
       ...(SETTINGS_HELP.ownership_policy.details ?? []),
     ].join(" ");
+    expect(text).toContain("ownership unverified");
+    expect(text).toContain("The LLM does not decide which pull requests belong in Needs you");
     expect(text).toContain("https://github.com/dashpay/stale_prs_are_bad");
     for (const path of ["policies/platform.json", "policies/tenderdash.json", "policies/dash-evo-tool.json"])
       expect(text).toContain(path);
@@ -89,6 +91,8 @@ describe("settings help (owner request B3)", () => {
     for (const help of [SETTINGS_HELP.sign_out, SETTINGS_HELP.sign_out_everywhere]) {
       const text = [help.what, help.when, help.empty, ...(help.details ?? [])].join(" ");
       expect(text).toContain("unsent comment drafts in this tab");
+      expect(text).toMatch(/watched pull requests/i);
+      expect(text).toContain("nightly scan");
       expect(text).not.toContain("drafts in this browser");
     }
   });
@@ -99,6 +103,20 @@ describe("settings help (owner request B3)", () => {
     expect(help.when).toContain("Sign out everywhere");
     expect(help.what).toContain("revokes all your personal access tokens");
     expect(help.what).toContain("GitHub sign-in");
+  });
+
+  it("explains what resets the retention period after the last session ends", () => {
+    for (const help of [SETTINGS_HELP.sign_out, SETTINGS_HELP.schedule_enabled]) {
+      expect(help.details?.join(" ")).toContain(
+        "30 days from the last time you signed in or saved your LLM language, whichever came later",
+      );
+    }
+  });
+
+  it("distinguishes per-PR language requests from bulk updates of outdated judgements", () => {
+    const { when } = SETTINGS_HELP.language;
+    expect(when).toContain("Click Needs assessment on each");
+    expect(when).toContain("Refresh and re-judge outdated skips these pull requests");
   });
 
   it("release branches explain X.Y, * and that a list replaces the built-ins", () => {

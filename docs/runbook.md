@@ -420,11 +420,12 @@ Every Settings option, with when it is used and an example: `docs/settings.md` (
    Tokens never change anything. Format, routes and polling rules: `docs/contracts/agent-api.md`.
 7. **"Needs sign-in".** If the scheduled run finds no usable GitHub sign-in, the top bar says "Automatic refresh at
    HH:MM needs you to sign in again" until a later refresh succeeds. Sign in again.
-8. **Kept GitHub token pair.** With the schedule on, the server keeps your encrypted GitHub token pair after the last
-   session ends, so the run at 06:00 can scan. It keeps it for up to 30 days after your last sign-in (ADR-020
-   addendum); then it deletes the pair and the schedule records `needs_sign_in`. "Sign out everywhere", removal from
-   the sign-in allow-list, or a rejected refresh deletes the pair at once. Switch the schedule off if you do not want
-   the pair kept.
+8. **Kept GitHub token pair.** After the last session ends, the server keeps your encrypted GitHub token pair if
+   the nightly scan is on with a saved time zone or you are watching any pull requests. It keeps the pair for up to
+   30 days after your last sign-in (ADR-020 addendum). Then it deletes the pair and the schedule records
+   `needs_sign_in`. To prevent retention, switch the schedule off and stop watching all pull requests.
+   "Sign out everywhere" deletes the pair immediately and pauses both the nightly scan and checks for watched pull
+   requests until you sign in again. Removal from the sign-in allow-list or a rejected refresh also deletes the pair.
 
 ### Operating the dashboard
 

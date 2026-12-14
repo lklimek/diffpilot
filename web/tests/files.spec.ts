@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { type Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { ANALYSIS_ID, expectTrustWording } from "./support";
+import { ANALYSIS_ID, expectTrustWording, mockHistorySession } from "./support";
 
 // The Files view (brief §4.5) against the msw mocks of fixtures/pr-482, at a viewport wide enough for the side
 // panels (≥ 1600 px).
@@ -31,27 +31,36 @@ test("opens the first file, folds unchanged lines, and Show loads them by range"
 });
 
 test("a reloaded history entry keeps its line notice only for the reader who opened it", async ({ page }) => {
-  await page.addInitScript(() => {
-    const original = window.fetch;
-    window.fetch = (...args) => {
-      const input = args[0];
-      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-      if (url.pathname === "/api/v1/me" && sessionStorage.getItem("test-reader") === "bob")
-        return Promise.resolve(Response.json({ user: { login: "bob" }, csrf_token: "bob-session" }));
-      return original(...args);
-    };
-  });
+  await mockHistorySession(page);
   await openFiles(page, link("src/lib.rs", "&line=999"));
   const notice = page.getByText("Line 999 is outside src/lib.rs at this analysis (20 lines).");
   await expect(notice).toBeVisible();
   await expect(page).not.toHaveURL(/line=999/);
   await page.reload();
   await expect(notice).toBeVisible();
-  await page.evaluate(() => sessionStorage.setItem("test-reader", "bob"));
+  await page.evaluate(() => sessionStorage.setItem("test-session", "replacement"));
   await page.reload();
-  await expect(page.getByRole("button", { name: /^bob/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^alice/ })).toBeVisible();
   await expect(fileTitle(page)).toHaveText("src/lib.rs");
   await expect(notice).toHaveCount(0);
+});
+
+test("reload keeps the Files notice for a session entered after another login", async ({ page }) => {
+  await mockHistorySession(page, "bob");
+  await openFiles(page, link("src/lib.rs"));
+  await expect(page.getByRole("button", { name: /^bob/ })).toBeVisible();
+  await page.evaluate(() => {
+    sessionStorage.setItem("test-session", "fixture");
+    window.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByRole("button", { name: /^alice/ })).toBeVisible();
+  await page.evaluate(() => {
+    location.hash = "#lines?file=src%2Flib.rs&side=head&line=999";
+  });
+  const notice = page.getByText("Line 999 is outside src/lib.rs at this analysis (20 lines).");
+  await expect(notice).toBeVisible();
+  await page.reload();
+  await expect(notice).toBeVisible();
 });
 
 test("one ◆ per LLM remark in the gutter, and none on lines without one", async ({ page }) => {

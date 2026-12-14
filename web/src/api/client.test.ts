@@ -31,6 +31,33 @@ describe("routePath", () => {
 });
 
 describe("api client", () => {
+  it.each(["profile", "everywhere", "other failure"])(
+    "does not confirm ordinary logout from a %s 401",
+    async (failure) => {
+      const client = createApiClient(BASE);
+      server.use(me("current"));
+      const { sessionScope } = await client.getBrowserSession();
+      const ended = () => HttpResponse.json({ code: "unauthenticated", message: "Ended" }, { status: 401 });
+      server.use(
+        http.post(`${BASE}/auth/logout`, () => {
+          if (failure === "profile")
+            return HttpResponse.json({ code: "csrf_rejected", message: "Changed" }, { status: 403 });
+          if (failure === "other failure")
+            return HttpResponse.json({ code: "internal", message: "Unexpected" }, { status: 401 });
+          return ended();
+        }),
+        http.get(`${BASE}/api/v1/me`, ended),
+      );
+      let revoked = false;
+      await expect(
+        client.logout({ everywhere: failure === "everywhere" }, sessionScope, () => {
+          revoked = true;
+        }),
+      ).rejects.toMatchObject({ status: 401 });
+      expect(revoked).toBe(false);
+    },
+  );
+
   it("sends the CSRF token from /api/v1/me on mutating routes", async () => {
     let header: string | null = "unset";
     server.use(
@@ -112,16 +139,21 @@ describe("api client", () => {
     await expect(api.assessComment(pr, 14, sessionScope)).resolves.toBeUndefined();
   });
 
-  it("does not send the CSRF header on GET routes", async () => {
+  it("distinguishes unscoped and session-scoped Tour reads", async () => {
     let header: string | null = "unset";
     server.use(
+      me("tour-session"),
       http.get(`${BASE}/api/v1/analyses/:id/tour`, ({ request }) => {
         header = request.headers.get("X-CSRF-Token");
         return HttpResponse.json({});
       }),
     );
-    await createApiClient(BASE).getTour("a1");
+    const client = createApiClient(BASE);
+    await client.getTour("a1");
     expect(header).toBeNull();
+    const { sessionScope } = await client.getBrowserSession();
+    await client.getTour("a1", sessionScope);
+    expect(header).toBe("tour-session");
   });
 
   it("refreshes the CSRF token once when the server rejects it", async () => {

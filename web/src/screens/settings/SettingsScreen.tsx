@@ -63,7 +63,7 @@ export function SettingsScreen({ page }: { page: SettingsPage }) {
       {me.isError && <StatusMessage kind="error">{errorText(me.error)}</StatusMessage>}
       {me.isSuccess && !me.data.user && (
         <>
-          {signOut.everywhere && signOut.error && <p role="alert">Not signed out: {signOut.error}</p>}
+          {signOut.everywhere && signOut.error && <p role="alert">{signOut.error}</p>}
           <SignInCard loginHref="/auth/github/login" />
         </>
       )}

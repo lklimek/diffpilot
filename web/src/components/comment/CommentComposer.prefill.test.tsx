@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { CommentTarget, CreateCommentResponse } from "../../api/generated/types";
 import { CommentComposer, type CommentDrafts, type CommentLine } from "./CommentComposer";
-import { useCommentDrafts, useUnresolvedPosts } from "../../screens/tour/drafts";
+import { beginDraftLogout, useCommentDrafts, useUnresolvedPosts } from "../../screens/tour/drafts";
 import { answerComment } from "./prefill";
 
 const target: CommentTarget = { path: "src/rpc/client.rs", side: "head", start_line: 96, line: 99 };
@@ -39,6 +39,7 @@ function Harness({
     <CommentComposer
       available
       line={activeLine}
+      reanalyseHref="/pr/acme/repo/1"
       comments={[]}
       onCreate={onCreate}
       onEdit={() => {}}
@@ -411,12 +412,176 @@ it("appends to a draft already open on the line after a blank line", async () =>
   await waitFor(() => expect(field()).toHaveValue("My own note\n\nSuggested"));
 });
 
+it("offers the recovered version without replacing the comment being edited", async () => {
+  const login = "recover-drafts";
+  function Editor() {
+    const drafts = useCommentDrafts("test", login);
+    return <Harness prefill={null} drafts={drafts} postLogin={login} onPrefilled={() => {}} />;
+  }
+  const user = userEvent.setup();
+  const first = render(<Editor />);
+  await user.type(field(), "Alpha");
+  first.unmount();
+  let current = true;
+  const logout = beginDraftLogout(login, () => current);
+  current = false;
+  const second = render(<Editor />);
+  await user.type(field(), "Beta");
+  expect(screen.queryByRole("button", { name: "Switch draft" })).toBeNull();
+  act(() => logout.finish());
+  expect(field()).toHaveValue("Beta");
+  const change = () => user.click(screen.getByRole("button", { name: "Switch draft" }));
+  expect(screen.getByRole("button", { name: "Switch draft" })).toHaveAccessibleDescription(
+    /keeps your edits.*nothing is sent to GitHub/i,
+  );
+  await change();
+  expect(field()).toHaveValue("Alpha");
+  await user.type(field(), " edited");
+  await change();
+  expect(field()).toHaveValue("Beta");
+  second.unmount();
+  const third = render(<Editor />);
+  await change();
+  expect(field()).toHaveValue("Alpha edited");
+  third.unmount();
+  beginDraftLogout(login, () => true).revoke();
+});
+
 describe("a prefill while a post on the line is unsettled is kept (shown once the post settles)", () => {
   const unknown = () => Object.assign(new Error("GitHub did not answer."), { code: "github_unavailable" });
   const createdComment = {
     comment: { id: 1, kind: "line" },
     missed_by_llm_recorded: false,
   } as unknown as CreateCommentResponse;
+
+  it.each([
+    ["Retry", "Discard"],
+    ["Discard", "Discard"],
+    ["Refusal", "Retry"],
+    ["Refusal", "Discard"],
+  ] as const)("isolates recovered comments after %s then %s", async (first, second) => {
+    const login = `attempts-${first}-${second}`;
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue(createdComment);
+    if (first === "Refusal") {
+      onCreate.mockRejectedValueOnce(
+        Object.assign(new Error("Earlier head moved."), { code: "pr_head_changed" }),
+      );
+    }
+    const key = JSON.stringify([target.path, target.side, target.start_line, target.line]);
+    const pending = (body: string) => ({
+      request: { body, target, idempotency_key: `original-${body}` },
+      error: "Unconfirmed",
+    });
+    sessionStorage.setItem(
+      `diffpilot.comment-posts.${login}.test`,
+      JSON.stringify({
+        [key]: [pending("Beta"), pending("Alpha")],
+      }),
+    );
+    if (first === "Discard") {
+      sessionStorage.setItem(`diffpilot.comment-drafts.${login}.test`, JSON.stringify({ [key]: "Ordinary" }));
+    }
+    function Editor({ prefill = null }: { prefill?: { text: string } | null }) {
+      const drafts = useCommentDrafts("test", login);
+      return (
+        <Harness
+          prefill={prefill}
+          drafts={drafts}
+          postLogin={login}
+          onPrefilled={() => {}}
+          onCreate={onCreate}
+        />
+      );
+    }
+    const action = (name: string) => user.click(screen.getByRole("button", { name }));
+    let view = render(<Editor prefill={first === "Retry" ? { text: "Suggestion for Beta" } : null} />);
+    expect(field()).toHaveValue("Beta");
+    await action(first === "Refusal" ? "Retry" : first);
+    expect(field()).toHaveValue("Alpha");
+    expect(field()).toHaveAttribute("readonly");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText("Earlier head moved.")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Analyse the new head" })).toBeNull();
+    if (first === "Discard") {
+      expect(screen.getByText(/another comment on this line/i)).toBeVisible();
+      view.unmount();
+      view = render(<Editor />);
+    }
+    await action(second);
+    expect(field()).not.toHaveAttribute("readonly");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Analyse the new head" })).toBeNull();
+    if (second === "Retry") {
+      expect(onCreate).toHaveBeenLastCalledWith(pending("Alpha").request);
+      expect(screen.getByRole("status")).toHaveTextContent("Added to your GitHub pending review");
+      expect(field()).toHaveValue("Beta");
+    } else {
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(field()).toHaveValue("Alpha");
+      await action("Switch draft");
+      expect(field()).toHaveValue(first === "Retry" ? "Suggestion for Beta" : "Beta");
+      if (first === "Discard") {
+        await action("Switch draft");
+        expect(field()).toHaveValue("Ordinary");
+      }
+      await action("Switch draft");
+      expect(field()).toHaveValue("Alpha");
+    }
+    if (first !== "Discard") expect(onCreate).toHaveBeenNthCalledWith(1, pending("Beta").request);
+    expect(onCreate).toHaveBeenCalledTimes(Number(first !== "Discard") + Number(second === "Retry"));
+    view.unmount();
+    beginDraftLogout(login, () => true).revoke();
+  });
+
+  it("retries each recovered comment on the same line with its own original key", async () => {
+    const login = "recover-posts";
+    const user = userEvent.setup();
+    const onCreate = vi
+      .fn()
+      .mockRejectedValueOnce(unknown())
+      .mockRejectedValueOnce(unknown())
+      .mockResolvedValue(createdComment);
+    const open = () =>
+      render(
+        <Harness
+          prefill={null}
+          drafts={store()}
+          postLogin={login}
+          onPrefilled={() => {}}
+          onCreate={onCreate}
+        />,
+      );
+    const send = async (text: string) => {
+      await user.type(field(), text);
+      await user.click(screen.getByRole("button", { name: "Add to GitHub pending review" }));
+      await screen.findByRole("button", { name: "Retry" });
+    };
+    const first = open();
+    await send("Alpha");
+    first.unmount();
+    let current = true;
+    const logout = beginDraftLogout(login, () => current);
+    current = false;
+    const second = open();
+    await send("Beta");
+    act(() => logout.finish());
+    second.unmount();
+    const third = open();
+    for (const [index, text] of [
+      [1, "Beta"],
+      [0, "Alpha"],
+    ] as const) {
+      expect(field()).toHaveAttribute("readonly");
+      expect(field()).toHaveValue(text);
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+      expect(onCreate.mock.calls.at(-1)).toEqual(onCreate.mock.calls[index]);
+    }
+    expect(onCreate).toHaveBeenCalledTimes(4);
+    expect(field()).not.toHaveAttribute("readonly");
+    third.unmount();
+    beginDraftLogout(login, () => true).revoke();
+  });
   const add = () => screen.getByRole("button", { name: "Add to GitHub pending review" });
 
   it.each(["refusal", "remounted Discard", "success"])(

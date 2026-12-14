@@ -71,6 +71,7 @@ const PRIMARY =
 
 // Tooltips (brief §4 rule 3): what each button does, and what happens on GitHub.
 const TIP = {
+  switchDraft: "Shows the next saved draft for this line and keeps your edits. Nothing is sent to GitHub.",
   translate: "Translates the editable draft into English. Nothing is sent to GitHub.",
   add: "Adds this comment to your pending review on GitHub; nothing is published. You submit the review on GitHub.",
   leave:
@@ -146,6 +147,13 @@ export interface DraftSuggestion {
 
 /** Unsent comment texts by comment target (path, side, start line, line), kept outside React state. */
 export interface CommentDrafts {
+  /** Keep only the prefill for this attempt in the active draft, preserving unrelated drafts separately. */
+  preparePost?: (key: string, idempotencyKey: string) => void;
+  /** Release the prefill when its request succeeds or becomes editable again. */
+  finishPost?: (key: string, idempotencyKey: string) => void;
+  /** Switch between unsent versions recovered for the same target after an interrupted sign-out. */
+  hasRecovered?: (key: string) => boolean;
+  nextDraft?: (key: string) => void;
   /** The kept text of a target; "" when there is none. */
   get: (key: string) => string;
   /** Keeps the text of a target; "" removes it. */
@@ -155,8 +163,10 @@ export interface CommentDrafts {
 }
 
 function restorePost(drafts: CommentDrafts, key: string, post: UnresolvedPost): string {
+  drafts.preparePost?.(key, post.request.idempotency_key);
   const text = appendDraft(post.request.body, drafts.get(key));
   drafts.set(key, text, ...(post.suggestions ?? []));
+  drafts.finishPost?.(key, post.request.idempotency_key);
   return text;
 }
 
@@ -331,6 +341,7 @@ export function CommentComposer(props: CommentComposerProps) {
       setUnresolved((all) => ({ ...all, [key]: pending }));
       try {
         const response = await onCreate(request);
+        drafts.finishPost?.(key, request.idempotency_key);
         setUnresolved((all) => without(all, key));
         return response;
       } catch (error) {
@@ -435,9 +446,7 @@ function Draft({
     drafts.set(draftKey, value, ...suggestions);
   };
   const [empty, setEmpty] = useState(false);
-  const [done, setDone] = useState<CreateCommentResponse | null>(null);
-  const [settled, setSettled] = useState<string | null>(null);
-  const [headMoved, setHeadMoved] = useState(false);
+  const [outcome, setOutcome] = useState<SendResult | "discarded">(null);
 
   const active = useRef<{ request: AbortController; input: string; expected: string } | null>(null);
   useLayoutEffect(() => {
@@ -490,6 +499,7 @@ function Draft({
       setEmpty(false);
       field.current?.focus();
     }
+    if (unresolved) drafts.preparePost?.(draftKey, unresolved.request.idempotency_key);
     const suggestions = drafts.suggestions(draftKey);
     const existing = suggestions.find((s) => s.source === incoming.text);
     if (existing && !existing.pending) return;
@@ -557,6 +567,10 @@ function Draft({
 
   const locked = unresolved !== null;
   const pending = locked && unresolved.error === null;
+  // A queued retry has its own outcome, even when it targets the same line.
+  const result = locked || outcome === "discarded" ? null : outcome;
+  const done = result && "comment" in result ? result : null;
+  const refusal = result && "settled" in result ? result : null;
   const submit = async () => {
     const body = text.trim();
     if (!body) {
@@ -566,34 +580,27 @@ function Draft({
     }
     stopTranslation();
     setEmpty(false);
-    setDone(null);
-    setSettled(null);
-    setHeadMoved(false);
+    setOutcome(null);
     const response = await send({ idempotency_key: newIdempotencyKey(), target: line.target, body });
     settle(response);
   };
   const settle = (response: SendResult) => {
-    if (response && "settled" in response) {
-      setText(kept());
-      setSettled(response.settled);
-      setHeadMoved(response.headMoved);
-    } else if (response) finish(response);
-  };
-  const finish = (response: CreateCommentResponse) => {
+    if (!response) return;
     setText(kept());
-    setDone(response);
+    setOutcome(response);
     requestAnimationFrame(() => growField(field.current));
   };
   const retry = async () => {
     if (!unresolved) return;
-    setDone(null);
+    setEmpty(false);
+    setOutcome(null);
     settle(await send(unresolved.request));
   };
 
   const mine = comments.filter((c) => onTarget(c, line.target));
   const error = empty
     ? "Write a comment first."
-    : (unresolved?.error && `Not confirmed: ${unresolved.error}`) || settled;
+    : (unresolved?.error && `Not confirmed: ${unresolved.error}`) || refusal?.settled;
   const preview = line.placement === "line" || line.placement === "file" ? line.placement : null;
   return (
     <>
@@ -636,6 +643,27 @@ function Draft({
             Whether this becomes a line comment or a file comment is decided when it is posted.
           </p>
         )}
+        {!locked && drafts.hasRecovered?.(draftKey) && (
+          <div className="flex items-center justify-between gap-2">
+            <span>Another draft for this line was recovered.</span>
+            <Tooltip tip={TIP.switchDraft}>
+              <button
+                type="button"
+                className={BUTTON}
+                onClick={() => {
+                  stopTranslation();
+                  drafts.nextDraft?.(draftKey);
+                  setTextState(kept());
+                  setEmpty(false);
+                  setOutcome(null);
+                  requestAnimationFrame(() => growField(field.current));
+                }}
+              >
+                Switch draft
+              </button>
+            </Tooltip>
+          </div>
+        )}
         <textarea
           ref={(el) => {
             field.current = el;
@@ -674,7 +702,7 @@ function Draft({
             {translation.error}
           </p>
         )}
-        {headMoved && !empty && reanalyseHref && (
+        {refusal?.headMoved && !empty && reanalyseHref && (
           <p className="text-[12px]">
             <Tooltip tip={TIP.reanalyse}>
               <a href={reanalyseHref} className="text-accent underline">
@@ -685,6 +713,7 @@ function Draft({
         )}
         {locked && !pending ? (
           <>
+            {outcome && <p>Another comment on this line still needs Retry or Discard.</p>}
             <p className="text-[12px]">
               The comment may already be in your GitHub pending review. Retry sends the same comment with the
               same key, so it is not added twice. Discard makes it editable again; check the list below first,
@@ -696,6 +725,8 @@ function Draft({
                   type="button"
                   onClick={() => {
                     stopTranslation();
+                    setEmpty(false);
+                    setOutcome("discarded");
                     setTextState(restorePost(drafts, draftKey, unresolved));
                     discard();
                   }}

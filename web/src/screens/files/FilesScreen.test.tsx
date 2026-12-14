@@ -740,7 +740,11 @@ describe("Files links and selection edge cases", () => {
 
   it("keeps a canonical line notice in history only for its reader", async () => {
     let login = "alice";
-    server.use(http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })));
+    server.use(
+      http.get("/api/v1/me", () =>
+        HttpResponse.json({ user: { login }, csrf_token: login }, { headers: { "X-Stream-Reader": login } }),
+      ),
+    );
     const client = new QueryClient();
     const path = `/pr/acme/node-client/482/analyses/${ID}/files`;
     const router = renderRoute(path + "#lines?file=src%2Flib.rs&side=head&line=999", client);

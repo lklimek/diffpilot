@@ -33,7 +33,7 @@ use db::repo::Db;
 use db::repo::access_tokens::{TOUCH_INTERVAL, TokenCredential};
 use subtle::ConstantTimeEq;
 
-use super::{Cookie, Session};
+use super::{Cookie, Session, liveness};
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::config::Config;
 use crate::secrets::{SecretError, random_token, sha256};
@@ -403,15 +403,27 @@ impl TokenGate {
         }
     }
 
+    async fn has_live_session(&self, headers: &HeaderMap) -> Result<bool, DbError> {
+        let hashes: Vec<_> = [true, false]
+            .into_iter()
+            .flat_map(|https| Cookie::Session.values(headers, https))
+            .map(|value| hex::encode(sha256(value.as_bytes())))
+            .collect();
+        self.state
+            .db
+            .sessions()
+            .any_live(&hashes, liveness(Timestamp::now()))
+            .await
+    }
+
     /// Checks the bearer token of `parts` for its route; on success the principal it speaks for.
     async fn admit(
         &self,
         parts: &Parts,
         audit: &mut AuditIds,
     ) -> Result<TokenPrincipal, TokenAuthError> {
-        if Cookie::Session.read(&parts.headers, true).is_some()
-            || Cookie::Session.read(&parts.headers, false).is_some()
-        {
+        let presented = bearer(parts).and_then(|token| token_id(token).map(|id| (token, id)));
+        if presented.is_some() && self.has_live_session(&parts.headers).await? {
             return Err(TokenAuthError::CookieAndToken);
         }
         let matched = parts
@@ -424,9 +436,8 @@ impl TokenGate {
             TokenUse::Identify => None,
         };
         // Authentication first: a valid token is never refused by the failure limit of its address, which only
-        // counts and throttles failures. Malformed tokens never reach the database; a well-formed one costs one
-        // primary-key read, as a session cookie does.
-        let Some((credential, principal)) = self.authenticate(parts, audit).await? else {
+        // counts and throttles failures. A malformed token never reaches the database.
+        let Some((credential, principal)) = self.authenticate(presented, audit).await? else {
             let client = client_address(parts, &self.state.config);
             return Err(
                 match self.limits.failures.hit(client, None, Instant::now()) {
@@ -458,13 +469,10 @@ impl TokenGate {
     /// expired, revoked or of a user off the allow-list.
     async fn authenticate(
         &self,
-        parts: &Parts,
+        presented: Option<(&str, AccessTokenId)>,
         audit: &mut AuditIds,
     ) -> Result<Option<(TokenCredential, TokenPrincipal)>, TokenAuthError> {
-        let Some(presented) = bearer(parts) else {
-            return Ok(None);
-        };
-        let Some(id) = token_id(presented) else {
+        let Some((presented, id)) = presented else {
             return Ok(None);
         };
         audit.token_id = Some(id.clone());

@@ -14,15 +14,15 @@ The guide follows the Settings pages. Find what each setting does, when diffpilo
 - **Empty or default:** Your unsent comment drafts in this tab are removed. Your GitHub pending review stays on GitHub.
 - **Example:** Sign out on a shared computer before you leave it.
 
-With the nightly scan on and a time zone stored, the server keeps your GitHub sign-in after your last session ends, so the nightly scan can keep running. It keeps it for up to 30 days after your last sign-in; after that the nightly scan says it needs you to sign in again.
+If you have watched pull requests or the nightly scan is on with a saved time zone, the server keeps your GitHub sign-in after your last session ends. The limit is up to 30 days from the last time you signed in or saved your LLM language, whichever came later. After that, sign in again to resume these checks.
 
 Personal access tokens keep working after Sign out.
 
 ### Sign out everywhere
 
-- **What:** Ends every session of yours in every browser, revokes all your personal access tokens and deletes the GitHub sign-in this server keeps for the nightly scan. Nothing changes on GitHub.
+- **What:** Ends every session of yours in every browser, revokes all your personal access tokens and deletes your GitHub sign-in from this server. Nothing changes on GitHub.
 - **When used:** When you press Sign out everywhere and confirm. The API does the same for POST /auth/logout with everywhere set.
-- **Empty or default:** Until you sign in again, the nightly scan records that it needs you to sign in. Your unsent comment drafts in this tab are removed.
+- **Empty or default:** The nightly scan and checks for watched pull requests pause until you sign in again. Your unsent comment drafts in this tab are removed.
 - **Example:** Use it when a token or a browser session may have leaked.
 
 ### Access tokens
@@ -94,7 +94,7 @@ Revoking a token stops it at once. Sign out everywhere revokes every token.
 ### Language of LLM texts
 
 - **What:** The language of explanations, questions and assessments the LLM writes for you.
-- **When used:** An analysis and its Ask answers keep the language chosen when the analysis started. Changing the language makes existing My work judgements outdated. Refresh updates facts and can judge new items. To update existing ranking texts, click the item's outdated badge or use Refresh and re-judge outdated.
+- **When used:** An analysis and its Ask answers keep the language chosen when the analysis started. After a language change, My work can keep provisional points for a pull request assessed in another language. Click Needs assessment on each such pull request to get the text in your language. Refresh and re-judge outdated skips these pull requests. Use it to update items marked outdated, or click an individual outdated badge.
 - **Empty or default:** English.
 - **Limits:** English, Polski or Русский.
 - **Example:** Polski, then analyse the pull request again to get its texts in Polish.
@@ -179,12 +179,12 @@ How you find out: after a refresh, What the scan missed names the accounts searc
 
 ### Run nightly scan
 
-- **What:** Runs once a night and judges only items never judged. Updates in between come from GitHub events and Refresh.
+- **What:** Runs once a night and can judge items without a usable assessment. Updates in between come from GitHub events and Refresh.
 - **When used:** At the local time below, with your GitHub sign-in.
 - **Empty or default:** On. It needs a time zone; without one it does not run.
 - **Example:** On, 06:00: My work is ready when you start.
 
-While it is on, the server keeps your GitHub sign-in for up to 30 days after your last sign-in. When the sign-in has ended, My work says the nightly scan needs you to sign in again.
+With the nightly scan on and a time zone saved, the server keeps your GitHub sign-in after your last session ends for up to 30 days from the last time you signed in or saved your LLM language, whichever came later. My work tells you when you need to sign in again.
 
 ### Time of day
 
@@ -254,7 +254,7 @@ Format: the JSON files of https://github.com/dashpay/stale_prs_are_bad (folder p
 
 What counts: a pull request whose changes in your paths are only comments or docs, or only a few code lines (fewer than 12 distinct code lines, or fewer than 8 in any one file), is left out of Needs you, unless it is directed at you: your own (or a linked login's), assigned to you, or with your review requested directly. A review requested only from one of your teams does not count as directed. Excluded authors are left out whatever the policy says.
 
-When the file cannot be read: pull requests directed at you stay as usual; those of others not directed at you stay in the list with ownership unverified, the LLM is asked whether they concern you and may leave them out (Excluded: judged outside your areas by the LLM), and What the scan missed names the file.
+If the file cannot be read, What the scan missed names it. Pull requests directed at you stay as usual. Other qualifying pull requests stay in the list with ownership unverified. The LLM does not decide which pull requests belong in Needs you.
 
 Worked examples: dashpay/platform uses dashpay/stale_prs_are_bad with policies/platform.json; dashpay/tenderdash uses policies/tenderdash.json; dashpay/dash-evo-tool uses policies/dash-evo-tool.json. A repository without a policy file: leave both fields empty.
 

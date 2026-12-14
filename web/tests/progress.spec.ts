@@ -2,7 +2,7 @@ import { type Page } from "@playwright/test";
 import { pauseClock, settle } from "./clock-support";
 import { PINNED_NOW, expect, test } from "./fixtures";
 import { expectAccessible, expectTooltips } from "./screens-support";
-import { ANALYSIS_ID, expectTrustWording } from "./support";
+import { ANALYSIS_ID, expectTrustWording, mockHistorySession } from "./support";
 import { contrastRatio } from "../src/components/code-view/highlight";
 
 const open = (page: Page, scenario: string) =>
@@ -20,6 +20,19 @@ test("planning: indeterminate bar, Planning flows…, Cancel analysis, no Open",
   await expectTooltips(page);
   await expectTrustWording(page);
   await expectAccessible(page);
+});
+
+test("the legacy progress selection survives reload only in its original session", async ({ page }) => {
+  await mockHistorySession(page);
+  await page.goto(`/analyses/${ANALYSIS_ID}/progress`);
+  await expect(page).toHaveURL(/\/pr\/acme\/node-client\/482$/);
+  await expect(bar(page)).toBeVisible();
+  await page.reload();
+  await expect(bar(page)).toBeVisible();
+  await page.evaluate(() => sessionStorage.setItem("test-session", "replacement"));
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Start analysis" })).toBeVisible();
+  await expect(bar(page)).toHaveCount(0);
 });
 
 test("running: k of n, no Open", async ({ page }) => {

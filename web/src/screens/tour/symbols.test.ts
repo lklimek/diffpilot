@@ -37,6 +37,15 @@ it("pins a fork, the old base, and the base network for a missing head repositor
   ).toContain(`/org/project/blob/${pr.base_sha}/`);
   expect(() => symbolLinks(pr, "a", "base", reply)).toThrow();
 });
+it("pins the full SHA-256 revision and rejects a different commit", () => {
+  const head_sha = "b".repeat(64);
+  const source = { ...pr, head_sha };
+  expect(symbolLinks(source, "a", "head", { ...reply, commit: head_sha }).candidates[0]?.href).toContain(
+    `/blob/${head_sha}/`,
+  );
+  expect(() => symbolLinks(source, "a", "head", { ...reply, commit: "a".repeat(64) })).toThrow();
+});
+
 it("pins manual Files to both commits and drops an invalid destination", () => {
   const source = { pr, revision: { base_sha: pr.base_sha, head_sha: pr.head_sha }, sessionScope: 1 };
   expect(

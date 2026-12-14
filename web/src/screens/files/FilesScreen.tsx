@@ -143,6 +143,7 @@ export function FilesScreen() {
     <FilesView
       key={JSON.stringify([analysisId, reader.sessionScope])}
       scope={reader.sessionScope}
+      streamReader={reader.streamReader}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}
@@ -166,6 +167,7 @@ function Shell({ login, children }: { login: string | null; children: ReactNode 
 
 interface FilesViewProps {
   scope: number;
+  streamReader: string | null;
   analysisId: AnalysisId;
   tour: Tour;
   files: FilesResponse;
@@ -192,7 +194,16 @@ function subjectLines(
   return { side: l.side, from: l.start_line, to: l.end_line };
 }
 
-function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login }: FilesViewProps) {
+function FilesView({
+  scope,
+  streamReader,
+  analysisId,
+  tour,
+  files,
+  ticked,
+  ticksUnread,
+  login,
+}: FilesViewProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -318,7 +329,7 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
   useEffect(() => {
     openPath.current = file.path;
   });
-  const locationNotice = reviewLocationState(location.state, login, scope)?.notice;
+  const locationNotice = reviewLocationState(location.state, login, streamReader)?.notice;
   // A link past the end of the file: say so and open the file; a range running past it ends at the last line.
   const total = totals[`${file.path}:${displaySide(file)}`];
   useEffect(() => {
@@ -328,13 +339,13 @@ function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login 
       const notice = `Line ${subject.from} is outside ${file.path} at this analysis (${total} ${total === 1 ? "line" : "lines"}).`;
       void navigate(
         { ...location, hash: filesHash({ file: file.path, side: subject.side }) },
-        { replace: true, state: { notice, login, sessionScope: scope } },
+        { replace: true, state: { notice, login, streamReader } },
       );
     } else if (subject.to > total) {
       const link = { file: file.path, side: subject.side, line: subject.from, end: total };
       void navigate({ ...location, hash: filesHash(link) }, { replace: true });
     }
-  }, [total, subject, file, location, navigate, login, scope]);
+  }, [total, subject, file, location, navigate, login, streamReader]);
   useNoPageScroll();
   useEffect(() => {
     const field =

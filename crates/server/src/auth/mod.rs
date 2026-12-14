@@ -131,8 +131,8 @@ impl Cookie {
         }
     }
 
-    /// The cookie's value in the request, if present.
-    pub(crate) fn read(self, headers: &HeaderMap, https: bool) -> Option<String> {
+    /// All values for this name, including repeats within and across Cookie fields.
+    fn values(self, headers: &HeaderMap, https: bool) -> impl Iterator<Item = &str> {
         let name = self.name(https);
         headers
             .get_all(COOKIE)
@@ -140,8 +140,12 @@ impl Cookie {
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(';'))
             .filter_map(|pair| pair.trim().split_once('='))
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value.to_owned())
+            .filter_map(move |(key, value)| (key == name).then_some(value))
+    }
+
+    /// The first value for this cookie name, if present.
+    pub(crate) fn read(self, headers: &HeaderMap, https: bool) -> Option<String> {
+        self.values(headers, https).next().map(str::to_owned)
     }
 
     /// `Set-Cookie` value: HttpOnly, SameSite=Lax, Path=/, Secure over HTTPS. `value` must be a cookie-safe
@@ -219,7 +223,6 @@ pub struct Session {
     credential: Credential,
     /// SHA-256 of the presented credential (session token or access token).
     token_hash: [u8; 32],
-    transport: BrowserTransport,
 }
 
 /// How the request authenticated.
@@ -295,33 +298,25 @@ impl Session {
         }
     }
 
-    fn of_token(principal: &TokenPrincipal, transport: BrowserTransport) -> Self {
+    fn of_token(principal: &TokenPrincipal) -> Self {
         Self {
             user_id: principal.user_id.clone(),
             tenant_id: principal.tenant_id.clone(),
             credential: Credential::AccessToken(principal.token_id.clone()),
             token_hash: principal.token_hash,
-            transport,
         }
     }
 
     /// The token's principal if the token check admitted one, else the session cookie's session.
     async fn load_any(parts: &Parts, state: &AppState) -> Result<Option<Self>, AuthError> {
         match parts.extensions.get::<TokenPrincipal>() {
-            Some(principal) => Ok(Some(Self::of_token(
-                principal,
-                BrowserTransport::of(parts, &state.config),
-            ))),
+            Some(principal) => Ok(Some(Self::of_token(principal))),
             None => Self::load(parts, state).await,
         }
     }
 
     pub(crate) fn token_hash(&self) -> &[u8] {
         &self.token_hash
-    }
-
-    pub(crate) fn transport(&self) -> BrowserTransport {
-        self.transport
     }
 
     async fn load(parts: &Parts, state: &AppState) -> Result<Option<Self>, AuthError> {
@@ -355,7 +350,6 @@ impl Session {
                 csrf_token: record.csrf_token,
             },
             token_hash,
-            transport,
         }))
     }
 }

@@ -1,11 +1,12 @@
 import { QueryClient } from "@tanstack/react-query";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, it, vi } from "vitest";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
 import { api } from "../../api/client";
+import { beginDraftLogout, useCommentDrafts, useUnresolvedPosts } from "../tour/drafts";
 import { unlinkedCodex } from "../../mocks/assessment";
 import dashboardItems from "../../../../fixtures/dashboard/api/items.json";
 import type { ItemPage } from "../../api/generated/types";
@@ -125,6 +126,8 @@ it.each(["recovery", "before response"])(
     const client = new QueryClient();
     const router = renderRoute("/settings/memcan", client);
     const sentinel = ["replacement-cache"];
+    const origin = "diffpilot.comment-drafts.alice.ended";
+    sessionStorage.setItem(origin, '{"line":"original"}');
     await userEvent.click(await accountButton());
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(client.isMutating()).toBe(1));
@@ -141,6 +144,7 @@ it.each(["recovery", "before response"])(
     await waitFor(() => expect(client.isMutating()).toBe(0));
     await screen.findByRole("button", { name: /^bob/ });
     expect(client.getQueryData(sentinel)).toBe("keep");
+    expect(sessionStorage.getItem(origin)).toBeNull();
     expect(router.state.location.pathname).toBe("/settings/memcan");
     if (timing === "before response") {
       await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
@@ -149,40 +153,113 @@ it.each(["recovery", "before response"])(
   },
 );
 
-it("keeps a new session's drafts and location when its earlier same-login logout returns 204", async () => {
-  let token = "old";
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  server.use(
-    http.get("/api/v1/me", () => HttpResponse.json({ user: { login: "alice" }, csrf_token: token })),
-    http.post("/auth/logout", async () => {
-      await pending;
-      return new HttpResponse(null, { status: 204 });
-    }),
-  );
-  const client = new QueryClient();
-  const router = renderRoute("/settings/memcan", client);
-  await userEvent.click(await accountButton());
-  await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
-  await waitFor(() => expect(client.isMutating()).toBe(1));
-  token = "new";
-  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
-  const key = "diffpilot.comment-drafts.alice.replacement";
-  sessionStorage.setItem(key, "new draft");
-  client.setQueryData(["preserved"], true);
-  try {
-    release();
+it.each([
+  ["alice", 204],
+  ["bob", 204],
+  ["alice", 401],
+  ["bob", 401],
+] as const)(
+  "retires only the originating drafts after %s signs in and a delayed logout returns %s",
+  async (login, status) => {
+    let token = "old";
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("/api/v1/me", () =>
+        HttpResponse.json({ user: { login: token === "old" ? "alice" : login }, csrf_token: token }),
+      ),
+      http.post("/auth/logout", async () => {
+        await pending;
+        return status === 401
+          ? HttpResponse.json({ code: "unauthenticated", message: "Session already ended." }, { status })
+          : new HttpResponse(null, { status });
+      }),
+    );
+    const client = new QueryClient();
+    const router = renderRoute("/settings/memcan", client);
+    const originKeys = ["comment-drafts", "comment-posts"].map((kind) => `diffpilot.${kind}.alice.origin`);
+    sessionStorage.setItem(originKeys[0]!, JSON.stringify({ old: "old draft" }));
+    sessionStorage.setItem(
+      originKeys[1]!,
+      JSON.stringify({
+        old: {
+          request: { body: "old post", idempotency_key: "old-key", target: { path: "old.rs" } },
+          error: "Unconfirmed",
+        },
+      }),
+    );
+    await userEvent.click(await accountButton());
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(client.isMutating()).toBe(1));
+    token = "new";
+    await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+    const openDrafts = () =>
+      renderHook(() => ({
+        drafts: useCommentDrafts("origin", login),
+        posts: useUnresolvedPosts("origin", login),
+      }));
+    const replacement = openDrafts();
+    const request = {
+      idempotency_key: "new-key",
+      body: "new post",
+      target: { path: "a.rs", side: "head" as const, start_line: null, line: 1 },
+    };
+    act(() => {
+      replacement.result.current.drafts.set("new", "new draft");
+      replacement.result.current.posts[1](() => ({ new: { request, error: "Unconfirmed" } }));
+    });
+    replacement.unmount();
+    client.setQueryData(["preserved"], true);
+    try {
+      release();
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      for (const key of originKeys) expect(sessionStorage.getItem(key)).toBeNull();
+      const restored = openDrafts();
+      expect(restored.result.current.drafts.get("old")).toBe("");
+      expect(restored.result.current.posts[0].old).toBeUndefined();
+      expect(restored.result.current.drafts.get("new")).toBe("new draft");
+      expect(restored.result.current.posts[0].new?.request).toEqual(request);
+      restored.unmount();
+      expect(client.getQueryData(["preserved"])).toBe(true);
+      expect(router.state.location.pathname).toBe("/settings/memcan");
+      expect(await screen.findByRole("button", { name: new RegExp("^" + login) })).toBeEnabled();
+    } finally {
+      beginDraftLogout(login, () => true).revoke();
+      for (const key of originKeys) sessionStorage.removeItem(key);
+    }
+  },
+);
+
+it.each(["profile", "unexpected"])(
+  "keeps the original drafts after a %s 401 without an ended-session response",
+  async (failure) => {
+    const origin = "diffpilot.comment-drafts.alice.untouched";
+    sessionStorage.setItem(origin, '{"line":"keep"}');
+    let recover = false;
+    server.use(
+      http.post("/auth/logout", () => {
+        recover = true;
+        return failure === "profile"
+          ? HttpResponse.json({ code: "csrf_rejected", message: "Changed" }, { status: 403 })
+          : HttpResponse.json({ code: "internal", message: "Unexpected" }, { status: 401 });
+      }),
+      http.get("/api/v1/me", () =>
+        recover
+          ? HttpResponse.json({ code: "unauthenticated", message: "Profile unavailable" }, { status: 401 })
+          : HttpResponse.json({ user: { login: "alice" }, csrf_token: "alice" }),
+      ),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoute("/settings/memcan", client);
+    await userEvent.click(await accountButton());
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(client.isMutating()).toBe(0));
-    expect(sessionStorage.getItem(key)).toBe("new draft");
-    expect(client.getQueryData(["preserved"])).toBe(true);
-    expect(router.state.location.pathname).toBe("/settings/memcan");
-    expect(await accountButton()).toBeEnabled();
-  } finally {
-    sessionStorage.removeItem(key);
-  }
-});
+    expect(sessionStorage.getItem(origin)).toContain("keep");
+    sessionStorage.removeItem(origin);
+  },
+);
 
 it("retires the signed-out reader's drafts even if the following profile read fails", async () => {
   let profile: "alice" | "offline" | "anonymous" | "bob" = "alice";

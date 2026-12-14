@@ -178,6 +178,24 @@ impl Sessions<'_> {
         .transpose()
     }
 
+    /// Checks the hex-encoded token hashes in one read, without extending any session's idle timeout.
+    pub async fn any_live(&self, hex_hashes: &[String], live: Liveness) -> Result<bool, DbError> {
+        if hex_hashes.is_empty() {
+            return Ok(false);
+        }
+        let found = sqlx::query_scalar(concat!(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash IN (SELECT unhex(value) FROM json_each(?3)) AND ",
+            live_session!(),
+            ")"
+        ))
+        .bind(timestamp(live.now))
+        .bind(timestamp(live.seen_after))
+        .bind(serde_json::to_string(hex_hashes)?)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(found)
+    }
+
     /// Records a use at `live.now` of the session if it is still live and was last seen before `seen_before`; a
     /// deleted or ended session is never revived or extended. True if recorded.
     pub async fn touch(

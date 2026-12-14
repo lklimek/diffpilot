@@ -3,14 +3,12 @@ import { useCallback, useMemo, useRef } from "react";
 import { useNavigate } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { useReviewSession, useSignOut } from "../../api/queries";
-import { clearCommentDrafts } from "../tour/drafts";
+import { beginDraftLogout } from "../tour/drafts";
 import { MY_WORK_PATH } from "./paths";
 
 /** The shared logout action for the user menu and Settings. */
 export function useSessionSignOut(login: string | null) {
-  const { mutateAsync, isPending, error, variables } = useSignOut(() => {
-    if (login) clearCommentDrafts(login);
-  });
+  const { mutateAsync, isPending, error, variables } = useSignOut();
   const { reader } = useReviewSession();
   const scope = reader?.login === login ? reader?.sessionScope : undefined;
   const client = useQueryClient();
@@ -27,20 +25,17 @@ export function useSessionSignOut(login: string | null) {
   const leave = useCallback(
     (everywhere: boolean) => {
       if (!login || scope === undefined || pending) return;
-      const signedOut = (alreadyEnded: boolean) => {
+      const drafts = beginDraftLogout(login, () => api.currentSessionScope() === scope);
+      const signedOut = () => {
         if (!api.sessionEndedFrom(scope)) return;
         leavingScope.current = scope;
-        if (alreadyEnded) clearCommentDrafts(login);
         client.clear();
         void navigate(MY_WORK_PATH, { replace: true });
       };
       // Confirmed sign-out still completes when its reader-keyed review screen unmounts.
-      void mutateAsync({ everywhere, scope }).then(
-        () => signedOut(false),
-        (error: unknown) => {
-          if (!everywhere && error instanceof ApiError && error.status === 401) signedOut(true);
-        },
-      );
+      void mutateAsync({ everywhere, scope, onRevoked: drafts.revoke })
+        .then(signedOut, () => undefined)
+        .finally(drafts.finish);
     },
     [client, pending, login, mutateAsync, navigate, scope],
   );
@@ -48,8 +43,12 @@ export function useSessionSignOut(login: string | null) {
   const everywhere = (ownMutation || ended) && variables?.everywhere === true;
   const visibleError = ownMutation || ended ? error : null;
   const errorText =
-    ended && everywhere && visibleError instanceof ApiError && visibleError.status === 401
-      ? "your session had already ended, so nothing was revoked. Other sessions and personal access tokens still work; sign in and choose Sign out everywhere again."
+    ended &&
+    everywhere &&
+    visibleError instanceof ApiError &&
+    visibleError.status === 401 &&
+    visibleError.code === "unauthenticated"
+      ? "This session has ended. We could not confirm sign-out on other devices or revocation of personal access tokens. Sign in and choose Sign out everywhere again."
       : visibleError instanceof ApiError
         ? visibleError.message
         : visibleError

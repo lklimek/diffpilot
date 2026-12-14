@@ -28,8 +28,11 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 - `session`: session cookie (`__Host-sr_session`, Secure, HttpOnly, SameSite=Lax, Path=/; `sr_session` without
   Secure only when `SR_PUBLIC_URL` is http and no trusted proxy forwards https), opaque token stored hashed. A
   session lasts 7 days, ends after 24 h unused, and only while its user stays on the tenant's allowlist (ADR-007
-  addendum). `POST /auth/logout` ends this session (`everywhere`: all of the user's); the stored GitHub tokens end
-  with the user's last session.
+  addendum). `POST /auth/logout` revokes this session on the server (`everywhere`: all of the user's). The
+  response leaves the browser cookie untouched so it cannot overwrite a concurrent sign-in. On its own, the
+  revoked cookie grants no access while it remains in the browser. After ordinary sign-out, the stored GitHub
+  tokens end with the last live session unless a scheduled refresh or watched PR keeps them under ADR-020's
+  30-day sign-in limit. Sign out everywhere deletes the GitHub tokens and revokes personal access tokens.
 - `session_csrf`: session plus header `X-CSRF-Token` equal to `MeResponse.csrf_token`. Every non-GET public
   route with a cookie is `session_csrf` (contract test). CSRF applies to cookie-authenticated routes only; runner routes use
   bearer tokens.
@@ -941,8 +944,8 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   A name, scope or expiry outside these rules answers 400 `invalid_request`, a name in use 409 `conflict`. At most
   10 live (not revoked, not expired) tokens per user. R8 lists tokens that are not revoked, newest first.
 - **Token check** (middleware on the public router, WP11-TOKENS; only `Authorization: Bearer srp_…` is a token
-  attempt, any other `Authorization` value passes to the session check): both a session cookie and such a token → 400
-  `invalid_request`; a token on a route that is not `read` or with a non-safe method → 403 `token_not_accepted`;
+  attempt, any other `Authorization` value passes to the session check): a live session cookie with a well-formed personal
+  token → 400 `invalid_request`; a token on a route that is not `read` or with a non-safe method → 403 `token_not_accepted`;
   unknown, malformed, expired or revoked token, or its user off the allow-list → 401 `unauthenticated` with
   `WWW-Authenticate: Bearer` (no reason given); valid without the route's scope → 403 `insufficient_scope`; over the
   rate limits → 429 `rate_limited` with `Retry-After` (the token is checked first; only failures count against the

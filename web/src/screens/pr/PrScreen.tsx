@@ -37,7 +37,7 @@ function ReaderPrScreen({ session }: { session: ReturnType<typeof useReviewSessi
   const page = usePrPage(pr, scope);
   const location = useLocation();
   const progressId =
-    params.analysisId ?? reviewLocationState(location.state, reader?.login, scope)?.progressId;
+    params.analysisId ?? reviewLocationState(location.state, reader?.login, reader?.streamReader)?.progressId;
   usePrTabSubject(pr);
   const login = reader?.login ?? null;
   const check = useResolvePr(prGithubUrl(pr), scope);

@@ -57,6 +57,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+cookie_store.workspace = true
 db = { workspace = true, features = ["test-util"] }
 # Dashboard scan tests run the real client against the fake in-process (check-architecture.sh A1 exception).
 fake-github = { path = "../../tools/fake-github" }

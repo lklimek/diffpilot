@@ -68,7 +68,6 @@ type Active = {
   line: number;
   side: LineSide;
   anchor: HTMLElement;
-  column: number;
   result?: SymbolResult;
   failed?: boolean;
 };
@@ -164,7 +163,7 @@ export function SymbolText({
   const inspect = async (anchor: HTMLElement, column: number, open = false) => {
     clear();
     const id = ++seq.current;
-    const position = { lookup, source: text, line, side, anchor, column };
+    const position = { lookup, source: text, line, side, anchor };
     setActive(position);
     try {
       const result = await lookup(side, line, column, open);
