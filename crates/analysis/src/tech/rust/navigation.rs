@@ -62,6 +62,7 @@ pub struct SymbolLookup {
     generic_receiver: bool,
     needs_attachment: bool,
     members: Option<Vec<String>>,
+    partial_workspace: bool,
     receiver: Option<Receiver>,
     nominal: Nominal,
     origin: String,
@@ -737,33 +738,26 @@ fn macro_tokens_mention(work: &Work, tree: Node<'_>, s: &str, name: &str, depth:
 
 // These items introduce names throughout their block. A braced struct only names a type.
 fn block_value_gate(work: &Work, item: Node<'_>, s: &str, name: &str) -> Gate {
-    let declares = match item.kind() {
-        "const_item" | "static_item" | "function_item" | "function_signature_item" => true,
-        "struct_item" => item
-            .child_by_field_name("body")
-            .is_none_or(|body| body.kind() == "ordered_field_declaration_list"),
-        "foreign_mod_item" => {
-            let Some(body) = item.child_by_field_name("body") else {
-                return Gate::Inactive;
-            };
-            let mut cursor = body.walk();
-            let matches = body
-                .named_children(&mut cursor)
-                .take_while(|_| work.visit())
-                .any(|child| {
-                    (function(child) || child.kind() == "static_item")
-                        && named(work, child, "name", s, name)
-                        && attached(work, child, s, false) != Gate::Inactive
-                });
-            return if matches {
-                attached(work, item, s, false)
-            } else {
-                Gate::Inactive
-            };
-        }
-        _ => false,
-    };
-    if declares && named(work, item, "name", s, name) {
+    if item.kind() == "foreign_mod_item" {
+        let Some(body) = item.child_by_field_name("body") else {
+            return Gate::Inactive;
+        };
+        let mut cursor = body.walk();
+        let matches = body
+            .named_children(&mut cursor)
+            .take_while(|_| work.visit())
+            .any(|child| {
+                (function(child) || child.kind() == "static_item")
+                    && named(work, child, "name", s, name)
+                    && attached(work, child, s, false) != Gate::Inactive
+            });
+        return if matches {
+            attached(work, item, s, false)
+        } else {
+            Gate::Inactive
+        };
+    }
+    if block_value_item(item) && named(work, item, "name", s, name) {
         attached(work, item, s, false)
     } else {
         Gate::Inactive
@@ -1551,7 +1545,7 @@ impl SymbolLookup {
         self.paths = missing.into_iter().take(12).collect();
         self.work.remaining.set(budget.remaining.get());
         self.remaining_time = budget.deadline.saturating_duration_since(Instant::now());
-        result
+        result.filter(|_| !self.processing_exhausted())
     }
 
     fn resolve_in_files<'a>(
@@ -1782,6 +1776,23 @@ fn lookup_in(
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    #[test]
+    fn exhausted_work_cannot_discover_workspace_members() {
+        let manifest = "[workspace]\n[dependencies]\na='1'\nb='2'\nc='3'\nd='4'\ne='5'";
+        for units in [0, 5] {
+            let mut query = SymbolLookup {
+                remaining_time: Duration::from_secs(2),
+                ..Default::default()
+            };
+            query.work.remaining.set(units);
+            assert!(
+                query
+                    .member_paths(&[("Cargo.toml", manifest)], &[])
+                    .is_none()
+            );
+            assert!(query.processing_exhausted());
+        }
+    }
     #[test]
     fn unicode_comparison_uses_the_shared_work_budget() {
         let work = Work::default();

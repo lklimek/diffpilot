@@ -884,6 +884,24 @@ impl Harness {
         build(&repo)
     }
 
+    async fn pinned_symbol(
+        &self,
+        id: AnalysisId,
+        path: &str,
+        side: &str,
+        line: usize,
+        column: usize,
+        sha: &str,
+    ) -> Value {
+        let url = format!(
+            "/api/v1/analyses/{id}/symbol?path={path}&side={side}&line={line}&column={column}"
+        );
+        let (status, response) = self.get(&url).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["commit"], sha);
+        response
+    }
+
     fn rust_repo(
         &self,
         name: &str,
@@ -2341,25 +2359,17 @@ fn call(){pick();}"#;
         ("base", base, 22, "Base owner."),
         ("head", head, 27, "Head owner."),
     ] {
-        let (status, body) = h
-            .get(&format!(
-                "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line=2&column={col}"
-            ))
+        let body = h
+            .pinned_symbol(id, "src/user.rs", side, 2, col, &commit)
             .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["commit"], commit);
         assert_eq!(body["precise"], true, "{body}");
         assert_eq!(body["candidates"][0]["path"], "src/lib.rs");
         assert_eq!(body["candidates"][0]["line"], 5);
         assert_eq!(body["candidates"][0]["label"], "Wallet::open");
         assert_eq!(body["candidates"][0]["documentation"], doc);
-        let (status, variants) = h
-            .get(&format!(
-                "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line=6&column=10"
-            ))
+        let variants = h
+            .pinned_symbol(id, "src/user.rs", side, 6, 10, &commit)
             .await;
-        assert_eq!(status, StatusCode::OK, "{variants}");
-        assert_eq!(variants["commit"], commit);
         assert_eq!(variants["precise"], false);
         let lines: Vec<_> = variants["candidates"]
             .as_array()
@@ -2405,13 +2415,9 @@ fn run(w: &Wallet<u8>) {
     let id = h.seed_unprepared("receivers", &base, &head).await;
     for (side, commit) in [("base", base), ("head", head)] {
         for (line, column, expected) in [(11, 7, Some(3)), (12, 7, None), (5, 34, Some(4))] {
-            let (status, found) = h
-                .get(&format!(
-                    "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line={line}&column={column}"
-                ))
+            let found = h
+                .pinned_symbol(id, "src/user.rs", side, line, column, &commit)
                 .await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            assert_eq!(found["commit"], commit);
             assert_eq!(found["precise"], expected.is_some(), "{found}");
             let candidates = found["candidates"].as_array().unwrap();
             assert_eq!(candidates.len(), usize::from(expected.is_some()), "{found}");
@@ -2464,9 +2470,9 @@ fn configured(w: Wallet) {
                 (12, 6, false, vec!["Wallet::open", "Envelope::open"])
             },
         ] {
-            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={line}&column={column}")).await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            assert_eq!(found["commit"], commit);
+            let found = h
+                .pinned_symbol(id, "src/lib.rs", side, line, column, &commit)
+                .await;
             assert_eq!(found["precise"], precise, "{found}");
             let candidates: Vec<_> = found["candidates"]
                 .as_array()
@@ -2531,9 +2537,9 @@ impl Wallet {fn open(self) {}}";
             ),
             (7, 60, "src/lib.rs", 6, "Envelope::r#open", true),
         ] {
-            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={line}&column={column}")).await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            assert_eq!(found["commit"], commit);
+            let found = h
+                .pinned_symbol(id, "src/lib.rs", side, line, column, &commit)
+                .await;
             assert_eq!(found["precise"], precise, "{found}");
             let candidates = found["candidates"].as_array().unwrap();
             assert_eq!(candidates.len(), 1, "{found}");
@@ -2580,9 +2586,9 @@ fn expanded(café:Wallet) {
             },
         ] {
             let column = source.lines().nth(row - 1).unwrap().rfind("open").unwrap();
-            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            assert_eq!(found["commit"], commit);
+            let found = h
+                .pinned_symbol(id, "src/lib.rs", side, row, column, &commit)
+                .await;
             assert_eq!(found["precise"], precise, "{found}");
             let candidates: Vec<_> = found["candidates"]
                 .as_array()
@@ -2625,9 +2631,9 @@ fn run(client:A) {
             (8, "check", "A::check"),
         ] {
             let column = source.lines().nth(row - 1).unwrap().find(name).unwrap();
-            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            assert_eq!(found["commit"], commit);
+            let found = h
+                .pinned_symbol(id, "src/lib.rs", side, row, column, &commit)
+                .await;
             let expected = if side == "base" {
                 Some(outer)
             } else if row == 8 {
@@ -2671,9 +2677,9 @@ fn outer(reader:A) {
     for (side, commit) in [("base", base), ("head", head)] {
         for (row, token, label) in [(7, "target", "target"), (9, "inspect", "A::inspect")] {
             let column = source.lines().nth(row - 1).unwrap().find(token).unwrap();
-            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            assert_eq!(found["commit"], commit);
+            let found = h
+                .pinned_symbol(id, "src/lib.rs", side, row, column, &commit)
+                .await;
             assert_eq!(found["precise"], side == "base", "{found}");
             if side == "base" {
                 assert_eq!(found["candidates"][0]["label"], label);
@@ -2724,9 +2730,9 @@ fn caller(){
             (10, "go();", Some("inner::go"), None),
         ] {
             let column = source.lines().nth(row - 1).unwrap().rfind(token).unwrap();
-            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}")).await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            assert_eq!(found["commit"], commit);
+            let found = h
+                .pinned_symbol(id, "src/lib.rs", side, row, column, &commit)
+                .await;
             let target = if side == "base" {
                 base_target
             } else {
@@ -2792,12 +2798,9 @@ fn projected<ProviderType:Provider<Item=Actual>>(v:crate::ProviderType::Item){v.
                 .unwrap()
                 .rfind("inspect();")
                 .unwrap();
-            let url = format!(
-                "/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={row}&column={column}"
-            );
-            let (status, result) = h.get(&url).await;
-            assert_eq!(status, StatusCode::OK, "{result}");
-            assert_eq!(result["commit"], commit);
+            let result = h
+                .pinned_symbol(id, "src/lib.rs", side, row, column, &commit)
+                .await;
             assert_eq!(result["precise"], target.is_some(), "{result}");
             if let Some(label) = target {
                 assert_eq!(result["candidates"][0]["label"], label);
@@ -2859,12 +2862,7 @@ async fn symbol_route_uses_pinned_enum_and_module_declarations() {
             let prefix = &source[..at];
             let line = prefix.lines().count();
             let column = prefix.rsplit('\n').next().unwrap().len();
-            let url = format!(
-                "/api/v1/analyses/{id}/symbol?path={path}&side={side}&line={line}&column={column}"
-            );
-            let (status, result) = h.get(&url).await;
-            assert_eq!(status, StatusCode::OK, "{result}");
-            assert_eq!(result["commit"], sha);
+            let result = h.pinned_symbol(id, path, side, line, column, &sha).await;
             assert_eq!(result["precise"], expected_line.is_some(), "{result}");
             if let Some(line) = expected_line {
                 assert_eq!(result["candidates"][0]["line"], line);
@@ -2913,9 +2911,9 @@ async fn symbol_route_uses_each_revisions_cargo_target_membership() {
     let id = h.seed_unprepared("cargo-targets", &base, &head).await;
     for (side, sha) in [("base", base), ("head", head)] {
         let column = helper.rfind("target()").unwrap();
-        let (status,result)=h.get(&format!("/api/v1/analyses/{id}/symbol?path=tests/common.rs&side={side}&line=1&column={column}")).await;
-        assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["commit"], sha);
+        let result = h
+            .pinned_symbol(id, "tests/common.rs", side, 1, column, &sha)
+            .await;
         assert_eq!(result["precise"], side == "base", "{result}");
         if side == "base" {
             assert_eq!(result["candidates"][0]["path"], "tests/integration.rs");
@@ -5943,12 +5941,9 @@ fn inspect(){crate::routed::child::run();}"#;
             .expect("reference line")
             .find("run()")
             .expect("callee");
-        let url = format!(
-            "/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line=2&column={column}"
-        );
-        let (status, result) = h.get(&url).await;
-        assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["commit"], sha);
+        let result = h
+            .pinned_symbol(id, "src/lib.rs", side, 2, column, &sha)
+            .await;
         assert_eq!(result["precise"], true, "{result}");
         assert_eq!(result["candidates"][0]["path"], path);
         assert_eq!(result["candidates"][0]["line"], line);
@@ -5986,12 +5981,9 @@ async fn symbol_route_checks_pinned_siblings_for_a_second_module_attachment() {
     let id = h.seed_unprepared("module-sibling", &base, &head).await;
     for (side, sha) in [("base", base), ("head", head)] {
         let column = helper.find("run()").expect("callee");
-        let url = format!(
-            "/api/v1/analyses/{id}/symbol?path=src/common.rs&side={side}&line=1&column={column}"
-        );
-        let (status, result) = h.get(&url).await;
-        assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["commit"], sha);
+        let result = h
+            .pinned_symbol(id, "src/common.rs", side, 1, column, &sha)
+            .await;
         assert_eq!(result["precise"], side == "base", "{result}");
         if side == "base" {
             assert_eq!(result["candidates"][0]["path"], "src/lib.rs");
@@ -6031,12 +6023,7 @@ async fn symbol_route_reads_the_workspace_edition_at_each_revision() {
     let id = h.seed_unprepared("inherited-edition", &base, &head).await;
     for (side, sha) in [("base", base), ("head", head)] {
         let column = src.rfind("run();").expect("callee");
-        let url = format!(
-            "/api/v1/analyses/{id}/symbol?path={origin}&side={side}&line=1&column={column}"
-        );
-        let (status, result) = h.get(&url).await;
-        assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["commit"], sha);
+        let result = h.pinned_symbol(id, origin, side, 1, column, &sha).await;
         assert_eq!(result["precise"], side == "head", "{result}");
         if side == "head" {
             assert_eq!(result["candidates"][0]["path"], origin);
@@ -6089,12 +6076,9 @@ async fn symbol_route_uses_pinned_parent_package_and_block_local_attachments() {
         let id = h.seed_unprepared(name, &base, &head).await;
         for (side, sha) in [("base", base), ("head", head)] {
             let col = helper.find("pick()").expect("callee");
-            let url = format!(
-                "/api/v1/analyses/{id}/symbol?path=child/src/shared.rs&side={side}&line=1&column={col}"
-            );
-            let (status, result) = h.get(&url).await;
-            assert_eq!(status, StatusCode::OK, "{result}");
-            assert_eq!(result["commit"], sha);
+            let result = h
+                .pinned_symbol(id, "child/src/shared.rs", side, 1, col, &sha)
+                .await;
             assert_eq!(result["precise"], side == "base", "{result}");
             if side == "base" {
                 assert_eq!(result["candidates"][0]["path"], "child/src/lib.rs");
@@ -6133,13 +6117,7 @@ async fn symbol_route_does_not_cancel_an_unverified_module_path_component() {
     let id = h.seed_unprepared("module-symlink", &base, &head).await;
     let col = base_src.lines().nth(1).unwrap().find("choice").unwrap();
     for (side, sha) in [("base", base), ("head", head)] {
-        let (status, result) = h
-            .get(&format!(
-                "/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line=2&column={col}"
-            ))
-            .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(result["commit"], sha);
+        let result = h.pinned_symbol(id, "src/lib.rs", side, 2, col, &sha).await;
         if side == "base" || result["precise"] == true {
             assert_eq!(result["precise"], true, "{result}");
             assert_eq!(

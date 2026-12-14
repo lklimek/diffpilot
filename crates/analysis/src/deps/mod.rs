@@ -843,12 +843,16 @@ impl<'b, 't> Builder<'b, 't> {
             let Some(manifest) = self.by_dir.get(dir.as_str()) else {
                 continue;
             };
-            for dependency in
-                path_dependencies(&manifest.document, root.workspace(), |inherited, path| {
+            for dependency in path_dependencies(
+                &manifest.document,
+                root.workspace(),
+                || true,
+                |inherited, path| {
                     normalise(if inherited { &root.dir } else { &manifest.dir }, path).map(|p| p.0)
-                })
-                .into_iter()
-                .flatten()
+                },
+            )
+            .into_iter()
+            .flatten()
             {
                 let package = self
                     .by_dir
@@ -1338,7 +1342,7 @@ fn normalise(base_dir: &str, path: &str) -> Option<Inside> {
 
 /// The `members` globs and `exclude` entries of a workspace root, normalised to repository paths once, at most
 /// [`MAX_WORKSPACE_ENTRIES`] of each.
-struct RootRules {
+pub(crate) struct RootRules {
     members: Vec<String>,
     exclude: Vec<String>,
     /// Entries beyond the cap were left out.
@@ -1350,7 +1354,7 @@ impl RootRules {
         Self::from_workspace(&root.dir, root.workspace())
     }
 
-    fn from_workspace(dir: &str, workspace: Option<&dyn TableLike>) -> Self {
+    pub(crate) fn from_workspace(dir: &str, workspace: Option<&dyn TableLike>) -> Self {
         let mut cut = false;
         let mut entries = |key: &str| -> Vec<String> {
             let Some(list) = workspace.and_then(|w| w.get(key)).and_then(Item::as_array) else {
@@ -1374,7 +1378,7 @@ impl RootRules {
 
     /// Whether the package at `dir` is excluded: under an `exclude` entry and not under a literal `members` entry
     /// (an explicit member wins; a glob match does not, as in Cargo).
-    fn excluded(&self, dir: &str) -> bool {
+    pub(crate) fn excluded(&self, dir: &str) -> bool {
         self.exclude.iter().any(|entry| within(entry, dir))
             && !self
                 .members
@@ -1392,11 +1396,12 @@ fn within(base: &str, dir: &str) -> bool {
 pub(crate) fn path_dependencies<T>(
     document: &Document<&str>,
     workspace: Option<&dyn TableLike>,
+    mut visit: impl FnMut() -> bool,
     mut path: impl FnMut(bool, &str) -> T,
 ) -> Vec<T> {
     let mut tables: Vec<(DependencyKind, &Item)> = kinds(document.as_table());
     if let Some(targets) = document.get("target").and_then(Item::as_table_like) {
-        for (_, target) in targets.iter() {
+        for (_, target) in targets.iter().take_while(|_| visit()) {
             tables.extend(target.as_table_like().map(kinds).unwrap_or_default());
         }
     }
@@ -1411,7 +1416,7 @@ pub(crate) fn path_dependencies<T>(
         let Some(table) = item.as_table_like() else {
             continue;
         };
-        for (key, value) in table.iter() {
+        for (key, value) in table.iter().take_while(|_| visit()) {
             let found = if inherits(value) {
                 inherited
                     .and_then(|t| t.get(key))

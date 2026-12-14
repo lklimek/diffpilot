@@ -2185,6 +2185,80 @@ fn ancestor_and_member_packages_must_agree_on_the_attached_source() {
 }
 
 #[test]
+fn incomplete_workspace_keeps_the_attached_local_candidate_and_respects_exclusions() {
+    let members = (0..13)
+        .map(|i| format!("'peer{i}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let root = format!("{PACKAGE}[workspace]\nmembers=[{members}]");
+    let call = "mod child; fn inspect(){crate::child::target();}";
+    let target = "/// Child target.\npub fn target(){}";
+    let q = lookup("src/lib.rs", call, "target();").unwrap();
+    for (manifest, exact) in [
+        (root, false),
+        (format!("{PACKAGE}[workspace]\nexclude=[]"), true),
+        (
+            format!(
+                "{PACKAGE}[workspace]\nexclude=['other']\n[dependencies]\nother={{path='other'}}"
+            ),
+            true,
+        ),
+    ] {
+        let (found, precise) =
+            q.resolve([("Cargo.toml", manifest.as_str()), ("src/child.rs", target)]);
+        assert_eq!(found.len(), 1, "{manifest}: {found:?}");
+        assert_eq!(found[0].documentation, "Child target.");
+        assert_eq!(found[0].path, "src/child.rs");
+        assert_eq!(precise, exact);
+    }
+}
+
+#[test]
+fn an_unread_peer_root_keeps_only_the_attached_candidate() {
+    let workspace = "[workspace]\nmembers=['app','peer']";
+    let origin = "app/src/worker.rs";
+    let query = lookup(origin, "fn run(){crate::api::pick();}", "pick();").unwrap();
+    for (root, expected) in [("mod worker; mod api;", 1), ("mod api;", 0)] {
+        let (found, precise) = query.resolve([
+            ("Cargo.toml", workspace),
+            ("app/Cargo.toml", PACKAGE),
+            ("peer/Cargo.toml", PACKAGE),
+            ("app/src/lib.rs", root),
+            ("app/src/api.rs", "pub fn pick(){}"),
+        ]);
+        assert!(!precise);
+        assert_eq!(found.len(), expected, "{found:?}");
+    }
+}
+
+#[test]
+fn workspace_globs_skip_excluded_directories_and_keep_explicit_members() {
+    let mut query = lookup(
+        "src/lib.rs",
+        "fn pick(){} fn run(){crate::pick();}",
+        "pick();",
+    )
+    .unwrap();
+    let dirs = ["team/skip", "team/keep"].map(|p| analysis::blob::TreeEntry::Directory(p.into()));
+    for (members, expected) in [
+        ("'team/*'", vec!["team/keep/Cargo.toml"]),
+        (
+            "'team/*','team/skip'",
+            vec!["team/keep/Cargo.toml", "team/skip/Cargo.toml"],
+        ),
+    ] {
+        let ws = format!("[workspace]\nmembers=[{members}]\nexclude=['team/skip']");
+        assert_eq!(
+            query
+                .0
+                .member_paths(&[("Cargo.toml", ws.as_str())], &dirs)
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn an_unread_transitive_workspace_dependency_cannot_certify_a_target() {
     let source = "pub fn inspect(){crate::pick();}";
     let query = lookup("a/src/shared.rs", source, "pick();").unwrap();

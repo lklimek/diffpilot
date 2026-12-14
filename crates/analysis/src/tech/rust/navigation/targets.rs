@@ -8,12 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 type Sources<'a> = BTreeMap<&'a str, &'a str>;
 
 // Only package manifests declare targets. Virtual workspaces still supply inherited settings.
-fn packages<'a>(documents: &[(&'a str, &'a str)]) -> Option<Vec<(&'a str, &'a str)>> {
+fn packages<'a>(work: &Work, documents: &[(&'a str, &'a str)]) -> Option<Vec<(&'a str, &'a str)>> {
     if documents.len() > 12 {
         return None;
     }
     let mut out = Vec::new();
     for &(path, source) in documents {
+        work.visit().then_some(())?;
         let doc = layout::manifest(source)?;
         if let Some(package) = doc.get("package") {
             if let Some(pointer) = package.get("workspace") {
@@ -32,28 +33,55 @@ fn packages<'a>(documents: &[(&'a str, &'a str)]) -> Option<Vec<(&'a str, &'a st
 }
 
 // Enumerate literal members and shallow directory globs only. More general patterns need a tree walk.
-fn workspace(docs: &[(&str, &str)]) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+fn workspace(
+    work: &Work,
+    docs: &[(&str, &str)],
+    entries: &[crate::blob::TreeEntry],
+) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     if docs.len() > 12 {
         return None;
     }
     let parsed = docs
         .iter()
-        .map(|(p, s)| Some((p.strip_suffix("Cargo.toml")?, layout::manifest(s)?)))
+        .map(|(p, s)| {
+            work.visit().then_some(())?;
+            Some((p.strip_suffix("Cargo.toml")?, layout::manifest(s)?))
+        })
         .collect::<Option<Vec<_>>>()?;
     let (mut explicit, mut globs) = (BTreeSet::new(), BTreeSet::new());
     for (prefix, doc) in &parsed {
         let Some(ws) = doc.get("workspace") else {
             continue;
         };
-        if ws.get("exclude").is_some() {
+        let dir = prefix.trim_end_matches('/');
+        if let Some(exclusions) = ws.get("exclude") {
+            let exclusions = exclusions.as_array()?;
+            if exclusions.len() > 12
+                || !exclusions.iter().all(|e| {
+                    work.visit()
+                        && e.as_str().is_some_and(|s| {
+                            !s.contains(['*', '?', '[', ']', '{', '}'])
+                                && layout::relative_to(dir, &format!("{s}/Cargo.toml"), dir)
+                                    .is_some()
+                        })
+                })
+            {
+                return None;
+            }
+        }
+        if ws
+            .get("members")
+            .is_some_and(|m| m.as_array().is_none_or(|a| a.len() > 12))
+        {
             return None;
         }
-        let dir = prefix.trim_end_matches('/');
+        let rules = crate::deps::RootRules::from_workspace(dir, ws.as_table_like());
         for (member, member_doc) in parsed.iter().filter(|(p, _)| p.starts_with(prefix)) {
             let member_dir = member.trim_end_matches('/');
             let dependencies = crate::deps::path_dependencies(
                 member_doc,
                 ws.as_table_like(),
+                || work.visit(),
                 |inherited, relative| {
                     let base = if inherited { dir } else { member_dir };
                     layout::relative_to(base, &format!("{relative}/Cargo.toml"), base)
@@ -61,7 +89,9 @@ fn workspace(docs: &[(&str, &str)]) -> Option<(BTreeSet<String>, BTreeSet<String
             );
             for dependency in dependencies {
                 let dependency = dependency?;
-                if dependency.starts_with(prefix) {
+                if dependency.starts_with(prefix)
+                    && !rules.excluded(dependency.strip_suffix("/Cargo.toml").unwrap_or(""))
+                {
                     explicit.insert(dependency);
                     if explicit.len() > 12 {
                         return None;
@@ -72,10 +102,8 @@ fn workspace(docs: &[(&str, &str)]) -> Option<(BTreeSet<String>, BTreeSet<String
         let Some(members) = ws.get("members") else {
             continue;
         };
-        if members.as_array()?.len() > 12 {
-            return None;
-        }
         for m in members.as_array()? {
+            work.visit().then_some(())?;
             let m = m.as_str()?;
             let glob = m.strip_suffix("/*");
             let part = glob.unwrap_or(m);
@@ -84,16 +112,50 @@ fn workspace(docs: &[(&str, &str)]) -> Option<(BTreeSet<String>, BTreeSet<String
             }
             let path = layout::relative_to(dir, &format!("{part}/Cargo.toml"), dir)?;
             if glob.is_some() {
-                globs.insert(path.strip_suffix("/Cargo.toml")?.to_owned());
+                let base = path.strip_suffix("/Cargo.toml")?;
+                globs.insert(base.to_owned());
+                for entry in entries {
+                    work.visit().then_some(())?;
+                    if let crate::blob::TreeEntry::Directory(dir) = entry
+                        && dir
+                            .rsplit_once('/')
+                            .is_some_and(|(parent, _)| parent == base)
+                        && !rules.excluded(dir)
+                    {
+                        explicit.insert(format!("{dir}/Cargo.toml"));
+                    }
+                }
             } else {
                 explicit.insert(path);
             }
         }
     }
-    Some((explicit, globs))
+    (explicit.len() <= 12 && work.complete()).then_some((explicit, globs))
 }
 
 impl SymbolLookup {
+    // Resume the shared processing clock only while interpreting source metadata.
+    fn discover<T>(&mut self, f: impl FnOnce(&Self, &Work) -> Option<T>) -> Option<T> {
+        let mut work = self.work.clone();
+        work.deadline = std::time::Instant::now() + self.remaining_time;
+        let result = work.visit().then(|| f(self, &work)).flatten();
+        self.work.remaining.set(work.remaining.get());
+        self.remaining_time = work
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        result.filter(|_| !self.processing_exhausted())
+    }
+
+    /// An admitted processing phase used all available time or work units.
+    pub fn processing_exhausted(&self) -> bool {
+        self.remaining_time.is_zero() || self.work.remaining.get() == 0
+    }
+
+    /// The other workspace targets could not all be inspected within the evidence limits.
+    pub fn mark_workspace_partial(&mut self) {
+        self.partial_workspace = true;
+    }
+
     /// Ancestor manifests, nearest first. Only root-sensitive positions need package metadata.
     pub fn manifests(&self) -> Vec<String> {
         if self.position.is_none() {
@@ -113,8 +175,16 @@ impl SymbolLookup {
     }
 
     /// Pinned directories needed to enumerate supported workspace member globs.
-    pub fn member_directories(docs: &[(&str, &str)]) -> Option<Vec<String>> {
-        Some(workspace(docs)?.1.into_iter().collect())
+    pub fn member_directories(&mut self, docs: &[(&str, &str)]) -> Option<Vec<String>> {
+        self.discover(|_, work| {
+            Some(
+                workspace(work, docs, &[])
+                    .unwrap_or_default()
+                    .1
+                    .into_iter()
+                    .collect(),
+            )
+        })
     }
 
     /// Remember the complete bounded member inventory before resolving any root-dependent position.
@@ -123,36 +193,42 @@ impl SymbolLookup {
         docs: &[(&str, &str)],
         entries: &[crate::blob::TreeEntry],
     ) -> Option<Vec<String>> {
-        let (mut paths, globs) = workspace(docs)?;
-        for entry in entries {
-            if let crate::blob::TreeEntry::Directory(dir) = entry
-                && dir
-                    .rsplit_once('/')
-                    .is_some_and(|(parent, _)| globs.contains(parent))
-            {
-                paths.insert(format!("{dir}/Cargo.toml"));
+        let inventory = self.discover(|_, work| Some(workspace(work, docs, entries)))?;
+        let members: Vec<_> = match inventory {
+            Some((paths, _)) => paths.into_iter().collect(),
+            None => {
+                self.mark_workspace_partial();
+                Vec::new()
             }
-        }
-        if paths.len() > 12 {
-            return None;
-        }
-        let members: Vec<_> = paths.into_iter().collect();
+        };
         self.members = Some(members.clone());
         Some(members)
     }
 
     /// All shallow discovery directories for the pinned ancestor packages.
-    pub fn package_directories(documents: &[(&str, &str)]) -> Option<Vec<String>> {
-        let mut dirs = BTreeSet::new();
-        for (manifest, source) in packages(documents)? {
-            dirs.extend(layout::directories(manifest, source)?);
-        }
-        Some(dirs.into_iter().collect())
+    pub fn package_directories(&mut self, documents: &[(&str, &str)]) -> Option<Vec<String>> {
+        self.discover(|_, work| {
+            let mut dirs = BTreeSet::new();
+            for (manifest, source) in packages(work, documents)? {
+                work.visit().then_some(())?;
+                dirs.extend(layout::directories(manifest, source)?);
+            }
+            Some(dirs.into_iter().collect())
+        })
     }
 
     /// Exact, bounded candidate reads across the pinned packages.
     pub fn package_paths(
+        &mut self,
+        documents: &[(&str, &str)],
+        entries: &[crate::blob::TreeEntry],
+    ) -> Option<Vec<String>> {
+        self.discover(|query, work| query.source_paths(work, documents, entries))
+    }
+
+    fn source_paths(
         &self,
+        budget: &Work,
         documents: &[(&str, &str)],
         entries: &[crate::blob::TreeEntry],
     ) -> Option<Vec<String>> {
@@ -166,8 +242,10 @@ impl SymbolLookup {
             })
             .collect();
         let mut roots = BTreeSet::new();
-        for (manifest, source) in packages(documents)? {
+        for (manifest, source) in packages(budget, documents)? {
+            budget.visit().then_some(())?;
             roots.extend(layout::targets(
+                budget,
                 manifest,
                 source,
                 files
@@ -182,7 +260,8 @@ impl SymbolLookup {
         }
         let mut paths: BTreeSet<_> = self.paths.iter().cloned().collect();
         for root in roots {
-            let mut work = self.work.clone();
+            budget.visit().then_some(())?;
+            let mut work = budget.clone();
             work.layout = Layout::target(&root);
             paths.insert(root);
             paths.extend(module_files(&work, &self.origin, &self.module));
@@ -196,6 +275,7 @@ impl SymbolLookup {
             if paths.len() > 80 {
                 return None;
             }
+            budget.remaining.set(work.remaining.get());
         }
         paths.remove(&self.origin);
         Some(paths.into_iter().collect())
@@ -218,15 +298,14 @@ impl SymbolLookup {
             .iter()
             .filter_map(|m| files.get_key_value(m.as_str()).map(|(p, s)| (*p, *s)))
             .collect();
-        let Some((explicit, globs)) = workspace(&documents) else {
-            return Some((vec![], false));
-        };
-        if self.members.is_none() && !globs.is_empty() {
-            return Some((vec![], false));
-        }
+        let inventory = workspace(budget, &documents, &[]);
+        let mut complete = !self.partial_workspace && inventory.is_some();
+        let (explicit, globs) = inventory.unwrap_or_default();
+        complete &= self.members.is_some() || globs.is_empty();
         for manifest in explicit.iter().chain(self.members.iter().flatten()) {
             let Some((&p, &s)) = files.get_key_value(manifest.as_str()) else {
-                return Some((vec![], false));
+                complete = false;
+                continue;
             };
             if layout::manifest(s).is_none_or(|doc| doc.get("package").is_none()) {
                 return Some((vec![], false));
@@ -236,19 +315,22 @@ impl SymbolLookup {
             }
         }
         // A newly loaded member may depend on another workspace package beyond the read window.
-        if workspace(&documents).is_none_or(|(required, _)| {
-            required
-                .iter()
-                .any(|m| !documents.iter().any(|(p, _)| p == m))
-        }) {
-            return Some((vec![], false));
+        if complete
+            && workspace(budget, &documents, &[]).is_none_or(|(required, _)| {
+                required
+                    .iter()
+                    .any(|m| !documents.iter().any(|(p, _)| p == m))
+            })
+        {
+            complete = false;
         }
         documents.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
-        let Some(roots) = package_roots(&documents, &sources) else {
+        let Some((roots, all_packages)) = package_roots(budget, &documents, &sources) else {
             return Some((vec![], false));
         };
+        complete &= all_packages;
         let mut found = Vec::new();
-        let mut complete = true;
+        let complete_inventory = complete;
         let mut guaranteed_context = false;
         for (root, certain) in &roots {
             if !sources.contains_key(root.as_str()) {
@@ -292,16 +374,23 @@ impl SymbolLookup {
         found.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.column == b.column);
         complete &= guaranteed_context && found.len() == 1;
         found.truncate(super::MAX_HITS);
+        // More unrelated sources cannot complete a partial workspace proof. Keep its verified hits.
+        if !complete_inventory && !found.is_empty() {
+            missing.clear();
+        }
         budget.complete().then_some((found, complete))
     }
 }
 
 fn package_roots(
+    work: &Work,
     documents: &[(&str, &str)],
     files: &Sources<'_>,
-) -> Option<BTreeMap<String, bool>> {
+) -> Option<(BTreeMap<String, bool>, bool)> {
     let mut contexts = BTreeMap::new();
-    for (manifest, source) in packages(documents)? {
+    let mut complete = true;
+    for (manifest, source) in packages(work, documents)? {
+        work.visit().then_some(())?;
         let document = layout::manifest(source)?;
         let inherited = document
             .get("package")
@@ -320,16 +409,19 @@ fn package_roots(
             })
             .and_then(|edition| layout::modern_edition(&edition));
         let roots = layout::targets(
+            work,
             manifest,
             source,
             files.keys().copied(),
             modern.unwrap_or(true),
         )?;
         if !roots.iter().any(|root| files.contains_key(root.as_str())) {
-            return None;
+            complete = false;
+            continue;
         }
         let guaranteed = if inherited.is_some() && modern.is_none() {
             Some(layout::targets(
+                work,
                 manifest,
                 source,
                 files.keys().copied(),
@@ -348,7 +440,7 @@ fn package_roots(
             return None;
         }
     }
-    Some(contexts)
+    Some((contexts, complete))
 }
 
 // An empty segment cannot name a Rust module. It isolates a block-scoped attachment from crate paths.

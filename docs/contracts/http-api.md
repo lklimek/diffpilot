@@ -145,7 +145,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   blob reads when the prepass is missing. Only the elected manual preparation reserves a worker.
   It returns 503 if a worker is unavailable for 60 seconds.
   The resolver caches completed searches by mirror, commit and position. Both routes omit hidden
-  definitions, including their signatures and Rustdoc. Parsing and semantic traversal share two
+  definitions, including their signatures and Rustdoc. Cargo manifest discovery, Rust parsing and semantic traversal share two
   seconds of processing time across source files, up to 240,000 work units and a semantic depth limit
   of 48. Time waiting for Git or parser admission between phases does not consume that processing
   budget. If candidate verification exhausts that budget, the route returns 503 and a later request
@@ -155,7 +155,9 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   Root-dependent lookups consider the pinned package manifests above the source and use the
   inherited workspace edition when membership is established. They also check declared workspace members
   and their in-workspace path dependencies, including inherited and target-specific entries. A further
-  member beyond the bounded manifest reads leaves the target uncertain.
+  member beyond the bounded manifest reads leaves the target uncertain. The resolver can still show a
+  declaration attached to an inspected target as a possible destination. Empty exclusion lists and
+  literal workspace exclusion directories are supported.
   Libraries, binaries, examples, integration tests, benchmarks and the
   package's build script contribute source contexts. Automatic target discovery skips hidden entries.
   Literal module paths select physical files or directories for inline modules. Statically known
