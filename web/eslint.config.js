@@ -30,10 +30,16 @@ export const componentRules = {
     "error",
     {
       checkGlobalObject: true,
-      globals: ["fetch", "XMLHttpRequest", "EventSource", "WebSocket"].map((name) => ({
-        name,
-        message: "Components do not fetch (rule A7).",
-      })),
+      globals: [
+        ...["fetch", "XMLHttpRequest", "EventSource", "WebSocket"].map((name) => ({
+          name,
+          message: "Components do not fetch (rule A7).",
+        })),
+        ...["location", "history"].map((name) => ({
+          name,
+          message: "Components request navigation through a callback (rule A7).",
+        })),
+      ],
     },
   ],
   "no-restricted-properties": [

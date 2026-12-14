@@ -63,7 +63,7 @@ interface WorkListProps {
   /** Keys of the pull requests whose Watch is being saved. */
   watchingKeys?: string[];
   /** In-app navigation (links and `v`); without it links load the page. */
-  onNavigate?: Navigate;
+  onNavigate: Navigate;
   /** `?` pressed. */
   onHelp?: () => void;
   /** Shortcuts on (off while a dialog is open). */
@@ -228,9 +228,7 @@ export function WorkList({
         toggle(current.key);
       } else if (action === "review" && current.kind === "pr") {
         event.preventDefault();
-        const href = reviewHref(current);
-        if (onNavigate) onNavigate(href);
-        else window.location.assign(href);
+        onNavigate(reviewHref(current));
       } else if (action === "open") {
         const url = httpUrl(current.url);
         if (!url) return;

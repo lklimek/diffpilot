@@ -26,6 +26,8 @@ describe("ESLint rule A7", () => {
     ['export const load = () => import("../../api/client");', "no-restricted-syntax"],
     ['export const load = () => import("./other");', "no-restricted-syntax"],
     ['export const load = () => window.fetch("/api/v1/me");', "no-restricted-globals"],
+    ['export const open = () => window.location.assign("/pr");', "no-restricted-globals"],
+    ['export const open = () => history.pushState(null, "", "/pr");', "no-restricted-globals"],
     ['export const load = () => globalThis["fetch"]("/api/v1/me");', "no-restricted-globals"],
     ["export const x = () => new window.XMLHttpRequest();", "no-restricted-globals"],
     ['export const s = new self.EventSource("/x");', "no-restricted-globals"],

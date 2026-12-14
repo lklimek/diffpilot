@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use analysis::blob::{self, Blob, BlobError, Limits};
+use analysis::tech::{Rust, TechPlugin};
 use contracts::common::RepoRef;
 use contracts::ids::CommitSha;
 use tokio::process::Command;
@@ -354,7 +355,7 @@ pub async fn grep_definitions(
         .split(|byte| *byte == 0)
         .filter_map(|entry| std::str::from_utf8(entry).ok())
         .filter_map(|entry| entry.strip_prefix(&prefix))
-        .filter(|path| path.ends_with(".rs") && is_tree_path(path))
+        .filter(|path| Rust.detect(path) && is_tree_path(path))
         .map(str::to_owned)
         .collect();
     paths.sort();

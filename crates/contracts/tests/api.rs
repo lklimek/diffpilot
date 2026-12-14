@@ -11,27 +11,19 @@ use contracts::api::analyses::{
     AnalysisStage, AnalysisState, AnalysisSummary, CreateAnalysisRequest, FlowRef, StageFlow,
     StageKind,
 };
-use contracts::api::auth::MeResponse;
-use contracts::api::code::{CommentScope, DeletedBlock, DiffResponse, LinesResponse, RangeQuery};
-use contracts::api::comments::{
-    CreateCommentRequest, CreateCommentResponse, PendingReview, UpdateCommentRequest,
-};
-use contracts::api::dashboard::{
-    DashboardEvent, DashboardSettingsView, DashboardSummary, ItemPage, ItemQuery,
-};
+use contracts::api::code::{CommentScope, DeletedBlock, LinesResponse, RangeQuery};
+use contracts::api::comments::{CreateCommentRequest, CreateCommentResponse, UpdateCommentRequest};
 use contracts::api::error::{ApiError, ApiErrorCode};
 use contracts::api::events::AnalysisEvent;
-use contracts::api::feedback::{
-    Feedback, FeedbackRequest, FeedbackTarget, FeedbackValue, UserFeedbackValue,
-};
+use contracts::api::feedback::{FeedbackRequest, FeedbackTarget, FeedbackValue, UserFeedbackValue};
 use contracts::api::files::{
     FileGroup, FileHunk, FileViewedState, FilesResponse, HunkPart, PartOwner, SetViewedRequest,
     ViewedStatus,
 };
 use contracts::api::pr::{PrSummary, ResolvePrResponse};
 use contracts::api::questions::{AnchoredAskRequest, AskAnchor, AskQuestion, AskRequest, AskState};
-use contracts::api::review::{BlockRef, QuietRowRef, ReviewState};
-use contracts::api::settings::{AppInstallation, RepoSettings, Settings};
+use contracts::api::review::{BlockRef, QuietRowRef};
+use contracts::api::settings::{AppInstallation, Settings};
 use contracts::api::tour::{
     Annotation, CiState, CiStatus, Counters, Flow, FlowFacts, FlowGraph, FlowGroup, FlowLlm,
     GraphEdge, GraphNode, PrContextBlock, PrContextFacts, ProjectProfileStatus, QuietRows,
@@ -755,30 +747,27 @@ fn schema<T: JsonSchema>() -> Value {
 #[test]
 fn no_floats_in_api_types() {
     assert!(contains_float(&schema::<f32>()), "the float detector works");
+    for file in contracts::generate::generated_files().expect("generate contracts") {
+        if !file.path.ends_with(".schema.json") {
+            continue;
+        }
+        let mut schema: Value = serde_json::from_str(&file.contents).expect("JSON schema");
+        if file.path == "schemas/runtime/credential_status.schema.json"
+            && let Some(field) = schema.pointer_mut("/$defs/PlanUsage/properties/used_percent")
+        {
+            // The upstream plan reports fractional percentages for this field.
+            field.as_object_mut().expect("field schema").remove("type");
+        }
+        assert!(!contains_float(&schema), "{}", file.path);
+    }
+    // These HTTP types have no generated JSON Schema file.
     let schemas = [
-        ("MeResponse", schema::<MeResponse>()),
         ("ResolvePrResponse", schema::<ResolvePrResponse>()),
         ("CreateAnalysisRequest", schema::<CreateAnalysisRequest>()),
-        ("Tour", schema::<Tour>()),
-        ("LinesResponse", schema::<LinesResponse>()),
-        ("DiffResponse", schema::<DiffResponse>()),
-        ("ReviewState", schema::<ReviewState>()),
-        ("AskQuestion", schema::<AskQuestion>()),
         ("FeedbackRequest", schema::<FeedbackRequest>()),
-        ("Feedback", schema::<Feedback>()),
-        ("PendingReview", schema::<PendingReview>()),
         ("CreateCommentRequest", schema::<CreateCommentRequest>()),
         ("CreateCommentResponse", schema::<CreateCommentResponse>()),
         ("UpdateCommentRequest", schema::<UpdateCommentRequest>()),
-        ("Settings", schema::<Settings>()),
-        ("RepoSettings", schema::<RepoSettings>()),
-        ("AnalysisEvent", schema::<AnalysisEvent>()),
-        ("ApiError", schema::<ApiError>()),
-        ("DashboardSummary", schema::<DashboardSummary>()),
-        ("ItemPage", schema::<ItemPage>()),
-        ("ItemQuery", schema::<ItemQuery>()),
-        ("DashboardEvent", schema::<DashboardEvent>()),
-        ("DashboardSettingsView", schema::<DashboardSettingsView>()),
         ("CreatedAccessToken", schema::<CreatedAccessToken>()),
         ("CreateAccessToken", schema::<CreateAccessToken>()),
     ];
