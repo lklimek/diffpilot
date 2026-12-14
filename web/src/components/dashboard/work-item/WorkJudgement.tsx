@@ -1,3 +1,4 @@
+import { requestedJudgement } from "../../../api/dashboard-judgement";
 import type { WorkItem } from "../../../api/generated/types";
 import { dayText } from "../common/format";
 import { JudgementMark } from "../judgement-mark/JudgementMark";
@@ -28,7 +29,7 @@ export function WorkJudgement({
   if (!judgement) return null;
   return (
     <JudgementMark
-      judgement={rejudging ? { ...judgement, state: "judging" } : judgement}
+      judgement={rejudging ? { ...judgement, state: requestedJudgement(judgement.state) } : judgement}
       onRejudge={onRejudge}
       usageHref={usageHref}
       onNavigate={onNavigate}

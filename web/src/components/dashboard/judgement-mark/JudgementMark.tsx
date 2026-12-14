@@ -1,3 +1,4 @@
+import { judgementRunning } from "../../../api/dashboard-judgement";
 import type { Judgement } from "../../../api/generated/types";
 import { Tooltip } from "../../tooltip/Tooltip";
 import { dayText } from "../common/format";
@@ -18,7 +19,7 @@ export function JudgementMark({
 }) {
   const { state, judged_at, outdated_because } = judgement;
   if (state === "current") return null;
-  if (state === "outdated") {
+  if (state === "outdated" || state === "needs_assessment") {
     const date = judged_at ? dayText(judged_at) : null;
     const reason =
       outdated_because === "prompt_changed"
@@ -26,11 +27,14 @@ export function JudgementMark({
         : outdated_because === "facts_changed"
           ? "Facts changed"
           : "Judgement inputs changed";
-    const tip = `${reason} after the LLM judged this${date ? ` on ${date}` : ""}. ${
-      onRejudge
-        ? `Click to judge this item again; uses one judgement from today’s limit.`
-        : "Re-judging individual items is unavailable."
-    }`;
+    const tip =
+      state === "needs_assessment"
+        ? "The provisional points come from an assessment in another language. Request the assessment in your selected language."
+        : `${reason} after the LLM judged this${date ? ` on ${date}` : ""}. ${
+            onRejudge
+              ? `Click to judge this item again; uses one judgement from today’s limit.`
+              : "Re-judging individual items is unavailable."
+          }`;
     return (
       <Tooltip tip={tip}>
         <button
@@ -42,30 +46,35 @@ export function JudgementMark({
           <span aria-hidden className="mr-1">
             ↻
           </span>
-          outdated{date ? ` · ${date}` : ""}
+          {state === "needs_assessment" ? "Needs assessment" : `outdated${date ? ` · ${date}` : ""}`}
         </button>
       </Tooltip>
     );
   }
   const [text, tip] =
-    state === "judging"
-      ? [
-          "◔ judging…",
-          "The LLM is judging this item. Any earlier judgement remains visible until it finishes.",
-        ]
-      : state === "queued"
-        ? ["◌ not judged yet · queued", "This item is queued for LLM judgement."]
-        : state === "capped"
-          ? ["◌ not judged · daily limit", "The daily LLM ranking limit has been reached."]
-          : state === "not_judged"
-            ? ["◌ not judged yet", "Scored from computed parts and fixed estimates until the LLM judges it."]
-            : ["Judgement status unavailable", "The current judgement status could not be displayed."];
+    state === "localizing"
+      ? ["◔ preparing assessment…", "The assessment in your selected language has been requested."]
+      : state === "judging"
+        ? [
+            "◔ judging…",
+            "The LLM is judging this item. Any earlier judgement remains visible until it finishes.",
+          ]
+        : state === "queued"
+          ? ["◌ not judged yet · queued", "This item is queued for LLM judgement."]
+          : state === "capped"
+            ? ["◌ not judged · daily limit", "The daily LLM ranking limit has been reached."]
+            : state === "not_judged"
+              ? [
+                  "◌ not judged yet",
+                  "Scored from computed parts and fixed estimates until the LLM judges it.",
+                ]
+              : ["Judgement status unavailable", "The current judgement status could not be displayed."];
   return (
     <>
       <Tooltip tip={tip}>
         <span
           tabIndex={0}
-          className={`${MARK} cursor-help ${state === "judging" ? "border-accent bg-accent-bg text-accent" : "border-mv-bd text-mv"}`}
+          className={`${MARK} cursor-help ${judgementRunning(state) ? "border-accent bg-accent-bg text-accent" : "border-mv-bd text-mv"}`}
         >
           {text}
         </span>

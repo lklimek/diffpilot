@@ -6,9 +6,8 @@ use std::collections::{HashMap, HashSet};
 use contracts::api::dashboard::{
     AwaitingItem, AwaitingReason, EXCLUDED_ITEMS_LIMIT, ExcludedItem, ExclusionCount,
     ExclusionReason, Exclusions, Fact, FactFilter, FactTag, ItemCounts, ItemKey, ItemKind,
-    ItemTarget, ItemText, Judgement as JudgementView, JudgementState, OutdatedBecause,
-    RankingState, ReadyToMergeItem, RefreshState, ScoreState, SnapshotMeta, StatusCounts, Tier,
-    WorkItem,
+    ItemTarget, ItemText, Judgement as JudgementView, JudgementState, RankingState,
+    ReadyToMergeItem, RefreshState, ScoreState, SnapshotMeta, StatusCounts, Tier, WorkItem,
 };
 use contracts::common::RepoRef;
 use contracts::time::Timestamp;
@@ -81,6 +80,9 @@ impl View {
         for entry in &mut self.items {
             if let Some(judgement) = &mut entry.item.judgement {
                 match judgement.state {
+                    JudgementState::Localizing if !targets.contains(&entry.item.key) => {
+                        judgement.state = JudgementState::NeedsAssessment;
+                    }
                     JudgementState::Judging if !targets.contains(&entry.item.key) => {
                         judgement.state = JudgementState::Outdated;
                     }
@@ -109,7 +111,11 @@ impl View {
             match entry.item.judgement.map(|j| j.state) {
                 Some(JudgementState::Outdated | JudgementState::Judging) => counts.outdated += 1,
                 Some(
-                    JudgementState::NotJudged | JudgementState::Queued | JudgementState::Capped,
+                    JudgementState::NeedsAssessment
+                    | JudgementState::Localizing
+                    | JudgementState::NotJudged
+                    | JudgementState::Queued
+                    | JudgementState::Capped,
                 ) => {
                     counts.not_judged += 1;
                 }
@@ -315,7 +321,13 @@ fn judgement_for(
     };
     let stale = stored.judgement.freshness == Freshness::Inherited;
     JudgementView {
-        state: if !stale {
+        state: if stored.missing_language {
+            if ranking_live && stored.rejudge_requested {
+                JudgementState::Localizing
+            } else {
+                JudgementState::NeedsAssessment
+            }
+        } else if !stale {
             JudgementState::Current
         } else if ranking_live && (stored.rejudge_requested || bulk_requested) {
             JudgementState::Judging
@@ -323,11 +335,9 @@ fn judgement_for(
             JudgementState::Outdated
         },
         judged_at: Some(stored.judgement.judged_at),
-        outdated_because: stale.then_some(if stored.older_prompt {
-            OutdatedBecause::PromptChanged
-        } else {
-            OutdatedBecause::FactsChanged
-        }),
+        outdated_because: stored
+            .outdated_because
+            .filter(|_| stale && !stored.missing_language),
     }
 }
 
@@ -992,9 +1002,10 @@ mod tests {
     #[test]
     fn judgement_states_table() {
         use JudgementState::*;
-        use OutdatedBecause::*;
+        use contracts::api::dashboard::OutdatedBecause::*;
 
-        let answer = |freshness, older_prompt, rejudge_requested| ItemJudgement {
+        let answer = |freshness, outdated_because, rejudge_requested| ItemJudgement {
+            missing_language: false,
             judgement: Judgement {
                 parts: Vec::new(),
                 eligibility: None,
@@ -1004,12 +1015,12 @@ mod tests {
                 freshness,
             },
             text: None,
-            older_prompt,
+            outdated_because,
             rejudge_requested,
         };
-        let fresh = answer(Freshness::Current, false, false);
-        let changed = answer(Freshness::Inherited, false, false);
-        let bumped = answer(Freshness::Inherited, true, true);
+        let fresh = answer(Freshness::Current, None, false);
+        let changed = answer(Freshness::Inherited, Some(FactsChanged), false);
+        let bumped = answer(Freshness::Inherited, Some(PromptChanged), true);
         for (stored, live, capped, state, reason) in [
             (None, false, false, NotJudged, None),
             (None, true, false, Queued, None),

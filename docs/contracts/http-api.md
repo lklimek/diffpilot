@@ -1066,7 +1066,7 @@ Cards show only the frozen primary; secondary results are comparison-only.
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
 | POST | `/webhooks/github` | github_signature | GitHub delivery | 202 when accepted, including deliveries dropped for untracked repositories, and 200 for ping or a duplicate |
-| POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | – | 202 for an accepted click or an item already judging, 404 outside the current snapshot, 409 `conflict` for an item that is not outdated or when the daily cap is reached |
+| POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | `RejudgeQuery` | 202 for an accepted click, an exact language hit or an item already judging, 404 outside the current snapshot, 409 `conflict` for a current item or an exhausted daily allowance |
 | GET | `/api/v1/settings/repository-installations` | read | – | `RepositoryInstallations` |
 | GET | `/api/v1/settings/github-webhook` | read | – | `GithubWebhook` |
 | GET | `/api/v1/llm/activity` | read | – | `LlmActivity` |
@@ -1074,14 +1074,35 @@ Cards show only the frozen primary; secondary results are comparison-only.
 | POST | `/api/v1/settings/ranking-usage/reset` | session_csrf | – | `RankingUsage` |
 | GET | `/api/v1/me/prs` | read | `PrHistoryQuery` | `PrHistory` |
 
-- `WorkItem.judgement` describes current, outdated, queued, judging, not judged and capped items. An outdated
-  judgement can name changed facts or a changed prompt. `DashboardSummary.status_counts` counts outdated
-  (including judging), never judged (including queued and capped), not live and excluded items. The legacy
-  `ItemText.inherited` and `older_prompt_judgements` fields remain readable. The optional R2 request defaults
+- `WorkItem.judgement` has eight wire states: `current`, `needs_assessment`, `localizing`, `outdated`, `queued`, `judging`, `not_judged` and `capped`.
+  An outdated judgement can name changed facts or a changed prompt. `DashboardSummary.status_counts` counts outdated
+  (including judging), awaiting an initial or localized assessment (including queued, capped and localizing), not live and excluded
+  items. The legacy `ItemText.inherited` and `older_prompt_judgements` fields remain readable. The optional R2 request defaults
   `rejudge_outdated` to false. With it enabled, the scan reserves room for pending single-item requests and
   never-judged items under both caps, then requests replacements for outdated items in the remaining room.
   C2 requests one item. When idle it restarts ranking on the current snapshot for that request under the daily
   cap. An active scan can take the request within both scan ranking caps.
+- A validated public PR assessment can be reused within its tenant when the reader's scan recorded public
+  visibility and every source in its judge batch was verified public. A private assessment also records the
+  immutable repository identity and input fingerprint of every PR in its batch. A fresh full scan must see
+  all those sources unchanged. The scan records the last committed assessment before it reads GitHub PRs.
+  For a newer result, the server verifies the original PRs again with the reader's GitHub credentials before
+  importing that exact committed version. A localization click requires this live check for a private hit.
+  A denied source invalidates every dependent private answer for this reader until an authenticated
+  observation starts after the denial. This also applies to scans already in progress when a plug-in or
+  webhook reread finds a tracked private PR inaccessible, closed, or changed in identity or assessed facts.
+  A signed lifecycle event identifies a renamed private source by repository ID and PR number. Complete
+  source observations still apply if a sibling or later page fails and the displayed snapshot stays in place.
+  A missing alias, a child-field error or a transport failure alone supplies no new denial. Imports and publication verify all sources and the ten-minute
+  deadline when the database admits the write.
+  Independently verified PRs in the same GitHub request remain eligible. After a denied localization click,
+  its requested target follows the user's ordinary assessment under their own allowance. Passive reads,
+  events and retries do not import new private prose. Eligible concurrent scans share in-flight work.
+  A waiting cache hit leaves the ranking allowance available for the next eligible item.
+- A PR with a compatible assessment in another language has judgement state `needs_assessment`.
+  Requesting its missing language changes its state to `localizing` during ranking. In both states it contributes provisional
+  component points and counts under not judged. Generated text, bases, alarm and eligibility are omitted. Requesting this one item with `?localize=true` accepts a concurrent exact-language hit before reserving any
+  allowance. Automatic ranking and bulk rejudgement do not request localization.
 - `WorkItem.live` and the summary's repository counts and `last_event_at` describe live webhook coverage.
   The counts deduplicate repositories of visible ranked items. `SnapshotMeta` omits `facts_checked_at`.
   Repository installations come from the database and cover repositories

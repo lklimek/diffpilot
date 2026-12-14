@@ -562,12 +562,16 @@ async fn world() -> World {
 }
 
 async fn world_with_pr_details(edit: impl FnOnce(&mut [Value])) -> World {
+    world_with_fixture("pull-requests.json", edit).await
+}
+
+async fn world_with_fixture(name: &str, edit: impl FnOnce(&mut [Value])) -> World {
     let dir = tempfile::tempdir().unwrap();
     for entry in std::fs::read_dir(repo_root().join("fixtures/dashboard/github")).unwrap() {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
     }
-    let file = dir.path().join("pull-requests.json");
+    let file = dir.path().join(name);
     let mut prs: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     edit(&mut prs);
     std::fs::write(&file, serde_json::to_vec(&prs).unwrap()).unwrap();
@@ -770,6 +774,44 @@ impl World {
         let answer = self.send(method, uri, cookie, &[]).await;
         (answer.status, answer.body["code"].clone())
     }
+}
+
+#[tokio::test]
+async fn authenticated_private_observation_requires_an_immutable_id_and_explicit_private_visibility()
+ {
+    let w = world_with_fixture("repositories.json", |repos| {
+        for r in repos.iter_mut() {
+            match r["nameWithOwner"].as_str() {
+                Some("acme/platform") => {
+                    r["visibility"] = json!("PRIVATE");
+                    r["isPrivate"] = json!(true);
+                }
+                Some("acme/wallet-ui") => {
+                    r["visibility"] = json!("PRIVATE");
+                    r["isPrivate"] = json!(true);
+                    r["fullDatabaseId"] = Value::Null;
+                }
+                Some("acme/consensus") => {
+                    r["visibility"] = json!("INTERNAL");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    w.refreshed().await;
+    let (_, mut snap) = plugin::stored(&w).await;
+    let pr = plugin::pr_mut(&mut snap, "acme/platform", 1203);
+    assert_eq!(pr.repository_id, Some(43));
+    assert!(pr.private && !pr.confirmed_public && pr.private_observed_at.is_some());
+    let pr = plugin::pr_mut(&mut snap, "acme/wallet-ui", 320);
+    assert!(pr.private && pr.private_observed_at.is_none());
+    assert!(
+        snap.pull_requests
+            .iter()
+            .filter(|pr| pr.facts.repo.name == "consensus")
+            .all(|pr| !pr.confirmed_public && pr.private_observed_at.is_none())
+    );
 }
 
 /// The dashboard world as the scan sees it on 2026-11-18 (`fixtures/dashboard/github/README.md`). The ownership

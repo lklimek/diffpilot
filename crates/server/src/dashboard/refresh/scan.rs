@@ -164,6 +164,14 @@ pub(super) async fn scan<T: TokenSource>(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let private_watermark = progress
+        .state()
+        .db
+        .dashboard()
+        .assessment_watermark()
+        .await?;
+    let private_generation = progress.state().db.dashboard().denial_generation().await?;
+    let details_started_at = progress.now();
     let details = async {
         let mut all = Fetched::default();
         let mut done = 0;
@@ -234,7 +242,18 @@ pub(super) async fn scan<T: TokenSource>(
                 .map(|(item, _)| item.repo.clone()),
         )
         .collect();
-    let milestones = milestone_contexts(client, &with_milestone, &mut notes).await?;
+    let public_ids = details
+        .found
+        .iter()
+        .filter_map(|(item, detail)| {
+            let repo = detail
+                .base_repository
+                .as_ref()
+                .filter(|r| r.confirmed_public(&item.repo))?;
+            Some((item.repo.clone(), repo.github_id()?))
+        })
+        .collect();
+    let milestones = milestone_contexts(client, &with_milestone, &public_ids, &mut notes).await?;
     // The settings' rows and the issues' repositories (their privacy: issue search does not tell it).
     let mut looked_up: Vec<RepoRef> = Vec::new();
     for repo in settings
@@ -314,7 +333,7 @@ pub(super) async fn scan<T: TokenSource>(
         .iter()
         .filter_map(|(item, detail)| {
             let candidate = candidates.pull_requests.get(item)?;
-            Some(facts::pr(
+            let mut pr = facts::pr(
                 input.rules,
                 item,
                 detail,
@@ -328,7 +347,12 @@ pub(super) async fn scan<T: TokenSource>(
                         .unwrap_or(OwnedChange::NoPolicy),
                     milestones: milestones.get(&item.repo).cloned().unwrap_or_default(),
                 },
-            ))
+            );
+            if pr.private && pr.repository_id.is_some() {
+                pr.private_observed_at = Some(details_started_at);
+                pr.private_watermark = Some(private_watermark);
+            }
+            Some(pr)
         })
         .collect();
     recheck_merge_states(
@@ -366,6 +390,7 @@ pub(super) async fn scan<T: TokenSource>(
         version: SNAPSHOT_VERSION,
         own_login: input.own_login.to_owned(),
         settings: settings.clone(),
+        private_generation: Some(private_generation),
         scanned_at: progress.now(),
         pull_requests,
         issues,
@@ -499,57 +524,87 @@ async fn owned_changes<T: TokenSource>(
 async fn milestone_contexts<T: TokenSource>(
     client: &WorkClient<T>,
     repos: &BTreeSet<RepoRef>,
+    public_ids: &BTreeMap<RepoRef, i64>,
     notes: &mut Vec<ScanNote>,
 ) -> Result<BTreeMap<RepoRef, MilestoneContext>, WorkError> {
-    let mut pending = Vec::with_capacity(repos.len());
-    for repo in repos {
-        pending.push(async move { tokio::join!(client.releases(repo), client.milestones(repo)) });
-    }
-    let reads = join_all(pending).await;
+    let reads = repos
+        .iter()
+        .map(|repo| milestone_context(client, repo, public_ids.get(repo).copied()));
     let mut contexts = BTreeMap::new();
-    for (repo, (releases, milestones)) in repos.iter().zip(reads) {
-        let mut unread = |what: &str, error: &WorkError| {
-            notes.push(note(format!(
+    for (repo, read) in repos.iter().zip(join_all(reads).await) {
+        let (context, mut warnings) = read?;
+        contexts.insert(repo.clone(), context);
+        notes.append(&mut warnings);
+    }
+    Ok(contexts)
+}
+
+async fn milestone_context<T: TokenSource>(
+    client: &WorkClient<T>,
+    repo: &RepoRef,
+    public_id: Option<i64>,
+) -> Result<(MilestoneContext, Vec<ScanNote>), WorkError> {
+    let mut notes = Vec::new();
+    if let Some(id) = public_id {
+        match client.public_catalogue(repo, id).await {
+            Ok(Some((tags, titles))) => {
+                let capped =
+                    |list: &[String]| Some(list.iter().map(|v| facts::capped(v, 100)).collect());
+                return Ok((
+                    MilestoneContext {
+                        public_repository_id: Some(id),
+                        release_tags: capped(&tags),
+                        milestone_titles: capped(&titles),
+                    },
+                    notes,
+                ));
+            }
+            Err(error) if error.ends_refresh() => return Err(error),
+            _ => {}
+        }
+    }
+    let (releases, milestones) = tokio::join!(client.releases(repo), client.milestones(repo));
+    let mut unread = |what: &str, error: &WorkError| {
+        notes.push(note(format!(
                 "The {what} of {} could not be read ({error}); milestone bonuses there are left to the LLM",
                 repo_name(repo)
             )));
-        };
-        let release_tags = match releases {
-            Ok(releases) => Some(
-                releases
-                    .into_iter()
-                    .filter(|r| !r.draft && !r.prerelease)
-                    .map(|r| facts::capped(&r.tag_name, 100))
-                    .collect(),
-            ),
-            Err(error) if error.ends_refresh() => return Err(error),
-            Err(error) => {
-                unread("releases", &error);
-                None
-            }
-        };
-        let milestone_titles = match milestones {
-            Ok(milestones) => Some(
-                milestones
-                    .into_iter()
-                    .map(|m| facts::capped(&m.title, 100))
-                    .collect(),
-            ),
-            Err(error) if error.ends_refresh() => return Err(error),
-            Err(error) => {
-                unread("milestones", &error);
-                None
-            }
-        };
-        contexts.insert(
-            repo.clone(),
-            MilestoneContext {
-                release_tags,
-                milestone_titles,
-            },
-        );
-    }
-    Ok(contexts)
+    };
+    let release_tags = match releases {
+        Ok(releases) => Some(
+            releases
+                .into_iter()
+                .filter(|r| !r.draft && !r.prerelease)
+                .map(|r| facts::capped(&r.tag_name, 100))
+                .collect(),
+        ),
+        Err(error) if error.ends_refresh() => return Err(error),
+        Err(error) => {
+            unread("releases", &error);
+            None
+        }
+    };
+    let milestone_titles = match milestones {
+        Ok(milestones) => Some(
+            milestones
+                .into_iter()
+                .map(|m| facts::capped(&m.title, 100))
+                .collect(),
+        ),
+        Err(error) if error.ends_refresh() => return Err(error),
+        Err(error) => {
+            unread("milestones", &error);
+            None
+        }
+    };
+    Ok((
+        MilestoneContext {
+            public_repository_id: None,
+            release_tags,
+            milestone_titles,
+        },
+        notes,
+    ))
 }
 
 /// The MemCan TODOs (plan §G): read when shown and configured; an unavailable MemCan keeps the previous

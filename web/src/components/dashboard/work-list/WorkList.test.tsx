@@ -42,6 +42,71 @@ const rowIds = () =>
   [...document.querySelectorAll("li[data-item]")].map((li) => li.getAttribute("data-item"));
 
 describe("WorkList", () => {
+  it("keeps compatible points while requesting the selected language for an unchanged PR", async () => {
+    const onRejudge = vi.fn();
+    const item = ITEMS.find((i) => i.kind === "pr" && i.score.tier !== "p0")!;
+    const provisional: WorkItem["score"] = {
+      ...item.score,
+      state: "provisional",
+      total_tenths: 180,
+      parts: [
+        {
+          component: "defect_severity",
+          source: "llm",
+          status: "inherited",
+          points_tenths: 180,
+          basis: "Provisional points from an assessment in another language",
+        },
+      ],
+    };
+    const row = (state: "needs_assessment" | "localizing" | "current", pending = false) => (
+      <WorkList
+        statusCounts={{ ...SUMMARY.status_counts, outdated: 0, not_judged: state === "current" ? 0 : 1 }}
+        items={[
+          {
+            ...item,
+            llm: state === "current" ? item.llm : null,
+            score: state === "current" ? item.score : provisional,
+            judgement: { state, judged_at: "2026-11-17T12:00:00Z", outdated_because: null },
+          },
+        ]}
+        kinds={ALL_KINDS}
+        onKindsChange={vi.fn()}
+        reviewHref={reviewHref}
+        onNavigate={vi.fn()}
+        onRejudge={onRejudge}
+        rejudgingKeys={pending ? [item.key] : []}
+        now={NOW}
+      />
+    );
+    const { rerender } = render(row("needs_assessment"));
+    const score = () => screen.getByRole("button", { name: /Score provisional 18/ });
+    await userEvent.click(score());
+    const checkPoints = () => {
+      expect
+        .soft(score())
+        .toHaveAccessibleDescription(/Provisional ~18 with points from an assessment in another language/);
+      expect
+        .soft(screen.getByText("provisional", { selector: "[tabindex]" }))
+        .toHaveAccessibleDescription(/points from an assessment in another language/i);
+    };
+    checkPoints();
+    await userEvent.click(screen.getByRole("button", { name: "Needs assessment" }));
+    expect(onRejudge).toHaveBeenCalledWith(item.key, true);
+    for (const active of [row("needs_assessment", true), row("localizing")]) {
+      rerender(active);
+      checkPoints();
+      expect(screen.getByText("◔ preparing assessment…")).toHaveAccessibleDescription(/selected language/);
+      expect(screen.getByRole("status")).toHaveTextContent("Assessing 1 item.");
+      expect(screen.getByRole("heading", { name: /Not judged yet/ })).toBeVisible();
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Status: All" }));
+    await userEvent.click(screen.getByRole("menuitemradio", { name: "Outdated judgement · 0" }));
+    expect(screen.queryByRole("button", { name: /Score provisional 18/ })).toBeNull();
+    rerender(row("current"));
+    expect(screen.getByRole("status")).toHaveTextContent(`Assessment ready for ${item.title}.`);
+  });
+
   it("shows the server's status counts, including items outside the loaded page", async () => {
     render(
       <WorkList

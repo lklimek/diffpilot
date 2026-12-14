@@ -20,9 +20,22 @@ struct Github {
     review_page_cost: Arc<Mutex<Option<u32>>>,
 }
 
-async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (HeaderMap, Json<Value>) {
+async fn answer(
+    State(github): State<Github>,
+    Json(body): Json<Value>,
+) -> Result<(HeaderMap, Json<Value>), StatusCode> {
     let document = body["query"].as_str().unwrap();
     github.queries.lock().unwrap().push(document.to_owned());
+    if *github.private_mode.lock().unwrap() == Some("split_timeout")
+        && document.contains("pullRequest(number: 201)")
+        && document.contains("pullRequest(number: 203)")
+    {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    Ok(answer_query(&github, &body, document).await)
+}
+
+async fn answer_query(github: &Github, body: &Value, document: &str) -> (HeaderMap, Json<Value>) {
     let mut headers = HeaderMap::new();
     if let Some(reset) = github.throttle_once.lock().unwrap().take() {
         headers.insert(
@@ -66,6 +79,21 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
         "../../../../../../fixtures/dashboard/github/pull-requests.json"
     ))
     .unwrap();
+    let mode = *github.private_mode.lock().unwrap();
+    if mode == Some("split_timeout") {
+        tokio::time::pause();
+        tokio::time::advance(crate::github::work::HTTP_TIMEOUT / 2 + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        if document.contains("pullRequest(number: 203)") {
+            std::future::pending::<()>().await;
+        }
+    }
+    if mode == Some("timeout") {
+        tokio::time::pause();
+        tokio::time::advance(crate::github::work::HTTP_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        std::future::pending::<()>().await;
+    }
     if *github.private_mode.lock().unwrap() == Some("expire") {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(12)).await;
@@ -98,7 +126,9 @@ async fn answer(State(github): State<Github>, Json(body): Json<Value>) -> (Heade
                 {"requestedReviewer": {"__typename": "User", "login": github.reviewer}}
             ]});
             if let Some(mode) = *github.private_mode.lock().unwrap() {
-                if mode == "denied" || (mode == "partial" && number == 202) {
+                if mode == "denied"
+                    || (matches!(mode, "partial" | "split_timeout") && number == 202)
+                {
                     data[format!("a{i}")] = Value::Null;
                     continue;
                 }
@@ -982,7 +1012,7 @@ async fn event_item_waits_behind_dedicated_rejudge() {
         .replace_current_snapshot(DEFAULT_TENANT, "u1", id, &snap)
         .await
         .unwrap();
-    refresh::rejudge(&h.state, &scope("u1"), &key(1))
+    refresh::rejudge(&h.state, &scope("u1"), &key(1), false)
         .await
         .unwrap();
     let first = h.claim().await;
@@ -1641,4 +1671,591 @@ async fn full_watch_read_parks_before_fetching_a_page_over_budget() {
     }
     assert!(d.in_flight().is_empty());
     assert!(h.db().github().next_retry(wall).await.unwrap().is_some());
+}
+
+async fn publish_private(h: &Harness, snap: &Snapshot) {
+    let a = h.rank_private("u1", snap).await;
+    h.serve(|i| succeeded(neutral(i))).await;
+    h.ranked("u1", a).await;
+}
+
+async fn private_read_world() -> (Harness, Github, Snapshot) {
+    let (h, github) = setup("alice", 1, 5000).await;
+    *github.private_mode.lock().unwrap() = Some("granted");
+    h.link_payer("u2").await;
+    let mut snap = refresh::reread::assessment_sources(
+        &h.state,
+        &scope("u1"),
+        &private_pair(h.state.dashboard.now()),
+        &[key(201), key(202)].into_iter().collect(),
+    )
+    .await
+    .unwrap()
+    .current;
+    assert_eq!(snap.pull_requests.len(), 2);
+    snap.scanned_at = h.state.dashboard.now();
+    for p in &mut snap.pull_requests {
+        assert!(p.private);
+        p.private_observed_at = Some(snap.scanned_at);
+        p.private_watermark = Some(0);
+    }
+    (h, github, snap)
+}
+
+#[tokio::test]
+async fn concurrent_private_misses_recheck_committed_batch_before_import() {
+    for mode in ["granted", "overlap", "denied", "partial", "changed"] {
+        let allowed = matches!(mode, "granted" | "overlap");
+        let (h, github, snap) = private_read_world().await;
+        let a = h.rank_private("u1", &snap).await;
+        let (job, input) = h.claim_input("u1").await;
+        assert_eq!(input.items.len(), 2);
+        // Keep publication blocked while the other reader's authenticated scan finishes.
+        let writer = h.state.dashboard.readers().writer(&scope("u1")).await;
+        h.complete(&job, succeeded(neutral(&input))).await;
+        let mut reader = snap.clone();
+        if mode == "granted" {
+            for pr in &mut reader.pull_requests {
+                pr.facts.repo.owner = "Acme".into();
+                pr.facts.repo.name = "Wallet-UI".into();
+            }
+        }
+        if mode == "overlap" {
+            let mut independent = reader.pull_requests[0].clone();
+            independent.facts.number = 203;
+            reader.pull_requests.push(independent);
+        }
+        reader.scanned_at = h.state.dashboard.now();
+        for p in &mut reader.pull_requests {
+            p.private_observed_at = Some(reader.scanned_at);
+        }
+        let b = h.rank_private("u2", &reader).await;
+        h.wait_until("u2", b, |s| {
+            s.ranking
+                .as_ref()
+                .is_some_and(|r| r.total as usize == reader.pull_requests.len())
+        })
+        .await;
+        let independent = usize::from(mode == "overlap");
+        if independent == 1 {
+            let (mine, batch) = h.claim_input("u2").await;
+            assert_eq!(batch.items.len(), 1);
+            assert_eq!(batch.items[0].key, key(203));
+            h.complete(&mine, succeeded(neutral(&batch))).await;
+        }
+        let candidates = runtime_candidates(&h.state, "u2", &reader, LlmLanguage::En)
+            .await
+            .unwrap();
+        let family = &candidates[0].neutral.as_ref().unwrap().family;
+        let slot = h
+            .state
+            .dashboard
+            .readers()
+            .assessment_slot(DEFAULT_TENANT, family);
+        tokio::time::timeout(WAIT, async {
+            while !slot.has_ready_waiter() && h.jobs(b).await.len() == independent {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("waiter reached the owner's family or submitted a duplicate");
+        assert_eq!(h.jobs(b).await.len(), independent);
+        *github.private_mode.lock().unwrap() = Some(mode);
+        let before = github.queries.lock().unwrap().len();
+        drop(writer);
+        h.ranked("u1", a).await;
+        let published = h.db().dashboard().assessment_watermark().await.unwrap();
+        if !allowed {
+            let (mine, batch) = h.claim_input("u2").await;
+            assert_eq!(batch.items.len(), 2, "{mode}");
+            assert!(h.judgements("u2", &reader).await.is_empty());
+            h.complete(&mine, succeeded(neutral(&batch))).await;
+        }
+        let end = h.ranked("u2", b).await;
+        assert_eq!(
+            end.judged,
+            if allowed { independent as u32 } else { 2 },
+            "{mode}"
+        );
+        assert_eq!(end.reused, if allowed { 2 } else { 0 }, "{mode}");
+        assert_eq!(
+            h.db().dashboard().assessment_watermark().await.unwrap(),
+            published,
+            "a fallback after failed reauthorization must stay reader-scoped"
+        );
+        assert_eq!(
+            github.queries.lock().unwrap().len() - before,
+            1,
+            "one post-publication Q2 batch for {mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn private_localization_click_imports_a_new_exact_answer_only_with_current_access() {
+    for mode in ["granted", "denied", "timeout", "rate", "partial_field"] {
+        let granted = mode == "granted";
+        let (h, github, snap) = private_read_world().await;
+        publish_private(&h, &snap).await;
+        h.language("u2", LlmLanguage::Pl).await;
+        let mut reader = snap.clone();
+        for pr in &mut reader.pull_requests {
+            pr.facts.repo.owner = "Acme".into();
+            pr.facts.repo.name = "Wallet-UI".into();
+        }
+        let b = h.rank_private("u2", &reader).await;
+        h.ranked("u2", b).await;
+        assert!(h.judgements("u2", &snap).await[&key(202)].missing_language);
+        polish_single(&h, &snap, 202).await;
+        *github.private_mode.lock().unwrap() = Some(mode);
+        if mode == "rate" {
+            *github.throttle_once.lock().unwrap() = Some(now() + SignedDuration::from_secs(60));
+        }
+        let generation = h.db().dashboard().denial_generation().await.unwrap();
+        let before = github.queries.lock().unwrap().len();
+        h.localize("u2", key(202)).await;
+        assert_eq!(
+            h.db().dashboard().denial_generation().await.unwrap() > generation,
+            mode == "denied",
+            "{mode}"
+        );
+        if !granted {
+            let (mine, input) = h.claim_input("u2").await;
+            h.complete(&mine, succeeded(neutral(&input))).await;
+        }
+        h.ranked("u2", b).await;
+        assert_eq!(h.jobs(b).await.len(), usize::from(!granted));
+        assert_eq!(github.queries.lock().unwrap().len() - before, 1);
+        assert!(h.judgements("u2", &snap).await[&key(202)].text.is_some());
+    }
+}
+
+async fn polish_single(h: &Harness, snap: &Snapshot, number: u32) {
+    add_user(h.db(), "u3", "carol", 33).await;
+    h.link_payer("u3").await;
+    h.language("u3", LlmLanguage::Pl).await;
+    let mut single = snap.clone();
+    single.pull_requests.retain(|pr| pr.facts.number == number);
+    let c = h.rank_private("u3", &single).await;
+    let (mine, input) = h.claim_input("u3").await;
+    assert_eq!(input.items[0].key, key(number));
+    assert!(mine.spec.prompt.contains("Polish"));
+    h.complete(&mine, succeeded(neutral(&input))).await;
+    h.ranked("u3", c).await;
+}
+
+#[tokio::test]
+async fn newer_denied_source_excludes_older_exact_and_sibling_private_answers() {
+    for mode in ["partial", "expire", "plugin", "event", "rename"] {
+        let (h, github, mut snap) = private_read_world().await;
+        publish_private(&h, &snap).await;
+        let before = h.db().dashboard().assessment_watermark().await.unwrap();
+        polish_single(&h, &snap, 202).await;
+        let published = h.db().dashboard().assessment_watermark().await.unwrap();
+        if mode == "expire" {
+            snap.scanned_at = h.state.dashboard.now() - SignedDuration::from_secs(590);
+        }
+        for p in &mut snap.pull_requests {
+            p.private_observed_at = Some(snap.scanned_at);
+            p.private_watermark = Some(before);
+        }
+        hide_fixture_todos(&h, &mut snap).await;
+        let b = rank_after_read(&h, &github, &snap, mode).await;
+        let (mine, input) = h.claim_input("u2").await;
+        assert_eq!(input.items.len(), 2);
+        assert!(h.judgements("u2", &snap).await.is_empty());
+        h.complete(&mine, succeeded(neutral(&input))).await;
+        assert_eq!(h.ranked("u2", b).await.reused, 0);
+        check_retained_todos(&h, &snap).await;
+        assert_eq!(
+            h.db().dashboard().assessment_watermark().await.unwrap(),
+            published
+        );
+    }
+}
+
+async fn rank_after_read(
+    h: &Harness,
+    github: &Github,
+    snap: &Snapshot,
+    mode: &'static str,
+) -> RefreshId {
+    let path = matches!(mode, "plugin" | "event" | "rename");
+    *github.private_mode.lock().unwrap() = Some(if path { "denied" } else { mode });
+    let id = h.stored_at("u2", snap, snap.scanned_at).await;
+    if path {
+        missing_private_sibling(h, "u2", mode).await;
+    }
+    h.rank_stored("u2", id, RankMode::Scan)
+}
+
+async fn missing_private_sibling(h: &Harness, user: &str, path: &str) {
+    use crate::dashboard::plugin::PrKey;
+    use crate::github::work::{ItemRef, WorkError};
+    use refresh::event::{EventItems, EventReadError, reread_items};
+    let reader = scope(user);
+    let item = ItemRef::new("acme", "wallet-ui", 202).unwrap();
+    let pr = PrKey::new(&item.repo, item.number);
+    if path == "plugin" {
+        assert!(matches!(
+            refresh::reread::reread(&h.state, &reader, &[pr].into()).await,
+            Err(refresh::reread::RereadError::Incomplete { missing: 1 })
+        ));
+    } else if path == "rename" {
+        h.db()
+            .repos()
+            .upsert(DEFAULT_TENANT, &item.repo, Some(42))
+            .await
+            .unwrap();
+        let mut delivery = signal(
+            ChangeKind::PullRequest,
+            repo("renamed-wallet"),
+            Some(item.number),
+        );
+        delivery.action = Some("closed".into());
+        delivery.repository.id = Some(42);
+        let mut dispatcher = Dispatcher::default();
+        let start = Instant::now();
+        enqueue(h, &mut dispatcher, start, delivery).await;
+        flush(h, &mut dispatcher, start + WINDOW).await;
+    } else {
+        let pulls = [201, 202, 999].map(|n| {
+            let item = ItemRef::new("acme", "wallet-ui", n).unwrap();
+            (PrKey::new(&item.repo, n), item)
+        });
+        // The first delivery names a different repository ID, and the last PR is untracked.
+        let items = EventItems {
+            pull_repo_ids: [(pulls[0].0.clone(), 43)].into(),
+            pulls: pulls.into(),
+            ..Default::default()
+        };
+        let event = reread_items(
+            &h.state,
+            &reader,
+            &items,
+            Default::default(),
+            Instant::now(),
+        )
+        .await;
+        assert!(matches!(
+            event,
+            Err(EventReadError::Github(WorkError::ExecutionFailed))
+        ));
+    }
+    let dashboard = h.db().dashboard();
+    let denied = dashboard
+        .denied_since(DEFAULT_TENANT, user, 0)
+        .await
+        .unwrap();
+    assert_eq!(denied, [key(202).as_str().to_owned()].into());
+}
+
+#[tokio::test]
+async fn source_denied_during_paid_job_keeps_the_payers_results_private() {
+    for path in ["plugin", "event", "rename"] {
+        let (h, github, snap) = private_read_world().await;
+        let a = h.rank_private("u1", &snap).await;
+        let (job, batch) = h.claim_input("u1").await;
+        *github.private_mode.lock().unwrap() = Some("denied");
+        missing_private_sibling(&h, "u1", path).await;
+        h.complete(&job, succeeded(neutral(&batch))).await;
+        assert_eq!(h.ranked("u1", a).await.judged, 2);
+        assert_eq!(h.judgements("u1", &snap).await.len(), 2);
+        assert_eq!(h.db().dashboard().assessment_watermark().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn independent_private_manifest_survives_another_alias_error() {
+    for mode in [
+        "partial",
+        "partial_field",
+        "wrong_number",
+        "unscoped",
+        "plugin",
+        "event",
+        "rename",
+    ] {
+        let (h, github, mut snap) = private_read_world().await;
+        for pr in &snap.pull_requests {
+            let mut single = snap.clone();
+            single.pull_requests = vec![pr.clone()];
+            publish_private(&h, &single).await;
+        }
+        if matches!(mode, "plugin" | "event" | "rename") {
+            let committed = h.db().dashboard().assessment_watermark().await.unwrap();
+            for pr in &mut snap.pull_requests {
+                pr.private_watermark = Some(committed);
+            }
+        }
+        let b = rank_after_read(&h, &github, &snap, mode).await;
+        let (mine, input) = h.claim_input("u2").await;
+        let expected = if mode == "unscoped" {
+            vec![key(201), key(202)]
+        } else {
+            vec![key(202)]
+        };
+        let keys: Vec<_> = input.items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(keys, expected, "{mode}");
+        h.complete(&mine, succeeded(neutral(&input))).await;
+        assert_eq!(
+            h.ranked("u2", b).await.reused,
+            u32::from(mode != "unscoped"),
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn denied_localization_cannot_reenter_an_active_scan_through_its_watermark() {
+    for scanning in [false, true] {
+        let (h, github, mut snap) = private_read_world().await;
+        publish_private(&h, &snap).await;
+        h.language("u2", LlmLanguage::Pl).await;
+        hide_fixture_todos(&h, &mut snap).await;
+        let b = h.rank_private("u2", &snap).await;
+        h.ranked("u2", b).await;
+        // The existing English version of 201 also depends on 202. The reader only has points.
+        h.language("u2", LlmLanguage::En).await;
+        let watermark = h.db().dashboard().assessment_watermark().await.unwrap();
+        let mut unrelated = pr(203, "Separate public PR");
+        unrelated.confirmed_public = true;
+        snap.pull_requests.push(unrelated);
+        for pr in snap.pull_requests.iter_mut().filter(|p| p.private) {
+            pr.private_watermark = Some(watermark);
+        }
+        let b = if scanning {
+            h.scanning("u2", snap.scanned_at).await
+        } else {
+            h.rank_private("u2", &snap).await
+        };
+        let active = if scanning {
+            None
+        } else {
+            Some(h.claim_for("u2").await)
+        };
+        *github.private_mode.lock().unwrap() = Some("partial");
+        h.localize("u2", key(201)).await;
+        check_retained_todos(&h, &snap).await;
+        if scanning {
+            // Q2 observed both PRs before the denied click on the previous snapshot. Only its store is delayed.
+            h.db()
+                .dashboard()
+                .store_snapshot(DEFAULT_TENANT, "u2", b, &snap, now())
+                .await
+                .unwrap();
+            h.rank_stored("u2", b, RankMode::Scan);
+        }
+        let mut active = active;
+        let mut judged = HashSet::new();
+        for _ in 0..2 {
+            let job = match active.take() {
+                Some(job) => job,
+                None => h.claim_for("u2").await,
+            };
+            let input = JudgeWorkInput::from_prompt(&job.spec.prompt).unwrap();
+            assert_eq!(input.items.len(), 1);
+            judged.insert(input.items[0].key.clone());
+            h.complete(&job, succeeded(neutral(&input))).await;
+        }
+        assert_eq!(judged, [key(201), key(203)].into_iter().collect());
+        h.ranked("u2", b).await;
+        assert_eq!(h.jobs(b).await.len(), 2);
+        assert_eq!(
+            h.db().dashboard().assessment_watermark().await.unwrap(),
+            watermark + 1,
+            "only the independent public job publishes"
+        );
+    }
+}
+
+async fn todo_visibility(h: &Harness, include_todos: bool) {
+    let settings = DashboardSettings {
+        include_todos,
+        ..Default::default()
+    };
+    h.db()
+        .dashboard()
+        .save_settings(DEFAULT_TENANT, "u2", &settings, now())
+        .await
+        .unwrap();
+}
+
+async fn hide_fixture_todos(h: &Harness, snap: &mut Snapshot) {
+    snap.todos = vec![todo("Remember this TODO")];
+    snap.checked.todo = 1;
+    todo_visibility(h, false).await;
+}
+
+async fn check_retained_todos(h: &Harness, snap: &Snapshot) {
+    todo_visibility(h, true).await;
+    let (_, restored) = snapshot::load(&h.state, DEFAULT_TENANT, "u2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.todos, snap.todos);
+    assert_eq!(restored.checked.todo, snap.checked.todo);
+    assert_eq!(restored.todos_state, snap.todos_state);
+    todo_visibility(h, false).await;
+}
+
+fn extra_private(snap: &Snapshot, number: u32) -> StoredPr {
+    let mut pr = snap.pull_requests[0].clone();
+    pr.facts.number = number;
+    pr.facts.title = format!("Changed pull request {number}");
+    pr
+}
+
+#[tokio::test]
+async fn private_recheck_keeps_completed_half_when_the_next_half_times_out() {
+    let (h, github, mut snap) = private_read_world().await;
+    snap.pull_requests = (201..=204)
+        .map(|number| extra_private(&snap, number))
+        .collect();
+    let requested = (201..=204).map(key).collect();
+    *github.private_mode.lock().unwrap() = Some("split_timeout");
+    let before = github.queries.lock().unwrap().len();
+    let read = refresh::reread::assessment_sources(&h.state, &scope("u2"), &snap, &requested)
+        .await
+        .unwrap();
+    assert_eq!(github.queries.lock().unwrap().len() - before, 3);
+    assert_eq!(
+        read.current
+            .pull_requests
+            .iter()
+            .map(|pr| pr.facts.number)
+            .collect::<Vec<_>>(),
+        [201]
+    );
+    assert_eq!(read.denied, [key(202)].into());
+}
+
+async fn incomplete_private_read(
+    h: &Harness,
+    user: &str,
+    snap: &Snapshot,
+    expected: &[u32],
+    page_failure: bool,
+) {
+    use crate::dashboard::plugin::PrKey;
+    let changed = snap
+        .pull_requests
+        .iter()
+        .map(|p| PrKey::new(&p.facts.repo, p.facts.number))
+        .collect();
+    let before = read(h, user).await;
+    let result = refresh::reread::reread(&h.state, &scope(user), &changed).await;
+    if page_failure {
+        assert!(
+            matches!(
+                result,
+                Err(refresh::reread::RereadError::Github(
+                    crate::github::work::WorkError::PrimaryRateLimit { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    } else {
+        assert!(
+            matches!(
+                result,
+                Err(refresh::reread::RereadError::Incomplete { missing: 1 })
+            ),
+            "{result:?}"
+        );
+    }
+    let denied = h
+        .db()
+        .dashboard()
+        .denied_since(DEFAULT_TENANT, user, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        denied,
+        expected
+            .iter()
+            .map(|&n| key(n).as_str().to_owned())
+            .collect()
+    );
+    assert_eq!(
+        read(h, user).await,
+        before,
+        "a partial reread keeps the displayed snapshot"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_private_read_fences_changed_sources_and_keeps_independent_cache_hits() {
+    for mode in [
+        "mixed_title",
+        "mixed_identity",
+        "mixed_page",
+        "mixed_closed",
+        "mixed_partial",
+    ] {
+        let (h, github, mut snap) = private_read_world().await;
+        publish_private(&h, &snap).await;
+        let independent = extra_private(&snap, 204);
+        let mut single = snap.clone();
+        single.pull_requests = vec![independent.clone()];
+        publish_private(&h, &single).await;
+        let missing = extra_private(&snap, 203);
+        snap.pull_requests.extend([missing, independent]);
+        let committed = h.db().dashboard().assessment_watermark().await.unwrap();
+        for p in &mut snap.pull_requests {
+            p.private_watermark = Some(committed);
+        }
+        let id = h.stored_at("u2", &snap, snap.scanned_at).await;
+        *github.private_mode.lock().unwrap() = Some(mode);
+        let changed = mode != "mixed_partial";
+        incomplete_private_read(
+            &h,
+            "u2",
+            &snap,
+            if changed { &[202, 203] } else { &[203] },
+            mode == "mixed_page",
+        )
+        .await;
+        h.rank_stored("u2", id, RankMode::Scan);
+        let expected = if changed { 3 } else { 1 };
+        let mut sends = 0;
+        while sends < expected {
+            let (job, input) = h.claim_input("u2").await;
+            sends += input.items.len() as u32;
+            assert!(input.items.iter().all(|i| i.key != key(204)));
+            h.complete(&job, succeeded(neutral(&input))).await;
+        }
+        let status = h.ranked("u2", id).await;
+        assert_eq!((status.judged, status.reused), (expected, 4 - expected));
+    }
+}
+
+#[tokio::test]
+async fn changed_private_sibling_blocks_in_flight_publication_on_incomplete_read() {
+    let (h, github, mut snap) = private_read_world().await;
+    let missing = extra_private(&snap, 203);
+    let mut single = snap.clone();
+    single.pull_requests = vec![missing.clone()];
+    publish_private(&h, &single).await;
+    let watermark = h.db().dashboard().assessment_watermark().await.unwrap();
+    snap.pull_requests.push(missing);
+    let id = h.rank_private("u1", &snap).await;
+    let (job, input) = h.claim_input("u1").await;
+    assert_eq!(
+        input
+            .items
+            .iter()
+            .map(|i| i.key.clone())
+            .collect::<HashSet<_>>(),
+        [key(201), key(202)].into()
+    );
+    *github.private_mode.lock().unwrap() = Some("mixed_closed");
+    incomplete_private_read(&h, "u1", &snap, &[202, 203], false).await;
+    h.complete(&job, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u1", id).await.judged, 2);
+    assert_eq!(h.judgements("u1", &snap).await.len(), 3);
+    assert_eq!(
+        h.db().dashboard().assessment_watermark().await.unwrap(),
+        watermark
+    );
 }

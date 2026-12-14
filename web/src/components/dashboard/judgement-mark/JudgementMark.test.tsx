@@ -21,6 +21,20 @@ describe("JudgementMark", () => {
     expect(onRejudge).toHaveBeenCalledOnce();
   });
 
+  it("requests one assessment in the reader's language", async () => {
+    const onRejudge = vi.fn();
+    render(
+      <JudgementMark
+        judgement={{ state: "needs_assessment", judged_at, outdated_because: null }}
+        onRejudge={onRejudge}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Needs assessment" });
+    expect(button).toHaveAccessibleDescription(/provisional points.*selected language/i);
+    await userEvent.click(button);
+    expect(onRejudge).toHaveBeenCalledOnce();
+  });
+
   it("shows running, queued, unjudged and capped states without another action", () => {
     const { rerender } = render(
       <JudgementMark judgement={{ state: "judging", judged_at, outdated_because: null }} />,

@@ -1,3 +1,4 @@
+import { awaitingLanguage } from "../../../api/dashboard-judgement";
 import type { WorkItem, StatusCounts } from "../../../api/generated/types";
 import { buttonClass } from "../../button/button";
 import { MenuButton, MenuItem } from "../../menu/MenuButton";
@@ -26,7 +27,7 @@ export function matchesStatus(item: WorkItem, status: WorkStatus): boolean {
     case "outdated":
       return state === "outdated" || state === "judging";
     case "not_judged":
-      return state === "not_judged" || state === "queued" || state === "capped";
+      return awaitingLanguage(state) || state === "not_judged" || state === "queued" || state === "capped";
     case "not_live":
       return Boolean(item.repo) && item.live === false;
     case "excluded":

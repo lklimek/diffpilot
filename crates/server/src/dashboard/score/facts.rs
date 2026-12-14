@@ -102,6 +102,9 @@ pub enum Milestone {
 /// Release catalogue of a repository; `None` = the fetch failed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MilestoneContext {
+    /// GitHub repository ID observed PUBLIC in the same response as this complete catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_repository_id: Option<i64>,
     /// Tags of published stable releases (drafts and prereleases left out).
     pub release_tags: Option<Vec<String>>,
     /// Titles of every milestone, open and closed.
@@ -290,6 +293,8 @@ pub enum Freshness {
     Current,
     /// Judged before the item changed: carried as provisional until re-judged.
     Inherited,
+    /// Compatible points while prose in the reader's language is unavailable.
+    OtherLanguage,
 }
 
 /// The LLM's eligibility decision with its reason.

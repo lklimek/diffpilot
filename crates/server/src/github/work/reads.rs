@@ -5,8 +5,9 @@ use contracts::common::RepoRef;
 use contracts::time::Timestamp;
 use serde::Deserialize;
 
+use super::batch::{literal, query};
 use super::client::{TokenSource, WorkClient, WorkError};
-use super::{ItemRef, valid_login};
+use super::{HasNextPage, ItemRef, PullRepository, valid_login};
 use crate::github::rest::is_valid_repo;
 
 /// GitHub serves at most 3000 files of a pull request.
@@ -64,6 +65,54 @@ pub struct RestMilestone {
     /// Due date.
     #[serde(default)]
     pub due_on: Option<Timestamp>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CataloguePage<T> {
+    nodes: Vec<T>,
+    page_info: HasNextPage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogueRelease {
+    tag_name: String,
+    is_draft: bool,
+    is_prerelease: bool,
+}
+
+#[derive(Deserialize)]
+struct CatalogueMilestone {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct Catalogue {
+    #[serde(flatten)]
+    repository: PullRepository,
+    releases: CataloguePage<CatalogueRelease>,
+    milestones: CataloguePage<CatalogueMilestone>,
+}
+
+impl Catalogue {
+    fn public_lists(self, repo: &RepoRef, id: i64) -> Option<(Vec<String>, Vec<String>)> {
+        (self.repository.confirmed_public(repo)
+            && self.repository.github_id() == Some(id)
+            && !self.releases.page_info.has_next_page
+            && !self.milestones.page_info.has_next_page)
+            .then(|| {
+                (
+                    self.releases
+                        .nodes
+                        .into_iter()
+                        .filter(|r| !r.is_draft && !r.is_prerelease)
+                        .map(|r| r.tag_name)
+                        .collect(),
+                    self.milestones.nodes.into_iter().map(|m| m.title).collect(),
+                )
+            })
+    }
 }
 
 /// A pull request event of a login: only which pull request and when (GitHub's feed payload is slim; a merge is
@@ -154,6 +203,27 @@ impl<T: TokenSource> WorkClient<T> {
             Err(WorkError::NotFound) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Q8 with visibility and identity observed in the same response. Large or unverifiable
+    /// catalogues fall back to the complete per-reader REST path.
+    pub(crate) async fn public_catalogue(
+        &self,
+        repo: &RepoRef,
+        id: i64,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>, WorkError> {
+        let lookup = format!(
+            "repository(owner: {}, name: {}) {{ nameWithOwner fullDatabaseId isPrivate visibility \
+             releases(first: 100, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ pageInfo {{hasNextPage}} nodes {{tagName isDraft isPrerelease}} }} \
+             milestones(first: 100, states: [OPEN, CLOSED], orderBy: {{field: DUE_DATE, direction: ASC}}) {{ pageInfo {{hasNextPage}} nodes {{title}} }} }}",
+            literal(&repo.owner),
+            literal(&repo.name)
+        );
+        let mut data = self.graphql(&query("", &[lookup])).await?;
+        Ok(data
+            .remove("a0")
+            .and_then(|row| serde_json::from_value::<Catalogue>(row).ok())
+            .and_then(|row| row.public_lists(repo, id)))
     }
 
     /// Every release (Q8).

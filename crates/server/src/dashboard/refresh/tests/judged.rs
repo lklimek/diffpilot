@@ -64,9 +64,10 @@ fn expected(item: &JudgeItem) -> ItemJudgement {
         freshness: Freshness::Current,
     };
     ItemJudgement {
+        missing_language: false,
         judgement,
         text: None,
-        older_prompt: false,
+        outdated_because: None,
         rejudge_requested: false,
     }
 }
@@ -203,77 +204,46 @@ async fn an_answer_raises_an_items_tier() {
     );
 }
 
-/// AR-9: a part the server computed from facts is never set by the judge. An answer replacing the computed
-/// human-waiting part of acme/node-client#482 (10 → 15) is dropped; the rest of the answer counts, the order is the
-/// neutral one.
+/// A viewer-relative component cannot be set by a shared assessment. An invented component
+/// fails validation and the dashboard keeps the observed or estimated local human-waiting score.
 #[tokio::test]
-async fn an_override_of_a_fact_computed_part_changes_nothing() {
+async fn a_shared_answer_cannot_override_local_human_waiting() {
     let (done, page) = ranked_with(neutral_but("acme~node-client~pr~482", |item| {
         item["parts"].as_array_mut().expect("parts").push(json!({
-            "component": "human_waiting",
-            "points": 15,
-            "basis": "The author asked for this review again yesterday."
+            "component": "human_waiting", "points": 15, "basis": "Viewer-only detail."
         }));
     }))
     .await;
-    assert_eq!(done.ranking.map(|r| r.state), Some(RankingState::Finished));
+    assert_eq!(done.ranking.map(|r| r.state), Some(RankingState::Failed));
+    let observed = page.items.iter().find(|i| i.id == "NC-482").unwrap();
+    let waiting = observed
+        .score
+        .parts
+        .iter()
+        .find(|p| p.component == ScoreComponent::HumanWaiting)
+        .unwrap();
     assert_eq!(
-        order(&page)[..3],
-        [
-            ("PLAT-1203", Tier::P1, 746),
-            ("WUI-320", Tier::P1, 674),
-            ("NC-482", Tier::P1, 660),
-        ]
+        (waiting.points_tenths, waiting.status),
+        (Some(100), PartStatus::Computed)
     );
-    let item = &page.items[2];
+    assert!(observed.llm.is_none());
+}
+
+#[tokio::test]
+async fn local_human_waiting_estimate_survives_a_shared_judgement() {
+    let (_, page) = ranked_with(Arc::new(neutral)).await;
+    let item = page.items.iter().find(|i| i.id == "WUI-311").unwrap();
     let waiting = item
         .score
         .parts
         .iter()
         .find(|p| p.component == ScoreComponent::HumanWaiting)
-        .expect("part");
+        .unwrap();
     assert_eq!(
         (waiting.points_tenths, waiting.status),
-        (Some(100), PartStatus::Computed)
+        (Some(0), PartStatus::Estimated)
     );
-    assert_eq!(
-        item.score.state,
-        ScoreState::Final,
-        "the answer's asked parts apply"
-    );
-}
-
-/// An estimated default sent for confirmation is the judge's to change: acme/wallet-ui#311's human-waiting
-/// default 0 judged 15 lifts it from 65.1 to 80.1, to the top.
-#[tokio::test]
-async fn an_estimated_default_is_changed_by_the_judge() {
-    let (_, page) = ranked_with(neutral_but("acme~wallet-ui~pr~311", |item| {
-        for part in item["parts"].as_array_mut().into_iter().flatten() {
-            if part["component"] == "human_waiting" {
-                part["points"] = json!(15);
-                part["basis"] = json!("The author asks us for a review in the latest comment.");
-            }
-        }
-    }))
-    .await;
-    assert_eq!(
-        order(&page)[..3],
-        [
-            ("WUI-311", Tier::P1, 801),
-            ("PLAT-1203", Tier::P1, 746),
-            ("WUI-320", Tier::P1, 674),
-        ]
-    );
-    let waiting = page.items[0]
-        .score
-        .parts
-        .iter()
-        .find(|p| p.component == ScoreComponent::HumanWaiting)
-        .expect("part");
-    assert_eq!(
-        (waiting.points_tenths, waiting.status),
-        (Some(150), PartStatus::Judged)
-    );
+    assert!(item.llm.is_some());
 }
 
 /// Answers that are never valid leave the ranking failed and every item in its provisional order: the scorer's
@@ -355,8 +325,30 @@ async fn judged_refresh_ranks_the_fixture_world_as_the_scorer_expects() {
             title: "Block sync stalls after the 2.4 upgrade on three nodes".to_owned(),
         }]
     );
-    let applied: HashMap<ItemKey, ItemJudgement> =
-        items.iter().map(|i| (i.key.clone(), expected(i))).collect();
+    let local = snapshot::build(&stored, &HashMap::new(), None, &Default::default(), None);
+    let applied: HashMap<ItemKey, ItemJudgement> = items
+        .iter()
+        .map(|i| {
+            let mut answer = expected(i);
+            if i.kind == contracts::api::dashboard::ItemKind::Pr {
+                let item = local
+                    .items
+                    .iter()
+                    .find(|row| row.item.key == i.key)
+                    .expect("local PR");
+                answer.judgement.parts.retain(|p| {
+                    item.item.score.parts.iter().any(|local_part| {
+                        local_part.component == p.component
+                            && matches!(
+                                local_part.status,
+                                PartStatus::Pending | PartStatus::Estimated
+                            )
+                    })
+                });
+            }
+            (i.key.clone(), answer)
+        })
+        .collect();
     let view = snapshot::build(&stored, &applied, None, &Default::default(), None);
     let want: Vec<(&str, Tier, i32)> = view
         .items

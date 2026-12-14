@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use contracts::api::dashboard::{ItemKey, ItemText, RankingState};
+use contracts::api::dashboard::{ItemKey, ItemText, OutdatedBecause, RankingState};
 use contracts::ids::RefreshId;
 use db::error::DbError;
 use db::repo::dashboard::JudgeCounts;
@@ -45,12 +45,14 @@ pub enum RankMode {
 /// A stored judgement applicable to an item now, with its LLM text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ItemJudgement {
+    /// A compatible neutral answer supplies points but no text in this reader's language.
+    pub missing_language: bool,
     /// Judged parts, current or inherited.
     pub judgement: Judgement,
     /// LLM text shown with the item.
     pub text: Option<ItemText>,
-    /// Judged with an older ranking prompt or judged-input version (`DashboardSummary.older_prompt_judgements`).
-    pub older_prompt: bool,
+    /// An identified change to the stored prompt or item facts.
+    pub outdated_because: Option<OutdatedBecause>,
     /// The user requested a replacement for the stored answer.
     pub rejudge_requested: bool,
 }

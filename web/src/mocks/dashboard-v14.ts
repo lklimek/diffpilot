@@ -1,3 +1,4 @@
+import { awaitingLanguage } from "../api/dashboard-judgement";
 import type { WorkItem, DashboardSummary, Judgement } from "../api/generated/types";
 
 const REPO_WITHOUT_APP = "docs-site";
@@ -58,7 +59,10 @@ export function dashboardCoverage(
       ).length,
       not_judged: items.filter(
         ({ judgement }) =>
-          judgement?.state === "not_judged" || judgement?.state === "queued" || judgement?.state === "capped",
+          awaitingLanguage(judgement?.state) ||
+          judgement?.state === "not_judged" ||
+          judgement?.state === "queued" ||
+          judgement?.state === "capped",
       ).length,
       not_live: items.filter(({ live }) => live === false).length,
       excluded,

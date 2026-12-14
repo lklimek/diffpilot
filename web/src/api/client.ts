@@ -613,7 +613,11 @@ export function createApiClient(baseUrl = "") {
     wakeDashboardItem: (key: string) => call<void>("wakeDashboardItem", { params: { key } }),
     startDashboardRefresh: (body?: StartRefreshRequest) =>
       call<RefreshStatus>("startDashboardRefresh", { body }),
-    rejudgeDashboardItem: (key: string) => call<void>("rejudgeDashboardItem", { params: { key } }),
+    rejudgeDashboardItem: (key: string, localize = false) =>
+      call<void>("rejudgeDashboardItem", {
+        params: { key },
+        query: localize ? { localize: "true" } : undefined,
+      }),
     getDashboardRefresh: (id: RefreshId) => call<RefreshStatus>("getDashboardRefresh", { params: { id } }),
     cancelDashboardRefresh: (id: RefreshId) =>
       call<RefreshStatus>("cancelDashboardRefresh", { params: { id } }),

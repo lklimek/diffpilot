@@ -40,6 +40,9 @@ pub struct Snapshot {
     pub own_login: String,
     /// The settings the scan used (display ids and rules stay those of the scan).
     pub settings: DashboardSettings,
+    /// Latest committed private-source denial before this scan started Q2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_generation: Option<i64>,
     /// When the scan finished; scores are computed at this time.
     pub scanned_at: Timestamp,
     /// Open pull requests.
@@ -104,6 +107,24 @@ pub struct StoredPr {
     pub base_sha: Option<String>,
     /// Opened (the awaiting fallback when the request time is unknown).
     pub created_at: Timestamp,
+    /// Stable identity from the PR detail read, when GitHub returned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<i64>,
+    /// An INTERNAL repository identity preserves the reader's catalogue across Q2 rereads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_repository_id: Option<i64>,
+    /// Last committed assessment before this scan started Q2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_watermark: Option<i64>,
+    /// Earliest authenticated Q2 observation in the full scan for this private repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_observed_at: Option<Timestamp>,
+    /// Confirmed PUBLIC by the GitHub detail read. Old snapshots have no visibility evidence.
+    #[serde(default)]
+    pub confirmed_public: bool,
+    /// Provider CI state before applying dashboard check preferences; absent on older scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_ci: Option<super::score::CiEffective>,
     /// Failing build, test and lint checks.
     pub ci_red: Vec<String>,
     /// Running build, test and lint checks.

@@ -306,7 +306,7 @@ export function DashboardScreen() {
           exclusions={snapshot.exclusions}
           onWake={(key) => page.wake.mutate({ key })}
           wakingKeys={page.wake.pendingKeys}
-          onRejudge={(key) => page.rejudge.mutate({ key })}
+          onRejudge={(key, localize) => page.rejudge.mutate({ key, localize })}
           rejudgingKeys={page.rejudge.pendingKeys}
           rankingNotice={page.notice}
           usageHref={LLM_USAGE_PATH}

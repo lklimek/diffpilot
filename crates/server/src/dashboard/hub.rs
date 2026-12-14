@@ -97,6 +97,7 @@ fn key(scope: &Scope) -> UserKey {
 struct ReaderState {
     limited_until: HashMap<UserKey, Timestamp>,
     writers: HashMap<UserKey, Arc<tokio::sync::Mutex<()>>>,
+    assessments: HashMap<(String, String), std::sync::Weak<AssessmentSlot>>,
     rejudges: HashMap<UserKey, Rejudges>,
 }
 
@@ -119,6 +120,55 @@ pub(crate) struct Readers {
     state: Mutex<ReaderState>,
 }
 
+/// A held gate covers exactly one admitted item. Ready waiters can take over a blocked payer's job.
+#[derive(Debug, Default)]
+pub(crate) struct AssessmentSlot {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    ready_waiters: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) struct AssessmentClaim {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    slot: Arc<AssessmentSlot>,
+}
+
+impl AssessmentClaim {
+    pub fn has_ready_waiter(&self) -> bool {
+        self.slot.has_ready_waiter()
+    }
+}
+
+impl AssessmentSlot {
+    pub fn has_ready_waiter(&self) -> bool {
+        self.ready_waiters.load(Ordering::Acquire) > 0
+    }
+
+    pub fn try_claim(self: Arc<Self>) -> Option<AssessmentClaim> {
+        let guard = self.gate.clone().try_lock_owned().ok()?;
+        Some(AssessmentClaim {
+            _guard: guard,
+            slot: self,
+        })
+    }
+
+    pub async fn wait(self: Arc<Self>) -> AssessmentClaim {
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        self.ready_waiters.fetch_add(1, Ordering::Release);
+        let waiting = Waiting(&self.ready_waiters);
+        let guard = self.gate.clone().lock_owned().await;
+        drop(waiting);
+        AssessmentClaim {
+            _guard: guard,
+            slot: self,
+        }
+    }
+}
+
 impl Readers {
     fn state(&self) -> MutexGuard<'_, ReaderState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -128,6 +178,21 @@ impl Readers {
     pub(crate) async fn writer(&self, scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = self.state().writers.entry(key(scope)).or_default().clone();
         lock.lock_owned().await
+    }
+
+    /// One in-process claim per tenant and canonical public PR family.
+    pub(crate) fn assessment_slot(&self, tenant: &str, family: &str) -> Arc<AssessmentSlot> {
+        let mut state = self.state();
+        state.assessments.retain(|_, slot| slot.strong_count() > 0);
+        let entry = state
+            .assessments
+            .entry((tenant.to_owned(), family.to_owned()))
+            .or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let slot = Arc::new(AssessmentSlot::default());
+            *entry = Arc::downgrade(&slot);
+            slot
+        })
     }
 
     /// Tracks accepted clicks until a ranking takes responsibility for them. Writers hold the user's guard.

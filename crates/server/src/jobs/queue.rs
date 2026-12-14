@@ -106,13 +106,13 @@ impl QueueExecutor {
         if let Some(existing) = current().await? {
             return Ok(existing);
         }
-        let mut job = NewJob {
+        let job = NewJob {
             spec: request.spec,
             priority: request.priority,
             stage: request.stage,
             generation,
         };
-        self.apply_payer_selection(&mut job.spec).await?;
+        // The dashboard binds the selected model and effort to the admitted prompt fingerprint.
         match self.db.jobs().enqueue_linked(job, Timestamp::now()).await {
             Ok(job) => Ok(JobHandle { job_id: job.id }),
             Err(DbError::Conflict) => current().await?.ok_or(ExecutorError::Db(DbError::Conflict)),

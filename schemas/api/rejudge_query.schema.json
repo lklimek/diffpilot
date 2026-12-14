@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RejudgeQuery",
+  "description": "Query of `POST /api/v1/dashboard/items/{key}/rejudge`.",
+  "type": "object",
+  "properties": {
+    "localize": {
+      "description": "Request the selected language. A current answer satisfies this request without another send.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  }
+}

@@ -221,7 +221,12 @@ async fn current_view(
         .ranker()
         .judgements(state, scope, &snapshot)
         .await?;
-    let older = judgements.values().filter(|j| j.older_prompt).count();
+    let older = judgements
+        .values()
+        .filter(|j| {
+            j.outdated_because == Some(contracts::api::dashboard::OutdatedBecause::PromptChanged)
+        })
+        .count();
     let mut view = snapshot::build(
         &snapshot,
         &judgements,
@@ -574,15 +579,21 @@ async fn rejudge(
     State(state): State<AppState>,
     SessionCsrf(session): SessionCsrf,
     path: Result<Path<ItemKey>, PathRejection>,
+    query: Result<Query<contracts::api::dashboard::RejudgeQuery>, QueryRejection>,
 ) -> DashboardResult<StatusCode> {
     let Path(key) = path?;
-    refresh::rejudge(&state, &scope(&session), &key)
-        .await
-        .map_err(|error| match error {
-            judge::RejudgeError::NotOutdated => DashboardError::NotOutdated,
-            judge::RejudgeError::DailyCap => DashboardError::RankingCap,
-            judge::RejudgeError::Db(error) => DashboardError::Db(error),
-        })?;
+    refresh::rejudge(
+        &state,
+        &scope(&session),
+        &key,
+        query?.localize.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| match error {
+        judge::RejudgeError::NotOutdated => DashboardError::NotOutdated,
+        judge::RejudgeError::DailyCap => DashboardError::RankingCap,
+        judge::RejudgeError::Db(error) => DashboardError::Db(error),
+    })?;
     Ok(StatusCode::ACCEPTED)
 }
 

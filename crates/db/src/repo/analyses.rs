@@ -1075,13 +1075,15 @@ pub mod testing {
 
     /// A `judge_work` spec for `refresh` without credentials, running with [`CREDENTIAL`].
     pub fn judge_spec(refresh: RefreshId) -> JobSpec {
+        let mut base = job_spec(AnalysisId::new_random(), JobKind::JudgeWork);
+        base.model.reasoning_effort = ReasoningEffort::Low;
         JobSpec {
             kind: JobKind::JudgeWork,
             target: JobTarget::Dashboard {
                 refresh_id: refresh,
             },
             prompt: "Judge the items.".to_owned(),
-            ..job_spec(AnalysisId::new_random(), JobKind::JudgeWork)
+            ..base
         }
     }
 

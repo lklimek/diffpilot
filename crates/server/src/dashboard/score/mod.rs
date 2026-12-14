@@ -272,7 +272,7 @@ fn finish(
     let points: f64 = parts.iter().filter_map(|p| p.points).sum();
     let state = match judgement.map(|j| j.freshness) {
         None => ScoreState::Unjudged,
-        Some(Freshness::Inherited) => ScoreState::Provisional,
+        Some(Freshness::Inherited | Freshness::OtherLanguage) => ScoreState::Provisional,
         Some(Freshness::Current) if parts.iter().any(is_open) || !eligibility.confirmed => {
             ScoreState::Provisional
         }
@@ -351,6 +351,15 @@ fn apply(
             continue;
         };
         let points = Some(f64::from(judged.points));
+        if judgement.freshness == Freshness::OtherLanguage {
+            if asked(part) {
+                part.points = points;
+                part.source = PartSource::Llm;
+                part.status = PartStatus::Inherited;
+                part.basis = "Provisional points from an assessment in another language".to_owned();
+            }
+            continue;
+        }
         let given = judged.basis.trim();
         let basis = if given.is_empty() {
             "judged by the LLM"

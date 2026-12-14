@@ -177,7 +177,9 @@ pub(crate) async fn reread_items(
     let mut dirty = false;
     let mut retry = None;
     for (index, batch) in wanted.chunks(PR_BATCH).enumerate() {
-        let mut fetched = match client.pull_requests(batch).await {
+        let read = client.reread_pulls(batch).await;
+        reread::reconcile_sources(state, scope, &stored, &read, &items.pull_repo_ids).await?;
+        let mut fetched = match read.into_result() {
             Ok(fetched) => fetched,
             Err(error) => {
                 retry = read_failure(state, scope, error, &wanted[index * PR_BATCH..], now);

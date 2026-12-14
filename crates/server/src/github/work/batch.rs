@@ -36,6 +36,12 @@ pub(crate) struct Answers<K> {
     pub(crate) failed: Vec<K>,
 }
 
+/// A physical lookup can establish absence, return a complete value, or return partial data.
+pub(super) enum Lookup<'a> {
+    Absent,
+    Value { value: &'a Value, complete: bool },
+}
+
 impl<T: TokenSource> WorkClient<T> {
     /// Runs one lookup per key in batches of `size`, batches concurrently (the client limits calls in flight).
     /// Errors that end the refresh are returned; others leave the batch's keys in `failed`.
@@ -46,10 +52,23 @@ impl<T: TokenSource> WorkClient<T> {
         fragments: &str,
         lookup: impl Fn(&K) -> String,
     ) -> Result<Answers<K>, WorkError> {
+        self.batched_observing(keys, size, fragments, lookup, |_, _| {})
+            .await
+    }
+
+    /// Observes each physical response before another batch or page can fail.
+    pub(super) async fn batched_observing<K: Clone>(
+        &self,
+        keys: &[K],
+        size: usize,
+        fragments: &str,
+        lookup: impl Fn(&K) -> String,
+        observe: impl Fn(&K, Lookup<'_>),
+    ) -> Result<Answers<K>, WorkError> {
         let lookup = &lookup;
         let parts = try_join_all(
             keys.chunks(size.max(1))
-                .map(|chunk| self.batch(chunk, fragments, lookup)),
+                .map(|chunk| self.batch(chunk, fragments, lookup, &observe)),
         )
         .await?;
         let mut answers = Answers {
@@ -68,12 +87,10 @@ impl<T: TokenSource> WorkClient<T> {
         chunk: &[K],
         fragments: &str,
         lookup: &impl Fn(&K) -> String,
+        observe: &impl Fn(&K, Lookup<'_>),
     ) -> Result<Answers<K>, WorkError> {
-        match self.once(chunk, fragments, lookup).await {
-            Ok(resolved) => Ok(Answers {
-                resolved,
-                failed: Vec::new(),
-            }),
+        match self.once(chunk, fragments, lookup, observe).await {
+            Ok(answers) => Ok(answers),
             Err(error) if error.ends_refresh() => Err(error),
             Err(error) if error.splits_batch() && chunk.len() > 1 => {
                 tracing::debug!(
@@ -87,8 +104,10 @@ impl<T: TokenSource> WorkClient<T> {
                     failed: Vec::new(),
                 };
                 for half in [first, second] {
-                    match self.once(half, fragments, lookup).await {
-                        Ok(resolved) => answers.resolved.extend(resolved),
+                    match self.once(half, fragments, lookup, observe).await {
+                        Ok(part) => {
+                            answers.resolved.extend(part.resolved);
+                        }
                         Err(error) if error.ends_refresh() => return Err(error),
                         Err(error) => {
                             tracing::warn!(
@@ -121,25 +140,53 @@ impl<T: TokenSource> WorkClient<T> {
         chunk: &[K],
         fragments: &str,
         lookup: &impl Fn(&K) -> String,
-    ) -> Result<Vec<(K, Value)>, WorkError> {
+        observe: &impl Fn(&K, Lookup<'_>),
+    ) -> Result<Answers<K>, WorkError> {
         let lookups: Vec<String> = chunk.iter().map(lookup).collect();
         // Q2 expands fewer than 200 connections per PR (threads, linked issues and the other top-level
         // connections). Allow two points per PR before sending, then account for GitHub's reported cost.
-        let estimate = if fragments.starts_with(" fragment Pull ") {
-            2 * chunk.len() as u64
-        } else {
-            1
-        };
+        let details = fragments == super::details::PULL_FRAGMENT;
+        let estimate = if details { 2 * chunk.len() as u64 } else { 1 };
         let mut data = self
             .graphql_costed(&query(fragments, &lookups), estimate)
             .await?;
-        Ok(chunk
+        let aliases: Vec<_> = (0..chunk.len()).map(|i| format!("a{i}")).collect();
+        let scoped = data.errors.iter().all(|error| {
+            error.field() == "rateLimit" || aliases.iter().any(|a| a == error.field())
+        });
+        let resolved = chunk
             .iter()
-            .enumerate()
-            .map(|(index, key)| {
-                let value = data.remove(&format!("a{index}")).unwrap_or(Value::Null);
+            .zip(aliases)
+            .map(|(key, alias)| {
+                let value = data.fields.remove(&alias);
+                let missing = details
+                    && value
+                        .as_ref()
+                        .is_some_and(|v| v.is_null() || v.get("pullRequest") == Some(&Value::Null));
+                let complete = scoped
+                    && value.is_some()
+                    && !data
+                        .errors
+                        .iter()
+                        .any(|error| error.field() == alias && !(missing && error.denies_pull()));
+                let value = value.unwrap_or(Value::Null);
+                observe(
+                    key,
+                    if complete && missing {
+                        Lookup::Absent
+                    } else {
+                        Lookup::Value {
+                            value: &value,
+                            complete,
+                        }
+                    },
+                );
                 (key.clone(), value)
             })
-            .collect())
+            .collect();
+        Ok(Answers {
+            resolved,
+            failed: Vec::new(),
+        })
     }
 }
