@@ -1411,6 +1411,49 @@ async fn assess_again_while_a_pass_runs_is_a_conflict() {
     );
 }
 
+#[tokio::test]
+async fn cold_pr_page_overlaps_the_three_github_connections() {
+    use std::time::{Duration, Instant};
+
+    let w = world().await;
+    let delay = Duration::from_secs(1);
+    let (started, arrivals) = std::sync::mpsc::channel();
+    for (marker, file) in [
+        ("reviewThreads(first:100", "review-threads.json"),
+        ("reviews(first:100", "reviews.json"),
+        ("comments(first:100", "comments.json"),
+    ] {
+        let started = started.clone();
+        let reply = ResponseTemplate::new(200)
+            .set_body_json(recorded(file))
+            .set_delay(delay);
+        Mock::given(method("POST"))
+            .and(path("/api/graphql"))
+            .and(body_string_contains(marker))
+            .respond_with(move |_: &wiremock::Request| {
+                started.send(Instant::now()).unwrap();
+                reply.clone()
+            })
+            .with_priority(1)
+            .expect(1)
+            .mount(&w.server)
+            .await;
+    }
+
+    let begin = Instant::now();
+    let page = w.get(PR).await;
+    let elapsed = begin.elapsed();
+    assert_eq!(page["comments"]["read"]["threads"], 8);
+    let starts: Vec<_> = arrivals.try_iter().collect();
+    assert_eq!(starts.len(), 3);
+    let spread = starts[2] - starts[0];
+    eprintln!("Cold PR response {elapsed:?}; GitHub connection requests started within {spread:?}");
+    assert!(
+        spread < delay,
+        "all connections start while the first answer is pending"
+    );
+}
+
 /// RC1 names the pull request's author.
 #[tokio::test]
 async fn pr_page_names_the_author() {
