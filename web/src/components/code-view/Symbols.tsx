@@ -106,7 +106,7 @@ export function symbolMasks(
 }
 
 function* callableWords(text: string, lexical: RustSymbolMask) {
-  const suffix = /\s*(?:\(|::<|<|$)/y;
+  const suffix = /\s*(?:\(|::\s*(?:<|$)|<|$)/y;
   const code = typeof lexical === "string" ? lexical : text;
   for (const word of code.matchAll(/(?:r#)?[\p{ID_Start}_][\p{ID_Continue}]*/gu)) {
     const callable = (mask: string) => {

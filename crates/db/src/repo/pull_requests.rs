@@ -38,12 +38,16 @@ impl PullRequests<'_> {
         read_at: Timestamp,
     ) -> Result<(), DbError> {
         sqlx::query(
-            "INSERT INTO pr_head_sources (tenant_id, pull_request_id, head_sha, owner, name, available, read_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (tenant_id, pull_request_id, head_sha) DO UPDATE SET
-                 owner = COALESCE(excluded.owner, owner), name = COALESCE(excluded.name, name),
-                 available = excluded.available, read_at = excluded.read_at
-             WHERE excluded.read_at > read_at OR (excluded.read_at = read_at AND excluded.available < available)",
+            "INSERT INTO pr_head_sources(tenant_id, pull_request_id, head_sha, owner, name, available, observed_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(tenant_id, pull_request_id, head_sha) DO UPDATE SET
+                 owner=COALESCE(owner, excluded.owner), name=COALESCE(name, excluded.name),
+                 available=CASE WHEN observed_at > excluded.observed_at THEN available
+                                WHEN excluded.available=0 OR (owner IS NOT NULL AND
+                                     (owner<>excluded.owner COLLATE NOCASE OR name<>excluded.name COLLATE NOCASE)) THEN 0
+                                WHEN observed_at = excluded.observed_at THEN available
+                                ELSE 1 END,
+                 observed_at=MAX(COALESCE(observed_at, ''), excluded.observed_at)",
         )
         .bind(tenant)
         .bind(id)
@@ -57,7 +61,7 @@ impl PullRequests<'_> {
         Ok(())
     }
 
-    /// Use historical provenance only while the latest PR observation confirms the same available repository.
+    /// The pinned origin, if its latest observation across this PR still allows navigation.
     pub async fn head_source(
         &self,
         tenant: &str,
@@ -65,11 +69,12 @@ impl PullRequests<'_> {
         sha: &CommitSha,
     ) -> Result<Option<RepoRef>, DbError> {
         let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT h.owner, h.name FROM pr_head_sources h JOIN (
-                 SELECT owner, name, available FROM pr_head_sources WHERE tenant_id=?1 AND pull_request_id=?2
-                 ORDER BY read_at DESC, available LIMIT 1
-             ) latest ON latest.available=1 AND latest.owner=h.owner COLLATE NOCASE AND latest.name=h.name COLLATE NOCASE
-             WHERE h.tenant_id=?1 AND h.pull_request_id=?2 AND h.head_sha=?3 AND h.available=1",
+            "SELECT p.owner, p.name FROM pr_head_sources p
+             WHERE p.tenant_id=? AND p.pull_request_id=? AND p.head_sha=? AND p.owner IS NOT NULL
+               AND (SELECT s.available FROM pr_head_sources s
+                    WHERE s.tenant_id=p.tenant_id AND s.pull_request_id=p.pull_request_id
+                      AND (s.owner IS NULL OR (s.owner=p.owner COLLATE NOCASE AND s.name=p.name COLLATE NOCASE))
+                    ORDER BY s.observed_at DESC, s.available ASC LIMIT 1)=1",
         )
         .bind(tenant).bind(id)
         .bind(&sha.0)
@@ -591,6 +596,16 @@ mod tests {
             .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, None, now)
             .await
             .unwrap();
+        requests
+            .record_head_source(
+                DEFAULT_TENANT,
+                first,
+                &pr("a").head_sha,
+                Some(&fork),
+                Timestamp::UNIX_EPOCH,
+            )
+            .await
+            .unwrap();
         assert_eq!(
             requests
                 .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
@@ -675,6 +690,132 @@ mod tests {
                 "historical head at {time}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn head_source_applies_the_latest_observation_to_matching_revisions() {
+        let db = Db::in_memory().await.unwrap();
+        let base = pr("a");
+        let later: Timestamp = "2026-11-16T12:00:00Z".parse().unwrap();
+        let earlier = Timestamp::UNIX_EPOCH;
+        let repo = db
+            .repos()
+            .upsert(DEFAULT_TENANT, &base.repo, None)
+            .await
+            .unwrap();
+        let requests = db.pull_requests();
+        let id = requests
+            .upsert(DEFAULT_TENANT, repo.id, &base, earlier)
+            .await
+            .unwrap();
+        let fork = RepoRef {
+            owner: "ana".into(),
+            name: "fork".into(),
+        };
+        let renamed = RepoRef {
+            owner: "ana".into(),
+            name: "renamed".into(),
+        };
+        for (sha, source, at) in [
+            ("a", Some(&fork), earlier),
+            ("b", Some(&fork), earlier),
+            ("b", None, later),
+            ("c", Some(&renamed), later),
+            ("d", Some(&fork), earlier),
+        ] {
+            requests
+                .record_head_source(DEFAULT_TENANT, id, &pr(sha).head_sha, source, at)
+                .await
+                .unwrap();
+        }
+        for sha in ["a", "b", "d"] {
+            assert_eq!(
+                requests
+                    .head_source(DEFAULT_TENANT, id, &pr(sha).head_sha)
+                    .await
+                    .unwrap(),
+                None,
+                "{sha}"
+            );
+        }
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, id, &pr("c").head_sha)
+                .await
+                .unwrap(),
+            Some(renamed)
+        );
+        let newest: Timestamp = "2026-11-16T12:01:00Z".parse().unwrap();
+        requests
+            .record_head_source(
+                DEFAULT_TENANT,
+                id,
+                &base.head_sha,
+                Some(&pr("a").repo),
+                newest,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, id, &base.head_sha)
+                .await
+                .unwrap(),
+            None,
+            "a different source cannot reconfirm the pinned origin",
+        );
+        let restored: Timestamp = "2026-11-16T12:02:00Z".parse().unwrap();
+        requests
+            .record_head_source(DEFAULT_TENANT, id, &pr("e").head_sha, Some(&fork), restored)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, id, &base.head_sha)
+                .await
+                .unwrap(),
+            Some(fork)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_positive_read_fills_missing_origin_without_advancing_availability() {
+        let db = Db::in_memory().await.unwrap();
+        let pr = pr("a");
+        let later: Timestamp = "2026-11-16T12:00:00Z".parse().unwrap();
+        let repo = db
+            .repos()
+            .upsert(DEFAULT_TENANT, &pr.repo, None)
+            .await
+            .unwrap();
+        let requests = db.pull_requests();
+        let id = requests
+            .upsert(DEFAULT_TENANT, repo.id, &pr, later)
+            .await
+            .unwrap();
+        let fork = RepoRef {
+            owner: "ana".into(),
+            name: "fork".into(),
+        };
+        for (observed, read_at) in [(None, later), (Some(&fork), Timestamp::UNIX_EPOCH)] {
+            requests
+                .record_head_source(DEFAULT_TENANT, id, &pr.head_sha, observed, read_at)
+                .await
+                .unwrap();
+        }
+        let row: (Option<String>, Option<String>, bool, String) = sqlx::query_as(
+            "SELECT owner, name, available, observed_at FROM pr_head_sources WHERE tenant_id=? AND pull_request_id=? AND head_sha=?"
+        )
+        .bind(DEFAULT_TENANT).bind(id).bind(&pr.head_sha.0).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            row,
+            (
+                Some(fork.owner),
+                Some(fork.name),
+                false,
+                format!("{:.9}", later.get())
+            )
+        );
     }
 
     #[tokio::test]

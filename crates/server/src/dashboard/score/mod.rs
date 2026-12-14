@@ -24,14 +24,14 @@ use contracts::api::dashboard::{
 use contracts::time::Timestamp;
 
 pub use ci::{CheckContext, CheckRollup, CiSummary, classify_ci};
+pub use contracts::api::dashboard::SIZE_MARKS;
 pub use facts::{
     CiEffective, EligibilityJudgement, Freshness, IssueFacts, JudgedPart, Judgement, MergeState,
     Mergeable, Milestone, MilestoneContext, OwnedChange, PrFacts, Relation, ReviewDecision,
     TodoFacts, TodoStatus,
 };
 pub use parts::{
-    ESTIMATE, SIZE_MARKS, change_size_points, recency_points, size_mark, unblocks_points,
-    waiting_points,
+    ESTIMATE, change_size_points, recency_points, size_mark, unblocks_points, waiting_points,
 };
 pub use rules::{BUILTIN_BRANCH_PATTERNS, ScoreRules, is_bot, todo_display_ids};
 

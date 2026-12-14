@@ -9417,3 +9417,6 @@ commit?: CommitSha,
  * When it was written (the review's submission, the comment's creation).
  */
 at: string, };
+
+/** Inclusive changed-line lower bounds for display size marks. */
+export const SIZE_MARKS = [[0,"tiny"],[150,"small"],[500,"medium"],[4000,"large"],[10000,"huge"]] as const;

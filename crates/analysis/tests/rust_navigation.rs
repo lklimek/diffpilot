@@ -196,6 +196,147 @@ fn documented(){}"###;
     assert_eq!(q.local[0].documentation, "**Raw**\nŁA");
 }
 
+const OUTER_CONSTANT: &str = "struct A;
+impl A { fn pick(self) -> u8 { 1 } }
+trait Pick { fn pick(self) -> u8; }
+impl Pick for u8 { fn pick(self) -> u8 { 2 } }
+fn outer() -> u8 {
+    const N: A = A;";
+
+#[test]
+fn const_generic_receiver_shadows_an_outer_constant() {
+    let source = [
+        OUTER_CONSTANT,
+        r#"
+    fn nested<const N: u8>() -> u8 { N.pick() }
+    nested::<3>()
+}
+fn main() { println!("{}", outer()); }
+"#,
+    ]
+    .concat();
+    if let Some(query) = lookup("src/main.rs", &source, "pick() }") {
+        let (found, complete) = query.resolve([]);
+        assert!(
+            !complete || (found.len() == 1 && found[0].line == 4),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn const_generic_receivers_follow_item_and_namespace_boundaries() {
+    for (body, expected_outer) in [
+        (
+            "struct W<const K:u8>; impl<const r#N:u8> W<N>{fn check()->u8{N.pick()}} W::<3>::check()",
+            false,
+        ),
+        (
+            "trait T<const N:u8>{fn check()->u8{N.pick()}} impl T<3> for () {} <() as T<3>>::check()",
+            false,
+        ),
+        (
+            "struct W<const K:u8>; impl<const N:u8> W<N>{const CHECK:fn()->u8=||N.pick();} W::<3>::CHECK()",
+            false,
+        ),
+        (
+            "type Byte=u8; fn nested<const N:Byte>()->u8{N.pick()} nested::<3>()",
+            false,
+        ),
+        (
+            "fn nested<const N:u8>()->u8{ (|| N.pick())() } nested::<3>()",
+            false,
+        ),
+        // Rust rejects a nested item capturing its parent's generic parameter.
+        (
+            "fn nested<const N:u8>()->u8{ fn inner()->u8{N.pick()} inner() } nested::<3>()",
+            false,
+        ),
+        (
+            "fn nested<#[cfg(enabled)] const N:u8>()->u8{N.pick()} #[cfg(enabled)] {nested::<3>()} #[cfg(not(enabled))] {nested()}",
+            false,
+        ),
+        (
+            "fn nested<#[cfg(any())] const N:u8>()->u8{N.pick()} nested()",
+            true,
+        ),
+        (
+            "fn generic<const N:u8>(){} fn nested()->u8{N.pick()} nested()",
+            true,
+        ),
+        (
+            "struct W<const N:u8>; impl W<3>{fn check()->u8{N.pick()}} W::<3>::check()",
+            true,
+        ),
+        ("fn nested<N>()->u8{N.pick()} nested::<()>()", true),
+        (
+            "fn nested<const N:u8>()->u8{ const N:A=A; N.pick() } nested::<3>()",
+            true,
+        ),
+    ] {
+        let source = format!("{OUTER_CONSTANT} {body} }}");
+        let (found, complete) = lookup("src/main.rs", &source, "pick()")
+            .map(|q| q.resolve([]))
+            .unwrap_or_default();
+        assert_eq!(
+            complete && found.len() == 1 && found[0].label == "A::pick",
+            expected_outer,
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn only_an_unshadowed_primitive_impl_can_be_ruled_out_by_its_spelling() {
+    for (prefix, receiver, precise) in [
+        ("", "u8", true),
+        ("type u8 = A;", "u8", false),
+        ("use self::A as u8;", "u8", false),
+        (
+            "macro_rules! alias {()=>{type u8=A;};} alias!();",
+            "u8",
+            false,
+        ),
+        (
+            "macro_rules! alias {()=>{use crate::A as u8;};} alias!();",
+            "u8",
+            false,
+        ),
+        (
+            "macro_rules! alias {()=>{type u8=A;};} #[cfg(any())] alias!();",
+            "u8",
+            true,
+        ),
+        ("#[emit_alias] struct Marker;", "u8", false),
+        ("#[rewrite]", "u8", false),
+        ("type Byte = u8;", "Byte", false),
+        ("", "(u8,)", false),
+    ] {
+        let source = format!(
+            "struct A; impl A {{ fn pick(self) {{}} }} trait Pick {{ fn pick(self); }}
+             {prefix} impl Pick for {receiver} {{ fn pick(self) {{}} }}
+             fn call(a: A) {{ a.pick(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "pick();")
+            .unwrap()
+            .resolve([]);
+        assert_eq!(found.len(), 1, "{source}");
+        assert_eq!(found[0].label, "A::pick");
+        assert_eq!(complete, precise, "{source}");
+    }
+}
+
+#[test]
+fn a_const_parameter_shadows_a_free_callable_in_the_value_namespace() {
+    let source = "fn call() {} fn other() {} fn nested<const call:u8>() {call();}";
+    assert!(lookup("src/lib.rs", source, "call();").is_none());
+    let source = source.replace("{call();}", "{use crate::other as call; call();}");
+    let (found, complete) = lookup("src/lib.rs", &source, "call();")
+        .unwrap()
+        .resolve([]);
+    assert!(complete && found.len() == 1 && found[0].label == "other");
+}
+
 #[test]
 fn a_generic_receiver_cannot_resolve_to_an_unrelated_concrete_type() {
     let src = "struct T; impl T {fn run(&self){}}\nfn caller<T>(value:T){ value.run(); }";
@@ -444,6 +585,261 @@ fn a_trait_implementation_cannot_silently_supply_an_inherent_target() {
 }
 
 #[test]
+fn opaque_method_or_impl_attributes_preserve_viable_trait_targets() {
+    for (on_impl, on_method) in [
+        ("", "#[erase::item]"),
+        ("#[erase::item]", ""),
+        ("", "#[cfg_attr(feature=\"trace\", instrument)]"),
+    ] {
+        let source = format!(
+            "struct A; trait T {{ fn pick(self) -> u8; }}
+             impl T for A {{ fn pick(self) -> u8 {{ 2 }} }}
+             {on_impl} impl A {{ {on_method} fn pick(self) -> u8 {{ 1 }} fn also(a: A) -> u8 {{ a.pick() /* inside */ }} }}
+             fn run(a: A) -> u8 {{ a.pick() /* outside */ }}"
+        );
+        for marker in ["pick() /* inside", "pick() /* outside"] {
+            let (found, complete) = lookup("src/lib.rs", &source, marker).unwrap().resolve([]);
+            assert!(!complete, "{on_impl}{on_method} {marker}: {found:?}");
+            assert!(found.iter().any(|d| d.label == "<A as T>::pick"));
+        }
+    }
+}
+
+#[test]
+fn opaque_module_can_remove_an_inherent_method_while_preserving_its_caller() {
+    let source = "struct A; trait T { fn pick(self) -> u8; }
+        impl T for A { fn pick(self) -> u8 { 2 } }
+        #[erase::item] mod methods {
+            impl super::A { pub fn pick(self) -> u8 { 1 } }
+            use super::T;
+            pub fn inner(a: super::A) -> u8 { a.pick() /* inside */ }
+        }
+        fn run(a: A) -> u8 { a.pick() /* outside */ }";
+    for marker in ["pick() /* outside", "pick() /* inside"] {
+        let (found, complete) = lookup("src/lib.rs", source, marker).unwrap().resolve([]);
+        assert!(!complete, "{marker}: {found:?}");
+        assert!(
+            found.iter().any(|d| d.label == "<A as T>::pick"),
+            "{marker}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn opaque_module_can_change_the_receivers_type_at_the_call_site() {
+    for (attr, exact) in [
+        ("rewrite::module", false),
+        ("cfg_attr(any(), rewrite::module)", true),
+        ("allow(dead_code)", true),
+    ] {
+        let source = format!(
+            "struct A; impl A {{ fn pick(self) {{}} }}
+             struct B; impl B {{ fn pick(self) {{}} }}
+             #[{attr}] mod caller {{ pub fn run(a: super::A) {{ a.pick(); }} }}"
+        );
+        assert_eq!(
+            precise_target(&source, "pick();").map(|d| d.line),
+            exact.then_some(1),
+            "{attr}"
+        );
+    }
+}
+
+#[test]
+fn opaque_callers_can_rewrite_the_type_of_a_method_receiver() {
+    for caller in [
+        "ATTR fn read(a: A) { a.pick(); }",
+        "ATTR impl Context { fn read(a: A) { a.pick(); } }",
+        "ATTR trait Read { fn read(a: A) { a.pick(); } }",
+    ] {
+        for (attr, expected) in [
+            ("#[rewrite::caller]", None),
+            ("#[cfg_attr(feature=\"rewrite\", rewrite::caller)]", None),
+            ("#[cfg_attr(any(), rewrite::caller)]", Some("A::pick")),
+            ("#[allow(dead_code)]", Some("A::pick")),
+        ] {
+            let source = format!(
+                "struct A; struct B; struct Context;
+                 impl A {{ fn pick(self) {{}} }} impl B {{ fn pick(self) {{}} }}
+                 {}",
+                caller.replace("ATTR", attr)
+            );
+            let target = precise_target(&source, "pick();");
+            assert_eq!(
+                target.as_ref().map(|d| d.label.as_str()),
+                expected,
+                "{caller} {attr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rewritten_nominal_parameters_cannot_exclude_a_trait_method() {
+    for (attributes, arguments, exact) in [
+        ("#[add_param]", "u8, i32", false),
+        (
+            "use rewrite::attr as derive; #[derive(Debug)]",
+            "u8, i32",
+            false,
+        ),
+        ("#[derive(Debug)]", "u8", true),
+        ("#[cfg_attr(any(), add_param)]", "u8", true),
+    ] {
+        let source = format!(
+            "{attributes} struct Wallet<T>(T);
+             trait Open {{ fn open(&self) -> u8; }}
+             impl Open for Wallet<{arguments}> {{ fn open(&self) -> u8 {{ 2 }} }}
+             impl<T> Wallet<T> {{ fn open(&self) -> u8 {{ 1 }} }}
+             fn run(w: &Wallet<{arguments}>) -> u8 {{ w.open() }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "open() }")
+            .unwrap()
+            .resolve([]);
+        assert_eq!(complete, exact, "{attributes}: {found:?}");
+        assert!(found.iter().any(|d| d.label == "Wallet::open"));
+        assert_eq!(
+            found.iter().any(|d| d.label == "<Wallet as Open>::open"),
+            !exact
+        );
+    }
+}
+
+#[test]
+fn erased_nominal_items_cannot_hide_a_glob_receiver() {
+    for declaration in [
+        "struct Selected;",
+        "enum Selected { A }",
+        "union Selected { a: u8 }",
+    ] {
+        let source = format!(
+            "mod fallback {{ pub struct Selected; impl Selected {{ pub fn pick(self) {{}} }} }}
+             use crate::fallback::*; #[erase::item] {declaration}
+             trait Pick {{ fn pick(self); }} impl Pick for Selected {{ fn pick(self) {{}} }}
+             fn run(x: Selected) {{ x.pick(); }}"
+        );
+        assert!(
+            lookup("src/lib.rs", &source, "pick();").is_none(),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn opaque_nominal_attributes_can_introduce_a_competing_constructor() {
+    for (attr, exact) in [
+        ("rewrite::constructor", false),
+        ("cfg_attr(feature=\"rewrite\", rewrite::constructor)", false),
+        ("cfg_attr(any(), rewrite::constructor)", true),
+        ("cfg_attr(all(), derive(Debug))", true),
+        ("allow(dead_code)", true),
+    ] {
+        for declaration in ["enum Task { Other }", "struct Task;"] {
+            let source = format!(
+                "#[{attr}] {declaration}
+                 impl Task {{ fn pick() {{}} }}
+                 fn run() {{ Task::pick(); }}"
+            );
+            let target = precise_target(&source, "pick();");
+            assert_eq!(
+                target.map(|d| d.line),
+                exact.then_some(2),
+                "{attr} {declaration}"
+            );
+        }
+    }
+}
+
+#[test]
+fn imported_derive_can_replace_an_enum() {
+    for (imports, exact) in [
+        ("use rewrite::constructor as derive;", false),
+        ("use rewrite::*;", false),
+        ("install_import!();", false),
+        ("#[macro_use] extern crate rewrite;", false),
+        ("#[cfg(any())] use rewrite::constructor as derive;", true),
+        ("use unrelated::Thing;", true),
+        ("#[derive(Default)] struct Sibling;", true),
+        (
+            "use std::fmt::Debug; #[derive(Default)] struct Sibling;",
+            true,
+        ),
+        (
+            "use emit::Alias as Default; #[derive(Default)] #[derive(Debug)] struct Sibling;",
+            false,
+        ),
+        (
+            "#[derive(Debug)] #[derive(Default)] struct Sibling; use emit::Alias as Default;",
+            false,
+        ),
+        (
+            "#[cfg_attr(all(), derive(Copy, Clone))] struct Sibling;",
+            true,
+        ),
+        ("#[derive(EmitAlias)] struct Sibling;", false),
+        ("#[derive(custom::Default)] struct Sibling;", false),
+        ("#[derive(Debug, EmitAlias)] struct Sibling;", false),
+        (
+            "use custom::EmitAlias as Default; #[derive(Default)] struct Sibling;",
+            false,
+        ),
+        ("#[opaque] #[derive(Default)] struct Sibling;", false),
+    ] {
+        let source = format!(
+            "{imports} #[derive(Debug)] enum Task {{ Other }}
+             impl Task {{ fn pick() {{}} }}
+             fn run() {{ Task::pick(); }}"
+        );
+        let target = precise_target(&source, "pick();");
+        assert_eq!(target.map(|d| d.line), exact.then_some(2), "{imports}");
+    }
+}
+
+#[test]
+fn opaque_import_can_yield_to_a_glob() {
+    for (attr, exact) in [
+        ("erase::item", false),
+        ("cfg_attr(feature=\"maybe\", erase::item)", false),
+        ("cfg_attr(any(), erase::item)", true),
+        ("allow(unused_imports)", true),
+    ] {
+        for import in ["old::pick", "old::original as pick"] {
+            let source = format!(
+                "mod old {{ pub fn pick() {{}} pub fn original() {{}} }}
+                 mod new {{ pub fn pick() {{}} }}
+                 #[{attr}] use crate::{import}; use crate::new::*;
+                 fn run() {{ pick(); }}"
+            );
+            let target = precise_target(&source, "pick();");
+            assert_eq!(
+                target.map(|d| d.line),
+                exact.then_some(1),
+                "{attr} {import}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opaque_type_and_crate_aliases_cannot_shadow_a_fallback_path_with_certainty() {
+    for (alias, root_target) in [
+        (
+            "type Selected = Old;",
+            "struct Old; impl Old { fn pick() {} }",
+        ),
+        ("extern crate self as Selected;", "pub fn pick() {}"),
+    ] {
+        let source = format!(
+            "{root_target} mod fallback {{ pub mod Selected {{ pub fn pick() {{}} }} }}
+             use crate::fallback::*; #[erase::item] {alias}
+             fn run() {{ Selected::pick(); }}"
+        );
+        let target = precise_target(&source, "pick();");
+        assert!(target.is_none(), "{alias}: {target:?}");
+    }
+}
+
+#[test]
 fn explicit_receiver_arguments_cannot_borrow_a_default_types_inherent_method() {
     let source = "struct Wallet<T = bool>(T); trait Open { fn open(&self); } impl Open for Wallet<u8> { fn open(&self){} } impl Wallet { fn open(&self){} } fn run(w: &Wallet<u8>) { w.open(); }";
     if let Some(q) = lookup("src/lib.rs", source, "open();") {
@@ -498,7 +894,7 @@ fn cfg_attr_changes_membership_only_when_it_applies_a_gate() {
 #[cfg_attr(feature="serde", derive(Debug))]
 struct Wallet;
 #[cfg_attr(test, allow(dead_code))]
-impl Wallet { #[cfg_attr(feature="trace", instrument)] fn open(){} }
+impl Wallet { #[cfg_attr(feature="trace", inline)] fn open(){} }
 fn run(){ Wallet::open(); }
 "#;
     let (found, exact) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
@@ -703,6 +1099,102 @@ fn a_destructured_shorthand_local_shadows_a_typed_parameter() {
     let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
     assert!(!complete);
     assert_eq!(found.len(), 2);
+}
+
+#[test]
+fn pattern_macros_can_introduce_a_receiver_or_callable_within_their_scope() {
+    for (call, marker, value, ty, label) in [
+        ("x.pick()", "pick()", "B", "B", "A::pick"),
+        ("action()", "action()", "|| {}", "fn()", "action"),
+    ] {
+        for (body, exact) in [
+            ("let pattern::binding!() = VALUE; CALL;", false),
+            ("let (_, pattern::binding!()) = ((), VALUE); CALL;", false),
+            (
+                "if let Some(pattern::binding!()) = Some(VALUE) { CALL; }",
+                false,
+            ),
+            (
+                "match VALUE { pattern::binding!() if { CALL; true } => {}, _ => {} }",
+                false,
+            ),
+            ("for pattern::binding!() in [VALUE] { CALL; }", false),
+            ("let _ = |pattern::binding!(): TYPE| { CALL; };", false),
+            ("#[cfg(any())] let pattern::binding!() = VALUE; CALL;", true),
+            (
+                "let Pair { #[cfg(any())] value: pattern::binding!(), .. } = Pair { value: VALUE }; CALL;",
+                false,
+            ),
+            (
+                "let Pair { #[allow(unused)] value: pattern::binding!(), .. } = Pair { value: VALUE }; CALL;",
+                false,
+            ),
+            ("let pattern::binding!() = { CALL; VALUE };", true),
+            ("{ let pattern::binding!() = VALUE; } CALL;", true),
+            (
+                "if let Some(pattern::binding!()) = Some(VALUE) {} else { CALL; }",
+                true,
+            ),
+        ] {
+            let body = body
+                .replace("VALUE", value)
+                .replace("CALL", call)
+                .replace("TYPE", ty);
+            let source = format!(
+                "struct A; struct B; impl A {{ fn pick(self) {{}} }} impl B {{ fn pick(self) {{}} }}
+                 struct Pair<T> {{ value: T }} fn action() {{}} fn run(x: A) {{ {body} }}"
+            );
+            let target = precise_target(&source, marker);
+            assert_eq!(
+                target.as_ref().map(|d| d.label.as_str()),
+                exact.then_some(label),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_typed_local_supersedes_a_recovered_pattern() {
+    let source = "struct A; impl A { fn pick(self) {} } struct Pair { value: u8 }
+        fn run(p: Pair) { let Pair { #[allow(unused)] value: pattern::binding!(), .. } = p;
+        let x: A = A; x.pick(); }";
+    assert_eq!(
+        precise_target(source, "pick();")
+            .map(|d| d.label)
+            .as_deref(),
+        Some("A::pick")
+    );
+}
+
+#[test]
+fn match_pattern_bindings_do_not_shadow_its_own_const_arguments() {
+    let source = "const fn action() -> u8 { 1 } struct Wrap<const N: u8>(u8);
+        fn run(w: Wrap<1>) { match w { Wrap::<{action()}>(pattern::callable!()) => {} } }";
+    assert_eq!(
+        precise_target(source, "action()}")
+            .map(|d| d.label)
+            .as_deref(),
+        Some("action")
+    );
+}
+
+#[test]
+fn function_parameter_macros_can_shadow_free_calls() {
+    for (parameter, exact) in [
+        ("pattern::callable!(): fn()", false),
+        ("#[cfg(any())] pattern::callable!(): fn()", true),
+        (
+            "Pair { #[allow(unused)] value: pattern::callable!(), .. }: Pair",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "struct Pair {{ value: fn() }} fn action() {{}} fn run({parameter}) {{ action(); }}"
+        );
+        let target = precise_target(&source, "action();");
+        assert_eq!(target.is_some(), exact, "{parameter}: {target:?}");
+    }
 }
 
 #[test]
@@ -1131,6 +1623,60 @@ macro_rules! expression {($ignored:ident) => {()};}"#;
 }
 
 #[test]
+fn qualified_calls_resolve_path_segments_across_comments_and_whitespace() {
+    for call in [
+        "self :: nested :: run();",
+        "self:: /* explanation :: other */ nested /* more */ ::run();",
+        "crate::nested:: // next segment\n run();",
+    ] {
+        let source = format!("mod nested {{pub fn run(){{}}}} fn probe(){{{call}}}");
+        let target = precise_target(&source, "run();").expect(call);
+        assert_eq!(target.label, "nested::run");
+        assert_eq!(target.column as usize, source.find("run()").unwrap());
+    }
+}
+
+#[test]
+fn qualified_call_paths_use_the_segments_of_imports_and_type_aliases() {
+    for bindings in [
+        "use crate:: /* source */ nested::A as Client;",
+        "use crate:: /* source */ nested::{A as Client};",
+        "type Client = crate:: /* source */ nested::A;",
+    ] {
+        let source = format!(
+            "mod nested {{pub struct A; impl A {{pub fn create(){{}}}}}} {bindings} fn run(){{Client :: create();}}"
+        );
+        let target = precise_target(&source, "create();").expect(bindings);
+        assert_eq!(target.label, "nested::A::create");
+    }
+}
+
+#[test]
+fn an_unexpanded_statement_macro_can_introduce_a_receiver_absent_from_its_input() {
+    for (body, expected) in [
+        ("install!();", None),
+        ("install!(other);", None),
+        (
+            "install!(); let reader:crate::B=crate::B;",
+            Some("B::inspect"),
+        ),
+        ("#[cfg(any())] install!();", Some("A::inspect")),
+        ("{ install!(); }", Some("A::inspect")),
+    ] {
+        let source = format!(
+            "use bindings::install; struct A; struct B; impl A{{fn inspect(self){{}}}} impl B{{fn inspect(self){{}}}}
+             fn run(){{let reader:crate::A=crate::A; {body} reader.inspect();}}"
+        );
+        let target = precise_target(&source, "inspect();");
+        assert_eq!(
+            target.as_ref().map(|d| d.label.as_str()),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn a_macro_bound_callable_cannot_borrow_the_outer_functions_docs() {
     let source = "fn call() {} macro_rules! bind {($f:ident) => {let $f:fn() = || {};};} fn run() {bind!(r#call); call();}";
     assert!(lookup("src/lib.rs", source, "call();").is_none());
@@ -1272,6 +1818,32 @@ fn nested_functions_see_enclosing_block_items_on_either_side() {
 }
 
 #[test]
+fn a_fixed_macro_import_can_shadow_an_outer_receiver_before_or_after_the_call() {
+    let prefix = "struct A; struct B; impl A{fn inspect(self){}} impl B{fn inspect(self){}} macro_rules! install {()=>{use crate::B as reader;};}";
+    for (body, expected) in [
+        ("install!(); reader.inspect();", None),
+        ("reader.inspect(); install!();", None),
+        (
+            "#[cfg(any())] install!(); reader.inspect();",
+            Some("A::inspect"),
+        ),
+        ("{install!();} reader.inspect();", Some("A::inspect")),
+        (
+            "install!(); {let reader:crate::B=B; reader.inspect();}",
+            Some("B::inspect"),
+        ),
+    ] {
+        let source = format!("{prefix} fn outer(reader:A) {{{{ {body} }}}}");
+        let target = precise_target(&source, "inspect();");
+        assert_eq!(
+            target.as_ref().map(|d| d.label.as_str()),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn a_following_statement_macro_can_supply_a_block_wide_value() {
     let declarations = "struct A; struct B; impl A{fn inspect(self){}} impl B{fn inspect(self){}} macro_rules! import {($n:ident)=>{use crate::B as $n;};}";
     for (tail, precise) in [
@@ -1316,6 +1888,181 @@ fn precise_target(source: &str, marker: &str) -> Option<analysis::tech::SymbolDe
     } else {
         None
     }
+}
+
+#[path = "fixtures/inner_function_cfg.rs"]
+mod inner_function_cfg;
+
+#[test]
+fn inner_function_cfg_selects_the_compiled_binding() {
+    let source = include_str!("fixtures/inner_function_cfg.rs");
+    let conditional = if cfg!(debug_assertions) { 1 } else { 2 };
+    assert_eq!(inner_function_cfg::selections(), [2, 2, 1, conditional, 2]);
+    for (marker, declaration) in [
+        ("removed()", None),
+        ("enabled()", Some("fn enabled")),
+        ("conditional()", None),
+        ("alternative()", Some("fn alternative")),
+    ] {
+        let expected = declaration
+            .map(|name| source[..source.rfind(name).unwrap()].lines().count() as u32 + 1);
+        assert_eq!(
+            precise_target(source, marker).map(|d| d.line),
+            expected,
+            "{marker}"
+        );
+    }
+}
+
+#[test]
+fn inner_cfg_applies_only_to_the_owning_item() {
+    for (source, expected_line) in [
+        (
+            "struct T; impl T { fn pick(self) { #![cfg(any())] } }\nimpl T { fn pick(self) {} } fn probe(t:T){t.pick();}",
+            2,
+        ),
+        (
+            "struct T; impl T { #![cfg(any())] fn pick() {} }\nimpl T { fn pick() {} } fn probe(){T::pick();}",
+            2,
+        ),
+        (
+            "mod other { pub fn pick() {} } mod api { #![cfg(any())] pub fn pick() {} }\nuse self::other as api; fn probe(){api::pick();}",
+            1,
+        ),
+        (
+            "fn pick() {}\nfn probe(){unsafe extern \"C\" { #![cfg(any())] fn pick(); } pick();}",
+            1,
+        ),
+        (
+            "fn pick() {}\nfn probe(){fn pick(){ #![cfg(any())] } pick();}",
+            1,
+        ),
+        (
+            "fn pick(){ { #![cfg(any())] return; } }\nfn probe(){pick();}",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            precise_target(source, "pick();}").map(|d| d.line),
+            Some(expected_line),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn test_attribute_changes_which_function_shadows_a_glob() {
+    for (attr, exact) in [
+        ("test", false),
+        ("std::prelude::v1::test", false),
+        ("cfg_attr(all(), std::prelude::v1::test)", false),
+        ("suite", false),
+        ("cfg_attr(all(), test)", false),
+        ("cfg_attr(feature=\"suite\", test)", false),
+        ("cfg_attr(any(), test)", true),
+    ] {
+        let source = format!(
+            "mod fallback {{pub fn work() {{}}}} use fallback::*; use std::prelude::v1::test as suite;\n#[{attr}] fn work() {{}}\nfn run() {{work();}}"
+        );
+        assert_eq!(
+            precise_target(&source, "work();").map(|d| d.line),
+            exact.then_some(2),
+            "{attr}"
+        );
+    }
+}
+
+#[test]
+fn opaque_test_attributes_cannot_prove_a_call_with_a_prelude_fallback() {
+    for attr in ["std::prelude::v1::test", "suite", "cfg_attr(all(), suite)"] {
+        let source = format!(
+            "use std::prelude::v1::test as suite;\n#[{attr}] fn drop() {{ helper(); }}\nfn helper() {{}}\n#[cfg(not(test))] fn run() {{ drop(42); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "drop(42)")
+            .unwrap()
+            .resolve([]);
+        assert!(!complete || found.is_empty(), "{attr}: {found:?}");
+        assert_eq!(precise_target(&source, "drop() {").unwrap().line, 2);
+        let (helpers, complete) = lookup("src/lib.rs", &source, "helper();")
+            .unwrap()
+            .resolve([]);
+        assert!(!complete, "{attr}: {helpers:?}");
+        assert_eq!(helpers.len(), 1);
+        assert_eq!(helpers[0].line, 3);
+        let source = format!("{source}\n#[cfg(test)] fn verify() {{ drop(); }}");
+        let (found, _) = lookup("src/lib.rs", &source, "drop();")
+            .unwrap()
+            .resolve([]);
+        assert!(found.iter().any(|d| d.line == 2), "{attr}: {found:?}");
+    }
+    let source = r#"mod fallback {pub fn pick(_: u8) {}}
+mod api {pub use crate::fallback::*; #[std::prelude::v1::test] pub fn pick() {}}
+#[cfg(not(test))] fn run() {crate::api::pick(42);}"#;
+    assert_ne!(precise_target(source, "pick(42)").map(|d| d.line), Some(2));
+
+    let source = "#[cfg_attr(any(), suite)] fn drop(_: u8) {} fn run(){crate::drop(42);}";
+    assert_eq!(precise_target(source, "drop(42)").unwrap().line, 1);
+}
+
+#[test]
+fn attributed_block_items_can_supply_a_callable_absent_from_their_input() {
+    for (body, exact) in [
+        ("#[emit_pick] struct Fixture; pick();", false),
+        ("pick(); #[macros::emit_pick] fn fixture() {}", false),
+        ("#[derive(EmitPick)] struct Fixture; pick();", false),
+        (
+            "#[cfg_attr(unix, emit_pick)] struct Fixture; pick();",
+            false,
+        ),
+        (
+            "#[cfg_attr(any(), emit_pick)] struct Fixture; pick();",
+            true,
+        ),
+        ("#[emit_pick] #[cfg(any())] struct Fixture; pick();", true),
+        ("#[allow(dead_code)] struct Fixture; pick();", true),
+        (
+            "#[cfg_attr(unix, cfg(any()), emit_pick)] struct Fixture; pick();",
+            true,
+        ),
+        (
+            "#[cfg_attr(all(), macros::emit_pick)] struct Fixture; pick();",
+            false,
+        ),
+        ("#[cfg(unix)] struct Fixture; pick();", true),
+        ("{ #[emit_pick] struct Fixture; } pick();", true),
+        ("#[emit_pick] struct Fixture; crate::pick();", true),
+    ] {
+        let source = format!("fn pick() {{}}\nfn run() {{ {body} }}");
+        assert_eq!(
+            precise_target(&source, "pick();").map(|d| d.line),
+            exact.then_some(1),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn self_in_a_nested_trait_default_method_uses_the_traits_implementor() {
+    let source = r#"struct Outer;
+impl Outer {
+    fn pick() -> u8 { 1 }
+    fn probe() -> u8 {
+        trait Local {
+            fn pick() -> u8;
+            fn go() -> u8 { Self::pick() } // trait
+        }
+        impl Local for () { fn pick() -> u8 { 2 } }
+        <() as Local>::go()
+    }
+    fn own() -> u8 { Self::pick() } // inherent
+}"#;
+    assert!(precise_target(source, "pick() } // trait").is_none());
+    assert_eq!(
+        precise_target(source, "pick() } // inherent")
+            .unwrap()
+            .label,
+        "Outer::pick"
+    );
 }
 
 #[test]
@@ -1717,6 +2464,87 @@ fn rooted_same_file_targets_require_a_declared_module_origin() {
 
 const PACKAGE: &str = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\n";
 
+const IMPORT_COLLISION: &str = "mod pick { pub fn pick() {} }
+mod inner {
+    mod r#pick { pub fn pick() {} }
+    use pick::pick;
+    pub fn run() { pick(); }
+}";
+
+#[test]
+fn bare_use_resolves_from_the_compiling_targets_edition() {
+    let source = IMPORT_COLLISION;
+    let q = lookup("app/src/lib.rs", source, "pick();").unwrap();
+    let package = "[package]\nname='app'\nversion='1.0.0'\n";
+    for (field, workspace_edition, target, expected) in [
+        ("", "2018", "", Some(1)),
+        ("edition='2015'", "2018", "", Some(1)),
+        ("edition='2018'", "2015", "", Some(3)),
+        ("edition.workspace=true", "2015", "", Some(1)),
+        ("edition.workspace=true", "2024", "", Some(3)),
+        ("edition.workspace=true", "unknown", "", None),
+        ("edition='2015'", "2015", "[lib]\nedition='2018'", Some(3)),
+        ("edition='2021'", "2018", "[lib]\nedition='2015'", Some(1)),
+        (
+            "edition='2018'",
+            "2018",
+            "[[bin]]\nname='shared'\npath='src/lib.rs'\nedition='2015'",
+            None,
+        ),
+    ] {
+        let manifest = format!("{package}{field}\n{target}");
+        let workspace = format!(
+            "[workspace]\nmembers=['app']\n[workspace.package]\nedition='{workspace_edition}'"
+        );
+        let (hits, complete) = q.resolve([
+            ("app/Cargo.toml", manifest.as_str()),
+            ("Cargo.toml", workspace.as_str()),
+        ]);
+        assert_eq!(
+            complete.then(|| hits[0].line),
+            expected,
+            "{manifest}: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn import_origins_preserve_explicit_anchors_and_do_not_guess_missing_names() {
+    let check = |source: &str, legacy, modern| {
+        let q = lookup("src/lib.rs", source, "pick();").unwrap();
+        for (edition, expected) in [("2015", legacy), ("2018", modern)] {
+            let manifest = PACKAGE.replace("2024", edition);
+            let (hits, complete) = q.resolve([("Cargo.toml", manifest.as_str())]);
+            assert_eq!(
+                complete.then(|| hits[0].line),
+                expected,
+                "{edition}: {source}"
+            );
+        }
+    };
+    for (import, legacy, modern) in [
+        ("use self::r#pick::pick;", Some(3), Some(3)),
+        ("use super::pick::pick;", Some(1), Some(1)),
+        ("use crate::pick::pick;", Some(1), Some(1)),
+        ("use ::{r#pick::pick};", Some(1), None),
+        ("use ::pick::pick;", Some(1), None),
+        ("use :: pick::pick;", Some(1), None),
+        ("use :: /* comment */ pick::pick;", Some(1), None),
+        ("use :: /* comment */ r#pick::{pick};", Some(1), None),
+        ("use r#pick::{pick};", Some(1), Some(3)),
+    ] {
+        let source = IMPORT_COLLISION.replace("use pick::pick;", import);
+        check(&source, legacy, modern);
+    }
+    for (remove, legacy, modern) in [
+        ("mod pick { pub fn pick() {} }", None, Some(3)),
+        ("mod r#pick { pub fn pick() {} }", Some(1), None),
+    ] {
+        let source = IMPORT_COLLISION.replace(remove, "");
+        check(&source, legacy, modern);
+    }
+}
+
 #[test]
 fn shared_source_requires_agreement_from_each_compiling_target() {
     let source = "pub fn check()->u32{crate::run()}";
@@ -1776,6 +2604,35 @@ fn macro_attachments_in_another_target_prevent_a_direct_jump() {
         let (found, complete) = query.resolve([("src/lib.rs", lib), ("src/main.rs", &main)]);
         assert_eq!(complete, exact, "{binary}: {found:?}");
         if exact {
+            assert_eq!(found[0].path, "src/lib.rs");
+        }
+    }
+}
+
+#[test]
+fn a_macro_can_attach_the_same_source_to_another_cargo_target() {
+    let source = "pub fn result() -> u8 { crate::pick() }";
+    let query = lookup("src/shared.rs", source, "pick()").unwrap();
+    let lib = "mod shared; fn pick()->u8{1}";
+    for (invocation, exact) in [
+        ("attach!();", false),
+        ("#[cfg(unix)] attach!();", false),
+        ("fn inner(){attach!();}", false),
+        ("fn inner(){let _ = value!();}", false),
+        ("#[attach_module] struct Marker;", false),
+        ("#[cfg_attr(any(), attach_module)] struct Marker;", true),
+        ("#[cfg(any())] attach!();", true),
+        ("#[cfg(any())] fn unused(){attach!();}", true),
+        ("", true),
+    ] {
+        let main = format!(
+            r#"macro_rules! attach {{ () => {{ #[path="shared.rs"] mod shared; }} }}
+macro_rules! value {{ () => {{{{attach!(); 0}}}} }}
+fn pick()->u8{{2}} {invocation} fn main(){{}}"#
+        );
+        let (found, complete) = query.resolve([("src/lib.rs", lib), ("src/main.rs", &main)]);
+        assert_eq!(complete, exact, "{invocation}: {found:?}");
+        if complete {
             assert_eq!(found[0].path, "src/lib.rs");
         }
     }
@@ -1945,6 +2802,91 @@ fn inline_directory_overrides_follow_physical_parents_at_each_level() {
         ]);
         assert!(complete, "{hits:?}");
         assert_eq!((&hits[0].path, hits[0].line), (&actual, 2));
+    }
+}
+
+#[path = "fixtures/inner_module_path/mod.rs"]
+mod inner_module_path;
+
+#[test]
+fn inner_module_path_selects_the_compiled_child() {
+    assert_eq!(inner_module_path::selected(), 2);
+    let source = include_str!("fixtures/inner_module_path/mod.rs");
+    let alternate = include_str!("fixtures/inner_module_path/alternate/child.rs");
+    let conventional = include_str!("fixtures/inner_module_path/api/child.rs");
+    for (attribute, expected) in [
+        (r#"#![path = "alternate"]"#, Some("alternate")),
+        (
+            r#"#![path="alternate"] #![path="second"]"#,
+            Some("alternate"),
+        ),
+        (r#"#![cfg_attr(all(),path="alternate")]"#, Some("alternate")),
+        (r#"#![cfg_attr(any(),path="alternate")]"#, Some("api")),
+        (r#"#![cfg_attr(debug_assertions,path="alternate")]"#, None),
+    ] {
+        for outer in ["", r#"#[path="outer"]"#] {
+            let root = format!(
+                "{outer}{}",
+                source.replace(r#"#![path = "alternate"]"#, attribute)
+            );
+            let (hits, complete) = lookup("src/lib.rs", &root, "pick()").unwrap().resolve([
+                ("src/api/child.rs", conventional),
+                ("src/alternate/child.rs", alternate),
+                ("src/second/child.rs", conventional),
+                ("src/outer/child.rs", conventional),
+            ]);
+            let target = if outer.is_empty() {
+                expected
+            } else {
+                Some("outer")
+            };
+            let precise = (complete && hits.len() == 1).then(|| hits[0].path.as_str());
+            let expected_path = target.map(|dir| format!("src/{dir}/child.rs"));
+            assert_eq!(precise, expected_path.as_deref(), "{root}");
+        }
+    }
+}
+
+#[test]
+fn out_of_line_inner_path_changes_the_directory_of_child_declarations() {
+    for (path, outer, inner, expected) in [
+        (
+            "src/api.rs",
+            "",
+            r#"path="alternate/virtual.rs""#,
+            Some("src/alternate/child.rs"),
+        ),
+        (
+            "src/api/mod.rs",
+            "",
+            r#"path="alternate/virtual.rs""#,
+            Some("src/alternate/child.rs"),
+        ),
+        (
+            "src/api.rs",
+            r#"#[path="api.rs"]"#,
+            r#"path="alternate/virtual.rs""#,
+            Some("src/child.rs"),
+        ),
+        (
+            "src/api.rs",
+            "",
+            r#"cfg_attr(debug_assertions,path="alternate/virtual.rs")"#,
+            None,
+        ),
+    ] {
+        let root = format!("{outer} mod api; fn run(){{crate::api::child::pick();}}");
+        for child in ["pub mod child;", r#"#[path="child.rs"] pub mod child;"#] {
+            let module = format!("#![{inner}] {child}");
+            let (hits, complete) = lookup("src/lib.rs", &root, "pick();").unwrap().resolve([
+                (path, module.as_str()),
+                ("src/api/child.rs", "pub fn pick(){}"),
+                ("src/alternate/child.rs", "pub fn pick(){}"),
+                ("src/child.rs", "pub fn pick(){}"),
+            ]);
+            let precise = (complete && hits.len() == 1).then(|| hits[0].path.as_str());
+            assert_eq!(precise, expected, "{root} {path} {module}");
+        }
     }
 }
 

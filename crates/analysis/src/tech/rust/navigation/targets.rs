@@ -244,16 +244,20 @@ impl SymbolLookup {
         let mut roots = BTreeSet::new();
         for (manifest, source) in packages(budget, documents)? {
             budget.visit().then_some(())?;
-            roots.extend(layout::targets(
-                budget,
-                manifest,
-                source,
-                files
-                    .iter()
-                    .map(|f| f.as_ref())
-                    .chain(std::iter::once(self.origin.as_str())),
-                true,
-            )?);
+            roots.extend(
+                layout::targets(
+                    budget,
+                    manifest,
+                    source,
+                    files
+                        .iter()
+                        .map(|f| f.as_ref())
+                        .chain(std::iter::once(self.origin.as_str())),
+                    true,
+                )?
+                .into_iter()
+                .map(|(path, _)| path),
+            );
             if roots.len() > 24 {
                 return None;
             }
@@ -333,11 +337,12 @@ impl SymbolLookup {
         let mut found = Vec::new();
         let complete_inventory = complete;
         let mut guaranteed_context = false;
-        for (root, certain) in &roots {
+        for ((root, modern), certain) in &roots {
             if !sources.contains_key(root.as_str()) {
                 continue;
             }
             budget.layout = Layout::target(root);
+            budget.layout.modern_imports = *modern;
             let mut unread = BTreeSet::new();
             let (attached, opaque) = attach(budget, root, &sources, self, &mut unread)?;
             if opaque || !unread.is_empty() {
@@ -383,11 +388,13 @@ impl SymbolLookup {
     }
 }
 
+type TargetContexts = BTreeMap<(String, bool), bool>;
+
 fn package_roots(
     work: &Work,
     documents: &[(&str, &str)],
     files: &Sources<'_>,
-) -> Option<(BTreeMap<String, bool>, bool)> {
+) -> Option<(TargetContexts, bool)> {
     let mut contexts = BTreeMap::new();
     let mut complete = true;
     for (manifest, source) in packages(work, documents)? {
@@ -416,7 +423,10 @@ fn package_roots(
             files.keys().copied(),
             modern.unwrap_or(true),
         )?;
-        if !roots.iter().any(|root| files.contains_key(root.as_str())) {
+        if !roots
+            .iter()
+            .any(|(root, _)| files.contains_key(root.as_str()))
+        {
             complete = false;
             continue;
         }
@@ -434,8 +444,13 @@ fn package_roots(
         for root in roots {
             let certain = guaranteed
                 .as_ref()
-                .is_none_or(|required| required.contains(&root));
+                .is_none_or(|legacy| legacy.iter().any(|(path, _)| path == &root.0));
             *contexts.entry(root).or_default() |= certain;
+        }
+        // Every legacy root also exists under modern discovery. Both import origins
+        // must agree when the workspace edition is unavailable.
+        for root in guaranteed.into_iter().flatten() {
+            contexts.insert(root, true);
         }
         if contexts.len() > 24 {
             return None;
@@ -452,18 +467,37 @@ fn local_module(work: &Work, file: &str) -> bool {
         .is_some_and(|scope| scope.iter().any(String::is_empty))
 }
 
-// Find module declarations and macro invocations that could attach the origin from another file.
+// A macro can emit an out-of-line module, including inside an expression block.
+// A disabled enclosing item or statement prevents that expansion.
+fn macro_can_attach(work: &Work, node: tree_sitter::Node<'_>, source: &str) -> bool {
+    if node.kind() != "macro_invocation"
+        && !(node.is_named()
+            && node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "block" | "source_file" | "declaration_list"))
+            && super::statement_macro(work, node, source))
+    {
+        return false;
+    }
+    super::ancestors(work, node).all(|n| match n.kind() {
+        "source_file" => super::inner_attributes(work, n, source).membership != Gate::Inactive,
+        _ => super::attached(work, n, source) != Gate::Inactive,
+    })
+}
+
+// Visit module declarations in a container, including declarations inside executable blocks.
 // A discovered module's own items are handled separately with its physical directory.
 fn module_sites<'tree>(
     work: &Work,
     container: tree_sitter::Node<'tree>,
     source: &str,
-    other_file: bool,
-) -> Option<Vec<tree_sitter::Node<'tree>>> {
+    check_macros: bool,
+) -> Option<(Vec<tree_sitter::Node<'tree>>, bool)> {
     let mut modules = Vec::new();
+    let mut opaque = false;
     let mut cursor = container.walk();
     if !cursor.goto_first_child() {
-        return Some(modules);
+        return Some((modules, opaque));
     }
     let mut depth = 1;
     loop {
@@ -471,13 +505,19 @@ fn module_sites<'tree>(
             return None;
         }
         let node = cursor.node();
-        if node.kind() == "mod_item" || (other_file && node.kind() == "macro_invocation") {
+        if check_macros && !opaque && macro_can_attach(work, node, source) {
+            opaque = true;
+        }
+        if node.kind() == "mod_item" {
             modules.push(node);
         } else if node.is_named()
-            && !matches!(node.kind(), "token_tree" | "macro_definition")
+            && !matches!(
+                node.kind(),
+                "token_tree" | "macro_definition" | "attribute_item" | "inner_attribute_item"
+            )
             && (depth != 1
                 || text(node, source).contains("mod")
-                || (other_file && text(node, source).contains('!')))
+                || (check_macros && !opaque && text(node, source).contains(['!', '#'])))
             && cursor.goto_first_child()
         {
             depth += 1;
@@ -485,7 +525,7 @@ fn module_sites<'tree>(
         }
         while !cursor.goto_next_sibling() {
             if depth == 1 || !cursor.goto_parent() {
-                return Some(modules);
+                return Some((modules, opaque));
             }
             depth -= 1;
         }
@@ -507,9 +547,10 @@ fn attach(
         Vec::new(),
         work.layout.directory.clone(),
         Gate::Active,
+        None::<String>,
     )];
     let mut gates = BTreeMap::new();
-    while let Some((file, module, directory, gate)) = pending.pop() {
+    while let Some((file, module, mut directory, gate, inner_path_base)) = pending.pop() {
         if !work.visit_depth(module.len()) {
             return None;
         }
@@ -523,22 +564,39 @@ fn attach(
         gates.insert(file.clone(), gate);
         let source = files[file.as_str()];
         let tree = parse(work, source)?;
+        let verified = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let mut source_base = verified.to_owned();
+        if let Some(base) = inner_path_base {
+            let attrs = ModulePaths::of(work, tree.root_node(), source);
+            if attrs.opaque || attrs.paths.len() + usize::from(attrs.default) != 1 {
+                opaque = true;
+                continue;
+            }
+            if let Some(value) = attrs.paths.first() {
+                // In a separate module file the inner path names a virtual file, whose
+                // parent becomes the base for both conventional and attributed children.
+                let Some(path) = layout::relative_to(&base, value, verified) else {
+                    opaque = true;
+                    continue;
+                };
+                directory = path
+                    .rsplit_once('/')
+                    .map_or_else(String::new, |(dir, _)| format!("{dir}/"));
+                source_base = directory.trim_end_matches('/').to_owned();
+            }
+        }
         let mut nodes = vec![(tree.root_node(), directory, gate, 0)];
         while let Some((container, directory, scope, depth)) = nodes.pop() {
             if !work.visit_depth(depth) {
                 return None;
             }
-            for node in module_sites(work, container, source, file != lookup.origin)? {
+            // The root already compiles as itself. Reattaching an ancestor file would be circular.
+            let check_macros = !opaque && root != lookup.origin && file != lookup.origin;
+            let (modules, macro_attachment) = module_sites(work, container, source, check_macros)?;
+            opaque |= macro_attachment;
+            for node in modules {
                 let active = conditional(work, node, source, None).max(scope);
                 if active == Gate::Inactive {
-                    continue;
-                }
-                if node.kind() == "macro_invocation" {
-                    let statement = node
-                        .parent()
-                        .filter(|n| n.kind() == "expression_statement")
-                        .unwrap_or(node);
-                    opaque |= super::attached(work, statement, source, false) != Gate::Inactive;
                     continue;
                 }
                 let Some(scope) = node_module(work, &file, node, source) else {
@@ -561,9 +619,8 @@ fn attach(
                 } else {
                     active
                 };
-                let verified = file.rsplit_once('/').map_or("", |(dir, _)| dir);
                 let base = if container.kind() == "source_file" {
-                    verified
+                    source_base.as_str()
                 } else {
                     directory.trim_end_matches('/')
                 };
@@ -614,7 +671,13 @@ fn attach(
                         }
                     } else {
                         for path in paths.into_iter().filter(|p| files.contains_key(p.as_str())) {
-                            pending.push((path, module.clone(), child_dir.clone(), gate));
+                            pending.push((
+                                path,
+                                module.clone(),
+                                child_dir.clone(),
+                                gate,
+                                (!custom).then(|| base.to_owned()),
+                            ));
                         }
                     }
                 }
@@ -638,16 +701,16 @@ impl ModulePaths {
             default: true,
             opaque: false,
         };
-        for item in std::iter::successors(node.prev_named_sibling(), |n| n.prev_named_sibling())
-            .take_while(|n| {
-                work.visit()
-                    && matches!(
-                        n.kind(),
-                        "attribute_item" | "line_comment" | "block_comment"
-                    )
-            })
-            .filter(|n| n.kind() == "attribute_item")
-        {
+        let body = if node.kind() == "source_file" {
+            Some(node)
+        } else {
+            node.child_by_field_name("body")
+        };
+        let last_inner = body.and_then(|body| super::inner_attribute_nodes(work, body).last());
+        let inner = std::iter::successors(last_inner, |n| n.prev_named_sibling())
+            .take_while(|_| work.visit())
+            .filter(|n| n.kind() == "inner_attribute_item");
+        for item in inner.chain(super::outer_attribute_nodes(work, node)) {
             let Some(attr) = item.named_child(0) else {
                 out.opaque = true;
                 continue;

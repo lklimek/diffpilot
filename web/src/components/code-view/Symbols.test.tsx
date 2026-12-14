@@ -252,3 +252,49 @@ it("skips a whole non-call identifier before punctuation", () => {
   render(<SingleLine text={text} tokens={undefined} side="head" line={1} lookup={lookup} />);
   expect(screen.getAllByRole("button").map((el) => el.textContent)).toEqual(["r#run"]);
 });
+
+it.each([
+  [1, "parse::  <u8>()"],
+  [1, "parse:: /* type */ <u8>()"],
+  [1, "parse:: // generic arguments on next line"],
+  [42, 'tail"#; parse:: /* nested /* type */ */ <u8>()'],
+  [42, 'tail"#; parse::'],
+])("activates a generic call on line %i of %s", (line, text) => {
+  const lookup = vi.fn(async () => ({ precise: false, candidates: [] }));
+  render(<SingleLine text={text} tokens={undefined} side="head" line={line} lookup={lookup} />);
+  fireEvent.keyDown(screen.getByRole("button", { name: "Inspect parse" }), { key: "Enter" });
+  expect(lookup).toHaveBeenCalledWith("head", line, text.indexOf("parse"), false);
+});
+
+it.each([
+  ["// generic arguments", "::<u8>();"],
+  ['// quoted "argument"', "::<u8>();"],
+  ["/* generic arguments", "*/ ::<u8>();"],
+  ["/* outer /* nested */", "*/ ::<u8>();"],
+])("activates a partial-hunk call before %s and a next-line turbofish", (comment, next) => {
+  const lookup = vi.fn(async () => ({ precise: false, candidates: [] }));
+  const text = `tail"#; parse ${comment}`;
+  const rows = rustSymbolRows([{ side: "head", from: 42, lines: [text, next] }]);
+  render(
+    <>
+      {[text, next].map((line, i) => (
+        <SymbolText
+          key={i}
+          text={line}
+          lexical={rows.get(`head:${42 + i}`)}
+          tokens={undefined}
+          side="head"
+          line={42 + i}
+          lookup={lookup}
+        />
+      ))}
+    </>,
+  );
+  const word = screen.getByRole("button", { name: "Inspect parse" });
+  fireEvent.keyDown(word, { key: "Enter" });
+  fireEvent.click(word, { ctrlKey: true });
+  expect(lookup.mock.calls).toEqual([
+    ["head", 42, text.indexOf("parse"), false],
+    ["head", 42, text.indexOf("parse"), true],
+  ]);
+});

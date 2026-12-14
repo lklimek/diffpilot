@@ -935,6 +935,15 @@ pub enum SizeMark {
     Huge,
 }
 
+/// Ordered inclusive lower bounds for the display size of a pull request.
+pub const SIZE_MARKS: [(u64, SizeMark); 5] = [
+    (0, SizeMark::Tiny),
+    (150, SizeMark::Small),
+    (500, SizeMark::Medium),
+    (4000, SizeMark::Large),
+    (10_000, SizeMark::Huge),
+];
+
 /// A pull request's size mark with its evidence (a scan fact, not a score input).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ChangeSizeMark {

@@ -3,6 +3,7 @@
 #[derive(Clone, Debug, Default)]
 pub(super) struct Layout {
     pub(super) directory: String,
+    pub(super) modern_imports: bool,
     pub(super) roots: Vec<String>,
     pub(super) modules: std::collections::BTreeMap<String, Vec<String>>,
 }
@@ -120,6 +121,10 @@ fn auto(
         return Some(true);
     }
     // In the 2015 edition an explicit target disables this kind's automatic discovery.
+    package_modern(package, inherited_modern)
+}
+
+fn package_modern(package: &dyn toml_edit::TableLike, inherited_modern: bool) -> Option<bool> {
     match package.get("edition") {
         None => Some(false),
         Some(value) if crate::deps::inherits(value) => Some(inherited_modern),
@@ -134,41 +139,48 @@ pub(super) fn targets<'a>(
     source: &str,
     entries: impl Iterator<Item = &'a str>,
     inherited_modern: bool,
-) -> Option<Vec<String>> {
+) -> Option<Vec<(String, bool)>> {
     use std::collections::BTreeSet;
     let prefix = manifest.strip_suffix("Cargo.toml")?;
     let document = self::manifest(source)?;
     let package = document.get("package")?.as_table_like()?;
     let package_name = package.get("name")?.as_str()?;
+    let package_modern = package_modern(package, inherited_modern)?;
     let entries: Vec<_> = entries.filter_map(|p| p.strip_prefix(prefix)).collect();
     let mut roots = BTreeSet::new();
-    let mut add = |relative: &str| -> Option<()> {
+    let mut add = |relative: &str, edition: Option<&toml_edit::Item>| -> Option<()> {
         let directory = prefix.trim_end_matches('/');
         let path = relative_to(directory, relative, directory)?;
         if roots.len() >= 24 {
             return None;
         }
-        roots.insert(path);
+        let modern = match edition {
+            Some(edition) => modern_edition(edition.as_str()?)?,
+            None => package_modern,
+        };
+        roots.insert((path, modern));
         Some(())
     };
     match package.get("build") {
-        None => add("build.rs")?,
+        None => add("build.rs", None)?,
         Some(value) if value.as_bool() == Some(false) => {}
-        Some(value) if value.as_bool() == Some(true) => add("build.rs")?,
-        Some(value) => add(value.as_str()?)?,
+        Some(value) if value.as_bool() == Some(true) => add("build.rs", None)?,
+        Some(value) => add(value.as_str()?, None)?,
     }
     if let Some(lib) = document.get("lib") {
-        add(lib
-            .as_table_like()?
-            .get("path")
-            .map(|v| v.as_str())
-            .unwrap_or(Some("src/lib.rs"))?)?;
+        add(
+            lib.as_table_like()?
+                .get("path")
+                .map(|v| v.as_str())
+                .unwrap_or(Some("src/lib.rs"))?,
+            lib.get("edition"),
+        )?;
     } else if package
         .get("autolib")
         .map(|v| v.as_bool())
         .unwrap_or(Some(true))?
     {
-        add("src/lib.rs")?;
+        add("src/lib.rs", None)?;
     }
     for (kind, flag, directory) in KINDS {
         let table = document.get(kind);
@@ -184,14 +196,15 @@ pub(super) fn targets<'a>(
                 if !names.insert(name) || name.contains('/') {
                     return None;
                 }
+                let edition = target.get("edition");
                 if let Some(path) = target.get("path") {
-                    add(path.as_str()?)?;
+                    add(path.as_str()?, edition)?;
                 } else {
                     if kind == "bin" && name == package_name {
-                        add("src/main.rs")?;
+                        add("src/main.rs", edition)?;
                     }
-                    add(&format!("{directory}/{name}.rs"))?;
-                    add(&format!("{directory}/{name}/main.rs"))?;
+                    add(&format!("{directory}/{name}.rs"), edition)?;
+                    add(&format!("{directory}/{name}/main.rs"), edition)?;
                 }
             }
         }
@@ -199,7 +212,7 @@ pub(super) fn targets<'a>(
             continue;
         }
         if kind == "bin" && !names.contains(package_name) {
-            add("src/main.rs")?;
+            add("src/main.rs", None)?;
         }
         for relative in &entries {
             work.visit().then_some(())?;
@@ -220,7 +233,7 @@ pub(super) fn targets<'a>(
                 && !name.contains('/')
                 && !names.contains(name)
             {
-                add(relative)?;
+                add(relative, None)?;
             }
         }
     }

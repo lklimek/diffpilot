@@ -49,11 +49,41 @@ pub enum GithubError {
     },
 }
 
+/// Repository evidence from a GitHub PR head. Only an explicit null confirms unavailability.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Option<HeadRepo>")]
+pub enum HeadSource {
+    /// GitHub supplied a valid repository.
+    Available(RepoRef),
+    /// GitHub returned null for the source.
+    Unavailable,
+    /// The repository was omitted or its name was unusable.
+    #[default]
+    Unknown,
+}
+
+impl From<Option<HeadRepo>> for HeadSource {
+    fn from(value: Option<HeadRepo>) -> Self {
+        let Some(head) = value else {
+            return Self::Unavailable;
+        };
+        let repo = RepoRef {
+            owner: head.owner.login,
+            name: head.name,
+        };
+        if is_valid_repo(&repo) {
+            Self::Available(repo)
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 /// A pull request as fetched from GitHub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GithubPull {
-    /// Validated head repository from GitHub, absent if the fork was removed.
-    pub head_source: Option<RepoRef>,
+    /// Repository observation for the pinned head.
+    pub head_source: HeadSource,
     /// Additions plus deletions and changed files, from the same REST response when available.
     pub size: Option<(u64, u32)>,
     /// The pull request at its current head.
@@ -103,7 +133,8 @@ struct Account {
 #[derive(Deserialize)]
 struct PullSide {
     sha: String,
-    repo: Option<HeadRepo>,
+    #[serde(default)]
+    repo: HeadSource,
 }
 
 #[derive(Deserialize)]
@@ -248,14 +279,7 @@ pub async fn get_pull(
         });
     }
     Ok(GithubPull {
-        head_source: pull
-            .head
-            .repo
-            .map(|head| RepoRef {
-                owner: head.owner.login,
-                name: head.name,
-            })
-            .filter(is_valid_repo),
+        head_source: pull.head.repo,
         size: pull
             .additions
             .zip(pull.deletions)
@@ -439,6 +463,29 @@ mod tests {
                 name: name.to_owned(),
             },
             number,
+        }
+    }
+
+    #[test]
+    fn only_a_null_head_repository_confirms_unavailability() {
+        for (fields, expected) in [
+            (serde_json::json!({}), HeadSource::Unknown),
+            (serde_json::json!({"repo": null}), HeadSource::Unavailable),
+            (
+                serde_json::json!({"repo":{"owner":{"login":"bad/owner"},"name":"fork"}}),
+                HeadSource::Unknown,
+            ),
+            (
+                serde_json::json!({"repo":{"owner":{"login":"alice"},"name":"fork"}}),
+                HeadSource::Available(pr("alice", "fork", 1).repo),
+            ),
+        ] {
+            let mut input = fields;
+            input["sha"] = Value::String("a".repeat(40));
+            assert_eq!(
+                serde_json::from_value::<PullSide>(input).unwrap().repo,
+                expected
+            );
         }
     }
 

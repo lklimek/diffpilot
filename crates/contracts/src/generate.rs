@@ -506,6 +506,11 @@ fn typescript_types() -> Result<String, GenerateError> {
             out.push('\n');
         }
     }
+    let bounds = serde_json::to_string(&crate::api::dashboard::SIZE_MARKS)?;
+    let _ = writeln!(
+        out,
+        "\n/** Inclusive changed-line lower bounds for display size marks. */\nexport const SIZE_MARKS = {bounds} as const;"
+    );
     Ok(out)
 }
 

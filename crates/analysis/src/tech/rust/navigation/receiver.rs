@@ -69,5 +69,5 @@ pub(super) fn method_receiver(
         }
         _ => return None,
     };
-    Some((form, attached(work, first, s, false)))
+    Some((form, attached(work, first, s)))
 }

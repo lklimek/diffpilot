@@ -1044,7 +1044,7 @@ async fn assert_proof_contract(dir: &Path, sha: &CommitSha, ctx: &HybridCtx) {
     assert_eq!(cached.definitions.len(), 1);
 
     let mut vis_in = Visibility::default();
-    vis_in.head.insert("src/api.inc".into(), true);
+    vis_in.set(LineSide::Head, "src/api.inc", true);
     let resp_in = project_response(sha, None, &vis_in, LineSide::Head, cached.clone());
     assert!(resp_in.precise && resp_in.candidates.len() == 1 && resp_in.candidates[0].in_files);
 
@@ -1053,7 +1053,7 @@ async fn assert_proof_contract(dir: &Path, sha: &CommitSha, ctx: &HybridCtx) {
     assert!(resp_out.precise && resp_out.candidates.len() == 1 && !resp_out.candidates[0].in_files);
 
     let mut vis_hidden = Visibility::default();
-    vis_hidden.head.insert("src/api.inc".into(), false);
+    vis_hidden.set(LineSide::Head, "src/api.inc", false);
     let resp_hidden = project_response(sha, None, &vis_hidden, LineSide::Head, cached);
     assert!(!resp_hidden.precise && resp_hidden.candidates.is_empty());
 }

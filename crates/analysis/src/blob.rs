@@ -265,18 +265,7 @@ pub fn shallow_entries(
         return Ok(Some(Vec::new()));
     }
     let paths: Vec<_> = dirs.iter().map(|d| format!("{d}/")).collect();
-    let args: Vec<_> = [
-        "--literal-pathspecs",
-        "ls-tree",
-        "-z",
-        "--full-tree",
-        "--end-of-options",
-        &commit.0,
-        "--",
-    ]
-    .into_iter()
-    .chain(paths.iter().map(String::as_str))
-    .collect();
+    let args = ls_tree_args(commit, paths.iter().map(String::as_str));
     let mut over_limit = false;
     let result = read_git(
         OsStr::new("git"),
@@ -326,6 +315,21 @@ pub fn shallow_entries(
     if over_limit { Ok(None) } else { result }
 }
 
+fn ls_tree_args<'a>(commit: &'a CommitSha, paths: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        "--end-of-options",
+        &commit.0,
+        "--",
+    ]
+    .into_iter()
+    .chain(paths)
+    .collect()
+}
+
 /// Checks the pinned tree modes of paths already known to resolve to blobs. Directory requests can expand
 /// to many entries, so callers must only pass paths returned as blob content by [`read_blobs`].
 pub fn regular_blob_paths(
@@ -337,18 +341,7 @@ pub fn regular_blob_paths(
     let deadline = Instant::now() + timeout;
     let mut regular = HashSet::new();
     for batch in paths.chunks(64) {
-        let args: Vec<_> = [
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            "--full-tree",
-            "--end-of-options",
-            &commit.0,
-            "--",
-        ]
-        .into_iter()
-        .chain(batch.iter().copied())
-        .collect();
+        let args = ls_tree_args(commit, batch.iter().copied());
         read_git(
             OsStr::new("git"),
             repo,

@@ -159,14 +159,18 @@ async fn lifecycle_retry_updates_navigation_to_the_new_heads_fork() {
     let requests = w.state.db.pull_requests();
     let id = w.pr_id().await;
     assert!(!requests.lifecycle_needs_read(id).await.unwrap());
-    for (head, owner) in [(HEAD, None), (NEW_HEAD, Some("current-fork"))] {
+    // The retry observes a different origin, so the first head keeps its own fork.
+    for (head, owner) in [(HEAD, "old-fork"), (NEW_HEAD, "current-fork")] {
         let source = requests
             .head_source(DEFAULT_TENANT, id, &contracts::ids::CommitSha(head.into()))
             .await
             .unwrap();
         assert_eq!(
-            source.as_ref().map(|repo| repo.owner.as_str()),
-            owner,
+            source,
+            Some(contracts::common::RepoRef {
+                owner: owner.into(),
+                name: "node-client".into(),
+            }),
             "{head}"
         );
     }
