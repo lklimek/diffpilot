@@ -236,6 +236,14 @@ pub(super) fn pr(
         .nodes
         .iter()
         .filter(|comment| comment.body.trim() != "/self-reviewed")
+        // A bot update after approval must not bury a person's newer question.
+        .filter(|comment| {
+            approved_at.is_none()
+                || comment
+                    .author
+                    .as_ref()
+                    .is_some_and(|a| !is_bot_actor(rules, a))
+        })
         .max_by_key(|c| c.created_at);
     let last_author = last_comment.and_then(|c| c.author.as_ref());
     let awaiting_our_reply = !approved_at
@@ -613,6 +621,35 @@ mod tests {
         data["reviewRequests"]["nodes"] =
             serde_json::json!([{"requestedReviewer":{"__typename":"User","login":"alice"}}]);
         assert!(!read(&data).review_complete);
+    }
+
+    #[test]
+    fn automation_cannot_bury_a_follow_up_after_approval() {
+        let mut data = node();
+        data["author"]["login"] = "bob".into();
+        data["reviewRequests"]["totalCount"] = 0.into();
+        data["reviews"]["nodes"] =
+            serde_json::json!([review("alice", "User", "APPROVED", Some(HEAD))]);
+        let comment = |login: &str, kind: &str, body: &str, minute: u8| {
+            serde_json::json!({
+                "author":{"__typename":kind,"login":login}, "body":body,
+                "createdAt":format!("2026-11-22T18:{minute:02}:00Z")
+            })
+        };
+        data["comments"]["nodes"] = serde_json::json!([
+            comment("bob", "User", "One more question?", 1),
+            comment("ci", "Bot", "Build succeeded", 2),
+            comment("bob", "User", "/self-reviewed", 3)
+        ]);
+        let read = |data: &serde_json::Value| {
+            stored(&serde_json::from_value(data.clone()).expect("detail"))
+        };
+        assert!(!read(&data).review_complete);
+        data["comments"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(comment("alice", "User", "Looks good", 4));
+        assert!(read(&data).review_complete);
     }
 
     /// A GitHub App approver without the `[bot]` suffix keeps its Bot type in the facts, so its approval is not a

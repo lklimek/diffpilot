@@ -223,11 +223,11 @@ pub struct PrFacts {
     pub changes_requested_human_at: Option<Timestamp>,
     /// More reviews exist than were fetched.
     pub reviews_truncated: bool,
-    /// The last comment is a human's outside the scanned logins.
+    /// A human outside the scanned logins has the last word since any current-head approval.
     pub awaiting_our_reply: bool,
-    /// Author of the last comment.
+    /// Author of the last conversation comment, ignoring automation after approval.
     pub last_comment_author: Option<String>,
-    /// Time of the last comment.
+    /// Time of that conversation comment.
     pub last_comment_at: Option<Timestamp>,
     /// Ownership-policy verdict.
     pub owned_change: OwnedChange,

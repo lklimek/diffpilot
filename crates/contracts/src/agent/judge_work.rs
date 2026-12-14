@@ -113,7 +113,7 @@ pub struct JudgeFacts {
     pub human_change_request: bool,
     /// Unresolved review threads as a class: `0`, `1-2`, `3+`.
     pub unresolved_threads: Option<String>,
-    /// The last comment is a human's and awaits our reply.
+    /// The latest relevant human conversation still awaits our reply.
     pub awaiting_our_reply: bool,
     /// Base branch.
     pub base_branch: Option<String>,
