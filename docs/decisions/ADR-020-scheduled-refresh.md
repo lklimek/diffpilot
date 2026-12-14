@@ -41,9 +41,9 @@ sessions. A 06:00 run after a quiet weekend would find no pair.
 
 ## Addendum (2026-11-18, WP11-SCHED review; coordinator decision for the owner)
 - **Inactivity limit.** Each scheduled run rotates the refresh token, so its ~181-day expiry slides and the kept pair
-  would otherwise never lapse. The schedule keeps the pair only while the user signed in within the last
-  `SCHEDULE_PAIR_KEEP_DAYS` = 30 days (`users.updated_at`, set at sign-in and by a language change; a session lasts
-  at most 7 days from it, so the pair ends at most 30 days after the user was last seen). Past that the per-minute
+  would otherwise never lapse. Without a live session, an enabled schedule with a time zone keeps the pair
+  for at most `SCHEDULE_PAIR_KEEP_DAYS` = 30 days from `users.updated_at`. Signing in and saving the LLM
+  language both reset this clock. Scheduled runs do not reset it. Past that limit the per-minute
   sweep deletes the pair, the next scheduled run records `needs_sign_in` ("Sign in again to keep the daily refresh
   running") and nothing runs until a sign-in. No migration: the bound is derived from the existing column.
 - **Failure isolation.** A user whose run fails on the server (database error, panic, unreadable settings row) is

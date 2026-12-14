@@ -823,7 +823,7 @@ impl<T: TokenSource> WorkClient<T> {
         .await
     }
 
-    /// Issue facts, with a null issue in a visible repository treated as absent.
+    /// Q9 reads ranked issue facts in batches of ten. A null issue in a visible repository is absent.
     pub(crate) async fn issues<V>(
         &self,
         issues: &[ItemRef],
@@ -875,7 +875,7 @@ impl<T: TokenSource> WorkClient<T> {
         Ok(fetched)
     }
 
-    /// Milestones of issues (Q9), fifty per query; `None` for an issue without one.
+    /// Legacy milestone-only lookup, fifty issues per query. The scanner uses `issues`.
     pub async fn issue_milestones(
         &self,
         issues: &[ItemRef],

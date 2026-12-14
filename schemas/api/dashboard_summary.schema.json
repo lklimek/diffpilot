@@ -875,7 +875,7 @@
           "minimum": 0
         },
         "not_judged": {
-          "description": "Items in the group \"Not judged yet\" (score state `unjudged`; also counted in their tier).",
+          "description": "Items with score state `unjudged`, also counted in their tier. Use `StatusCounts.not_judged` for the group including language requests.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0

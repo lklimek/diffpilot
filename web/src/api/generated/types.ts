@@ -4746,7 +4746,7 @@ p2: number,
  */
 p3: number,
 /**
- * Items in the group "Not judged yet" (score state `unjudged`; also counted in their tier).
+ * Items with score state `unjudged`, also counted in their tier. Use `StatusCounts.not_judged` for the group including language requests.
  */
 not_judged: number, };
 

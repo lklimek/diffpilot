@@ -21,10 +21,10 @@ Review module (v1, `/review`, `/analyses/{id}`):
 Dashboard module (v1.1, `/`):
 - "My work": the user's PRs, issues and optional MemCan TODOs, ranked P0 to P3 by a computed score with visible
   components, and pull-request throughput charts. Read-only towards GitHub and MemCan (ADR-016, ADR-017).
-- LLM ranking by `judge_work` jobs, which need no checkout or session; judgements are reused for unchanged items; caps
-  of 48 items per refresh and 120 per user and day (ADR-017, ADR-018).
+- `judge_work` ranking jobs need no checkout or session. Unchanged items can reuse verified answers.
+  Scans can send 48 items per refresh and 120 per user and day (ADR-017, ADR-018).
 - Daily scheduled refresh, default 06:00 in the user's zone, with catch-up and `needs_sign_in`; the server keeps the
-  encrypted GitHub token pair up to 30 days after the last sign-in (ADR-020).
+  encrypted GitHub token pair for up to 30 days after the latest sign-in or LLM language save (ADR-020).
 - Personal access tokens (`srp_...`, read-only) for agents; routes in `docs/contracts/agent-api.md` (ADR-019).
 - Settings gained Dashboard, Access tokens and the dashboard ranking effort; Ask effort sits beside the model choice.
 

@@ -191,13 +191,42 @@ enum BatchEnd {
 
 type Claims = HashMap<String, AssessmentClaim>;
 
+/// The catalogue observation used by this prompt, independent of the PR or issue read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogueProof {
+    Reader(super::score::SourceObservation),
+    Public { repository: i64, floor: i64 },
+}
+
+impl CatalogueProof {
+    fn for_item(source: input::Source<'_>, item: &JudgeItem) -> Option<Self> {
+        let catalogue = match source {
+            input::Source::Pr(pr) if item.facts.release_context.is_some() => {
+                &pr.facts.milestone_context
+            }
+            input::Source::Issue(issue) => &issue.facts.milestone_context,
+            _ => return None,
+        };
+        if catalogue.public_repository_id.is_none() {
+            return catalogue.reader_access.map(Self::Reader);
+        }
+        let (repository, floor) = catalogue.public_proof()?;
+        (item.facts.release_context.is_some() || item.facts.milestone.is_some())
+            .then_some(Self::Public { repository, floor })
+    }
+
+    fn expired(self, now: Timestamp) -> bool {
+        matches!(self, Self::Reader(proof) if shared::expires_at(proof.observed_at) <= now)
+    }
+}
+
 /// An item queued for judgement.
 #[derive(Clone, Debug)]
 struct Queued {
     /// Snapshot floor and denial markers that belong to this exact queued payload.
     source: (i64, Vec<String>),
     scan_expires_at: Option<Timestamp>,
-    catalogue: Option<super::score::SourceObservation>,
+    catalogue: Option<CatalogueProof>,
     todos: Vec<db::repo::dashboard::TodoSource>,
     neutral: Option<shared::Neutral>,
     force: bool,
@@ -209,6 +238,11 @@ struct Queued {
     requested: bool,
     /// Provisional points within a priority group.
     points: f64,
+}
+
+enum LookupStage {
+    BeforeSelection,
+    Selected,
 }
 
 #[derive(PartialEq)]
@@ -273,8 +307,8 @@ async fn rank(state: AppState, run: RankRun) {
 /// A repair can move to a new batch or a rebuilt queue while the payer waits.
 struct Repair {
     generation: u32,
-    /// Keep a reader's catalogue bound to the exact input that required it.
-    catalogue: Option<(super::score::SourceObservation, String)>,
+    /// Keep the original catalogue proof bound to the exact input that required it.
+    catalogue: Option<(CatalogueProof, String)>,
 }
 
 /// One ranking attempt in progress.
@@ -288,7 +322,8 @@ struct Ranking<'a> {
     language: LlmLanguage,
     /// Never-judged items left behind by the caps.
     left_provisional_keys: Vec<ItemKey>,
-    bulk_rejudge_keys: Vec<ItemKey>,
+    /// Selected replacements still awaiting a judgement, bound to their original inputs.
+    bulk_rejudges: std::collections::BTreeMap<ItemKey, String>,
     /// Fallback results for private answers rejected in this attempt stay with the payer.
     reader_only: HashMap<ItemKey, Option<TargetProof>>,
     repairs: HashMap<ItemKey, Repair>,
@@ -310,7 +345,7 @@ impl<'a> Ranking<'a> {
             zone: TimeZone::UTC,
             language: LlmLanguage::En,
             left_provisional_keys: Vec::new(),
-            bulk_rejudge_keys: Vec::new(),
+            bulk_rejudges: Default::default(),
             reader_only: HashMap::new(),
             repairs: HashMap::new(),
             private_access: Default::default(),
@@ -421,7 +456,7 @@ impl<'a> Ranking<'a> {
                 if let Some((proof, fingerprint)) =
                     self.repairs.get(key).and_then(|r| r.catalogue.as_ref())
                     && (Some(*proof) != q.catalogue
-                        || shared::expires_at(proof.observed_at) <= now
+                        || proof.expired(now)
                         || *fingerprint != q.fingerprint)
                 {
                     self.reader_only.insert(key.clone(), None);
@@ -524,7 +559,9 @@ impl<'a> Ranking<'a> {
     ) -> Result<Option<End>, RankError> {
         let (tenant, user) = self.scope();
         let dashboard = self.state.db.dashboard();
-        let queue = self.reuse_shared(queue).await?;
+        let queue = self
+            .reuse_shared(queue, LookupStage::BeforeSelection)
+            .await?;
         let sent = dashboard
             .sent_totals(
                 tenant,
@@ -547,7 +584,8 @@ impl<'a> Ranking<'a> {
                 return false;
             }
             bulk_room -= 1;
-            self.bulk_rejudge_keys.push(q.item.key.clone());
+            self.bulk_rejudges
+                .insert(q.item.key.clone(), q.fingerprint.clone());
             true
         });
         let take = queue.len().min(room);
@@ -567,13 +605,21 @@ impl<'a> Ranking<'a> {
         while !queue.is_empty() {
             let (selected, mut claims) = self.next_batch(&mut queue).await?;
             // Another payer may have published between our first lookup and acquiring this batch.
-            let before = selected.len();
-            let selected = self.reuse_shared(selected).await?;
-            // A hit after the wait did not consume its reserved place in the admission window.
-            let free = (before - selected.len()).min(deferred.len());
+            // next_batch groups equal generations. Only an actual hit before the first
+            // send frees capacity. A stale observation still needs its slot on rebuild.
+            let unpaid = self.generation(&selected[0]) == 0;
+            let reused = self.counts.reused;
+            let selected = self.reuse_shared(selected, LookupStage::Selected).await?;
+            let free = if unpaid {
+                usize::try_from(self.counts.reused - reused).unwrap_or_default()
+            } else {
+                0
+            }
+            .min(deferred.len());
             for next in deferred.drain(..free) {
                 if !next.requested && !next.new {
-                    self.bulk_rejudge_keys.push(next.item.key.clone());
+                    self.bulk_rejudges
+                        .insert(next.item.key.clone(), next.fingerprint.clone());
                 }
                 queue.push(next);
             }
@@ -716,7 +762,7 @@ impl<'a> Ranking<'a> {
             generation,
             denied,
         );
-        access.public = shared::public_observations(snapshot);
+        access.public = shared::public_observations(snapshot, candidates);
         Ok(access)
     }
 
@@ -791,7 +837,7 @@ impl<'a> Ranking<'a> {
             && (queued.neutral.is_none() || self.reserved_pull(queued).is_some())
             && queued
                 .catalogue
-                .is_none_or(|p| shared::expires_at(p.observed_at) > self.state.dashboard.now())
+                .is_none_or(|p| !p.expired(self.state.dashboard.now()))
             && !self.withheld(key)
             && (!self.private_access.requires_reader(key)
                 || self.reader_only.contains_key(key)
@@ -801,7 +847,11 @@ impl<'a> Ranking<'a> {
                         .is_some_and(|at| self.state.dashboard.now() < at)))
     }
 
-    async fn reuse_shared(&mut self, mut queue: Vec<Queued>) -> Result<Vec<Queued>, RankError> {
+    async fn reuse_shared(
+        &mut self,
+        mut queue: Vec<Queued>,
+        stage: LookupStage,
+    ) -> Result<Vec<Queued>, RankError> {
         let (tenant, _) = self.scope();
         let now = self.state.dashboard.now();
         let keys: Vec<_> = queue
@@ -840,7 +890,13 @@ impl<'a> Ranking<'a> {
                     shared::matches_public_sources(&self.private_access.public, &r.version.public)
                 })
             });
-            queue.retain(|q| self.private_access.matches(q));
+            queue.retain_mut(|q| {
+                if matches!(stage, LookupStage::BeforeSelection) {
+                    self.private_access
+                        .renew_observation(q, self.generation(q) == 0);
+                }
+                self.private_access.matches(q)
+            });
             let requested = queue
                 .iter()
                 .filter(|q| (q.requested && !q.force) || unknown.contains(&q.item.key))
@@ -1061,6 +1117,10 @@ impl<'a> Ranking<'a> {
         rejudge_outdated: bool,
     ) -> (Vec<Queued>, u32) {
         let rules = ScoreRules::new(&snapshot.own_login, &snapshot.settings);
+        // A renewed source may eject an admitted replacement from the inner queue.
+        // Consume its admission once. rank_queue rechecks access and both caps before
+        // recording the replacements that are still eligible on this drain.
+        let admitted = std::mem::take(&mut self.bulk_rejudges);
         let mut queue = Vec::new();
         let mut reused = 0;
         for candidate in candidates.iter().filter(|c| c.asked()) {
@@ -1097,7 +1157,15 @@ impl<'a> Ranking<'a> {
                 reused += 1;
                 continue;
             }
-            if body.is_some() && !requested && !rejudge_outdated && !localization {
+            let fingerprint = candidate
+                .neutral
+                .as_ref()
+                .map_or_else(|| candidate.fingerprint.clone(), |n| n.fingerprint());
+            if body.is_some()
+                && !requested
+                && !rejudge_outdated
+                && admitted.get(&candidate.item.key) != Some(&fingerprint)
+            {
                 continue;
             }
             let inherited = record
@@ -1129,17 +1197,8 @@ impl<'a> Ranking<'a> {
                 )
                 .cloned()
                 .collect();
-            let catalogue = match candidate.source {
-                input::Source::Pr(pr) if item.facts.release_context.is_some() => {
-                    &pr.facts.milestone_context
-                }
-                input::Source::Issue(issue) => &issue.facts.milestone_context,
-                _ => &Default::default(),
-            };
             queue.push(Queued {
-                catalogue: catalogue
-                    .reader_access
-                    .filter(|_| catalogue.public_repository_id.is_none()),
+                catalogue: CatalogueProof::for_item(candidate.source, &item),
                 scan_expires_at: self.private_access.scan_expiry(&item.key),
                 source: (
                     self.private_access.floor(&item.key),
@@ -1147,10 +1206,7 @@ impl<'a> Ranking<'a> {
                 ),
                 todos,
                 item,
-                fingerprint: candidate
-                    .neutral
-                    .as_ref()
-                    .map_or_else(|| candidate.fingerprint.clone(), |n| n.fingerprint()),
+                fingerprint,
                 neutral: candidate.neutral.clone(),
                 force: body.is_some() && !localization,
                 new: body.is_none(),
@@ -1294,7 +1350,12 @@ impl<'a> Ranking<'a> {
         let mut expires_at = None;
         for q in items {
             let key = &q.item.key;
-            if let Some(catalogue) = q.catalogue {
+            if let Some(CatalogueProof::Public { repository, floor }) = q.catalogue {
+                markers.entry(floor).or_insert_with(Vec::new).extend(
+                    db::repo::dashboard::PrivateSource::public_catalogue_markers(repository),
+                );
+            }
+            if let Some(CatalogueProof::Reader(catalogue)) = q.catalogue {
                 expires_at = expires_at
                     .into_iter()
                     .chain(Some(shared::expires_at(catalogue.observed_at)))
@@ -1733,10 +1794,10 @@ impl<'a> Ranking<'a> {
                 shared_answers.clear();
             }
         }
-        let before = self.bulk_rejudge_keys.len();
-        self.bulk_rejudge_keys
-            .retain(|key| !judgements.iter().any(|j| &j.item_key == key));
-        let progress = if self.bulk_rejudge_keys.len() < before {
+        let before = self.bulk_rejudges.len();
+        self.bulk_rejudges
+            .retain(|key, _| !judgements.iter().any(|j| &j.item_key == key));
+        let progress = if self.bulk_rejudges.len() < before {
             let (tenant, user) = self.scope();
             let mut record = self
                 .state
@@ -1744,10 +1805,7 @@ impl<'a> Ranking<'a> {
                 .dashboard()
                 .refresh(tenant, user, self.run.refresh_id)
                 .await?;
-            record
-                .progress
-                .bulk_rejudge_keys
-                .clone_from(&self.bulk_rejudge_keys);
+            record.progress.bulk_rejudge_keys = self.bulk_rejudges.keys().cloned().collect();
             Some((record.progress, record.log))
         } else {
             None
@@ -1830,9 +1888,7 @@ impl<'a> Ranking<'a> {
         progress
             .left_provisional_keys
             .clone_from(&self.left_provisional_keys);
-        progress
-            .bulk_rejudge_keys
-            .clone_from(&self.bulk_rejudge_keys);
+        progress.bulk_rejudge_keys = self.bulk_rejudges.keys().cloned().collect();
         if !progress.steps.iter().any(|s| s.key == ScanStepKey::Ranking) {
             progress.steps.push(ScanStep {
                 key: ScanStepKey::Ranking,
@@ -1967,15 +2023,27 @@ async fn judgements(
         .filter(|c| c.asked())
         .map(|c| (&c.item.key, c))
         .collect();
+    project_judgements(state, scope, snapshot, language, &candidates, &asked).await
+}
+
+/// Apply the same reader, language and source checks to the work list and the usage count.
+async fn project_judgements(
+    state: &AppState,
+    scope: &Scope,
+    snapshot: &Snapshot,
+    language: LlmLanguage,
+    candidates: &[Candidate<'_>],
+    asked: &HashMap<&ItemKey, &Candidate<'_>>,
+) -> Result<HashMap<ItemKey, ItemJudgement>, DbError> {
     let keys: Vec<ItemKey> = asked.keys().map(|key| (*key).clone()).collect();
     let stored = state
         .db
         .dashboard()
         .judgements(&scope.tenant_id, &scope.user_id, &keys)
         .await?;
-    let observed = shared::public_observations(snapshot);
+    let observed = shared::public_observations(snapshot, candidates);
     let invalid =
-        shared::invalid_imports(state, scope, &candidates, &stored, &observed, None).await?;
+        shared::invalid_imports(state, scope, candidates, &stored, &observed, None).await?;
     let mut applying = HashMap::new();
     let family_keys: Vec<_> = asked
         .values()
@@ -2005,7 +2073,7 @@ async fn judgements(
         })
         .map(|r| (r.item_key.clone(), r))
         .collect();
-    for (&key, c) in &asked {
+    for (&key, c) in asked {
         if let Some(n) = &c.neutral
             && stored
                 .get(key)
@@ -2135,7 +2203,7 @@ pub(super) async fn request_rejudge(
         .await?
         .into_iter()
         .next();
-    let observed = shared::public_observations(&snapshot);
+    let observed = shared::public_observations(&snapshot, &candidates);
     let admission = shared::invalid_imports(
         state,
         scope,
@@ -2377,39 +2445,22 @@ pub(crate) async fn capped_count(
     let capped_candidates: HashMap<_, _> = candidates
         .iter()
         .filter(|candidate| candidate.asked() && capped.contains(&candidate.item.key))
-        .map(|c| (c.item.key.clone(), c))
+        .map(|c| (&c.item.key, c))
         .collect();
-    let keys: Vec<_> = capped_candidates.keys().cloned().collect();
-    let mut judged = state.db.dashboard().judgements(tenant, user, &keys).await?;
-    let invalid = shared::invalid_imports(
+    let scope = Scope {
+        tenant_id: tenant.into(),
+        user_id: user.into(),
+    };
+    let judged = project_judgements(
         state,
-        &Scope {
-            tenant_id: tenant.into(),
-            user_id: user.into(),
-        },
+        &scope,
+        &snapshot,
+        language,
         &candidates,
-        &judged,
-        &shared::public_observations(&snapshot),
-        None,
+        &capped_candidates,
     )
     .await?;
-    judged.retain(|row| {
-        capped_candidates.get(&row.item_key).is_some_and(|c| {
-            shared::usable_record_at(
-                c,
-                row,
-                invalid.verified_repository(&row.item_key, state.dashboard.now()),
-            )
-        })
-    });
-    Ok(count(
-        keys.len().saturating_sub(
-            judged
-                .iter()
-                .filter(|r| !invalid.affected.contains(&r.item_key) && body_of(r).is_some())
-                .count(),
-        ),
-    ))
+    Ok(count(capped_candidates.len().saturating_sub(judged.len())))
 }
 
 /// Deletes judgements not seen for [`JUDGEMENT_RETENTION_DAYS`]; a failure only delays it to the next ranking.

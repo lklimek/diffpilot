@@ -123,8 +123,13 @@ pub enum PrivateSource {
 impl PrivateSource {
     /// All permissions needed to use a reader's release and milestone catalogue.
     pub fn catalogue_markers(repository: i64) -> [String; 3] {
+        let [repo, catalogue] = Self::public_catalogue_markers(repository);
+        [Self::SignIn.marker(), repo, catalogue]
+    }
+
+    /// Sources that can revoke a public catalogue independently of the reader's sign-in.
+    pub fn public_catalogue_markers(repository: i64) -> [String; 2] {
         [
-            Self::SignIn.marker(),
             Self::Repository(repository).marker(),
             Self::Catalogue(repository).marker(),
         ]
@@ -180,6 +185,9 @@ pub struct Publication {
 pub struct PublicProof {
     /// Denial generation captured before the GitHub read.
     pub generation: i64,
+    /// Original catalogue floor, present only for a prompt containing public catalogue facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogue_generation: Option<i64>,
     /// Source as observed by the reader.
     pub source: PublicSource,
 }
@@ -194,15 +202,25 @@ pub struct PublicSource {
 }
 
 impl PublicProof {
-    /// Canonical item and immutable repository/pull markers for a verified source.
-    pub fn markers(self, key: &ItemKey) -> Vec<String> {
+    /// All denial floors must originate from a nonnegative reader generation.
+    pub fn valid_generations(self) -> bool {
+        self.generation >= 0 && self.catalogue_generation.is_none_or(|floor| floor >= 0)
+    }
+
+    /// Source markers grouped by the read that supplied their evidence.
+    pub fn marker_groups(self, key: &ItemKey) -> impl Iterator<Item = (i64, Vec<String>)> {
         let mut keys = vec![key.as_str().to_owned()];
         if let contracts::api::dashboard::ItemTarget::PullRequest { number, .. } = key.target() {
             let id = self.source.repository;
             keys.push(PrivateSource::Repository(id).marker());
             keys.push(PrivateSource::Pull(id, number).marker());
         }
-        keys
+        std::iter::once((self.generation, keys)).chain(self.catalogue_generation.map(|floor| {
+            (
+                floor,
+                PrivateSource::public_catalogue_markers(self.source.repository).into(),
+            )
+        }))
     }
 }
 
@@ -243,11 +261,10 @@ impl PublicAnswer {
             {
                 return None;
             }
-            let proof = observed(key).filter(|p| p.source == source && p.generation >= 0)?;
-            groups
-                .entry(proof.generation)
-                .or_default()
-                .extend(proof.markers(key));
+            let proof = observed(key).filter(|p| p.source == source && p.valid_generations())?;
+            for (floor, markers) in proof.marker_groups(key) {
+                groups.entry(floor).or_default().extend(markers);
+            }
             proofs.insert(key.clone(), proof);
         }
         Some((proofs, groups))

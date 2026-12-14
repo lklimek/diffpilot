@@ -176,17 +176,17 @@ impl Bindings {
     }
 
     fn deny(&self, id: i64, number: Option<u32>, out: &mut BTreeSet<String>) {
-        let Some(prs) = self.keys.get(&id) else {
-            return;
-        };
+        let prs = self.keys.get(&id);
         if let Some(n) = number {
-            if let Some(keys) = prs.get(&n) {
-                out.insert(PrivateSource::Pull(id, n).marker());
+            out.insert(PrivateSource::Pull(id, n).marker());
+            if let Some(keys) = prs.and_then(|prs| prs.get(&n)) {
                 out.extend(keys.iter().map(|key| key.as_str().to_owned()));
             }
         } else {
             out.insert(PrivateSource::Repository(id).marker());
-            out.extend(prs.values().flatten().map(|key| key.as_str().to_owned()));
+            if let Some(prs) = prs {
+                out.extend(prs.values().flatten().map(|key| key.as_str().to_owned()));
+            }
         }
     }
     fn terminal_pull(
@@ -418,10 +418,12 @@ impl Bindings {
             } else {
                 number
             };
-            let bound = expected.filter(|id| {
-                self.keys
-                    .get(id)
-                    .is_some_and(|prs| denied_number.is_none_or(|n| prs.contains_key(&n)))
+            let bound = signed.filter(|id| *id > 0).or_else(|| {
+                expected.filter(|id| {
+                    self.keys
+                        .get(id)
+                        .is_some_and(|prs| denied_number.is_none_or(|n| prs.contains_key(&n)))
+                })
             });
             if let Some(id) = bound {
                 self.deny(id, denied_number, &mut receipt.denied);
@@ -1060,6 +1062,116 @@ mod tests {
                     .await
                     .unwrap()
                     .contains("github:42#2")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_denials_follow_the_credential_across_memberships() {
+        let db = Db::in_memory().await.unwrap();
+        let tenant = db::repo::DEFAULT_TENANT;
+        db::repo::analyses::testing::seed_tenant(&db, "second")
+            .await
+            .unwrap();
+        for (membership, user, id) in [
+            (tenant, "alice", 7),
+            ("second", "alice", 7),
+            ("second", "bob", 8),
+        ] {
+            db::repo::tenants::testing::allow_login(&db, membership, user, id)
+                .await
+                .unwrap();
+            db.users()
+                .upsert_member(
+                    membership,
+                    user,
+                    &db::repo::users::GithubProfile {
+                        github_id: id,
+                        login: user.into(),
+                        name: None,
+                        avatar_url: None,
+                    },
+                    contracts::time::Timestamp::now(),
+                )
+                .await
+                .unwrap();
+        }
+        let target = ItemRef::new("acme", "wallet", 2).unwrap();
+        let reader = ReaderAccess::new(
+            db.clone(),
+            tenant,
+            "alice",
+            [(
+                ItemRef::new("acme", "unrelated", 1).unwrap(),
+                Some(99),
+                Some("PRIVATE"),
+            )]
+            .into_iter(),
+            [(target.clone(), 42)].into_iter(),
+        );
+        let sibling = ItemRef::new("acme", "wallet", 3).unwrap();
+        let other_reader = ReaderAccess::new(
+            db.clone(),
+            "second",
+            "alice",
+            [(sibling.clone(), Some(42), Some("PRIVATE"))].into_iter(),
+            std::iter::empty(),
+        );
+        let sibling_key = sibling.pr_key().unwrap();
+        let (binding, _) = other_reader.scan_evidence(&sibling, &sibling_key);
+        let repository = binding.unwrap().repository_id;
+        let observe = |value| {
+            let field = Field::pull_with_parent(
+                &target.repo,
+                target.number,
+                "nameWithOwner fullDatabaseId visibility isPrivate ",
+                "number",
+            );
+            let data = QueryData {
+                fields: [("a0".into(), value)].into_iter().collect(),
+                errors: vec![],
+            };
+            reader.received(reader.tick(), None, &[field], &data)
+        };
+        assert!(observe(json!({})).is_none());
+        assert!(observe(json!({"nameWithOwner":"acme/wallet","fullDatabaseId":88,"visibility":"PRIVATE","isPrivate":true,"pullRequest":null})).is_none());
+        for (value, marker) in [
+            (json!({"pullRequest":null}), PrivateSource::Pull(42, 2)),
+            (Value::Null, PrivateSource::Repository(42)),
+        ] {
+            let floor = reader.generation().await.unwrap();
+            observe(value)
+                .expect("signed denial")
+                .await
+                .unwrap()
+                .unwrap();
+            let markers = db
+                .dashboard()
+                .denied_since("second", "alice", floor)
+                .await
+                .unwrap();
+            assert_eq!(markers, [marker.marker()].into());
+            let mut required = db::repo::dashboard::GithubProofFloors::default();
+            required.require(
+                floor,
+                [
+                    sibling_key.to_string(),
+                    PrivateSource::Repository(repository).marker(),
+                    PrivateSource::Pull(repository, sibling.number).marker(),
+                ],
+            );
+            let revoked = db
+                .dashboard()
+                .github_denial_versions(&other_reader.user, &required)
+                .await
+                .unwrap();
+            assert_eq!(!revoked.is_empty(), marker == PrivateSource::Repository(42));
+            assert!(
+                db.dashboard()
+                    .denied_since("second", "bob", floor)
+                    .await
+                    .unwrap()
+                    .is_empty()
             );
         }
     }

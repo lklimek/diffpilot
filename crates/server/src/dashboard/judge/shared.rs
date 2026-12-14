@@ -39,7 +39,14 @@ pub(super) struct Neutral {
     pub(super) public_source: Option<PublicSource>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn digest(item: &JudgeItem, node: Option<&str>) -> Result<[u8; 32], serde_json::Error> {
+    #[cfg(test)]
+    DIGEST_CALLS.set(DIGEST_CALLS.get() + 1);
     Ok(Sha256::digest(serde_json::to_vec(&(node, item))?).into())
 }
 
@@ -256,7 +263,27 @@ impl InvalidImports {
     }
 }
 
-pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
+pub(super) fn public_observations(
+    snapshot: &Snapshot,
+    candidates: &[Candidate<'_>],
+) -> PublicObservations {
+    // Reuse only the exact snapshot row. A matching PR key alone cannot attest its contents.
+    let prepared: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let Source::Pr(pr) = candidate.source else {
+                return None;
+            };
+            let neutral = candidate.neutral.as_ref()?;
+            Some((
+                std::ptr::from_ref(pr),
+                (
+                    neutral.public_source?,
+                    neutral.item.facts.release_context.is_some(),
+                ),
+            ))
+        })
+        .collect();
     let rules = super::ScoreRules::new(&snapshot.own_login, &snapshot.settings);
     snapshot
         .pull_requests
@@ -269,23 +296,38 @@ pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
                     *id > 0 && pr.confirmed_public && !pr.private && !pr.auto_judge_blocked
                 })
                 .and_then(|repository| {
-                    let scored = crate::dashboard::score::score_pr(
-                        &rules,
-                        &pr.facts,
-                        None,
-                        snapshot.scanned_at,
-                    )
-                    .ok()?;
-                    let release = input::release_context(&scored, &pr.facts.milestone_context);
-                    if release.is_some()
-                        && pr.facts.milestone_context.public_repository_id != Some(repository)
-                    {
-                        return None;
-                    }
-                    let node = pr.node_id.as_deref().filter(|id| !id.is_empty())?;
-                    let facts = digest(&input::neutral_pr(pr, &key, release), Some(node)).ok()?;
+                    let (source, uses_catalogue) = match prepared.get(&std::ptr::from_ref(pr)) {
+                        Some(&prepared) => prepared,
+                        None => {
+                            // Waiting PRs and snapshot-only callers have no prepared item.
+                            let node = pr.node_id.as_deref().filter(|id| !id.is_empty())?;
+                            let scored = crate::dashboard::score::score_pr(
+                                &rules,
+                                &pr.facts,
+                                None,
+                                snapshot.scanned_at,
+                            )
+                            .ok()?;
+                            let release =
+                                input::release_context(&scored, &pr.facts.milestone_context);
+                            let uses_catalogue = release.is_some();
+                            let facts =
+                                digest(&input::neutral_pr(pr, &key, release), Some(node)).ok()?;
+                            (PublicSource { repository, facts }, uses_catalogue)
+                        }
+                    };
+                    let catalogue_generation = if uses_catalogue {
+                        let (id, floor) = pr.facts.milestone_context.public_proof()?;
+                        if id != repository {
+                            return None;
+                        }
+                        Some(floor)
+                    } else {
+                        None
+                    };
                     Some(PublicProof {
-                        source: PublicSource { repository, facts },
+                        catalogue_generation,
+                        source,
                         generation: snapshot.private_generation.unwrap_or(0),
                     })
                 });
@@ -299,9 +341,10 @@ pub(super) fn matches_public_sources(
     sources: &BTreeMap<ItemKey, PublicProof>,
 ) -> bool {
     sources.iter().all(|(key, proof)| {
-        observed
-            .get(key)
-            .is_some_and(|p| p.is_some_and(|p| p.source == proof.source))
+        observed.get(key).copied().flatten().is_some_and(|p| {
+            p.source == proof.source
+                && p.catalogue_generation.is_some() == proof.catalogue_generation.is_some()
+        })
     })
 }
 
@@ -351,7 +394,7 @@ pub(super) async fn invalid_imports(
             .and_then(|v| BTreeMap::<ItemKey, PublicProof>::deserialize(v).ok());
         if let Some(proof) = proof.filter(|sources| {
             sources.len() <= super::MAX_ITEMS
-                && sources.values().all(|proof| proof.generation >= 0)
+                && sources.values().all(|proof| proof.valid_generations())
                 && sources.contains_key(&row.item_key)
                 && matches_public_sources(observed, sources)
         }) {
@@ -370,7 +413,9 @@ pub(super) async fn invalid_imports(
     }
     for (_, sources) in &public {
         for (key, proof) in sources {
-            required.require(proof.generation, proof.markers(key));
+            for (floor, markers) in proof.marker_groups(key) {
+                required.require(floor, markers);
+            }
         }
     }
     let mut payer_access = None;
@@ -410,11 +455,11 @@ pub(super) async fn invalid_imports(
     }
     for (key, sources) in public {
         for (source, proof) in sources {
-            if proof
-                .markers(&source)
-                .iter()
-                .any(|m| versions.get(m).is_some_and(|g| *g > proof.generation))
-            {
+            if proof.marker_groups(&source).any(|(floor, markers)| {
+                markers
+                    .iter()
+                    .any(|m| versions.get(m).is_some_and(|g| *g > floor))
+            }) {
                 invalid.affected.insert(key.clone());
                 if &source == key {
                     invalid.denied_targets.insert(key.clone());
@@ -478,6 +523,7 @@ pub(super) struct PrivateAccess {
 }
 
 struct PaidTarget {
+    catalogue: Option<super::CatalogueProof>,
     issue_generation: Option<i64>,
     family: String,
     binding: Option<i64>,
@@ -600,6 +646,7 @@ impl PrivateAccess {
                 access.targets.insert(
                     key.clone(),
                     PaidTarget {
+                        catalogue: super::CatalogueProof::for_item(c.source, &c.item),
                         issue_generation: proof.map(|p| p.generation),
                         family: c.fingerprint.clone(),
                         binding: proof.map(|p| p.repository_id),
@@ -649,6 +696,7 @@ impl PrivateAccess {
             access.targets.insert(
                 key.clone(),
                 PaidTarget {
+                    catalogue: super::CatalogueProof::for_item(c.source, &n.item),
                     issue_generation: None,
                     family: n.family.clone(),
                     binding: id,
@@ -764,6 +812,35 @@ impl PrivateAccess {
         self.todos.get(&id).map(|(task, _)| task)
     }
 
+    /// Before selection a new observation can arrive during lookup. Keep the original
+    /// inputs and markers for matches() to verify, including any paid catalogue proof.
+    pub fn renew_observation(&self, queued: &mut super::Queued, unpaid: bool) {
+        use super::CatalogueProof::Public;
+        let key = &queued.item.key;
+        let Some(target) = self.targets.get(key) else {
+            return;
+        };
+        if let Some(generation) = target.issue_generation
+            && generation > queued.source.0
+        {
+            queued.source.0 = generation;
+            queued.scan_expires_at = target.expires_at;
+        }
+        if unpaid
+            && let (
+                Some(Public { repository, floor }),
+                Some(Public {
+                    repository: current,
+                    floor: renewed,
+                }),
+            ) = (queued.catalogue, target.catalogue)
+            && repository == current
+            && floor < renewed
+        {
+            queued.catalogue = target.catalogue;
+        }
+    }
+
     pub fn matches(&self, queued: &super::Queued) -> bool {
         let key = &queued.item.key;
         if !queued.todos.iter().all(|task| {
@@ -778,7 +855,10 @@ impl PrivateAccess {
                 if self.todos.get(&id).is_some_and(|(_, fingerprint)| fingerprint == &queued.fingerprint));
         };
         let markers = self.paid_markers(key, None);
-        !queued.source.1.is_empty()
+        // A webhook can advance the denial floor without changing the judged excerpt.
+        queued.source.0 == self.floor(key)
+            && queued.catalogue == target.catalogue
+            && !queued.source.1.is_empty()
             && queued
                 .neutral
                 .as_ref()

@@ -3,8 +3,8 @@ use super::{key, paid_ranking, private_read_world};
 #[tokio::test]
 async fn reader_scoped_repair_requires_current_access() {
     use super::{
-        ChangeKind, Dispatcher, Instant, JobFailureKind, JobOutcome, Usage, WINDOW, enqueue, flush,
-        issue, neutral, now, read, repo, signal, snapshot, succeeded,
+        ChangeKind, Dispatcher, Instant, WINDOW, enqueue, fail_paid, flush, issue, neutral, now,
+        read, repo, signal, snapshot, succeeded,
     };
 
     for (webhook, elapsed, event_visibility, live_response, repairs, public_catalogue) in [
@@ -61,19 +61,7 @@ async fn reader_scoped_repair_requires_current_access() {
             );
         }
         *github.private_mode.lock().unwrap() = Some(live_response);
-        h.complete_with_usage(
-            &first,
-            JobOutcome::Failed {
-                kind: JobFailureKind::ProviderFailed,
-                message: "provider failed".into(),
-            },
-            Some(Usage {
-                input_tokens: 1,
-                ..Usage::default()
-            }),
-            None,
-        )
-        .await;
+        fail_paid(&h, &first).await;
         assert_eq!(
             h.serve_until_ended("u1", run, |i| succeeded(neutral(i)))
                 .await,
@@ -296,17 +284,24 @@ async fn unchanged_internal_visibility_with_nullable_database_id_preserves_acces
 
 #[tokio::test]
 async fn paid_repair_handoff_preserves_catalogue_and_reuses_the_sibling() {
-    catalogue_handoff(false, false).await;
+    catalogue_handoff(false, false, false).await;
 }
 
 #[tokio::test]
 async fn metered_handoff_keeps_the_catalogue_requirement_after_a_pause() {
     for requeued in [false, true] {
-        catalogue_handoff(true, requeued).await;
+        catalogue_handoff(true, requeued, false).await;
     }
 }
 
-async fn catalogue_handoff(metered: bool, requeued: bool) {
+#[tokio::test]
+async fn public_catalogue_denial_across_handoff_preserves_the_paid_budget() {
+    for (metered, requeued) in [(false, false), (true, false), (true, true)] {
+        catalogue_handoff(metered, requeued, true).await;
+    }
+}
+
+async fn catalogue_handoff(metered: bool, requeued: bool, public: bool) {
     use super::{
         RankingState, SignedDuration, Timestamp, Usage, check_cancelled_usage, deny_catalogue,
         fail_paid, neutral, now, pause_after_usage, queued_job, require_catalogue, scope,
@@ -314,6 +309,9 @@ async fn catalogue_handoff(metered: bool, requeued: bool) {
     };
     let (h, _github, mut snap) = private_read_world().await;
     require_catalogue(&mut snap);
+    if public {
+        super::public_catalogue(&mut snap);
+    }
     let run = h.rank_private("u1", &snap).await;
     let (first, input) = h.claim_input("u1").await;
     assert_eq!(input.items.len(), 2);
