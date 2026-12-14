@@ -127,7 +127,11 @@ async fn read_one<T: TokenSource>(
             } else {
                 (false, false)
             };
-            if pr.issue.state != "OPEN"
+            if candidates.pull_requests[item]
+                .node_id
+                .as_ref()
+                .is_some_and(|id| pr.issue.id.as_ref() != Some(id))
+                || pr.issue.state != "OPEN"
                 || pull_eligibility(rules, author, pr.is_draft, assigned, pending, owned)
                     .excluded_by
                     .is_some()
@@ -174,7 +178,11 @@ async fn read_one<T: TokenSource>(
             else {
                 return Ok(None);
             };
-            if discussion.state != "OPEN"
+            if candidate
+                .node_id
+                .as_ref()
+                .is_some_and(|id| discussion.id.as_ref() != Some(id))
+                || discussion.state != "OPEN"
                 || discussion
                     .author
                     .as_ref()

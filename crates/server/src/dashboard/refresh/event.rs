@@ -270,37 +270,38 @@ pub(crate) async fn reread_items(
         let fetched = client
             .issues(batch, |item, detail| {
                 let previous = previous.get(item)?;
-                let current = detail
-                    .filter(|d| d.state == "OPEN")
-                    .map(|detail| updated_issue(previous, item, detail, generation, started_at));
+                let current = detail.filter(|d| d.state == "OPEN").and_then(|detail| {
+                    updated_issue(previous, item, detail, generation, started_at)
+                });
                 if current.as_ref().is_none_or(|new| {
-                    new.facts != previous.facts
-                        || new.private != previous.private
-                        || new
-                            .access
-                            .zip(previous.access)
-                            .is_some_and(|(new, old)| new.repository_id != old.repository_id)
+                    new.facts != previous.facts || new.private != previous.private
                 }) && let Some(key) = item.issue_key()
                 {
-                    // Register as soon as the physical response arrives, even if a later split batch fails.
-                    let write = state.db.queue_source_denials(
+                    // Fence at physical receipt even if another alias or the aggregate fails.
+                    let observation = current
+                        .as_ref()
+                        .and_then(|i| i.access)
+                        .map(|p| (p.repository_id, generation));
+                    let write = state.db.queue_issue_change(
                         &scope.tenant_id,
                         &scope.user_id,
-                        [key.to_string()].into(),
+                        &key,
+                        observation,
                     );
                     writes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(write);
+                        .push((item.clone(), write));
                 }
                 current
             })
             .await;
-        for write in writes
+        let mut renewals = BTreeMap::new();
+        for (item, write) in writes
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            write.await.map_err(|_| WorkError::Interrupted)??;
+            renewals.insert(item, write.await.map_err(|_| WorkError::Interrupted)??);
         }
         let fetched = match fetched {
             Ok(fetched) => fetched,
@@ -325,7 +326,14 @@ pub(crate) async fn reread_items(
                 number: issue.facts.number,
             };
             match updates.remove(&item) {
-                Some(Some(updated)) => {
+                Some(Some(mut updated)) => {
+                    if let Some(floor) = renewals.remove(&item) {
+                        updated.access =
+                            updated.access.zip(floor).map(|(mut proof, generation)| {
+                                proof.generation = generation;
+                                proof
+                            });
+                    }
                     *issue = updated;
                     true
                 }
@@ -475,6 +483,7 @@ fn add_candidate(
         record(reviewer, PrRelation::ReviewRequested);
     }
     let candidate = PrCandidate {
+        node_id: detail.id.clone(),
         title: detail.title.clone(),
         url: detail.url.clone(),
         updated_at: Some(detail.updated_at),
@@ -492,7 +501,8 @@ fn add_candidate(
             .values()
             .any(|relations| relations.contains(&relation))
     };
-    if !candidate.ranked()
+    if detail.id.as_deref().is_none_or(str::is_empty)
+        || !candidate.ranked()
         || pull_eligibility(
             rules,
             author,
@@ -542,7 +552,21 @@ pub(super) fn updated_issue(
     answer: IssueDetail,
     generation: i64,
     started_at: Timestamp,
-) -> StoredIssue {
+) -> Option<StoredIssue> {
+    let node = issue.node_id.as_deref().filter(|id| !id.is_empty());
+    if answer.state != "OPEN"
+        || node.is_some_and(|id| answer.id.as_deref() != Some(id))
+        || issue
+            .membership_repository_id
+            .is_some_and(|id| answer.repository_id != Some(id))
+    {
+        return None;
+    }
+    let (Some(_), Some(repository_id)) = (node, issue.membership_repository_id) else {
+        let mut retained = issue.clone();
+        retained.access = None;
+        return Some(retained);
+    };
     let same_milestone = answer.milestone.as_ref().is_some_and(|new| {
             matches!(&issue.facts.milestone, crate::dashboard::score::Milestone::Assigned(old) if old == &new.title)
         });
@@ -579,15 +603,13 @@ pub(super) fn updated_issue(
         milestone,
         answer.private.unwrap_or(issue.private),
     );
-    reread.access =
-        answer
-            .repository_id
-            .map(|repository_id| crate::dashboard::snapshot::IssueAccess {
-                repository_id,
-                generation,
-                observed_at: started_at,
-            });
+    reread.membership_repository_id = Some(repository_id);
+    reread.access = Some(crate::dashboard::score::SourceObservation {
+        repository_id,
+        generation,
+        observed_at: started_at,
+    });
     // Snapshot membership and relations come from the scan for both PRs and issues.
     reread.facts.relations.clone_from(&issue.facts.relations);
-    reread
+    Some(reread)
 }

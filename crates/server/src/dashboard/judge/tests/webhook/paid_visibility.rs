@@ -22,6 +22,8 @@ async fn reader_scoped_repair_requires_current_access() {
         target.private = false;
         if public_catalogue {
             target.confirmed_public = true;
+            target.facts.milestone_context.reader_access =
+                Some(super::catalogue_observed(snap.scanned_at));
             target.facts.milestone = crate::dashboard::score::Milestone::Assigned("Spring".into());
             target.facts.milestone_context.release_tags = Some(vec!["v1.2.3".into()]);
         } else {
@@ -95,6 +97,8 @@ async fn paid_scan_rechecks_targets_with_unknown_repository_visibility() {
         ("legacy", "granted", true, true),
         ("unbound", "repo_denied", true, false),
         ("classified", "repo_denied", false, true),
+        ("denial_only", "repo_denied", true, false),
+        ("denial_only", "granted", true, true),
         ("no_current_visibility", "omitted", true, false),
         ("private", "repo_denied", false, true),
         ("internal", "repo_denied", false, true),
@@ -110,10 +114,17 @@ async fn paid_scan_rechecks_targets_with_unknown_repository_visibility() {
         pr.confirmed_public = matches!(binding, "public" | "unbound_public");
         pr.repository_id = matches!(binding, "private" | "public").then_some(42);
         pr.internal_repository_id = (binding == "internal").then_some(42);
-        pr.denial_repository_id =
-            matches!(binding, "classified" | "legacy" | "no_current_visibility").then_some(42);
-        pr.denial_repository_class =
-            matches!(binding, "classified" | "no_current_visibility").then(|| "PRIVATE".into());
+        pr.partial_repository_id = (binding == "classified").then_some(42);
+        pr.denial_repository_id = matches!(
+            binding,
+            "classified" | "denial_only" | "legacy" | "no_current_visibility"
+        )
+        .then_some(42);
+        pr.denial_repository_class = matches!(
+            binding,
+            "classified" | "denial_only" | "no_current_visibility"
+        )
+        .then(|| "PRIVATE".into());
         pr.private_observed_at = (binding == "unbound_public")
             .then(|| snap.scanned_at - super::SignedDuration::from_secs(601));
         github.queries.lock().unwrap().clear();
@@ -281,4 +292,85 @@ async fn unchanged_internal_visibility_with_nullable_database_id_preserves_acces
         .await
         .unwrap();
     assert!(denials(h.db(), "u2").await.is_empty());
+}
+
+#[tokio::test]
+async fn paid_repair_handoff_preserves_catalogue_and_reuses_the_sibling() {
+    catalogue_handoff(false, false).await;
+}
+
+#[tokio::test]
+async fn metered_handoff_keeps_the_catalogue_requirement_after_a_pause() {
+    for requeued in [false, true] {
+        catalogue_handoff(true, requeued).await;
+    }
+}
+
+async fn catalogue_handoff(metered: bool, requeued: bool) {
+    use super::{
+        RankingState, SignedDuration, Timestamp, Usage, check_cancelled_usage, deny_catalogue,
+        fail_paid, neutral, now, pause_after_usage, queued_job, require_catalogue, scope,
+        succeeded,
+    };
+    let (h, _github, mut snap) = private_read_world().await;
+    require_catalogue(&mut snap);
+    let run = h.rank_private("u1", &snap).await;
+    let (first, input) = h.claim_input("u1").await;
+    assert_eq!(input.items.len(), 2);
+    let usage = Usage {
+        input_tokens: u64::from(metered),
+        ..Usage::default()
+    };
+    let cancelled = if metered {
+        let resumes_at = pause_after_usage(&h, &first, usage).await;
+        if requeued {
+            // The job is queued again while the payer credential remains paused.
+            assert_eq!(
+                h.db().jobs().resume_paused(resumes_at).await.unwrap(),
+                [first.id]
+            );
+        }
+        first
+    } else {
+        fail_paid(&h, &first).await;
+        let repair = queued_job(&h, run).await;
+        assert_eq!(repair.generation, 1);
+        h.db()
+            .llm_credentials()
+            .pause("u1", Timestamp::now() + SignedDuration::from_hours(1))
+            .await
+            .unwrap();
+        repair
+    };
+    h.wait_until("u1", run, |s| {
+        s.ranking
+            .as_ref()
+            .is_some_and(|r| r.state == RankingState::Paused)
+    })
+    .await;
+
+    // Hold the next reservation until the paused payer has handed off its shared claim.
+    let writer = h.state.dashboard.readers().writer(&scope("u1")).await;
+    snap.pull_requests.retain(|p| p.facts.number == 202);
+    let other = h.rank_private("u2", &snap).await;
+    let (job, input) = h.claim_input("u2").await;
+    check_cancelled_usage(&h, &cancelled, usage).await;
+    deny_catalogue(&h).await;
+    h.complete(&job, succeeded(neutral(&input))).await;
+    assert_eq!(h.ranked("u2", other).await.judged, 1);
+    h.db()
+        .llm_credentials()
+        .pause("u1", Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
+    drop(writer);
+
+    assert_eq!(
+        h.serve_until_ended("u1", run, |i| succeeded(neutral(i)))
+            .await,
+        (0, 0)
+    );
+    assert_eq!(h.ranked("u1", run).await.reused, 1);
+    assert_eq!(h.jobs(run).await.len(), if metered { 1 } else { 2 });
+    assert_eq!(h.sent_since(now()).await, 2);
 }

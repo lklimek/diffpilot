@@ -103,6 +103,7 @@ fn arg_spec(typename: &str, field: &str, connection: bool) -> ArgSpec {
         ],
         ("Repository", "releases") => &[
             FIRST,
+            AFTER,
             (
                 "orderBy",
                 Expect::Order(&["CREATED_AT"], "ReleaseOrder"),
@@ -111,6 +112,7 @@ fn arg_spec(typename: &str, field: &str, connection: bool) -> ArgSpec {
         ],
         ("Repository", "milestones") => &[
             FIRST,
+            AFTER,
             STATES,
             (
                 "orderBy",

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     dashboard::{
         refresh::{self, Scope},
-        snapshot::Snapshot,
+        snapshot::{Snapshot, StoredPr},
     },
     state::AppState,
 };
@@ -18,8 +18,8 @@ use contracts::{
 use db::{
     error::DbError,
     repo::dashboard::{
-        PrivateProof, PublicObservations, PublicProof, PublicSource, Publication,
-        SharedPrAssessment, StoredJudgement, TargetProof,
+        GithubProofFloors, PrivateProof, PublicObservations, PublicProof, PublicSource,
+        Publication, SharedPrAssessment, StoredJudgement, TargetProof, TodoSource,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -32,26 +32,45 @@ pub(super) struct Neutral {
     pub family: String,
     pub variant: String,
     pub model: ModelChoice,
+    node_id: Option<String>,
+    pub repository_id: Option<i64>,
     pub confirmed_public: bool,
     private_repository: Option<i64>,
     pub(super) public_source: Option<PublicSource>,
 }
 
-fn digest(item: &JudgeItem) -> Result<[u8; 32], serde_json::Error> {
-    Ok(Sha256::digest(serde_json::to_vec(item)?).into())
+fn digest(item: &JudgeItem, node: Option<&str>) -> Result<[u8; 32], serde_json::Error> {
+    Ok(Sha256::digest(serde_json::to_vec(&(node, item))?).into())
 }
 
 impl Neutral {
     fn new(
+        pr: &StoredPr,
         item: JudgeItem,
         model: &ModelChoice,
         language: LlmLanguage,
         profile: &str,
-        confirmed_public: bool,
-        private_repository: Option<i64>,
-        public_repository: Option<i64>,
     ) -> Result<Self, DbError> {
-        let digest = digest(&item)?;
+        let node_id = pr.node_id.as_deref().filter(|id| !id.is_empty());
+        let repository_id = pr
+            .repository_id
+            .or(pr.internal_repository_id)
+            .or(pr.partial_repository_id)
+            .filter(|id| *id > 0);
+        let public_repository = pr
+            .repository_id
+            .filter(|id| *id > 0 && node_id.is_some() && pr.confirmed_public && !pr.private);
+        let confirmed_public = public_repository.is_some()
+            && (item.facts.release_context.is_none()
+                || pr.facts.milestone_context.public_repository_id == public_repository);
+        let private_repository = pr.repository_id.filter(|id| {
+            *id > 0
+                && node_id.is_some()
+                && pr.private
+                && !pr.confirmed_public
+                && item.facts.release_context.is_none()
+        });
+        let digest = digest(&item, node_id)?;
         let facts = hex::encode(digest);
         // Do not accept assessments from before public-only publication or across a visibility change.
         let visibility = if confirmed_public {
@@ -61,13 +80,18 @@ impl Neutral {
         } else {
             "local".to_owned()
         };
-        let family = format!("{visibility}-{profile}.{facts}");
+        let family = format!(
+            "{visibility}-{profile}-{}.{facts}",
+            repository_id.unwrap_or(0)
+        );
         let variant = hex::encode(Sha256::digest(serde_json::to_vec(&(&family, language))?));
         Ok(Self {
             item,
             family,
             variant,
             model: model.clone(),
+            node_id: node_id.map(str::to_owned),
+            repository_id,
             confirmed_public,
             private_repository,
             public_source: public_repository.map(|repository| PublicSource {
@@ -77,15 +101,33 @@ impl Neutral {
         })
     }
 
+    pub fn identity(&self, verified_repository: Option<i64>) -> Option<super::store::PullIdentity> {
+        Some(super::store::PullIdentity {
+            node_id: self.node_id.clone()?,
+            repository_id: self.repository_id.or(verified_repository)?,
+        })
+    }
+
+    pub fn matches_identity(&self, row: &StoredJudgement, verified: Option<i64>) -> bool {
+        let target = &row.body["pull_identity"];
+        self.node_id
+            .as_deref()
+            .is_some_and(|node| target["node_id"].as_str() == Some(node))
+            && self
+                .repository_id
+                .or(verified)
+                .is_some_and(|id| target["repository_id"].as_i64() == Some(id))
+    }
+
+    pub fn can_renew(&self, row: &StoredJudgement, proof: &TargetProof) -> bool {
+        row.job_id.is_some()
+            && self.matches_identity(row, Some(proof.repository_id))
+            && stored_fact_digest(row) == Some(proof.facts.as_str())
+    }
+
     /// Legacy neutral keys did not store facts independently of the model/profile.
     pub fn facts_changed(&self, record: &StoredJudgement) -> bool {
-        let previous = record
-            .input_fingerprint
-            .split_once(':')
-            .and_then(|(family, _)| family.rsplit_once('.'));
-        previous
-            .zip(self.family.rsplit_once('.'))
-            .is_some_and(|((_, old), (_, current))| old != current)
+        stored_fact_digest(record).is_some_and(|old| old != fact_digest(&self.family))
     }
 
     pub fn lookup_key(&self) -> (&ItemKey, &str) {
@@ -94,6 +136,12 @@ impl Neutral {
 
     pub fn is_private(&self) -> bool {
         self.private_repository.is_some()
+    }
+
+    pub fn reader_catalogue(&self) -> bool {
+        !self.confirmed_public
+            && self.public_source.is_some()
+            && self.item.facts.release_context.is_some()
     }
 
     pub fn compatible(&self, record: &StoredJudgement) -> bool {
@@ -134,21 +182,11 @@ pub(super) fn prepare(
     for c in candidates {
         if let Source::Pr(pr) = c.source {
             c.neutral = Some(Neutral::new(
+                pr,
                 input::neutral_pr(pr, &c.item.key, c.item.facts.release_context.clone()),
                 model,
                 language,
                 &profile,
-                pr.confirmed_public
-                    && pr.repository_id.is_some_and(|id| id > 0)
-                    && !pr.private
-                    && (c.item.facts.release_context.is_none()
-                        || (pr.repository_id.is_some()
-                            && pr.facts.milestone_context.public_repository_id
-                                == pr.repository_id)),
-                pr.repository_id.filter(|_| {
-                    pr.private && !pr.confirmed_public && c.item.facts.release_context.is_none()
-                }),
-                pr.binding(),
             )?);
         }
     }
@@ -156,8 +194,31 @@ pub(super) fn prepare(
 }
 
 /// Per-reader imports have no job. Keep only the same proven visibility/identity boundary,
-/// rejecting pre-provenance public sibling results. A reader's own job remains available.
-pub(super) fn usable_record(candidate: &Candidate<'_>, record: &StoredJudgement) -> bool {
+/// rejecting pre-provenance public sibling results. A payer's job follows the same immutable target.
+pub(super) fn usable_record_at(
+    candidate: &Candidate<'_>,
+    record: &StoredJudgement,
+    verified_repository: Option<i64>,
+) -> bool {
+    if matches!(candidate.source, Source::Issue(_)) {
+        // Pre-upgrade personal results have no independently verifiable target identity.
+        return candidate
+            .fingerprint
+            .split_once('.')
+            .is_some_and(|(identity, _)| {
+                record
+                    .input_fingerprint
+                    .split_once('.')
+                    .is_some_and(|(old, _)| old == identity)
+            });
+    }
+    if candidate
+        .neutral
+        .as_ref()
+        .is_some_and(|n| !n.matches_identity(record, verified_repository))
+    {
+        return false;
+    }
     record.job_id.is_some()
         || !record.input_fingerprint.contains(':')
         || record.input_fingerprint.starts_with("local-")
@@ -186,6 +247,15 @@ pub(super) struct InvalidImports {
     pub grants: HashMap<ItemKey, TargetProof>,
 }
 
+impl InvalidImports {
+    pub fn verified_repository(&self, key: &ItemKey, now: Timestamp) -> Option<i64> {
+        self.grants
+            .get(key)
+            .filter(|p| p.expires_at > now)
+            .map(|p| p.repository_id)
+    }
+}
+
 pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
     let rules = super::ScoreRules::new(&snapshot.own_login, &snapshot.settings);
     snapshot
@@ -212,7 +282,8 @@ pub(super) fn public_observations(snapshot: &Snapshot) -> PublicObservations {
                     {
                         return None;
                     }
-                    let facts = digest(&input::neutral_pr(pr, &key, release)).ok()?;
+                    let node = pr.node_id.as_deref().filter(|id| !id.is_empty())?;
+                    let facts = digest(&input::neutral_pr(pr, &key, release), Some(node)).ok()?;
                     Some(PublicProof {
                         source: PublicSource { repository, facts },
                         generation: snapshot.private_generation.unwrap_or(0),
@@ -230,11 +301,11 @@ pub(super) fn matches_public_sources(
     sources.iter().all(|(key, proof)| {
         observed
             .get(key)
-            .is_none_or(|p| p.is_some_and(|p| p.source == proof.source))
+            .is_some_and(|p| p.is_some_and(|p| p.source == proof.source))
     })
 }
 
-/// Recheck the sources from the original assessment before using a stored reader copy.
+/// Recheck persisted payer bindings and the original sources of shared reader copies.
 pub(super) async fn invalid_imports(
     state: &AppState,
     scope: &Scope,
@@ -289,23 +360,54 @@ pub(super) async fn invalid_imports(
             invalid.affected.insert(row.item_key.clone());
         }
     }
-    let Some(floor) = admissions
-        .iter()
-        .map(|(_, a)| a.generation)
-        .chain(
-            public
-                .iter()
-                .flat_map(|(_, sources)| sources.values().map(|p| p.generation)),
-        )
-        .min()
-    else {
+    let mut required = GithubProofFloors::default();
+    for (_, admission) in &admissions {
+        for (key, family) in &admission.sources {
+            if let Some((_, markers)) = private_import_source(key, family) {
+                required.require(admission.generation, markers);
+            }
+        }
+    }
+    for (_, sources) in &public {
+        for (key, proof) in sources {
+            required.require(proof.generation, proof.markers(key));
+        }
+    }
+    let mut payer_access = None;
+    for row in rows.iter().filter(|row| row.job_id.is_some()) {
+        let Some(proof) = row
+            .body
+            .get("pull_proof")
+            .and_then(|value| TargetProof::deserialize(value).ok())
+            .filter(|proof| proof.expires_at > state.dashboard.now())
+        else {
+            continue;
+        };
+        let access = payer_access
+            .get_or_insert_with(|| PrivateAccess::from_scan(candidates, None, 0, BTreeMap::new()));
+        if !access.denied_targets.contains(&row.item_key)
+            && access.current(&row.item_key, &proof, state.dashboard.now())
+        {
+            required.require(
+                proof.generation,
+                access.paid_markers(&row.item_key, Some(&proof)),
+            );
+            invalid.grants.insert(row.item_key.clone(), proof);
+        }
+    }
+    if admissions.is_empty() && public.is_empty() && invalid.grants.is_empty() {
         return Ok(invalid);
-    };
+    }
     let versions = state
         .db
         .dashboard()
-        .denial_versions(&scope.tenant_id, &scope.user_id, floor)
+        .github_denial_versions(&scope.user_id, &required)
         .await?;
+    if let Some(access) = payer_access {
+        invalid.grants.retain(|key, proof| {
+            proof.expires_at > state.dashboard.now() && access.admitted(key, proof, &versions)
+        });
+    }
     for (key, sources) in public {
         for (source, proof) in sources {
             if proof
@@ -329,18 +431,12 @@ pub(super) async fn invalid_imports(
         .collect();
     for (target, admission) in admissions {
         for (key, family) in &admission.sources {
-            let (Some(id), contracts::api::dashboard::ItemTarget::PullRequest { number, .. }) = (
-                db::repo::dashboard::PrivateImport::repository_id(family),
-                key.target(),
-            ) else {
+            let Some((id, markers)) = private_import_source(key, family) else {
                 invalid.affected.insert(target.clone());
                 continue;
             };
-            let denied = source_markers(key, id, number)
+            let denied = markers
                 .iter()
-                .chain(std::iter::once(
-                    &db::repo::dashboard::PrivateSource::SignIn.marker(),
-                ))
                 .any(|k| versions.get(k).is_some_and(|g| *g > admission.generation));
             if denied && key == target {
                 invalid.denied_targets.insert(target.clone());
@@ -375,6 +471,7 @@ pub(super) struct PrivateAccess {
     pub generation: i64,
     pub denied_targets: HashSet<ItemKey>,
     targets: HashMap<ItemKey, PaidTarget>,
+    todos: HashMap<uuid::Uuid, (TodoSource, String)>,
     previous: HashMap<ItemKey, TargetProof>,
     versions: BTreeMap<String, i64>,
     sources: HashMap<ItemKey, (String, Timestamp, i64)>,
@@ -392,6 +489,7 @@ struct PaidTarget {
 #[derive(PartialEq)]
 enum Evidence {
     Public,
+    Catalogue,
     Reader,
     Unverified,
 }
@@ -414,7 +512,24 @@ fn source_markers(key: &ItemKey, id: i64, number: u32) -> [String; 3] {
     ]
 }
 
-pub(super) fn expires_at(at: Timestamp) -> Timestamp {
+fn private_import_source(key: &ItemKey, family: &str) -> Option<(i64, [String; 4])> {
+    let id = db::repo::dashboard::PrivateImport::repository_id(family)?;
+    let contracts::api::dashboard::ItemTarget::PullRequest { number, .. } = key.target() else {
+        return None;
+    };
+    let [item, repository, pull] = source_markers(key, id, number);
+    Some((
+        id,
+        [
+            item,
+            repository,
+            pull,
+            db::repo::dashboard::PrivateSource::SignIn.marker(),
+        ],
+    ))
+}
+
+pub(in crate::dashboard) fn expires_at(at: Timestamp) -> Timestamp {
     Timestamp::from_second(at.as_second() + PRIVATE_ACCESS_SECS).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
@@ -435,6 +550,11 @@ fn target_proof(
     }
 }
 
+fn stored_fact_digest(row: &StoredJudgement) -> Option<&str> {
+    let (family, _) = row.input_fingerprint.split_once(':')?;
+    family.rsplit_once('.').map(|(_, facts)| facts)
+}
+
 fn fact_digest(family: &str) -> &str {
     family.rsplit('.').next().unwrap_or_default()
 }
@@ -453,6 +573,28 @@ impl PrivateAccess {
         let started = window.map(|(start, end)| start.min(end));
         for c in candidates {
             let key = &c.item.key;
+            if let Source::Todo(todo) = c.source {
+                access.todos.insert(
+                    todo.facts.id,
+                    (
+                        TodoSource {
+                            id: todo.facts.id,
+                            project: todo.project.clone(),
+                            change_key: todo.change_key.clone(),
+                            generation: [
+                                db::repo::dashboard::TODO_OPT_OUT,
+                                &db::repo::dashboard::todo_project_marker(&todo.project),
+                            ]
+                            .into_iter()
+                            .filter_map(|m| versions.get(m))
+                            .copied()
+                            .fold(generation, i64::max),
+                        },
+                        c.fingerprint.clone(),
+                    ),
+                );
+                continue;
+            }
             if let Source::Issue(issue) = c.source {
                 let proof = issue.access.filter(|p| p.repository_id > 0);
                 access.targets.insert(
@@ -476,7 +618,15 @@ impl PrivateAccess {
             let Some(n) = &c.neutral else { continue };
             let facts = fact_digest(&n.family).to_owned();
             let id = pr.binding();
-            let at = pr.private_observed_at.or(started);
+            // A PR-only reread can retain the catalogue without fetching its release data again.
+            let at = if n.reader_catalogue() {
+                pr.facts
+                    .milestone_context
+                    .reader_access
+                    .map(|p| p.observed_at)
+            } else {
+                pr.private_observed_at.or(started)
+            };
             let visibility = pr
                 .confirmed_public
                 .then_some("PUBLIC")
@@ -484,9 +634,11 @@ impl PrivateAccess {
             let bound_public = pr.bound_public();
             let evidence = if bound_public && n.confirmed_public {
                 Evidence::Public
+            } else if bound_public && n.reader_catalogue() {
+                Evidence::Catalogue
             } else if (pr.confirmed_public && !bound_public)
                 || at.is_none()
-                || id.is_none()
+                || n.repository_id.is_none()
                 || pr.binding_class().is_none()
                 || (!pr.private && !pr.confirmed_public && pr.internal_repository_id.is_none())
             {
@@ -501,7 +653,9 @@ impl PrivateAccess {
                     family: n.family.clone(),
                     binding: id,
                     visibility,
-                    expires_at: at.filter(|_| evidence == Evidence::Reader).map(expires_at),
+                    expires_at: at
+                        .filter(|_| matches!(evidence, Evidence::Reader | Evidence::Catalogue))
+                        .map(expires_at),
                     evidence,
                 },
             );
@@ -550,6 +704,14 @@ impl PrivateAccess {
         self.targets.get(key)?.expires_at
     }
 
+    pub fn catalogue_withheld(&self, key: &ItemKey, now: Timestamp) -> bool {
+        self.targets.get(key).is_some_and(|target| {
+            target.evidence == Evidence::Catalogue
+                && (target.expires_at.is_none_or(|at| at <= now)
+                    || self.denied_targets.contains(key))
+        })
+    }
+
     pub fn requires_reader(&self, key: &ItemKey) -> bool {
         self.targets
             .get(key)
@@ -595,10 +757,25 @@ impl PrivateAccess {
             .all(|m| versions.get(m).is_none_or(|v| *v <= proof.generation))
     }
 
+    pub fn todo(&self, key: &ItemKey) -> Option<&TodoSource> {
+        let contracts::api::dashboard::ItemTarget::Todo(id) = key.target() else {
+            return None;
+        };
+        self.todos.get(&id).map(|(task, _)| task)
+    }
+
     pub fn matches(&self, queued: &super::Queued) -> bool {
         let key = &queued.item.key;
+        if !queued.todos.iter().all(|task| {
+            self.todos
+                .get(&task.id)
+                .is_some_and(|(current, _)| current == task)
+        }) {
+            return false;
+        }
         let Some(target) = self.targets.get(key) else {
-            return queued.source.1.is_empty();
+            return matches!(key.target(), contracts::api::dashboard::ItemTarget::Todo(id)
+                if self.todos.get(&id).is_some_and(|(_, fingerprint)| fingerprint == &queued.fingerprint));
         };
         let markers = self.paid_markers(key, None);
         !queued.source.1.is_empty()
@@ -971,6 +1148,12 @@ pub(super) fn versioned_projection(
         return Ok(None);
     };
     let mut body: Body = serde_json::from_value(answer.body.clone())?;
+    if !neutral
+        .identity(None)
+        .is_some_and(|id| body.pull_identity.as_ref() == Some(&id))
+    {
+        return Ok(None);
+    }
     if exact.is_none() {
         for part in &mut body.parts {
             part.basis.clear();

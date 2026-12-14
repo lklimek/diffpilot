@@ -3748,7 +3748,7 @@ mod tests {
     async fn claim_skips_a_revoked_reservation_and_takes_the_next_job() {
         use crate::repo::{
             DEFAULT_TENANT,
-            dashboard::{JudgeSend, SendCaps, SendReservation},
+            dashboard::{JudgeSend, SendCaps, SendReservation, SendSources},
         };
         let db = db().await;
         let refresh = seed_ranking_refresh(&db).await.unwrap();
@@ -3760,7 +3760,10 @@ mod tests {
             .await
             .unwrap();
         let eligible = enqueue_new(&db, judge_job(refresh, 2), 1).await;
-        let sources = [(0, vec!["github:42".into()])].into();
+        let sources = SendSources {
+            groups: [(0, vec!["github:42".into()])].into(),
+            ..Default::default()
+        };
         let dash = db.dashboard();
         assert_eq!(
             dash.reserve_sends(
@@ -3769,7 +3772,7 @@ mod tests {
                 refresh,
                 0,
                 JudgeSend {
-                    private_sources: Some((&sources, None, &|| true)),
+                    private_sources: Some((&sources, &|| true)),
                     job_id: stale,
                     items: 1,
                     sent_at: at(0),

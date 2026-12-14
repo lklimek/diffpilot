@@ -291,6 +291,81 @@ async fn invalid_output_leaves_the_provisional_order() {
 }
 
 #[tokio::test]
+async fn paginated_catalogue_survives_snapshot_load() {
+    let mut w = world_with_document("rest.json", |rest| {
+        let releases = &mut rest["releases"]["acme/platform"];
+        *releases = Value::Array(
+            (0..101)
+                .map(|i| {
+                    let mut release = releases[1].clone();
+                    release["tag_name"] = if i == 0 {
+                        json!("v2.4.0")
+                    } else {
+                        json!(format!("v1.0.{i}"))
+                    };
+                    release
+                })
+                .collect(),
+        );
+        let milestones = &mut rest["milestones"]["acme/platform"];
+        *milestones = Value::Array(
+            (0..201)
+                .map(|i| {
+                    let mut milestone = milestones[0].clone();
+                    milestone["number"] = json!(i + 1);
+                    milestone["title"] = json!(format!("release-{i}"));
+                    milestone
+                })
+                .collect(),
+        );
+    })
+    .await;
+    w.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(now()),
+        Duration::from_secs(120),
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    link_judge_payer(&w).await;
+    let judged = Arc::new(Mutex::new(Vec::new()));
+    let runner = serve(w.state.clone(), judged.clone());
+    w.refreshed().await;
+    runner.abort();
+    let (_, mut loaded) = snapshot::load(&w.state, DEFAULT_TENANT, "u1")
+        .await
+        .unwrap()
+        .unwrap();
+    let rules = crate::dashboard::score::ScoreRules::new(&loaded.own_login, &loaded.settings);
+    let at = loaded.scanned_at;
+    let pr = super::plugin::pr_mut(&mut loaded, "acme/platform", 1203);
+    let ctx = &pr.facts.milestone_context;
+    assert_eq!(ctx.public_repository_id, Some(43));
+    let proof = ctx.reader_access.unwrap();
+    assert_eq!(proof.repository_id, 43);
+    let tags = ctx.release_tags.as_ref().unwrap();
+    let titles = ctx.milestone_titles.as_ref().unwrap();
+    assert_eq!(tags.len(), 101);
+    assert_eq!(titles.len(), 201);
+    assert_eq!(tags.last().unwrap(), "v2.4.0");
+    assert_eq!(titles.last().unwrap(), "release-200");
+    let scored = crate::dashboard::score::score_pr(&rules, &pr.facts, None, at).unwrap();
+    let bonus = scored
+        .score
+        .parts
+        .iter()
+        .find(|p| p.component == ScoreComponent::MilestoneBonus)
+        .unwrap();
+    assert_eq!(bonus.points_tenths, Some(200));
+    let items = judged.lock().unwrap();
+    let ambiguous = items
+        .iter()
+        .find(|item| item.key.as_str() == "acme~platform~pr~1199")
+        .unwrap();
+    let context = ambiguous.facts.release_context.as_ref().unwrap();
+    assert!(context.contains("v1.0.100") && context.contains("release-0"));
+}
+
+#[tokio::test]
 async fn logout_during_discovery_fences_later_private_reads() {
     let mut w = private_world().await;
     w.state.dashboard = DashboardHub::testing(
@@ -369,6 +444,11 @@ async fn full_scan_rejects_issue_closed_or_absent_in_discussion() {
             .iter()
             .any(|issue| issue.facts.number == 1187 && issue.access.is_some());
         assert_eq!(granted, result == "partial issue", "{result}");
+        assert_eq!(
+            snap.issues.iter().any(|issue| issue.facts.number == 1187),
+            result == "partial issue",
+            "{result}"
+        );
         let sent = sent.lock().unwrap();
         assert!(
             sent.iter()

@@ -927,16 +927,16 @@ async fn invalid_logins_and_repositories_never_reach_a_search() {
 }
 
 #[tokio::test]
-async fn public_catalogue_requires_matching_identity_and_visibility_on_the_catalogue_read() {
+async fn catalogue_attests_its_identity_and_visibility_on_the_read() {
     let server = MockServer::start().await;
     let client = mock_client(&server);
     for (visibility, private, name, id, next, ok) in [
         ("PUBLIC", false, "acme/app", 41, false, true),
-        ("PRIVATE", true, "acme/app", 41, false, false),
-        ("INTERNAL", false, "acme/app", 41, false, false),
-        ("INTERNAL", true, "acme/app", 41, false, false),
+        ("PRIVATE", true, "acme/app", 41, false, true),
+        ("INTERNAL", false, "acme/app", 41, false, true),
+        ("INTERNAL", true, "acme/app", 41, false, true),
         ("PUBLIC", false, "acme/redirect", 41, false, false),
-        ("PUBLIC", false, "acme/app", 99, false, false),
+        ("PUBLIC", false, "acme/app", 99, false, true),
         ("PUBLIC", false, "acme/app", 41, true, false),
     ] {
         let source = json!({"nameWithOwner":name,"fullDatabaseId":id,"visibility":visibility,"isPrivate":private,
@@ -948,14 +948,88 @@ async fn public_catalogue_requires_matching_identity_and_visibility_on_the_catal
             .expect(1)
             .mount_as_scoped(&server)
             .await;
-        let result = client
-            .public_catalogue(&repo("acme/app"), 41)
+        let result = client.catalogue(&repo("acme/app")).await.unwrap();
+        assert_eq!(
+            result.map(|c| (c.repository_id, c.public, c.tags, c.titles)),
+            ok.then(|| (
+                id,
+                visibility == "PUBLIC",
+                vec!["stable".to_owned()],
+                vec!["shipping".to_owned()]
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalogue_rejects_an_inconsistent_or_unfinished_chain() {
+    for (case, expected) in [
+        ("ok", 2),
+        ("new-id", 2),
+        ("redirect", 2),
+        ("visibility", 2),
+        ("partial", 2),
+        ("blank", 2),
+        ("empty", 2),
+        ("cycle", 3),
+        ("endless", reads::CATALOGUE_PAGES),
+    ] {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(move |_: &wiremock::Request| {
+                let page = calls.fetch_add(1, Ordering::SeqCst);
+                let mut row = json!({
+                    "nameWithOwner":"acme/app", "fullDatabaseId":41, "visibility":"PRIVATE", "isPrivate":true,
+                    "releases":{"pageInfo":{"hasNextPage":false},"nodes":[
+                        {"tagName":format!("r{page}"),"isDraft":false,"isPrerelease":false},
+                        {"tagName":"preview","isDraft":false,"isPrerelease":true}
+                    ]}
+                });
+                let mut errors = vec![];
+                let mut next = Some(format!("cursor-{page}"));
+                if page == 0 {
+                    row["milestones"] = json!({"pageInfo":{"hasNextPage":false},"nodes":[{"title":"shipping"}]});
+                } else {
+                    next = None;
+                    match case {
+                        "new-id" => row["fullDatabaseId"] = json!(42),
+                        "redirect" => row["nameWithOwner"] = json!("acme/new"),
+                        "visibility" => row["visibility"] = json!("INTERNAL"),
+                        "partial" => errors.push(json!({"type":"INTERNAL","path":["a0","releases","nodes"]})),
+                        "blank" => next = Some(" ".into()),
+                        "empty" => {
+                            row["releases"]["nodes"] = json!([]);
+                            next = Some("empty-page".into());
+                        }
+                        "cycle" => next = Some(format!("cursor-{}", page % 2)),
+                        "endless" => next = Some(format!("cursor-{page}")),
+                        _ => {}
+                    }
+                }
+                row["releases"]["pageInfo"] = json!({"hasNextPage":next.is_some(),"endCursor":next});
+                ResponseTemplate::new(200).set_body_json(json!({"data":{"a0":row},"errors":errors}))
+            })
+            .expect(expected as u64)
+            .mount(&server)
+            .await;
+        let result = mock_client(&server)
+            .catalogue(&repo("acme/app"))
             .await
             .unwrap();
-        assert_eq!(
-            result,
-            ok.then(|| (vec!["stable".to_owned()], vec!["shipping".to_owned()]))
-        );
+        if case == "ok" {
+            let lists = result.unwrap();
+            assert!(!lists.public);
+            assert_eq!(lists.tags, ["r0", "r1"]);
+            assert_eq!(lists.titles, ["shipping"]);
+            let requests = server.received_requests().await.unwrap();
+            let query = requests[1].body_json::<Value>().unwrap();
+            let query = query["query"].as_str().unwrap();
+            assert!(query.contains("after: \"cursor-0\"") && !query.contains("milestones("));
+        } else {
+            assert!(result.is_none(), "{case}");
+        }
     }
 }
 
@@ -1285,6 +1359,28 @@ async fn mention_query_is_light_and_q2_excludes_review_bodies() {
 }
 
 #[tokio::test]
+async fn q2_logs_the_failure_category_without_the_invalid_number() {
+    let capture = LogCapture::start();
+    let mock = MockServer::start().await;
+    let data = json!({"a0":{"pullRequest":{"number":"invalid-number-sample"}}});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":data})))
+        .mount(&mock)
+        .await;
+    let read = mock_client(&mock)
+        .pull_requests(&[item("acme/platform#1203")])
+        .await
+        .unwrap();
+    assert!(read.found.is_empty());
+    let logs = capture.text();
+    assert!(
+        logs.contains("category=Data") && logs.contains("acme/platform#1203"),
+        "{logs}"
+    );
+    assert!(!logs.contains("invalid-number-sample"));
+}
+
+#[tokio::test]
 async fn q2_reports_only_explicit_source_scoped_absences() {
     let mock = MockServer::start().await;
     let rows: Vec<_> = (1..=7)
@@ -1421,6 +1517,7 @@ async fn mention_conversation_budget_never_reads_more_than_forty_items() {
     for n in 1..=45 {
         candidates.add_pr(
             ItemRef::new("acme", "app", n).unwrap(),
+            None,
             "Mention",
             "",
             "alice",
@@ -1537,6 +1634,7 @@ async fn mention_deadline_keeps_finished_results_and_counts_unchecked_items() {
     for n in 1..=2 {
         candidates.add_pr(
             ItemRef::new("acme", "app", n).unwrap(),
+            None,
             "Mention",
             "",
             "alice",
@@ -1773,6 +1871,7 @@ async fn mention_policy_is_shared_and_file_reads_are_concurrent_with_finished_re
     for n in 1..=5 {
         candidates.add_pr(
             item(&format!("acme/app#{n}")),
+            None,
             "Mention",
             "",
             "alice",
@@ -1985,4 +2084,30 @@ async fn fallback_mention_only_issues_share_the_forty_conversation_budget() {
         "failed reads and budget overflow stay accounted for"
     );
     mock.verify().await;
+}
+
+#[tokio::test]
+async fn issue_discovery_conflict_stays_suppressed_until_the_next_scan() {
+    let router = axum::Router::new().route(
+        "/search/issues",
+        axum::routing::get(
+            |axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                let mut item = search_item(1, "2026-11-18T08:00:00Z");
+                item["node_id"] = json!(if query["q"].contains("assignee:alice") {
+                    "I_before"
+                } else {
+                    "I_after"
+                });
+                axum::Json(json!({"total_count":1,"items":[item]}))
+            },
+        ),
+    );
+    let client = local_client(router).await;
+    let found = client
+        .search_issues(&[], &logins(&["alice", "bob"]))
+        .await
+        .unwrap();
+    assert!(found.candidates.issues.is_empty());
 }

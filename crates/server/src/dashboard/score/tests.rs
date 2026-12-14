@@ -641,6 +641,7 @@ fn human_waiting_change_requests_and_unanswered_comments() {
         (p.points_tenths, p.status),
         (Some(0), PartStatus::Estimated)
     );
+    assert!(p.basis.starts_with("local estimate: "));
     assert!(p.basis.contains("team"));
     assert_eq!(
         computed(&scored(&pr()), C::HumanWaiting),
@@ -659,6 +660,7 @@ fn human_waiting_change_requests_and_unanswered_comments() {
         (Some(50), PartStatus::Estimated)
     );
     assert!(p.basis.contains("@bob"));
+    assert!(p.basis.ends_with("would score 15) → 5"));
     let old = scored(&PrFacts {
         review_requested_at: Some(ago(1.0)),
         ..comment(9.0)
@@ -1265,6 +1267,7 @@ fn excluded_author_items_are_left_out_whatever_their_relation() {
 fn context(tags: Option<&[&str]>, titles: Option<&[&str]>) -> MilestoneContext {
     let own = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
     MilestoneContext {
+        reader_access: None,
         public_repository_id: None,
         release_tags: tags.map(own),
         milestone_titles: titles.map(own),

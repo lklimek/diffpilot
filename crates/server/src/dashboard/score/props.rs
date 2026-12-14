@@ -68,6 +68,7 @@ fn milestone() -> impl Strategy<Value = (Milestone, MilestoneContext)> {
         (
             m,
             MilestoneContext {
+                reader_access: None,
                 public_repository_id: None,
                 release_tags,
                 milestone_titles,
@@ -203,7 +204,8 @@ proptest! {
             }
             prop_assert_eq!(p.points_tenths.is_none(), p.status == PartStatus::Pending);
             if p.status == PartStatus::Estimated {
-                prop_assert!(p.basis.starts_with(ESTIMATE), "{}", p.basis);
+                let prefix = if matches!(p.component, C::HumanWaiting | C::Advancement) { LOCAL_ESTIMATE } else { ESTIMATE };
+                prop_assert!(p.basis.starts_with(prefix), "{}", p.basis);
             }
         }
     }

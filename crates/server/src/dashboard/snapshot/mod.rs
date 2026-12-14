@@ -93,6 +93,9 @@ pub struct Snapshot {
 /// A pull request of the snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredPr {
+    /// Immutable GitHub pull request node established at discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     /// Scoring facts.
     pub facts: PrFacts,
     /// GitHub-native stack membership at the latest GitHub read.
@@ -114,9 +117,15 @@ pub struct StoredPr {
     /// Stable identity from the PR detail read, when GitHub returned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_id: Option<i64>,
-    /// Q2 identity of the reader's catalogue when a later denial cleared the assessment binding.
+    /// Q2 identity of the reader's catalogue after an incomplete read or denial cleared the assessment binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_catalogue_repository_id: Option<i64>,
+    /// INTERNAL cannot be inferred from GitHub's isPrivate flag when the active binding is cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withheld_catalogue_internal: bool,
+    /// Positive PR/repository binding from an otherwise partial detail, usable for personal results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_repository_id: Option<i64>,
     /// Authenticated repository binding for denial checks on incomplete details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denial_repository_id: Option<i64>,
@@ -187,6 +196,7 @@ impl StoredPr {
     pub(super) fn binding(&self) -> Option<i64> {
         self.repository_id
             .or(self.internal_repository_id)
+            .or(self.partial_repository_id)
             .or(self.denial_repository_id)
             .filter(|id| *id > 0)
     }
@@ -201,27 +211,22 @@ pub struct StoredLinkedIssue {
     pub title: String,
 }
 
-/// The repository and denial floor established by an authenticated issue read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssueAccess {
-    /// Immutable GitHub repository ID.
-    pub repository_id: i64,
-    /// Start of the authenticated issue read.
-    pub observed_at: Timestamp,
-    /// Denials through this generation were reconciled with this observation.
-    pub generation: i64,
-}
-
 /// An issue of the snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredIssue {
+    /// GitHub issue node selected by membership discovery.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Repository independently confirmed by the membership scan.
+    #[serde(default)]
+    pub membership_repository_id: Option<i64>,
     /// Scoring facts.
     pub facts: IssueFacts,
     /// From a private repository, as far as the scan saw (pull request details tell a repository's privacy).
     pub private: bool,
     /// Immutable repository and start of the authenticated read admitting paid issue work.
     #[serde(default)]
-    pub access: Option<IssueAccess>,
+    pub access: Option<super::score::SourceObservation>,
     /// Comment count.
     pub comments: u32,
     /// Opened; absent in snapshots stored before it was recorded.
@@ -267,10 +272,15 @@ pub async fn load(
         return Ok(None);
     };
     restore_bindings(state, tenant_id, user_id, &mut snapshot).await?;
-    if !settings::effective(&state.db, tenant_id, user_id)
-        .await?
-        .include_todos
-    {
+    admit_catalogues(state, user_id, &mut snapshot).await?;
+    let settings = settings::effective(&state.db, tenant_id, user_id).await?;
+    if settings.include_todos {
+        let projects = settings.memcan_projects();
+        snapshot
+            .todos
+            .retain(|task| projects.contains(&task.project));
+        snapshot.checked.todo = u32::try_from(snapshot.todos.len()).unwrap_or(u32::MAX);
+    } else {
         hide_todos(&mut snapshot);
     }
     let hidden = state
@@ -325,6 +335,67 @@ pub(super) async fn restore_bindings(
     Ok(())
 }
 
+/// Strip unverifiable catalogue fields before computing any ranking input, including known score parts.
+async fn admit_catalogues(
+    state: &AppState,
+    user: &str,
+    snapshot: &mut Snapshot,
+) -> Result<(), DbError> {
+    let catalogues = snapshot
+        .pull_requests
+        .iter_mut()
+        .map(|pr| {
+            (
+                pr.binding(),
+                pr.confirmed_public && !pr.private,
+                &mut pr.facts.milestone_context,
+            )
+        })
+        .chain(snapshot.issues.iter_mut().map(|issue| {
+            (
+                issue.membership_repository_id,
+                !issue.private,
+                &mut issue.facts.milestone_context,
+            )
+        }));
+    let mut proofs = db::repo::dashboard::GithubProofFloors::default();
+    let mut reader_catalogues = Vec::new();
+    let now = state.dashboard.now();
+    for (repository, public, ctx) in catalogues {
+        if public && repository.is_some() && ctx.public_repository_id == repository {
+            continue;
+        }
+        ctx.public_repository_id = None;
+        let Some(proof) = ctx.reader_access.filter(|p| {
+            Some(p.repository_id) == repository
+                && p.repository_id > 0
+                && super::judge::expires_at(p.observed_at) > now
+        }) else {
+            *ctx = Default::default();
+            continue;
+        };
+        let markers = db::repo::dashboard::PrivateSource::catalogue_markers(proof.repository_id);
+        proofs.require(proof.generation, markers.iter().cloned());
+        reader_catalogues.push((ctx, proof, markers));
+    }
+    let versions = state
+        .db
+        .dashboard()
+        .github_denial_versions(user, &proofs)
+        .await?;
+    let now = state.dashboard.now();
+    for (ctx, proof, markers) in reader_catalogues {
+        if super::judge::expires_at(proof.observed_at) <= now
+            || markers
+                .iter()
+                .any(|m| versions.get(m).is_some_and(|g| *g > proof.generation))
+        {
+            *ctx = Default::default();
+        }
+    }
+    Ok(())
+}
+
 /// Drops the TODO rows, as a scan with TODOs off stores them.
 fn hide_todos(snapshot: &mut Snapshot) {
     snapshot.todos_hidden = true;
@@ -347,11 +418,29 @@ pub(crate) fn readable(document: Value) -> Option<Snapshot> {
         );
         return None;
     }
-    serde_json::from_value(document)
+    let mut snapshot: Snapshot = serde_json::from_value(document)
         .inspect_err(|error| {
             tracing::warn!(%error, "stored dashboard snapshot is unreadable; shown as none until the next refresh");
         })
-        .ok()
+        .ok()?;
+    for pr in &mut snapshot.pull_requests {
+        if pr.node_id.as_deref().is_none_or(str::is_empty) {
+            pr.auto_judge_blocked = true;
+        }
+    }
+    for issue in &mut snapshot.issues {
+        let has_node = issue.node_id.as_deref().is_some_and(|id| !id.is_empty());
+        if !has_node {
+            // A legacy repository ID can still revoke an outstanding send.
+            issue.membership_repository_id = issue
+                .membership_repository_id
+                .or_else(|| issue.access.map(|proof| proof.repository_id));
+        }
+        issue.access = issue
+            .access
+            .filter(|p| has_node && issue.membership_repository_id == Some(p.repository_id));
+    }
+    Some(snapshot)
 }
 
 /// The configured repositories and owners the token could not see at the latest scan (Settings marks).

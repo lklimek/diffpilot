@@ -28,11 +28,23 @@ export interface SourceView {
 }
 
 /** Source of a part as text: who decided it and how final it is (every part names its source, ADR-016). */
-export function sourceView(part: ScorePart, judgedOn: string | null, awaitingLanguage = false): SourceView {
+export function sourceView(
+  part: ScorePart,
+  judgedOn: string | null,
+  awaitingLanguage: boolean,
+  isPr: boolean,
+): SourceView {
   if (part.source === "not_applicable") {
     return { llm: false, note: "not applicable", tip: "Does not apply to this kind of item; it adds 0." };
   }
   if (part.status === "estimated") {
+    if (isPr && (part.component === "human_waiting" || part.component === "advancement")) {
+      return {
+        llm: false,
+        note: "local estimate",
+        tip: "Estimated from the scan. The LLM does not assess this part.",
+      };
+    }
     return {
       llm: false,
       note: "estimate",

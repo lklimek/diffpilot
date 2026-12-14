@@ -356,6 +356,7 @@ mod tests {
     fn mergeable_pr() -> StoredPr {
         let at: Timestamp = "2026-11-22T09:00:00Z".parse().expect("time");
         StoredPr {
+            node_id: None,
             stack: None,
             facts: PrFacts {
                 repo: platform(),
@@ -407,6 +408,8 @@ mod tests {
             repository_id: None,
             internal_repository_id: None,
             withheld_catalogue_repository_id: None,
+            withheld_catalogue_internal: false,
+            partial_repository_id: None,
             denial_repository_id: None,
             denial_repository_class: None,
             auto_judge_blocked: false,

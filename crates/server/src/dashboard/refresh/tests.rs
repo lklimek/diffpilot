@@ -223,7 +223,7 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
                         "author":{"login":"mira-k"}}]}}}})
                 }
                 "closed issue" => {
-                    json!({"data":{alias:{"issue":{"state":"CLOSED","body":"","author":null,"createdAt":now(),"comments":{"nodes":[],"totalCount":0}}}}})
+                    json!({"data":{alias:{"nameWithOwner":"acme/platform","fullDatabaseId":43,"visibility":"PRIVATE","isPrivate":true,"issue":{"number":1187,"id":"I_acme_platform_1187","state":"CLOSED","body":"","author":null,"createdAt":now(),"comments":{"nodes":[],"totalCount":0}}}}})
                 }
                 "null issue" => json!({"data":{alias:{"issue":null}}}),
                 "partial issue" => json!({"data":{alias:{"issue":null}},
@@ -710,15 +710,19 @@ async fn world_with_pr_details(edit: impl FnOnce(&mut [Value])) -> World {
 }
 
 async fn world_with_fixture(name: &str, edit: impl FnOnce(&mut [Value])) -> World {
+    world_with_document(name, |v| edit(v.as_array_mut().unwrap())).await
+}
+
+async fn world_with_document(name: &str, edit: impl FnOnce(&mut Value)) -> World {
     let dir = tempfile::tempdir().unwrap();
     for entry in std::fs::read_dir(repo_root().join("fixtures/dashboard/github")).unwrap() {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
     }
     let file = dir.path().join(name);
-    let mut prs: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    edit(&mut prs);
-    std::fs::write(&file, serde_json::to_vec(&prs).unwrap()).unwrap();
+    let mut data = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    edit(&mut data);
+    std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
     world_in(
         Arc::new(NoopRanker),
         Duration::from_secs(120),
@@ -986,16 +990,41 @@ async fn full_scan_never_binds_discovered_issue_to_a_replacement_repository() {
         *w.gate.followup.lock().unwrap() = Some((kind, result));
         w.refreshed().await;
         assert!(w.gate.followup.lock().unwrap().is_none());
-        let (_, snap) = plugin::stored(&w).await;
-        let issue = snap
-            .issues
-            .iter()
-            .find(|i| i.facts.number == number)
-            .expect("discovered issue");
-        if kind == "state title body" {
-            assert_eq!(issue.facts.title, "Replacement");
+        let item = crate::github::work::ItemRef {
+            repo: repo(
+                "acme",
+                if number == 1187 {
+                    "platform"
+                } else {
+                    "consensus"
+                },
+            ),
+            number,
+        };
+        let mut items = event::EventItems::default();
+        items.issues.insert(
+            crate::dashboard::plugin::PrKey::new(&item.repo, number),
+            item,
+        );
+        for _ in 0..2 {
+            if kind == "state title body" {
+                *w.gate.followup.lock().unwrap() = Some((kind, result));
+            }
+            event::reread_items(
+                &w.state,
+                &alice(),
+                &items,
+                Default::default(),
+                tokio::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+            let (_, snap) = plugin::stored(&w).await;
+            assert!(
+                snap.issues.iter().all(|i| i.facts.number != number),
+                "{result}"
+            );
         }
-        assert!(issue.access.is_none(), "{result}");
     }
 }
 
@@ -3276,3 +3305,88 @@ async fn unsearchable_mentions_do_not_spend_the_budget_on_unrelated_open_prs() {
 mod waiting_cases;
 
 mod live;
+
+#[tokio::test]
+async fn pr_search_membership_is_bound_to_the_node_read_in_details() {
+    let w = world().await;
+    w.gate
+        .pull_updates
+        .lock()
+        .unwrap()
+        .insert(1203, json!({"id":"PR_replacement"}));
+    w.refreshed().await;
+    let (_, snapshot) = plugin::stored(&w).await;
+    assert!(
+        !snapshot
+            .pull_requests
+            .iter()
+            .any(|pr| pr.facts.number == 1203)
+    );
+}
+
+#[tokio::test]
+async fn memcan_outage_retains_only_current_projects() {
+    let w = world().await;
+    w.refreshed().await;
+    let (_, initial) = plugin::stored(&w).await;
+    let keep = &initial.todos[0].project;
+    assert!(initial.todos.iter().any(|task| task.project != *keep));
+    let mut settings = initial.settings;
+    settings.repositories.retain(|r| r.repo.name == *keep);
+    settings.memcan_extra_projects = vec![keep.clone()];
+    w.state
+        .db
+        .dashboard()
+        .save_settings(DEFAULT_TENANT, "u1", &settings, now())
+        .await
+        .unwrap();
+    w.todos.set_down(true);
+    w.refreshed().await;
+    let (_, retained) = plugin::stored(&w).await;
+    assert!(!retained.todos.is_empty());
+    assert!(retained.todos.iter().all(|task| task.project == *keep));
+}
+
+#[tokio::test]
+async fn removed_todo_project_revises_current_items_and_expires_their_cursor() {
+    let w = world().await;
+    w.refreshed().await;
+    let first = w.items("?limit=1").await;
+    let cursor = first.next_cursor.unwrap();
+    let (_, initial) = plugin::stored(&w).await;
+    let keep = &initial.todos[0].project;
+    let kept = initial.todos.iter().filter(|t| t.project == *keep).count();
+    assert!(kept < initial.todos.len());
+    let mut settings = initial.settings;
+    settings.repositories.retain(|r| r.repo.name == *keep);
+    settings.memcan_extra_projects = vec![keep.clone()];
+    w.state
+        .db
+        .dashboard()
+        .save_settings(DEFAULT_TENANT, "u1", &settings, now())
+        .await
+        .unwrap();
+    let page = w.items("").await;
+    assert_eq!(
+        page.items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Todo)
+            .count(),
+        kept
+    );
+    let summary = w.summary(ALICE).await;
+    assert_eq!(summary.snapshot.unwrap().checked.todo as usize, kept);
+    assert_eq!(summary.revision, page.revision);
+    assert_ne!(page.revision, first.revision);
+    let (status, code) = w
+        .error_code(
+            "GET",
+            &format!("/api/v1/dashboard/items?cursor={cursor}"),
+            ALICE,
+        )
+        .await;
+    assert_eq!(
+        (status, code),
+        (StatusCode::CONFLICT, json!("cursor_expired"))
+    );
+}

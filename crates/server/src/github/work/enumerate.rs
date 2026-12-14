@@ -39,6 +39,7 @@ struct OwnerRepo {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OpenPull {
+    id: Option<String>,
     updated_at: Timestamp,
     number: u32,
     title: String,
@@ -87,7 +88,7 @@ struct PageInfo {
     end_cursor: Option<String>,
 }
 
-const PULL_NODES: &str = "number title url updatedAt author { login } assignees(first: 20) { nodes { login } } \
+const PULL_NODES: &str = "number title url updatedAt id author { login } assignees(first: 20) { nodes { login } } \
 reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }";
 const ISSUE_NODES: &str = "number title url id body createdAt updatedAt authorAssociation author { login } \
 assignees(first: 20) { nodes { login } } labels(first: 20) { nodes { name } } \
@@ -446,7 +447,14 @@ impl<T: TokenSource> WorkClient<T> {
                     ];
                     for (hit, relation) in relations {
                         if hit {
-                            found.add_pr(item.clone(), &pull.title, &pull.url, login, relation);
+                            found.add_pr(
+                                item.clone(),
+                                pull.id.as_deref(),
+                                &pull.title,
+                                &pull.url,
+                                login,
+                                relation,
+                            );
                             if let Some(candidate) = found.pull_requests.get_mut(&item) {
                                 candidate.updated_at = Some(pull.updated_at);
                             }

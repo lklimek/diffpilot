@@ -326,6 +326,42 @@ describe("WorkList", () => {
     expect(severity).toHaveTextContent("estimate until judged");
   });
 
+  it("keeps ready labels and team review hints local after the PR assessment", async () => {
+    const item = ITEMS.find((i) => i.kind === "pr" && i.score.tier !== "p0")!;
+    const current: WorkItem = {
+      ...item,
+      judgement: { state: "current", judged_at: "2026-11-17T12:00:00Z", outdated_because: null },
+      score: {
+        ...item.score,
+        state: "provisional",
+        parts: [
+          {
+            component: "human_waiting",
+            source: "computed",
+            status: "estimated",
+            points_tenths: 0,
+            basis: "local estimate: team review requested",
+          },
+          {
+            component: "advancement",
+            source: "computed",
+            status: "estimated",
+            points_tenths: 300,
+            basis: "local estimate: ready label",
+          },
+        ],
+      },
+    };
+    render(<List items={[current]} />);
+    await userEvent.click(screen.getByRole("button", { name: /show breakdown/i }));
+    expect(document.querySelector('tr[data-part="advancement"] [data-source]')).toHaveTextContent(
+      "local estimate",
+    );
+    expect(document.querySelector('tr[data-part="human_waiting"] [data-source]')).toHaveTextContent(
+      "local estimate",
+    );
+  });
+
   it("every LLM text carries the LLM tag", async () => {
     render(<List items={PROVISIONAL_ITEMS} />);
     for (const button of screen.getAllByRole("button", { name: /^Details of/ }))

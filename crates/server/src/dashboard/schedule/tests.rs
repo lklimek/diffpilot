@@ -1339,6 +1339,7 @@ mod ranked {
                     input_version: crate::dashboard::judge::JUDGE_INPUT_VERSION,
                     prompt_version: crate::dashboard::judge::JUDGE_PROMPT_VERSION,
                     body: json!({"parts": [], "eligibility": null, "also_keys": [],
+                         "pull_identity": {"node_id": "PR_acme_wallet-ui_311", "repository_id": 42},
                          "alarm": null, "why": "Previous judgement", "next": ""}),
                     refresh_id: None,
                     job_id: None,

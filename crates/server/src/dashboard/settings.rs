@@ -44,23 +44,6 @@ pub async fn effective(
         .unwrap_or_default())
 }
 
-/// Effective MemCan projects (G17): the repository rows' short names (`acme/platform` → `platform`), then the
-/// extra names, without repeats (compared as written, like MemCan's project names).
-pub fn memcan_projects(settings: &DashboardSettings) -> Vec<String> {
-    let mut projects: Vec<String> = Vec::new();
-    let names = settings
-        .repositories
-        .iter()
-        .map(|row| &row.repo.name)
-        .chain(&settings.memcan_extra_projects);
-    for name in names {
-        if !projects.contains(name) {
-            projects.push(name.clone());
-        }
-    }
-    projects
-}
-
 /// The entries of `reported` (repositories `owner/name` and owners the GitHub token could not see at the latest
 /// refresh) that still name a repository row or an owner to enumerate of `settings`.
 pub fn unreachable_marks(settings: &DashboardSettings, reported: &[String]) -> Vec<String> {
@@ -88,7 +71,7 @@ pub fn view(
     reported_unreachable: &[String],
 ) -> DashboardSettingsView {
     DashboardSettingsView {
-        memcan_projects: memcan_projects(&settings),
+        memcan_projects: settings.memcan_projects(),
         unreachable: unreachable_marks(&settings, reported_unreachable),
         settings,
         defaults: DashboardSettings::default(),
@@ -1052,16 +1035,16 @@ mod tests {
     #[test]
     fn memcan_projects_default_to_repository_short_names() {
         let mut settings = DashboardSettings::default();
-        assert!(memcan_projects(&settings).is_empty());
+        assert!(settings.memcan_projects().is_empty());
         settings.repositories = vec![
             aliased("acme/platform", "PLAT"),
             row("acme/wallet-ui"),
             row("fork/platform"),
         ];
-        assert_eq!(memcan_projects(&settings), ["platform", "wallet-ui"]);
+        assert_eq!(settings.memcan_projects(), ["platform", "wallet-ui"]);
         settings.memcan_extra_projects = strings(&["release-notes", "wallet-ui", "Platform"]);
         assert_eq!(
-            memcan_projects(&settings),
+            settings.memcan_projects(),
             ["platform", "wallet-ui", "release-notes", "Platform"],
             "repeats dropped as written"
         );

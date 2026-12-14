@@ -366,6 +366,7 @@ pub(super) fn pr(
         others_review_requested_at,
     };
     StoredPr {
+        node_id: detail.id.clone(),
         facts,
         stack: detail.stack(),
         private: detail
@@ -381,6 +382,8 @@ pub(super) fn pr(
         created_at: detail.created_at,
         repository_id,
         withheld_catalogue_repository_id: None,
+        withheld_catalogue_internal: false,
+        partial_repository_id: identity.filter(|_| detail.incomplete && visibility.is_some()),
         denial_repository_id: None,
         denial_repository_class: None,
         internal_repository_id,
@@ -443,6 +446,8 @@ pub(super) fn issue(
         None => Milestone::Unassigned,
     };
     StoredIssue {
+        node_id: candidate.node_id.clone(),
+        membership_repository_id: None,
         facts: IssueFacts {
             repo: item.repo.clone(),
             number: item.number,
@@ -512,6 +517,7 @@ mod tests {
     fn stored(detail: &PullDetail) -> StoredPr {
         let rules = ScoreRules::new("alice", &DashboardSettings::default());
         let candidate = PrCandidate {
+            node_id: None,
             updated_at: None,
             title: detail.title.clone(),
             url: detail.url.clone(),

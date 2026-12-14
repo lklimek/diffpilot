@@ -223,6 +223,16 @@ async fn internal_repository_keeps_its_reader_milestone_score_across_rereads() {
     }
 }
 
+async fn reread_catalogue(w: &World, key: PrKey, missing_identity: bool) {
+    let changed = HashSet::from([key]);
+    if missing_identity {
+        *w.gate.partial_q2.lock().unwrap() = Some("identity");
+        reread(&w.state, &alice(), &changed).await.unwrap();
+        *w.gate.partial_q2.lock().unwrap() = None;
+    }
+    reread(&w.state, &alice(), &changed).await.unwrap();
+}
+
 async fn check_internal_milestone_score(internal_private_flag: bool) {
     let w = world_with_fixture("repositories.json", |repos| {
         let repo = repos
@@ -234,7 +244,11 @@ async fn check_internal_milestone_score(internal_private_flag: bool) {
     })
     .await;
     w.refreshed().await;
-    let (id, mut document) = stored(&w).await;
+    let (record, mut document) = snapshot::load(&w.state, DEFAULT_TENANT, "u1")
+        .await
+        .unwrap()
+        .unwrap();
+    let id = record.id;
     let rules = crate::dashboard::score::ScoreRules::new(&document.own_login, &document.settings);
     let at = document.scanned_at;
     let score = |pr: &snapshot::StoredPr| {
@@ -249,13 +263,18 @@ async fn check_internal_milestone_score(internal_private_flag: bool) {
     };
     let scanned = pr_mut(&mut document, "acme/platform", 1203);
     let catalogue = scanned.facts.milestone_context.clone();
-    let points = score(scanned).expect("the authenticated REST catalogue maps the PR milestone");
-    for (old_internal, old_public, keep) in [
+    let points = score(scanned).expect("the authenticated catalogue maps the PR milestone");
+    let original = document.clone();
+    for ((old_internal, old_public, keep), gap) in [
         (Some(43), false, true),
         (Some(123), false, false),
         (None, false, false),
         (None, true, false),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| [(case, false), (case, true)])
+    {
+        document = original.clone();
         let target = pr_mut(&mut document, "acme/platform", 1203);
         assert_eq!(target.internal_repository_id, Some(43));
         assert!(
@@ -270,12 +289,19 @@ async fn check_internal_milestone_score(internal_private_flag: bool) {
         let key = PrKey::new(&target.facts.repo, 1203);
         assert_eq!(score(target), Some(points));
         write(&w, id, &document).await;
-        reread(&w.state, &alice(), &HashSet::from([key]))
-            .await
-            .unwrap();
+        reread_catalogue(&w, key, gap).await;
         document = stored(&w).await.1;
-        let target = pr_mut(&mut document, "acme/platform", 1203);
-        assert_eq!(score(target), keep.then_some(points));
+        if old_internal == Some(123) {
+            assert!(
+                !document
+                    .pull_requests
+                    .iter()
+                    .any(|pr| pr.facts.number == 1203)
+            );
+        } else {
+            let target = pr_mut(&mut document, "acme/platform", 1203);
+            assert_eq!(score(target), keep.then_some(points));
+        }
     }
 }
 
@@ -291,7 +317,8 @@ async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
         },
         1203,
     );
-    for ((old_public, old_repo, source_id, keep), withheld) in [
+    let original = document.clone();
+    for ((old_public, old_repo, source_id, keep), withheld, gap) in [
         (true, Some(43), Some(43), true),
         (false, Some(43), None, false),
         (true, Some(43), None, true),
@@ -299,8 +326,15 @@ async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
         (true, None, None, false),
     ]
     .into_iter()
-    .flat_map(|case| [(case, false), (case, true)])
-    {
+    .flat_map(|case| {
+        [
+            (case, false, false),
+            (case, true, false),
+            (case, false, true),
+            (case, true, true),
+        ]
+    }) {
+        document = original.clone();
         let target = pr_mut(&mut document, "acme/platform", 1203);
         assert!(target.confirmed_public);
         target.confirmed_public = old_public && !withheld;
@@ -312,10 +346,17 @@ async fn reread_keeps_reader_catalogue_for_unchanged_identity_and_visibility() {
         target.facts.milestone_context.public_repository_id = source_id;
         target.facts.milestone_context.milestone_titles = Some(vec!["old catalogue".into()]);
         write(&w, id, &document).await;
-        reread(&w.state, &alice(), &HashSet::from([item.clone()]))
-            .await
-            .unwrap();
+        reread_catalogue(&w, item.clone(), gap).await;
         document = stored(&w).await.1;
+        if !withheld && old_repo == Some(123) {
+            assert!(
+                !document
+                    .pull_requests
+                    .iter()
+                    .any(|pr| pr.facts.number == 1203)
+            );
+            continue;
+        }
         let target = pr_mut(&mut document, "acme/platform", 1203);
         assert!(target.confirmed_public);
         assert_eq!(
@@ -694,5 +735,26 @@ async fn concurrent_targeted_rereads_keep_both_updates() {
     assert_ne!(
         pr_mut(&mut after, "acme/node-client", 476).facts.title,
         "stale B"
+    );
+}
+
+#[tokio::test]
+async fn replacement_pr_does_not_inherit_discovered_membership() {
+    let w = world().await;
+    w.refreshed().await;
+    let (id, mut document) = stored(&w).await;
+    let target = pr_mut(&mut document, "acme/platform", 1203);
+    target.repository_id = Some(999);
+    let key = PrKey::new(&target.facts.repo, 1203);
+    write(&w, id, &document).await;
+    reread(&w.state, &alice(), &HashSet::from([key]))
+        .await
+        .unwrap();
+    let document = stored(&w).await.1;
+    assert!(
+        !document
+            .pull_requests
+            .iter()
+            .any(|pr| pr.facts.number == 1203)
     );
 }

@@ -22,6 +22,7 @@ async fn captured(input: &str) -> (World, RefreshId, Snapshot) {
     let repo = fixture["hygiene"]["repo"].as_str().expect("repository");
     let (owner, name) = repo.split_once('/').expect("owner/name");
     let candidate = PrCandidate {
+        node_id: None,
         updated_at: Some(detail.updated_at),
         title: detail.title.clone(),
         url: detail.url.clone(),

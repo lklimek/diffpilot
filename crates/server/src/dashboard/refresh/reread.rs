@@ -61,7 +61,9 @@ pub(super) fn reader_access(
             stored
                 .into_iter()
                 .flat_map(|snap| snap.issues.iter())
-                .filter_map(|issue| Some((issue.facts.repo.clone(), issue.access?.repository_id))),
+                .filter_map(|issue| {
+                    Some((issue.facts.repo.clone(), issue.membership_repository_id?))
+                }),
         ),
     )
 }
@@ -148,6 +150,7 @@ pub(crate) async fn assessment_sources(
         &PullRenames::new(),
         state.dashboard.now(),
     );
+    current.pull_requests.retain(|pr| !pr.auto_judge_blocked);
     Ok(current)
 }
 
@@ -474,11 +477,55 @@ pub(super) fn apply<T: TokenSource>(
             return false;
         }
         let item = renames.get(read).map_or(read, |rename| &rename.current);
+        let repository = detail.base_repository.as_ref().and_then(|r| r.github_id());
+        if pr
+            .node_id
+            .as_ref()
+            .zip(detail.id.as_ref())
+            .is_some_and(|(old, new)| old != new)
+            || pr
+                .binding()
+                .zip(repository)
+                .is_some_and(|(old, new)| old != new)
+        {
+            closed += 1;
+            return false;
+        }
+        // An incomplete read or pre-upgrade row cannot renew discovery membership.
+        if pr.node_id.as_deref().is_none_or(str::is_empty)
+            || detail.id.is_none()
+            || repository.is_none()
+        {
+            if !pr.auto_judge_blocked
+                || pr.repository_id.is_some()
+                || pr.internal_repository_id.is_some()
+                || pr.partial_repository_id.is_some()
+            {
+                pr.denial_repository_class = pr.binding_class().map(str::to_owned);
+                pr.denial_repository_id = pr.binding();
+                let classified = pr
+                    .repository_id
+                    .filter(|_| pr.confirmed_public != pr.private);
+                if let Some(id) = classified.or(pr.internal_repository_id) {
+                    pr.withheld_catalogue_repository_id = Some(id);
+                    pr.withheld_catalogue_internal = classified.is_none();
+                }
+                pr.repository_id = None;
+                pr.internal_repository_id = None;
+                pr.partial_repository_id = None;
+                pr.confirmed_public = false;
+                pr.private_observed_at = None;
+                pr.private_watermark = None;
+                pr.auto_judge_blocked = true;
+                updated += 1;
+            }
+            return true;
+        }
         if renames.contains_key(read) && !renamed.insert(PrKey::new(&item.repo, item.number)) {
             return false;
         }
         let mut new = refreshed_pr(pr, item, detail, rules);
-        if new.binding().is_none() {
+        if new.repository_id.is_none() && new.internal_repository_id.is_none() {
             let binding = read
                 .pr_key()
                 .and_then(|key| client.scan_evidence(read, &key).0);
@@ -503,6 +550,7 @@ fn refreshed_pr(
     rules: &ScoreRules,
 ) -> StoredPr {
     let candidate = PrCandidate {
+        node_id: None,
         title: String::new(),
         url: String::new(),
         updated_at: None,
@@ -511,7 +559,14 @@ fn refreshed_pr(
     let old = &pr.facts;
     let same_catalogue = detail.base_repository.as_ref().is_some_and(|r| {
         let previous = match r.visibility_for(&item.repo) {
-            Some("PUBLIC" | "PRIVATE") if pr.auto_judge_blocked && pr.private == r.is_private => {
+            Some("INTERNAL") if pr.auto_judge_blocked && pr.withheld_catalogue_internal => {
+                pr.withheld_catalogue_repository_id
+            }
+            Some("PUBLIC" | "PRIVATE")
+                if pr.auto_judge_blocked
+                    && !pr.withheld_catalogue_internal
+                    && pr.private == r.is_private =>
+            {
                 pr.withheld_catalogue_repository_id
             }
             Some("PUBLIC") if pr.confirmed_public && !pr.private => pr.repository_id,

@@ -28,15 +28,15 @@ pub use contracts::api::dashboard::SIZE_MARKS;
 pub use facts::{
     CiEffective, EligibilityJudgement, Freshness, IssueFacts, JudgedPart, Judgement, MergeState,
     Mergeable, Milestone, MilestoneContext, OwnedChange, PrFacts, Relation, ReviewDecision,
-    TodoFacts, TodoStatus,
+    SourceObservation, TodoFacts, TodoStatus,
 };
 pub use parts::{
     ESTIMATE, change_size_points, recency_points, size_mark, unblocks_points, waiting_points,
 };
 pub use rules::{BUILTIN_BRANCH_PATTERNS, ScoreRules, is_bot, todo_display_ids};
 
-pub(crate) use parts::pull_eligibility;
 use parts::{Eligibility, Part};
+pub(crate) use parts::{LOCAL_ESTIMATE, pull_eligibility};
 
 /// P1 from this many tenths of a point.
 pub const P1_FROM_TENTHS: i32 = 650;

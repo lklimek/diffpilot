@@ -87,7 +87,7 @@ impl QueueExecutor {
     }
 
     /// Enqueues a dashboard job: idempotent per (refresh, stage, generation) in the refresh's ranking attempt, with
-    /// the model from `select_model`; no analysis to serialise on, pause or supersede.
+    /// the model already selected by the ranker; no analysis to serialise on, pause or supersede.
     async fn submit_dashboard(
         &self,
         refresh: RefreshId,

@@ -50,6 +50,9 @@ pub fn revision(record: &RefreshRecord, snapshot: &Snapshot, view: &View) -> Str
         snapshot.todos_hidden,
         snapshot.mentions.iter().map(|m| &m.id).collect::<Vec<_>>(),
     );
+    for task in &snapshot.todos {
+        source.push_str(&format!("|todo {}", task.facts.id));
+    }
     if let Some(at) = snapshot.prs_reread_at {
         source.push_str(&format!("|reread {at}"));
     }

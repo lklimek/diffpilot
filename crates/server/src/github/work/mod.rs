@@ -1,6 +1,7 @@
 //! Read-only GitHub scan of a user's work (plan v1.1 §A.2, §A.3; T18), with the user's token: REST searches
 //! (Q1, Q10, Q12) one at a time and paced, GraphQL alias batches (Q2, Q9, Q13, Q15), one open-PR ref listing per
-//! repository (Q5/Q6), owner enumeration for logins search refuses (Q11) and REST reads (Q3, Q4, Q7, Q8, Q14).
+//! repository (Q5/Q6), GraphQL release catalogues (Q8), owner enumeration for logins search refuses (Q11)
+//! and REST reads (Q3, Q4, Q7, Q14).
 //!
 //! Only `GET` and GraphQL `query` documents are sent. The token stays inside [`WorkClient`]: it is never logged
 //! and no error carries it. Errors for which [`WorkError::ends_refresh`] holds fail the refresh; every other

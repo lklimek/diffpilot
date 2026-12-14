@@ -148,7 +148,7 @@ fn lookup(pr: &PrRef) -> crate::github::work::Field {
         &pr.repo,
         pr.number,
         "databaseId isPrivate nameWithOwner fullDatabaseId visibility ",
-        "state headRefOid updatedAt reviewThreads { totalCount } comments { totalCount } reviews(last: 1) { nodes { id } }",
+        "number createdAt state headRefOid updatedAt reviewThreads { totalCount } comments { totalCount } reviews(last: 1) { nodes { id } }",
     )
 }
 

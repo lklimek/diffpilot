@@ -22,12 +22,11 @@ use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transaction};
 
-mod shared;
-pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 pub use shared::{
-    PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof, PublicSource,
-    Publication, SharedPrAssessment,
+    GithubProofFloors, PrivateImport, PrivateProof, PrivateSource, PublicObservations, PublicProof,
+    PublicSource, Publication, SharedPrAssessment,
 };
+pub(super) use shared::{PendingDenials, record_sign_in_denial, reserved_sources_current};
 
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
 use super::{Db, write_tx};
@@ -52,7 +51,20 @@ const LOCAL_DATE: &str = "%Y-%m-%d";
 /// Stored judgements of a user's items by `(tenant, user, JSON array of item keys)`: one primary-key lookup per
 /// item, so "nothing changed, no job" stays cheap.
 const JUDGEMENTS_SQL: &str = "SELECT * FROM dashboard_judgements
-    WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3)) ORDER BY item_key";
+    WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3))
+      AND (json_type(body, '$.todo_sources')='array'
+           OR (json_type(body, '$.todo_sources') IS NULL AND item_key GLOB '*~pr~*'
+               AND json_type(body,'$.pull_identity')='object'))
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(body, '$.todo_sources') task
+        WHERE NOT EXISTS (SELECT 1 FROM dashboard_settings s
+            WHERE s.tenant_id=?1 AND s.user_id=?2 AND s.include_todos=1
+              AND (EXISTS (SELECT 1 FROM json_each(s.memcan_extra_projects) WHERE value=task.value->>'$.project')
+                   OR EXISTS (SELECT 1 FROM json_each(s.repositories) WHERE value->>'$.repo.name'=task.value->>'$.project')))
+           OR EXISTS (SELECT 1 FROM dashboard_private_pr_denials d
+               WHERE d.tenant_id=?1 AND d.user_id=?2 AND d.generation > (task.value->>'$.generation')
+                 AND d.item_key IN ('memcan:opt-out', 'memcan:project:' || (task.value->>'$.project')))
+      ) ORDER BY item_key";
 /// LLM judgements a user's refreshes started since a time made (index `dashboard_refreshes_by_user`).
 const JUDGED_SINCE_SQL: &str = "SELECT COALESCE(SUM(judged), 0) FROM dashboard_refreshes
     WHERE tenant_id = ?1 AND user_id = ?2 AND started_at >= ?3";
@@ -94,6 +106,8 @@ macro_rules! current_snapshot_id {
          ORDER BY started_at DESC, rowid DESC LIMIT 1"
     };
 }
+
+mod shared;
 
 /// Why a snooze ended (owner SN1); an ended snooze is kept, marked with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -325,18 +339,70 @@ pub struct SendCaps {
     pub per_day: u32,
 }
 
-/// Reader generation, target markers, and proof deadline check at write admission.
-pub type SendProof<'a> = (
-    &'a std::collections::BTreeMap<i64, Vec<String>>,
-    Option<Timestamp>,
-    &'a (dyn Fn() -> bool + Sync),
-);
+/// Reader-scoped denial marker for disabling MemCan tasks.
+pub const TODO_OPT_OUT: &str = "memcan:opt-out";
+
+/// Reader-scoped denial marker for removing the final source of a MemCan project.
+pub fn todo_project_marker(project: &str) -> String {
+    format!("memcan:project:{project}")
+}
+
+/// A selected MemCan task and the version of its facts read by the dashboard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoSource {
+    /// Immutable task ID.
+    pub id: uuid::Uuid,
+    /// Project under which this reader observed the task.
+    pub project: String,
+    /// MemCan digest covering the selected task content.
+    pub change_key: String,
+    /// Setting generation when the task was selected.
+    pub generation: i64,
+}
+
+/// Immutable GitHub target of a paid PR assessment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullIdentity {
+    /// Global GitHub pull request node.
+    pub node_id: String,
+    /// Immutable GitHub repository ID.
+    pub repository_id: i64,
+}
+
+/// Positive target evidence in the original job, including a live recheck of a partial snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservedPull {
+    /// Immutable target of the personal or shared assessment.
+    #[serde(flatten)]
+    pub identity: PullIdentity,
+    /// The authenticated live read supplied the absent repository ID in the snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reader_verified: bool,
+    /// Authenticated observation used when the repository was absent from the source snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<TargetProof>,
+}
+
+/// A paid prompt's sources, checked at reservation, claim and publication.
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub struct SendSources {
+    /// Denial markers grouped by the generation of their observation.
+    pub groups: std::collections::BTreeMap<i64, Vec<String>>,
+    /// Immutable targets recorded with this job, including when its current judgement is later replaced.
+    pub pulls: std::collections::BTreeMap<ItemKey, ReservedPull>,
+    /// Immutable reader-only catalogue repositories, grouped by the floor of their catalogue reads.
+    pub catalogues: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>>,
+    /// First source to expire.
+    pub expires_at: Option<Timestamp>,
+    /// Tasks whose facts or keys appear in the prompt.
+    pub todos: Vec<TodoSource>,
+}
 
 /// A batch about to be sent to the judge.
 #[derive(Clone, Copy)]
 pub struct JudgeSend<'a> {
     /// Source markers for private inputs and the snapshot generation that authorized them.
-    pub private_sources: Option<SendProof<'a>>,
+    pub private_sources: Option<(&'a SendSources, &'a (dyn Fn() -> bool + Sync))>,
     /// Job id to reserve for.
     pub job_id: JobId,
     /// Number of items in the batch.
@@ -414,7 +480,7 @@ pub struct StoredJudgement {
     pub rejudge_requested_at: Option<Timestamp>,
 }
 /// Reader-local evidence for sending the stored target, independent of shared-answer eligibility.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetProof {
     /// Authenticated GitHub visibility. Older requests retain only a denial-routing identity.
     #[serde(default)]
@@ -655,6 +721,32 @@ impl Dashboard<'_> {
         settings: &DashboardSettings,
         now: Timestamp,
     ) -> Result<(), DbError> {
+        let previous = read_settings(&mut *tx, tenant_id, user_id)
+            .await?
+            .map(|row| row.settings)
+            .unwrap_or_default();
+        let projects = settings.memcan_projects();
+        let mut removed: Vec<_> = previous
+            .memcan_projects()
+            .into_iter()
+            .filter(|name| !projects.contains(name))
+            .map(|name| todo_project_marker(&name))
+            .collect();
+        if previous.include_todos && !settings.include_todos {
+            removed.push(TODO_OPT_OUT.to_owned());
+        }
+        if !removed.is_empty() {
+            sqlx::query(
+                "INSERT OR REPLACE INTO dashboard_private_pr_denials (tenant_id, user_id, item_key)
+                 SELECT m.tenant_id, m.user_id, key.value FROM memberships m, json_each(?3) AS key
+                 WHERE m.tenant_id = ?1 AND m.user_id = ?2",
+            )
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(serde_json::to_string(&removed)?)
+            .execute(&mut *tx)
+            .await?;
+        }
         let saved = sqlx::query(
             "INSERT INTO dashboard_settings (user_id, tenant_id, linked_logins, enumerate_owners, repositories,
                  lookback_days, ready_label, skip_authors, known_bots, include_todos, memcan_extra_projects,
@@ -1357,8 +1449,10 @@ impl Dashboard<'_> {
         let Some(sent) = current else {
             return Ok(SendReservation::Stale);
         };
-        if let Some((groups, _, unexpired)) = send.private_sources
-            && (!shared::groups_current(&mut tx, self.pending, tenant_id, user_id, groups).await?
+        if let Some((sources, unexpired)) = send.private_sources
+            && (!sources
+                .current(&mut tx, self.pending, tenant_id, user_id, || send.sent_at)
+                .await?
                 || !unexpired())
         {
             return Ok(SendReservation::SourcesChanged);
@@ -1385,7 +1479,7 @@ impl Dashboard<'_> {
         .bind(items)
         .bind(send.job_id.to_string())
         .bind(ts(send.sent_at))
-        .bind(serde_json::to_string(&send.private_sources.map(|(groups, expiry, _)| (groups, expiry)))?)
+        .bind(serde_json::to_string(&send.private_sources.map(|(sources, _)| sources))?)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1414,6 +1508,27 @@ impl Dashboard<'_> {
             refresh: send_count(refresh)?,
             day,
         })
+    }
+
+    /// Original targets and sources of the paid job. Legacy reservations may predate this manifest.
+    pub async fn reserved_sources(
+        &self,
+        tenant: &str,
+        user: &str,
+        job: JobId,
+    ) -> Result<Option<SendSources>, DbError> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT source_proof FROM dashboard_sends
+             WHERE tenant_id=? AND user_id=? AND job_id=? AND released_at IS NULL
+             AND json_type(source_proof, '$.pulls')='object'",
+        )
+        .bind(tenant)
+        .bind(user)
+        .bind(job.to_string())
+        .fetch_optional(self.pool)
+        .await?
+        .flatten();
+        Ok(raw.map(|json| serde_json::from_str(&json)).transpose()?)
     }
 
     /// Releases a job's send from daily usage once, including after its refresh ends.
@@ -1600,6 +1715,35 @@ impl Dashboard<'_> {
             .fetch_all(self.pool)
             .await?;
         rows.iter().map(judgement_of).collect()
+    }
+
+    /// Attaches fresh reader evidence only to the same payer's unchanged, original job.
+    pub async fn renew_payer_binding(
+        &self,
+        tenant: &str,
+        user: &str,
+        row: &StoredJudgement,
+        proof: &TargetProof,
+    ) -> Result<bool, DbError> {
+        let Some(job) = row.job_id else {
+            return Ok(false);
+        };
+        let updated = sqlx::query(
+            "UPDATE dashboard_judgements SET body=json_set(body,'$.pull_proof',json(?1))
+            WHERE tenant_id=?2 AND user_id=?3 AND item_key=?4 AND job_id=?5 AND input_fingerprint=?6
+            AND body->>'$.pull_identity.repository_id'=?7 AND body->>'$.pull_identity.node_id'=?8",
+        )
+        .bind(serde_json::to_string(proof)?)
+        .bind(tenant)
+        .bind(user)
+        .bind(row.item_key.as_str())
+        .bind(job.to_string())
+        .bind(&row.input_fingerprint)
+        .bind(proof.repository_id)
+        .bind(row.body["pull_identity"]["node_id"].as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     /// Immutable target identities attached to pending reader requests in a replaced snapshot.
@@ -4090,13 +4234,174 @@ mod tests {
             input_fingerprint: fingerprint.to_owned(),
             input_version: 1,
             prompt_version: 1,
-            body: json!({ "id": number, "why": "Blocks the release." }),
+            body: json!({ "id": number, "why": "Blocks the release.", "todo_sources": [] }),
             refresh_id: None,
             job_id: Some(JobId::new_random()),
             model: "gpt-6.1-sol".to_owned(),
             judged_at,
             last_seen_at: judged_at,
             rejudge_requested_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_markers_fence_sibling_memberships_before_and_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_backed(dir.path()).await.unwrap();
+        seed_users(&db).await;
+        sqlx::query("INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't'), ('other', 'u1', 't'), ('other', 'u2', 't')")
+            .bind(T).execute(&db.pool).await.unwrap();
+        let marker = PrivateSource::Repository(42).marker();
+        let sources = SendSources {
+            groups: [(0, vec![marker.clone()])].into(),
+            ..Default::default()
+        };
+        let mut proofs = GithubProofFloors::default();
+        proofs.require(0, [marker.clone()]);
+        let mut held = write_tx(&db.pool).await.unwrap();
+        let writer = db.queue_source_denials(T, "u1", [marker].into());
+        for phase in ["pending", "committed"] {
+            let versions = db
+                .dashboard()
+                .github_denial_versions("u1", &proofs)
+                .await
+                .unwrap();
+            assert!(
+                versions.contains_key(&PrivateSource::Repository(42).marker()),
+                "{phase}"
+            );
+            assert!(
+                sources
+                    .current(&mut held, &db.pending_denials, "other", "u2", || at(0))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !sources
+                    .current(&mut held, &db.pending_denials, "other", "u1", || at(0))
+                    .await
+                    .unwrap(),
+                "{phase}"
+            );
+            held.commit().await.unwrap();
+            db.dashboard()
+                .reader_generation("other", "u1")
+                .await
+                .unwrap();
+            held = write_tx(&db.pool).await.unwrap();
+        }
+        held.commit().await.unwrap();
+        writer.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_marker_lookup_returns_only_the_requested_newer_denials() {
+        let db = db().await;
+        sqlx::query(
+            "INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't')",
+        )
+        .bind(T)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let sibling = PrivateSource::Pull(42, 2).marker();
+        let markers = (1..=64)
+            .map(|n| PrivateSource::Pull(42, n).marker())
+            .collect();
+        db.queue_source_denials(T, "u1", markers)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut proofs = GithubProofFloors::default();
+        proofs.require(0, [sibling.clone()]);
+        proofs.require(i64::MAX, [PrivateSource::Pull(42, 3).marker()]);
+        let versions = db
+            .dashboard()
+            .github_denial_versions("u1", &proofs)
+            .await
+            .unwrap();
+        assert_eq!(versions.keys().collect::<Vec<_>>(), [&sibling]);
+    }
+
+    #[tokio::test]
+    async fn credential_marker_migration_preserves_floors_and_preference_scope() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::repo::migrate(&pool, crate::repo::migration_count_through(57))
+            .await
+            .unwrap();
+        let db = Db::from_pool(pool);
+        seed_users(&db).await;
+        sqlx::raw_sql(
+            "INSERT INTO memberships (tenant_id, user_id, created_at) VALUES ('default', 'u1', 't'), ('other', 'u1', 't');
+             INSERT INTO dashboard_private_pr_denials (tenant_id, user_id, item_key, generation) VALUES
+                ('default','u1','github:42',3), ('other','u1','github:42',7),
+                ('default','u1','memcan:opt-out',9), ('other','u1','github:91',42);
+             DELETE FROM dashboard_private_pr_denials WHERE generation=42;"
+        ).execute(&db.pool).await.unwrap();
+        crate::repo::migrate(&db.pool, crate::repo::MIGRATIONS.len())
+            .await
+            .unwrap();
+        let dash = db.dashboard();
+        let local = dash.denial_versions(T, "u1", 0).await.unwrap();
+        assert_eq!(local.get(TODO_OPT_OUT), Some(&9));
+        let other = dash.denial_versions("other", "u1", 0).await.unwrap();
+        assert_eq!(other, [("github:42".into(), 7)].into());
+        sqlx::query("DELETE FROM memberships WHERE tenant_id='other' AND user_id='u1'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(dash.denial_versions(T, "u1", 0).await.unwrap(), local);
+        db.queue_source_denials(T, "u1", ["github:91".into()].into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dash.reader_generation(T, "u1").await.unwrap() > 42);
+    }
+
+    #[tokio::test]
+    async fn issue_edit_only_reconciles_its_own_denial() {
+        let db = db().await;
+        sqlx::query(
+            "INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't')",
+        )
+        .bind(T)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let dash = db.dashboard();
+        let key = ItemKey::parse("acme~platform~issue~1").unwrap();
+        for other in [
+            key.to_string(),
+            PrivateSource::Repository(42).marker(),
+            PrivateSource::SignIn.marker(),
+            "unrelated".to_owned(),
+        ] {
+            for edit_first in [true, false] {
+                let floor = dash.reader_generation(T, "u1").await.unwrap();
+                let held = write_tx(&db.pool).await.unwrap();
+                let edit = || db.queue_issue_change(T, "u1", &key, Some((42, floor)));
+                let deny = || db.queue_source_denials(T, "u1", [other.clone()].into());
+                let (changed, denied) = if edit_first {
+                    (edit(), deny())
+                } else {
+                    let denied = deny();
+                    (edit(), denied)
+                };
+                held.commit().await.unwrap();
+                denied.await.unwrap().unwrap();
+                let renewed = changed.await.unwrap().unwrap();
+                let versions = dash.denial_versions(T, "u1", floor).await.unwrap();
+                assert!(versions.contains_key(key.as_str()));
+                assert_eq!(
+                    renewed,
+                    (other == "unrelated").then(|| versions[key.as_str()]),
+                    "{other}, edit first: {edit_first}"
+                );
+            }
         }
     }
 
@@ -4137,14 +4442,18 @@ mod tests {
             source: public,
         };
         let keys = [(&source.item_key, source.family.as_str())];
-        let observed = [(source.item_key.clone(), Some(proof))].into();
+        let sibling = ItemKey::parse("acme~pr~pr~2").unwrap();
+        let observed = [
+            (source.item_key.clone(), Some(proof)),
+            (sibling.clone(), Some(proof)),
+        ]
+        .into();
         let version = dash
             .shared_pr_assessments(T, "u2", &keys, &observed)
             .await
             .unwrap()[0]
             .version
             .clone();
-        let sibling = ItemKey::parse("acme~pr~pr~2").unwrap();
         let mut missing = version.clone();
         missing.public.remove(&sibling);
         let mut extra = version.clone();
@@ -4265,8 +4574,12 @@ mod tests {
         let valid = std::sync::atomic::AtomicBool::new(true);
         let unexpired = || valid.load(std::sync::atomic::Ordering::SeqCst);
         let markers = [(0, vec![PrivateSource::Pull(42, 1).marker()])].into();
+        let send_sources = SendSources {
+            groups: markers,
+            ..Default::default()
+        };
         let guarded = JudgeSend {
-            private_sources: Some((&markers, None, &unexpired)),
+            private_sources: Some((&send_sources, &unexpired)),
             ..send(1, at(9), at(0))
         };
         let held = write_tx(&db.pool).await.unwrap();
@@ -4316,8 +4629,12 @@ mod tests {
         let marker = PrivateSource::Pull(42, 2).marker();
         let independent = PrivateSource::Pull(99, 1).marker();
         let groups = [(floor, vec![marker.clone()]), (0, vec![independent])].into();
+        let send_sources = SendSources {
+            groups,
+            ..Default::default()
+        };
         let grant = JudgeSend {
-            private_sources: Some((&groups, None, &|| true)),
+            private_sources: Some((&send_sources, &|| true)),
             ..send(2, at(9), at(0))
         };
         let held = write_tx(&db.pool).await.unwrap();
@@ -4655,6 +4972,7 @@ mod tests {
         assert_eq!(
             indexes,
             [
+                "dashboard_credential_denial",
                 "dashboard_judgements_by_judged_at",
                 "dashboard_judgements_by_last_seen",
                 "dashboard_refreshes_by_user",

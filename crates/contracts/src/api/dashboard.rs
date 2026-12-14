@@ -1279,6 +1279,23 @@ pub struct SetDashboardSettingsQuery {
 }
 
 impl DashboardSettings {
+    /// Effective MemCan projects (G17): the repository rows' short names (`acme/platform` → `platform`), then the
+    /// extra names, without repeats (compared as written, like MemCan's project names).
+    pub fn memcan_projects(&self) -> Vec<String> {
+        let mut projects: Vec<String> = Vec::new();
+        let names = self
+            .repositories
+            .iter()
+            .map(|row| &row.repo.name)
+            .chain(&self.memcan_extra_projects);
+        for name in names {
+            if !projects.contains(name) {
+                projects.push(name.clone());
+            }
+        }
+        projects
+    }
+
     /// Replaces the fields that belong to `section` with the corresponding submitted fields.
     pub fn with_section(self, section: DashboardSettingsSection, submitted: Self) -> Self {
         match section {

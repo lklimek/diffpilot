@@ -141,7 +141,16 @@ pub(super) fn candidates(snapshot: &Snapshot, language: LlmLanguage) -> Vec<Cand
                 previous: None,
                 suggested_merges: merges.get(&scored.key).cloned().unwrap_or_default(),
             };
-            let fingerprint = fingerprint(&item, &scored, language);
+            let mut fingerprint = fingerprint(&item, &scored, language);
+            if let Source::Issue(issue) = source
+                && let (Some(node), Some(repository)) = (
+                    issue.node_id.as_deref().filter(|id| !id.is_empty()),
+                    issue.membership_repository_id.filter(|id| *id > 0),
+                )
+            {
+                let identity = hex::encode(Sha256::digest(node.as_bytes()));
+                fingerprint = format!("issue-v1-{repository}-{identity}.{fingerprint}");
+            }
             Candidate {
                 neutral: None,
                 source,
@@ -260,6 +269,7 @@ fn known(scored: &Scored) -> Vec<KnownPart> {
                     let rule = part
                         .basis
                         .strip_prefix(score::ESTIMATE)
+                        .or_else(|| part.basis.strip_prefix(score::LOCAL_ESTIMATE))
                         .unwrap_or(&part.basis);
                     format!("{DEFAULT_PREFIX}{rule}")
                 }
@@ -349,7 +359,9 @@ pub(super) fn release_context(
     scored: &Scored,
     context: &score::MilestoneContext,
 ) -> Option<String> {
-    if !scored.asks.contains(&ScoreComponent::MilestoneBonus) {
+    if !scored.asks.contains(&ScoreComponent::MilestoneBonus)
+        || (context.release_tags.is_none() && context.milestone_titles.is_none())
+    {
         return None;
     }
     let list = |values: &Option<Vec<String>>| match values {
