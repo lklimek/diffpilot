@@ -254,7 +254,7 @@ impl Gateway {
                 etag.as_deref(),
             )
             .await?;
-        let generation = if response.status() == StatusCode::UNAUTHORIZED {
+        let (generation, link_generation) = if response.status() == StatusCode::UNAUTHORIZED {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let access = self.access(&user, Some(access.generation)).await?;
             response = self
@@ -271,7 +271,7 @@ impl Gateway {
                 let result = async {
                     let mut tx = self.store.lock(&user).await?;
                     // A rejection of an older generation must not poison a newer link/refresh.
-                    if tx.record.generation == access.generation {
+                    if tx.record.active_generation(access.generation) {
                         tx.record.reason = Some(contracts::gateway::RelinkReason::Terminal);
                         tx.outcome(
                             "model",
@@ -290,14 +290,14 @@ impl Gateway {
                     StatusCode::UNAUTHORIZED,
                 ));
             }
-            access.generation
+            (access.generation, access.link_generation)
         } else {
-            access.generation
+            (access.generation, access.link_generation)
         };
         let status = response.status();
         let output_headers = response_headers(response.headers());
         if let Err(error) = self
-            .capture_limits(&user, generation, response.headers())
+            .capture_limits(&user, link_generation, response.headers())
             .await
         {
             if status.is_success() || status == StatusCode::NOT_MODIFIED {
@@ -345,25 +345,26 @@ impl Gateway {
         if !status.is_success() {
             let result = async {
                 let mut tx = self.store.lock(&user).await?;
-                tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
-                    at: contracts::time::Timestamp::now(),
-                    status: contracts::job::result::LlmCallStatus::NotWorking {
-                        message: format!("Model request returned HTTP {}", status.as_u16()),
-                    },
-                });
-                tx.save()?;
+                if tx.record.active_link(link_generation) {
+                    tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
+                        at: contracts::time::Timestamp::now(),
+                        status: contracts::job::result::LlmCallStatus::NotWorking {
+                            message: format!("Model request returned HTTP {}", status.as_u16()),
+                        },
+                    });
+                    tx.save()?;
+                }
                 drop(tx);
                 let bytes = bounded_bytes(response, 4 * 1024 * 1024).await?;
                 if status == StatusCode::TOO_MANY_REQUESTS {
                     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                     let mut tx = self.store.lock(&user).await?;
-                    tx.record.resets_at = Some(
-                        value
-                            .pointer("/error/resets_at")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(super::now() + 1800),
-                    );
-                    tx.save()?;
+                    if tx.record.active_link(link_generation) {
+                        tx.record.observe_reset(
+                            value.pointer("/error/resets_at").and_then(Value::as_i64),
+                        );
+                        tx.save()?;
+                    }
                 }
                 Ok::<_, Error>((status, output_headers, bytes).into_response())
             }
@@ -461,7 +462,7 @@ impl Gateway {
                         }
                         return;
                     }
-                    if upstream_failed && let Ok(mut tx) = store.lock(&user).await {
+                    if upstream_failed && let Ok(mut tx) = store.lock(&user).await && tx.record.active_link(link_generation) {
                         tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
                             at: contracts::time::Timestamp::now(),
                             status: contracts::job::result::LlmCallStatus::NotWorking {
@@ -475,18 +476,14 @@ impl Gateway {
                             code,
                             Some(
                                 "usage_limit_reached"
+                                    | "quota_exceeded"
                                     | "insufficient_quota"
                                     | "usage_not_included"
                                     | "credit_balance_exhausted"
                                     | "spend_limit_exceeded"
                             )
                         ) {
-                            tx.record.resets_at = Some(
-                                event
-                                    .pointer("/response/error/resets_at")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(super::now() + 1800),
-                            );
+                            tx.record.observe_reset(event.pointer("/response/error/resets_at").and_then(Value::as_i64));
                         }
                         if tx.save().is_err() {
                             return;
@@ -495,7 +492,7 @@ impl Gateway {
                     if let Ok(Some((id, usage))) = completed
                         && !metered.contains(&id)
                     {
-                        if metered.len() >= 256 || store.meter(&user, &key, &id, usage).await.is_err() {
+                        if metered.len() >= 256 || store.meter(&user, &key, &id, usage, link_generation).await.is_err() {
                             log_rejection("usage_accounting_failed");
                             if let Some(sender) = sender.take() {
                                 let _ = sender.send(Err(std::io::Error::other("model usage persistence failed"))).await;
@@ -530,7 +527,7 @@ impl Gateway {
     async fn capture_limits(
         &self,
         user: &UserId,
-        generation: u64,
+        link_generation: u32,
         headers: &HeaderMap,
     ) -> Result<(), Error> {
         let observed_at = contracts::time::Timestamp::now();
@@ -544,7 +541,7 @@ impl Gateway {
             .collect();
         if !limits.is_empty() {
             let mut tx = self.store.lock(user).await?;
-            if tx.record.generation != generation || tx.record.bundle.is_none() {
+            if !tx.record.active_link(link_generation) {
                 return Ok(());
             }
             tx.record.observe_limits(limits, observed_at);

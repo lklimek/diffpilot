@@ -35,6 +35,10 @@ until the runner acknowledges cancellation or the lease expires.
 ## Claim
 - The runner polls `claim` every 1 s while idle (5 s after a failed claim), reporting successfully retired PRs
   in `retired`. `accept_job` defaults to true; false requests housekeeping and retirement only.
+- For an ambiguous quota result after relinking, a poll accepting work may check one payer’s current
+  gateway status before assignment. It picks the oldest due check with queued work and reserves it for
+  15 seconds. The check has a 2-second budget in addition to the 6-second GitHub budget, within the runner’s
+  10-second request timeout. A failure holds only that payer. Other payers remain eligible.
 - The server picks the next queued job with a usable, unpaused payer, an available payer slot and a free
   target container. Different payers can hold jobs on the same PR. Eligible interactive jobs precede batch
   jobs, with Ask first and comment assessments second, then oldest first. Claim increments `attempt`
@@ -86,8 +90,8 @@ Attach. Shutdown stops claiming, cancels all local attempts and waits for cleanu
 | claimed | first non-empty events or the `output` | running (an empty heartbeat does not start the job) |
 | claimed, running | result `succeeded` | succeeded |
 | claimed, running | result `failed` | failed |
-| claimed, running | result `usage_limited` | failed for a private translation, otherwise paused (`resumes_at`; the credential pauses too) |
-| paused | `resumes_at` passed | queued |
+| claimed, running | result `usage_limited` | failed for a private translation, otherwise paused (`resumes_at`). Credential effects apply to the matching link |
+| paused | `resumes_at` passed or the payer linked a replacement account | queued, subject to the current account’s own pause |
 | queued | the credential is paused (any job's usage limit) | stays queued; the follower reports `Paused { resumes_at: paused_until }` once per pause end |
 | claimed, running | lease expired, cancel requested | cancelled (never re-claimed) |
 | claimed, running | lease expired, attempts left | queued |
@@ -176,12 +180,17 @@ The existing Ask tests cover early publication and reconciliation with cancellat
   (`Completion::AlreadyRecorded` for a repeat). A result for a stale attempt is 409 and the runner drops it.
 - Cancel wins: if cancel was requested, any result (also `succeeded`) ends the job `cancelled` and the output is
   discarded.
-- `llm_call` (last provider call outcome) updates the LLM status in Settings; `usage` is the job's own delta.
+- `llm_call` updates call health only for the link recorded at claim. The job keeps its own `usage`.
+- After a link change, a usage limit can come from either account. The server commits the result, usage
+  and applicable session checkpoint immediately. In the same transaction it marks the new link for a
+  quota check before the next assignment. Only that link’s own deadline can pause it. Replaying a result
+  preserves the first receipt and a newer limit invalidates a check in progress. If a replacement status
+  reaches SQLite after a limit settled during the Settings read, the new link needs a fresh check too.
 - `usage_limited.resets_at` comes from a rollout the agent can write, and a pause does not count as an
   attempt. A time at or before receipt is stored as unknown, so the job waits the 30 minutes of an unknown
   reset (`PAUSE_WITHOUT_RESET`). A coming time is accepted between the first retry pause (1 s,
   `output_retry_secs[0]`) and 7 days after receipt and limited to that range. Both corrections are logged and
-  apply to the stored result, `resumes_at` and the credential's pause.
+  apply to the stored result, `resumes_at` and the matching credential’s pause.
 
 ## Agent session (ADR-004)
 - One analytic session per PR. `JobSpec.target.pull_request_id` (target `{"type":"pull_request",

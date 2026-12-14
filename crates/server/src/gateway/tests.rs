@@ -286,11 +286,11 @@ async fn usage_deduplicates_response_ids_across_keys_and_restart_without_time_wi
         requests: Some(1),
     };
     g.store
-        .meter(&u, &key.id, "response-a", usage)
+        .meter(&u, &key.id, "response-a", usage, 0)
         .await
         .expect("meter");
     g.store
-        .meter(&u, &key.id, "response-a", usage)
+        .meter(&u, &key.id, "response-a", usage, 0)
         .await
         .expect("duplicate");
     let next = g
@@ -298,11 +298,11 @@ async fn usage_deduplicates_response_ids_across_keys_and_restart_without_time_wi
         .await
         .expect("rotate");
     g.store
-        .meter(&u, &next.id, "response-a", usage)
+        .meter(&u, &next.id, "response-a", usage, 0)
         .await
         .expect("cross-key duplicate");
     g.store
-        .meter(&u, &key.id, "response-final", usage)
+        .meter(&u, &key.id, "response-final", usage, 0)
         .await
         .expect("late final");
     let other = Gateway::for_test(d.path(), &up.uri()).expect("restart");
@@ -887,15 +887,31 @@ async fn sse_without_content_type_is_forwarded_and_final_id_metered_after_discon
 
 #[tokio::test]
 async fn usage_limit_body_and_headers_are_preserved_and_pause_is_stored() {
+    usage_limit_response(false).await;
+}
+
+#[tokio::test]
+async fn quota_on_replacement_first_call_with_existing_key_pauses_the_new_link() {
+    usage_limit_response(true).await;
+}
+
+async fn usage_limit_response(relink: bool) {
     let (_d, up, g, u) = fixture().await;
     seed(&g, &u, bundle(now() + 3600)).await;
     let key = g
         .mint(&ContainerId::Judge { payer: u.clone() })
         .await
         .expect("key");
+    let account = if relink {
+        replace_account(&g, &u, "replacement").await;
+        "replacement"
+    } else {
+        "fake-account"
+    };
     let reset = now() + 100;
     let body = json!({"error":{"type":"usage_limit_reached","resets_at":reset}});
     Mock::given(path("/responses"))
+        .and(header("chatgpt-account-id", account))
         .respond_with(
             ResponseTemplate::new(429)
                 .set_body_json(&body)
@@ -931,7 +947,10 @@ async fn usage_limit_body_and_headers_are_preserved_and_pause_is_stored() {
             .as_second(),
         reset
     );
-    let sample = g.status(&u).await.unwrap().telemetry.primary.unwrap();
+    let status = g.status(&u).await.unwrap();
+    assert_eq!(status.telemetry.link_generation, relink.then_some(1));
+    assert_eq!(status.paused_until.map(Timestamp::as_second), Some(reset));
+    let sample = status.telemetry.primary.unwrap();
     assert_eq!(sample.used_percent, Some(100.0));
     assert_eq!(sample.window_minutes, Some(300));
     assert_eq!(sample.resets_at.map(Timestamp::as_second), Some(reset));
@@ -945,6 +964,12 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
     seed(&g, &u, bundle(now() + 3600)).await;
     {
         let mut tx = g.store.lock(&u).await.unwrap();
+        tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
+            at: Timestamp::now(),
+            status: contracts::job::result::LlmCallStatus::NotWorking {
+                message: "old quota".into(),
+            },
+        });
         tx.record.observe_limits(
             [("x-codex-primary-used-percent".into(), "80".into())].into(),
             Timestamp::now(),
@@ -1033,6 +1058,8 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
         "fake-refresh-1"
     );
     let linked = g.status(&u).await.unwrap();
+    assert!(linked.last_call.is_none());
+    assert_eq!(linked.telemetry.link_generation, Some(1));
     assert!(linked.telemetry.linked_at.is_some());
     assert!(linked.telemetry.primary.is_none());
     assert!(g.status_view(&u, true).await.unwrap().challenge.is_none());
@@ -1542,7 +1569,7 @@ async fn pruning_response_ids_keeps_lifetime_totals_and_retained_key_totals() {
         ..Usage::default()
     };
     g.store
-        .meter(&u, &key.id, "old-response", usage)
+        .meter(&u, &key.id, "old-response", usage, 0)
         .await
         .expect("meter");
     let mut tx = g.store.lock(&u).await.expect("record");
@@ -1579,7 +1606,7 @@ async fn pruning_response_ids_keeps_lifetime_totals_and_retained_key_totals() {
             .is_empty()
     );
     g.store
-        .meter(&u, &key.id, "new-response", usage)
+        .meter(&u, &key.id, "new-response", usage, 0)
         .await
         .expect("meter");
     assert_eq!(
@@ -1808,6 +1835,7 @@ async fn retired_key_usage_stays_addressable_for_worker_reconciliation() {
                 input_tokens: 12,
                 ..Usage::default()
             },
+            0,
         )
         .await
         .expect("meter");
@@ -1984,11 +2012,11 @@ async fn meter_capacity_folds_oldest_response_without_rejecting_completion() {
     tx.save().expect("seed meters");
     drop(tx);
     g.store
-        .meter(&u, &key.id, "new-response", usage)
+        .meter(&u, &key.id, "new-response", usage, 0)
         .await
         .expect("fold at capacity");
     g.store
-        .meter(&u, &key.id, "new-response", usage)
+        .meter(&u, &key.id, "new-response", usage, 0)
         .await
         .expect("deduplicate");
     let tx = g.store.lock(&u).await.expect("record");
@@ -2435,4 +2463,190 @@ fn startup_errors_name_invalid_scope_settings_without_secret_contents() {
         }
     }
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+async fn replace_account(g: &Gateway, user: &UserId, account: &str) {
+    let mut tx = g.store.lock(user).await.unwrap();
+    tx.record.generation += 1;
+    tx.record.replace_link().unwrap();
+    tx.record.bundle = Some(auth::Bundle {
+        account: account.into(),
+        ..bundle(now() + 86400)
+    });
+    tx.save().unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Refresh,
+    Replace,
+    Return,
+    Unlink,
+}
+
+#[tokio::test]
+async fn late_quota_responses_cannot_pause_a_relinked_account_and_still_meter_usage() {
+    for change in [Change::Replace, Change::Return] {
+        late_quota(change).await;
+    }
+}
+
+#[tokio::test]
+async fn late_quota_ignored_after_unlink() {
+    late_quota(Change::Unlink).await;
+}
+
+#[tokio::test]
+async fn late_quota_and_health_survive_a_token_refresh() {
+    late_quota(Change::Refresh).await;
+}
+
+async fn late_quota(change: Change) {
+    for (status, code) in [
+        (429, "usage_limit_reached"),
+        (200, "usage_limit_reached"),
+        (200, "quota_exceeded"),
+    ] {
+        let (_dir, upstream, g, user) = fixture().await;
+        seed(&g, &user, bundle(now() + 86400)).await;
+        let key = g
+            .mint(&ContainerId::Judge {
+                payer: user.clone(),
+            })
+            .await
+            .unwrap();
+        let reset = now() + 900;
+        let quota = json!({"code":code,"resets_at":reset});
+        let response = if status == 429 {
+            ResponseTemplate::new(status).set_body_json(json!({"error":quota}))
+        } else {
+            let failed = json!({"type":"response.failed","response":{"error":quota}});
+            ResponseTemplate::new(status)
+                .set_body_bytes(format!("{}data: {failed}\n\n", completed("old-call")))
+        };
+        let observed = Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                response
+                    .insert_header("x-codex-primary-used-percent", "100")
+                    .set_delay(Duration::from_millis(500)),
+            )
+            .expect(1)
+            .mount_as_scoped(&upstream)
+            .await;
+        let router = g.model_router();
+        let request = tokio::spawn(async move {
+            let response = call(
+                router,
+                "POST",
+                "/v1/responses",
+                key.key.expose(),
+                json!({"store":false,"stream":true}),
+            )
+            .await;
+            let status = response.status();
+            collect(response).await;
+            status
+        });
+        tokio::time::timeout(Duration::from_secs(3), observed.wait_until_satisfied())
+            .await
+            .unwrap();
+        let generation = match change {
+            Change::Refresh => {
+                Mock::given(method("POST"))
+                    .and(path("/oauth/token"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(token_json("rotated")))
+                    .expect(1)
+                    .mount(&upstream)
+                    .await;
+                seed(&g, &user, bundle(now() + 5)).await;
+                assert_eq!(g.access(&user, None).await.unwrap().generation, 1);
+                0
+            }
+            Change::Replace | Change::Return => {
+                replace_account(&g, &user, "replacement").await;
+                if matches!(change, Change::Return) {
+                    replace_account(&g, &user, "fake-account").await;
+                    2
+                } else {
+                    1
+                }
+            }
+            Change::Unlink => {
+                Mock::given(path("/oauth/revoke"))
+                    .respond_with(ResponseTemplate::new(200))
+                    .expect(1)
+                    .mount(&upstream)
+                    .await;
+                g.unlink(&user).await.unwrap();
+                1
+            }
+        };
+        assert_eq!(request.await.unwrap().as_u16(), status);
+        // Unlink can end delivery before the stream finishes metering.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tasks = g.tasks.lock().await;
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap();
+            }
+        })
+        .await
+        .expect("drain the response");
+        let current = g.status(&user).await.unwrap();
+        assert_eq!(current.telemetry.link_generation.unwrap_or(0), generation);
+        assert_eq!(
+            current.paused_until.map(Timestamp::as_second),
+            (generation == 0).then_some(reset)
+        );
+        assert_eq!(current.last_call.is_some(), generation == 0);
+        assert_eq!(current.telemetry.primary.is_some(), generation == 0);
+        assert_eq!(
+            g.usage(&user, None).await.unwrap().usage.input_tokens,
+            if status == 200 { 10 } else { 0 }
+        );
+        g.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn same_link_quota_never_shortens_an_existing_pause() {
+    let (_dir, upstream, g, user) = fixture().await;
+    seed(&g, &user, bundle(now() + 86400)).await;
+    let key = g
+        .mint(&ContainerId::Judge {
+            payer: user.clone(),
+        })
+        .await
+        .unwrap();
+    let reset = now() + 900;
+    let mut tx = g.store.lock(&user).await.unwrap();
+    tx.record.resets_at = Some(reset);
+    tx.save().unwrap();
+    drop(tx);
+    Mock::given(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(429).set_body_json(
+                json!({"error":{"type":"usage_limit_reached","resets_at":reset-300}}),
+            ),
+        )
+        .mount(&upstream)
+        .await;
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        g.status(&user)
+            .await
+            .unwrap()
+            .paused_until
+            .map(Timestamp::as_second),
+        Some(reset)
+    );
+    g.shutdown().await;
 }

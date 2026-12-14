@@ -56,14 +56,18 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn sync(state: &AppState, session: &Session) -> Result<CredentialStatus> {
-    let status = admin(state)?
+    let admin = admin(state)?;
+    let credentials = state.db.llm_credentials();
+    let read = credentials
+        .begin_status_read(&session.user_id)
+        .await
+        .map_err(failure)?;
+    let status = admin
         .status(&UserId(session.user_id.clone()), false)
         .await
         .map_err(failure)?;
-    state
-        .db
-        .llm_credentials()
-        .put_status(&session.tenant_id, &session.user_id, &status)
+    credentials
+        .finish_status_read(&session.tenant_id, read, &status)
         .await
         .map_err(failure)?;
     Ok(status)

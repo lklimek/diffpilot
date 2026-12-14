@@ -32,6 +32,9 @@ const TOKEN_BYTES: usize = 32;
 /// answer: the task that received a token always stores or revokes it.
 const CLAIM_GITHUB_BUDGET: Duration = Duration::from_secs(6);
 
+/// One quota reconciliation plus the GitHub budget leaves two seconds for local claim work.
+const CLAIM_QUOTA_BUDGET: Duration = Duration::from_secs(2);
+
 /// A claim could not be served.
 #[derive(Debug, thiserror::Error)]
 pub enum ClaimError {
@@ -120,6 +123,41 @@ pub trait ContextPacks: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<String>, ContextPackError>>;
 }
 
+/// Keep the hold on failure. Other payers remain runnable and the next due poll can retry.
+async fn reconcile_quota(
+    db: &Db,
+    config: &Config,
+    payer: &contracts::ids::UserId,
+    now: Timestamp,
+) -> Result<(), DbError> {
+    let credentials = db.llm_credentials();
+    let retry = now + SignedDuration::from_secs(i64::from(LeaseTiming::V1.heartbeat_secs));
+    let Some(check) = credentials.reserve_quota_sync(&payer.0, now, retry).await? else {
+        return Ok(());
+    };
+    let Some(admin) = config.codex_gateway.as_ref() else {
+        tracing::warn!("cannot reconcile quota without a configured gateway");
+        return Ok(());
+    };
+    let status = match admin.status(payer, false).await {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::warn!(%error, "gateway quota read failed");
+            return Ok(());
+        }
+    };
+    let observed = status.telemetry.link_generation.unwrap_or_default();
+    if observed < check.generation {
+        tracing::warn!(
+            expected = check.generation,
+            observed,
+            "gateway quota read returned an older link"
+        );
+        return Ok(());
+    }
+    credentials.reconcile_quota(check, &status).await
+}
+
 /// Serves one runner claim: housekeeping, gateway-observed payer status, then the next runnable job, if any, with
 /// its read-only installation token, the PR's session and the context pack of the results stored now
 /// (`runner-protocol.md` Claim).
@@ -137,7 +175,7 @@ pub async fn claim(
     if !resumed.is_empty() {
         tracing::info!(
             jobs = resumed.len(),
-            "paused jobs queued again after the usage limit reset"
+            "paused jobs queued again after a usage limit reset or account change"
         );
     }
     db.analyses().ack_session_drops(&request.retired).await?;
@@ -148,7 +186,15 @@ pub async fn claim(
             claim: None,
         });
     }
-    let usable = db.llm_credentials().linked_payers().await?;
+    let (usable, due) = db.llm_credentials().claim_payers(now).await?;
+    if let Some(payer) = due {
+        match tokio::time::timeout(CLAIM_QUOTA_BUDGET, reconcile_quota(db, config, &payer, now))
+            .await
+        {
+            Ok(result) => result?,
+            Err(_) => tracing::warn!("gateway quota reconciliation timed out"),
+        }
+    }
     let (token, hash) = mint_token()?;
     let lease_expires_at = lease_until(now);
     let claimed = db
@@ -1630,10 +1676,62 @@ mod tests {
     /// Slow GitHub answers end the claim within its budget, below the runner's 10 s request timeout.
     #[tokio::test]
     async fn claim_github_budget_below_runner_timeout() {
-        assert!(CLAIM_GITHUB_BUDGET < Duration::from_secs(10));
-        let s = setup().await;
-        enqueue(&s.db).await;
+        slow_claim(false).await;
+    }
+
+    #[tokio::test]
+    async fn quota_sync_and_github_fit_the_same_claim_deadline() {
+        slow_claim(true).await;
+    }
+
+    async fn slow_claim(check_quota: bool) {
+        assert!(CLAIM_GITHUB_BUDGET + CLAIM_QUOTA_BUDGET < Duration::from_secs(10));
+        let mut s = setup().await;
+        let job = enqueue(&s.db).await;
         let now = Timestamp::now();
+        if check_quota {
+            s.db.jobs()
+                .claim_linked(ClaimParams {
+                    payer_ids: &[CREDENTIAL.into()],
+                    job_token_hash: b"hash",
+                    lease_until: lease_until(now),
+                    now,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let credentials = s.db.llm_credentials();
+            let mut status = credentials.status(CREDENTIAL).await.unwrap().unwrap();
+            status.telemetry.link_generation = Some(1);
+            credentials
+                .put_status(DEFAULT_TENANT, CREDENTIAL, &status)
+                .await
+                .unwrap();
+            s.db.jobs()
+                .complete(
+                    &result(job, JobOutcome::UsageLimited { resets_at: None }),
+                    now,
+                )
+                .await
+                .unwrap();
+            Arc::get_mut(&mut s.config).unwrap().codex_gateway = Some(
+                crate::gateway::client::Admin::new(
+                    s.github.uri().parse().unwrap(),
+                    "fixture-admin".into(),
+                )
+                .unwrap(),
+            );
+            Mock::given(method("GET"))
+                .and(path("/admin/credentials/u1"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(&status)
+                        .set_delay(Duration::from_millis(1500)),
+                )
+                .expect(1)
+                .mount(&s.github)
+                .await;
+        }
         let slow = Duration::from_millis(3_500);
         Mock::given(method("GET"))
             .and(path("/api/repos/acme/node-client/installation"))
@@ -1660,7 +1758,13 @@ mod tests {
             "{result:?}"
         );
         assert!(
-            took < CLAIM_GITHUB_BUDGET + Duration::from_millis(500),
+            took < CLAIM_GITHUB_BUDGET
+                + if check_quota {
+                    CLAIM_QUOTA_BUDGET
+                } else {
+                    Duration::ZERO
+                }
+                + Duration::from_millis(500),
             "{took:?}"
         );
     }

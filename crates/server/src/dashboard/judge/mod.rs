@@ -1027,8 +1027,9 @@ impl<'a> Ranking<'a> {
             }
             let ready = match self.state.db.llm_credentials().get(user).await {
                 Ok(c) => {
-                    c.unusable_since.is_none()
-                        && c.paused_until.is_none_or(|t| t <= Timestamp::now())
+                    c.linked
+                        && c.unusable_since.is_none()
+                        && !c.claims_paused(Timestamp::now())
                         && self.state.db.jobs().judge_capacity(user).await?
                             == JudgeCapacity::Available
                 }
@@ -1512,18 +1513,12 @@ impl<'a> Ranking<'a> {
             JobState::Paused => (RankingState::Paused, false),
             JobState::Queued => {
                 let credential = match db.llm_credentials().get(&record.spec.payer.0).await {
-                    Ok(credential) => Some(credential),
-                    Err(DbError::NotFound) => None,
+                    Ok(c) if c.linked && c.unusable_since.is_none() => c,
+                    Ok(_) | Err(DbError::NotFound) => return Err(RankError::Unusable),
                     Err(error) => return Err(error.into()),
                 };
-                if credential
-                    .as_ref()
-                    .and_then(|c| c.paused_until)
-                    .is_some_and(|until| until > Timestamp::now())
-                {
+                if credential.claims_paused(Timestamp::now()) {
                     (RankingState::Paused, false)
-                } else if credential.is_some_and(|c| c.unusable_since.is_some()) {
-                    return Err(RankError::Unusable);
                 } else {
                     match db.jobs().judge_capacity(&record.spec.payer.0).await? {
                         JudgeCapacity::Available => (RankingState::Running, true),

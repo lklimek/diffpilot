@@ -522,16 +522,21 @@ mod tests {
             )
             .await
             .unwrap();
+        // Seed the lease as stored by schema 46.
+        let job_id: String = sqlx::query_scalar(
+            "UPDATE jobs SET state='claimed', attempt=1, spec=json_set(spec,'$.attempt',1),
+                 claimed_at=?, lease_expires_at=?, job_token_hash=zeroblob(32)
+             WHERE kind='explain_lines' AND state='queued' RETURNING id",
+        )
+        .bind(ts(now))
+        .bind(ts(now + jiff::SignedDuration::from_secs(30)))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let claimed = db
             .jobs()
-            .claim_linked(ClaimParams {
-                payer_ids: &["u1".to_owned()],
-                job_token_hash: &[0; 32],
-                lease_until: now + jiff::SignedDuration::from_secs(30),
-                now,
-            })
+            .get(parse_wire(&job_id, "jobs.id").unwrap())
             .await
-            .unwrap()
             .unwrap();
         let prior = db
             .line_annotations()

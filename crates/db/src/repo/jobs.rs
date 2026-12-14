@@ -398,6 +398,29 @@ fn carry_judge_usage(row: &SqliteRow, result: &mut JobResult) -> Result<(), DbEr
     Ok(())
 }
 
+fn interrupted_result(
+    row: &SqliteRow,
+    job: JobId,
+    attempt: u32,
+    next: JobState,
+    message: &str,
+    judge: bool,
+) -> Result<Option<JobResult>, DbError> {
+    let outcome = match next {
+        JobState::Cancelled => JobOutcome::Cancelled,
+        JobState::Failed => JobOutcome::Failed {
+            kind: JobFailureKind::Internal,
+            message: message.to_owned(),
+        },
+        _ => return Ok(None),
+    };
+    let mut result = server_result(job, attempt, outcome);
+    if judge {
+        carry_judge_usage(row, &mut result)?;
+    }
+    Ok(Some(result))
+}
+
 async fn cancel_waiting(
     tx: &mut SqliteConnection,
     job: JobId,
@@ -533,6 +556,7 @@ fn retain_translation_accounting(result: &mut JobResult) {
 async fn apply_credential_effects(
     tx: &mut SqliteConnection,
     credential: &str,
+    link_generation: u32,
     result: &JobResult,
     now: Timestamp,
 ) -> Result<(), DbError> {
@@ -547,23 +571,35 @@ async fn apply_credential_effects(
         };
         sqlx::query(
             "UPDATE llm_credentials SET last_call_at = ?, last_call_ok = ?, last_call_message = ?,
-                 last_call_failure = ? WHERE user_id = ?",
+                 last_call_failure = ? WHERE user_id = ? AND link_generation = ?",
         )
         .bind(ts(call.at))
         .bind(message.is_none())
         .bind(message)
         .bind(failure)
         .bind(credential)
+        .bind(link_generation)
         .execute(&mut *tx)
         .await?;
     }
     match &result.outcome {
         JobOutcome::UsageLimited { resets_at } => {
-            sqlx::query("UPDATE llm_credentials SET paused_until = MAX(COALESCE(paused_until,?1),?1) WHERE user_id = ?2")
-                .bind(ts(resets_at.unwrap_or(now + PAUSE_WITHOUT_RESET)))
-                .bind(credential)
-                .execute(&mut *tx)
-                .await?;
+            // The proxy may have selected a replacement after claim. Save the result now
+            // and hold new work on a different link until its own quota has been observed.
+            // Every limit invalidates gateway reads that began before this transaction.
+            sqlx::query(
+                "UPDATE llm_credentials SET quota_sync_version=quota_sync_version+1,
+                 paused_until=CASE WHEN link_generation=?1 THEN MAX(COALESCE(paused_until,?2),?2)
+                     ELSE paused_until END,
+                 quota_sync_due=CASE WHEN link_generation<>?1 THEN COALESCE(quota_sync_due,?3)
+                     ELSE quota_sync_due END WHERE user_id=?4",
+            )
+            .bind(link_generation)
+            .bind(ts(resets_at.unwrap_or(now + PAUSE_WITHOUT_RESET)))
+            .bind(ts(now))
+            .bind(credential)
+            .execute(&mut *tx)
+            .await?;
         }
         JobOutcome::Failed {
             kind:
@@ -573,10 +609,11 @@ async fn apply_credential_effects(
             ..
         } => {
             sqlx::query(
-                "UPDATE llm_credentials SET state = 'relink_needed', relink_reason = COALESCE(relink_reason,'terminal'), relink_needed_at = COALESCE(relink_needed_at, ?) WHERE user_id = ?",
+                "UPDATE llm_credentials SET state = 'relink_needed', relink_reason = COALESCE(relink_reason,'terminal'), relink_needed_at = COALESCE(relink_needed_at, ?) WHERE user_id = ? AND link_generation = ?",
             )
             .bind(ts(now))
             .bind(credential)
+            .bind(link_generation)
             .execute(&mut *tx)
             .await?;
         }
@@ -701,6 +738,7 @@ struct Current {
 async fn current(tx: &mut SqliteConnection, job: JobId) -> Result<(Current, SqliteRow), DbError> {
     let row = sqlx::query(
         "SELECT kind, tenant_id, state, attempt, cancel_requested, max_attempts, ready_output, ready_output_attempt, payer_id, spec, pull_request_id,
+             claimed_link_generation,
              json_extract(result, '$.attempt') AS result_attempt,
              CASE WHEN kind IN ('judge_work','translate_comment') THEN json_extract(result, '$.usage') END AS prior_usage
          FROM jobs WHERE id = ?",
@@ -933,7 +971,7 @@ impl Jobs<'_> {
                AND (SELECT COUNT(*) FROM jobs r WHERE r.payer_id = j.payer_id AND r.state IN ('claimed', 'running'))
                    < (SELECT llm_job_slots FROM users WHERE id = j.payer_id)
                AND NOT EXISTS (SELECT 1 FROM llm_credentials c WHERE c.user_id = j.payer_id
-                   AND (c.state <> 'linked' OR c.paused_until > ",
+                   AND (c.state <> 'linked' OR c.quota_sync_due IS NOT NULL OR c.paused_until > ",
         );
             query.push_bind(ts(params.now));
             query.push("))");
@@ -970,6 +1008,7 @@ impl Jobs<'_> {
             }
             sqlx::query(
                 "UPDATE jobs SET state='claimed', attempt=attempt+1, spec=json_set(spec,'$.attempt',attempt+1),
+                    claimed_link_generation=COALESCE((SELECT link_generation FROM llm_credentials WHERE user_id=jobs.payer_id),0),
                     ready_output=NULL, ready_output_attempt=NULL, result=CASE WHEN kind='judge_work' THEN result END,
                     lease_expires_at=?, job_token_hash=?, claimed_at=? WHERE id=?",
             ).bind(ts(params.lease_until)).bind(params.job_token_hash).bind(ts(params.now)).bind(&id).execute(&mut *tx).await?;
@@ -1090,9 +1129,10 @@ impl Jobs<'_> {
         Ok(recorded)
     }
 
-    /// Stores the result of `result.attempt` and applies the matching transition; idempotent per attempt. In the
-    /// same transaction it records the LLM call outcome on the job's credential, pauses the credential after a
-    /// usage limit and marks it unusable after a credential failure, so a crash never keeps one without the other.
+    /// Stores the result and job transition once per attempt. In the same transaction, updates call
+    /// health, quota pause and relink status only for the account link recorded at claim. The job
+    /// keeps its reported usage even after relinking. An ambiguous limit marks the replacement
+    /// for quota reconciliation before its next claim.
     pub async fn complete(
         &self,
         result: &JobResult,
@@ -1113,7 +1153,14 @@ impl Jobs<'_> {
             retain_translation_accounting(&mut stored);
         }
         // Credential effects describe the actual call even when cancellation wins the job transition.
-        apply_credential_effects(&mut tx, &credential, &stored, now).await?;
+        apply_credential_effects(
+            &mut tx,
+            &credential,
+            row.try_get("claimed_link_generation")?,
+            &stored,
+            now,
+        )
+        .await?;
         if judge {
             // The daily cap also counts tokens reported before a pause and re-claim of this job.
             carry_judge_usage(&row, &mut stored)?;
@@ -1366,21 +1413,7 @@ impl Jobs<'_> {
                 })
                 .map_err(|_| DbError::Conflict)?;
             let judge = row.try_get::<&str, _>("kind")? == JobKind::JudgeWork.as_str();
-            let mut result = match next {
-                JobState::Cancelled => Some(server_result(job, attempt, JobOutcome::Cancelled)),
-                JobState::Failed => Some(server_result(
-                    job,
-                    attempt,
-                    JobOutcome::Failed {
-                        kind: JobFailureKind::Internal,
-                        message: RUNNER_LOST_MESSAGE.to_owned(),
-                    },
-                )),
-                _ => None,
-            };
-            if judge && let Some(result) = &mut result {
-                carry_judge_usage(row, result)?;
-            }
+            let result = interrupted_result(row, job, attempt, next, RUNNER_LOST_MESSAGE, judge)?;
             sqlx::query(
                 "UPDATE jobs SET state = ?1, result = CASE WHEN ?2 IS NULL AND kind = 'judge_work' THEN result ELSE ?2 END,
                      finished_at = ?3, lease_expires_at = NULL,
@@ -1411,11 +1444,13 @@ impl Jobs<'_> {
         Ok(expired)
     }
 
-    /// Re-queues resumable jobs whose `resumes_at` has passed. Startup cancels legacy paused translations.
+    /// Re-queues resumable jobs after their quota resets or their payer links a replacement account.
     pub async fn resume_paused(&self, now: Timestamp) -> Result<Vec<JobId>, DbError> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "UPDATE jobs SET state = 'queued', resumes_at = NULL
-             WHERE state = 'paused' AND kind <> 'translate_comment' AND resumes_at <= ? RETURNING id, tenant_id",
+             WHERE state = 'paused' AND kind <> 'translate_comment' AND (resumes_at <= ?
+                 OR EXISTS(SELECT 1 FROM llm_credentials c WHERE c.user_id=jobs.payer_id AND c.state='linked'
+                           AND c.link_generation<>jobs.claimed_link_generation)) RETURNING id, tenant_id",
         )
         .bind(ts(now))
         .fetch_all(self.pool)
@@ -1470,21 +1505,8 @@ impl Jobs<'_> {
             })
             .map_err(|_| DbError::Conflict)?;
         let judge = row.try_get::<&str, _>("kind")? == JobKind::JudgeWork.as_str();
-        let mut result = match next {
-            JobState::Cancelled => Some(server_result(job, attempt, JobOutcome::Cancelled)),
-            JobState::Failed => Some(server_result(
-                job,
-                attempt,
-                JobOutcome::Failed {
-                    kind: JobFailureKind::Internal,
-                    message: CONTEXT_UNPREPARED_MESSAGE.to_owned(),
-                },
-            )),
-            _ => None,
-        };
-        if judge && let Some(result) = &mut result {
-            carry_judge_usage(&row, result)?;
-        }
+        let result =
+            interrupted_result(&row, job, attempt, next, CONTEXT_UNPREPARED_MESSAGE, judge)?;
         sqlx::query(
             "UPDATE jobs SET state = ?1, result = CASE WHEN ?2 IS NULL AND kind = 'judge_work' THEN result ELSE ?2 END,
                  finished_at = ?3, lease_expires_at = NULL, job_token_hash = NULL
@@ -3087,6 +3109,167 @@ mod tests {
             )
             .await
             .expect("register");
+    }
+
+    #[tokio::test]
+    async fn relink_releases_quota_pauses_on_either_side_of_runner_completion() {
+        for complete_before_relink in [false, true] {
+            let db = db().await;
+            let analysis = seed_analysis(&db).await.unwrap();
+            register_credential(&db).await;
+            let credentials = db.llm_credentials();
+            let remote = credentials.status(CREDENTIAL).await.unwrap().unwrap();
+            let status = |generation| {
+                let mut status = remote.clone();
+                status.telemetry.link_generation = Some(generation);
+                status
+            };
+            credentials
+                .put_status("default", CREDENTIAL, &status(1))
+                .await
+                .unwrap();
+            let job = enqueue(&db, analysis, "f1", 0).await;
+            claim(&db, 1).await.unwrap();
+            let mut limited = result(
+                job,
+                1,
+                JobOutcome::UsageLimited {
+                    resets_at: Some(at(900)),
+                },
+            );
+            limited.llm_call = Some(LlmCallOutcome {
+                at: at(4),
+                status: LlmCallStatus::NotWorking {
+                    message: "old quota".into(),
+                },
+            });
+            if complete_before_relink {
+                db.jobs().complete(&limited, at(5)).await.unwrap();
+            }
+            credentials
+                .put_status("default", CREDENTIAL, &status(2))
+                .await
+                .unwrap();
+            if !complete_before_relink {
+                db.jobs().complete(&limited, at(5)).await.unwrap();
+            }
+            let mut late = status(1);
+            late.paused_until = Some(at(999));
+            credentials
+                .put_status("default", CREDENTIAL, &late)
+                .await
+                .unwrap();
+            let active = credentials.get(CREDENTIAL).await.unwrap();
+            assert_eq!(active.paused_until, None);
+            assert_eq!(active.last_call, None);
+            db.jobs().resume_paused(at(6)).await.unwrap();
+            if !complete_before_relink {
+                assert!(claim(&db, 6).await.is_none());
+                let check = credentials
+                    .reserve_quota_sync(CREDENTIAL, at(6), at(21))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                credentials
+                    .reconcile_quota(check, &status(2))
+                    .await
+                    .unwrap();
+            }
+            let retry = claim(&db, 7)
+                .await
+                .expect("replacement account can run immediately");
+            assert_eq!((retry.id, retry.attempt), (job, 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_sync_cannot_clear_a_newer_limit_or_modify_a_new_link() {
+        let db = db().await;
+        let analysis = seed_analysis(&db).await.unwrap();
+        register_credential(&db).await;
+        let credentials = db.llm_credentials();
+        let mut current = credentials.status(CREDENTIAL).await.unwrap().unwrap();
+        current.telemetry.link_generation = Some(2);
+        credentials
+            .put_status("default", CREDENTIAL, &current)
+            .await
+            .unwrap();
+        let job = enqueue(&db, analysis, "f1", 0).await;
+        let limited = result(job, 1, JobOutcome::UsageLimited { resets_at: None });
+        let mark = async |time| {
+            let mut tx = crate::repo::write_tx(&db.pool).await.unwrap();
+            apply_credential_effects(&mut tx, CREDENTIAL, 1, &limited, at(time))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        assert!(
+            !credentials
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .claims_paused(at(1))
+        );
+        mark(1).await;
+        assert!(
+            credentials
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .claims_paused(at(2))
+        );
+        let stale = credentials
+            .reserve_quota_sync(CREDENTIAL, at(2), at(17))
+            .await
+            .unwrap()
+            .unwrap();
+        mark(3).await;
+        credentials.reconcile_quota(stale, &current).await.unwrap();
+        assert!(claim(&db, 4).await.is_none());
+        assert!(
+            credentials
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .claims_paused(at(4))
+        );
+        assert!(
+            credentials
+                .reserve_quota_sync(CREDENTIAL, at(5), at(20))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let next = credentials
+            .reserve_quota_sync(CREDENTIAL, at(17), at(32))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut older = current.clone();
+        older.telemetry.link_generation = Some(1);
+        credentials.reconcile_quota(next, &older).await.unwrap();
+        assert!(claim(&db, 18).await.is_none());
+        let delayed = credentials
+            .reserve_quota_sync(CREDENTIAL, at(32), at(47))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut replacement = current.clone();
+        replacement.telemetry.link_generation = Some(3);
+        credentials
+            .put_status("default", CREDENTIAL, &replacement)
+            .await
+            .unwrap();
+        current.paused_until = Some(at(999));
+        credentials
+            .reconcile_quota(delayed, &current)
+            .await
+            .unwrap();
+        assert_eq!(
+            credentials.get(CREDENTIAL).await.unwrap().paused_until,
+            None
+        );
+        assert_eq!(claim(&db, 33).await.unwrap().id, job);
     }
 
     #[tokio::test]

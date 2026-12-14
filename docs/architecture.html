@@ -468,7 +468,7 @@ body.narrow .conn{display:block}
  <div class="notes">
   <span><b>Model</b>: <code>select_model(job kind, context)</code>, a plain Rust function in the server (no table, no setting); v1 returns Sol at high effort.</span>
   <span><b>No</b> PR-level summary or overall risk step exists.</span>
-  <span><b>Cancel</b> discards partial results; <b>pause</b> on usage limit resumes at <code>resumes_at</code>.</span>
+  <span><b>Cancel</b> discards partial results; <b>pause</b> on usage limit allows requeue at <code>resumes_at</code> or after relinking, subject to the current account’s quota.</span>
  </div>
 </section>
 </main>

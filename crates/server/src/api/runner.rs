@@ -1273,6 +1273,236 @@ mod tests {
         assert_eq!((job.ready_output, job.result), (None, None));
     }
 
+    async fn quota_harness(admin: &wiremock::MockServer) -> Harness {
+        let mut config = crate::config::tests::test_config();
+        config.codex_gateway = Some(
+            crate::gateway::client::Admin::new(
+                admin.uri().parse().unwrap(),
+                "fixture-admin".into(),
+            )
+            .unwrap(),
+        );
+        let state = AppState::with_queue(config, db::repo::Db::in_memory().await.unwrap());
+        let h = Harness {
+            app: runner_router(state.clone()),
+            state,
+        };
+        h.enqueue(CREDENTIAL).await;
+        h
+    }
+
+    async fn sync_link(h: &Harness, generation: u32) -> contracts::gateway::CredentialStatus {
+        let credentials = h.state.db.llm_credentials();
+        let mut status = credentials.status(CREDENTIAL).await.unwrap().unwrap();
+        status.telemetry.link_generation = Some(generation);
+        credentials
+            .put_status(db::repo::DEFAULT_TENANT, CREDENTIAL, &status)
+            .await
+            .unwrap();
+        status
+    }
+
+    fn limited(claimed: &Claimed, reset: Timestamp) -> JobResult {
+        let mut result = succeeded(claimed.job, 1);
+        result.outcome = JobOutcome::UsageLimited {
+            resets_at: Some(reset),
+        };
+        result.usage = Some(contracts::job::result::Usage {
+            input_tokens: 7,
+            ..Default::default()
+        });
+        result
+    }
+
+    #[tokio::test]
+    async fn quota_on_replacement_before_first_call_blocks_the_next_poll() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path as route},
+        };
+        let admin = MockServer::start().await;
+        let h = quota_harness(&admin).await;
+        sync_link(&h, 1).await;
+        let claimed = h.claim(CREDENTIAL).await;
+        let mut current = sync_link(&h, 2).await;
+        let reset = Timestamp::from_second(Timestamp::now().as_second() + 900).unwrap();
+        // The replacement observed the actual 429 after the last Settings sync.
+        current.paused_until = Some(reset);
+        Mock::given(method("GET"))
+            .and(route("/admin/credentials/u1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&current))
+            .expect(1)
+            .mount(&admin)
+            .await;
+        let result = limited(&claimed, reset);
+        let url = path(RUNNER_RESULT.path, claimed.job);
+        assert_eq!(
+            h.send(&url, Some(&claimed.token), &result).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, poll) = h
+            .send(
+                RUNNER_CLAIM.path,
+                Some(&h.secret()),
+                claim_request(CREDENTIAL),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            serde_json::from_value::<ClaimResponse>(poll)
+                .unwrap()
+                .claim
+                .is_none()
+        );
+        let active = h.state.db.llm_credentials().get(CREDENTIAL).await.unwrap();
+        assert_eq!(active.paused_until, Some(reset));
+        assert_eq!(h.state.db.jobs().get(claimed.job).await.unwrap().attempt, 1);
+    }
+
+    #[tokio::test]
+    async fn quota_on_replacement_during_settings_sync_survives_the_stale_snapshot() {
+        use std::time::Duration;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let admin = MockServer::start().await;
+        let h = quota_harness(&admin).await;
+        let cookie = crate::test_support::session_cookie(&h.state, db::repo::DEFAULT_TENANT).await;
+        let mut current = sync_link(&h, 1).await;
+        let claimed = h.claim(CREDENTIAL).await;
+        current.telemetry.link_generation = Some(2);
+        // Settings read the new account before its first 429, but has not written it locally.
+        let stale = Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(&current)
+                    .set_delay(Duration::from_millis(500)),
+            )
+            .expect(1)
+            .mount_as_scoped(&admin)
+            .await;
+        let settings = tokio::spawn(
+            crate::api::router(h.state.clone()).oneshot(
+                Request::get(contracts::routes::GET_CODEX.path)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        tokio::time::timeout(Duration::from_secs(3), stale.wait_until_satisfied())
+            .await
+            .unwrap();
+        let reset = Timestamp::from_second(Timestamp::now().as_second() + 900).unwrap();
+        current.paused_until = Some(reset);
+        crate::test_support::replay_result(&h.state, &claimed.token, &limited(&claimed, reset))
+            .await;
+        assert!(!settings.is_finished());
+        assert_eq!(settings.await.unwrap().unwrap().status(), StatusCode::OK);
+        drop(stale);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&current))
+            .expect(1)
+            .mount(&admin)
+            .await;
+        let (status, body) = h
+            .send(
+                RUNNER_CLAIM.path,
+                Some(&h.secret()),
+                claim_request(CREDENTIAL),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            serde_json::from_value::<ClaimResponse>(body)
+                .unwrap()
+                .claim
+                .is_none()
+        );
+        assert_eq!(
+            h.state
+                .db
+                .llm_credentials()
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .paused_until,
+            Some(reset)
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_relink_outage_keeps_other_payers_runnable_and_deduplicates_polling() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let admin = MockServer::start().await;
+        let h = quota_harness(&admin).await;
+        sync_link(&h, 1).await;
+        let claimed = h.claim(CREDENTIAL).await;
+        sync_link(&h, 2).await;
+        sync_link(&h, 3).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_delay(std::time::Duration::from_secs(5)))
+            .expect(1)
+            .mount(&admin)
+            .await;
+        let result = limited(&claimed, Timestamp::now() + SignedDuration::from_hours(1));
+        crate::test_support::replay_result(&h.state, &claimed.token, &result).await;
+        assert!(admin.received_requests().await.unwrap().is_empty());
+        let (_, other) = h.enqueue("second").await;
+        let secret = h.secret();
+        let poll = || h.send(RUNNER_CLAIM.path, Some(&secret), claim_request(CREDENTIAL));
+        let started = std::time::Instant::now();
+        let (one, two) = tokio::join!(poll(), poll());
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        let jobs: Vec<_> = [one, two, poll().await]
+            .into_iter()
+            .filter_map(|(status, body)| {
+                assert_eq!(status, StatusCode::OK);
+                serde_json::from_value::<ClaimResponse>(body)
+                    .unwrap()
+                    .claim
+                    .map(|claim| claim.spec.job_id)
+            })
+            .collect();
+        assert_eq!(jobs, [other]);
+        assert_eq!(admin.received_requests().await.unwrap().len(), 1);
+        let job = h.state.db.jobs().get(claimed.job).await.unwrap();
+        assert_eq!(job.result.unwrap().usage, result.usage);
+        assert_eq!(job.attempt, 1);
+        assert_eq!(
+            h.state
+                .db
+                .llm_credentials()
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .paused_until,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_link_quota_settles_without_gateway_status() {
+        let admin = wiremock::MockServer::start().await;
+        let h = quota_harness(&admin).await;
+        sync_link(&h, 1).await;
+        let claimed = h.claim(CREDENTIAL).await;
+        let result = limited(&claimed, Timestamp::now() + SignedDuration::from_hours(1));
+        let url = path(RUNNER_RESULT.path, claimed.job);
+        assert_eq!(
+            h.send(&url, Some(&claimed.token), &result).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            h.state
+                .db
+                .llm_credentials()
+                .get(CREDENTIAL)
+                .await
+                .unwrap()
+                .paused_until
+                .is_some()
+        );
+        assert!(admin.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn result_records_the_last_llm_call_and_usage_limit_pauses_the_credential() {
         let harness = Harness::new().await;

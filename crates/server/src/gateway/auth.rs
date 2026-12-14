@@ -82,6 +82,7 @@ pub(super) struct Access {
     pub account: String,
     pub fedramp: bool,
     pub generation: u64,
+    pub link_generation: u32,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +113,7 @@ impl Gateway {
         });
         Ok(CredentialStatus {
             telemetry: contracts::gateway::CredentialTelemetry {
+                link_generation: (r.link_generation != 0).then_some(r.link_generation),
                 linked_at: r
                     .linked_at
                     .and_then(contracts::time::Timestamp::from_second),
@@ -319,8 +321,7 @@ impl Gateway {
                     tx.record.bundle = Some(bundle);
                     tx.record.linked_at = Some(now());
                     tx.record.challenge = None;
-                    tx.record.clear_limits();
-                    tx.record.resets_at = None;
+                    tx.record.replace_link()?;
                     tx.record.reason = None;
                     tx.record.inflight = false;
                     tx.record.generation = tx.record.generation.checked_add(1).ok_or(Error::Usage)?;
@@ -357,7 +358,7 @@ impl Gateway {
         tx.record.link_attempt = None;
         tx.record.challenge = None;
         tx.record.linked_at = None;
-        tx.record.clear_limits();
+        tx.record.replace_link()?;
         for (id, key) in tx.record.keys.iter_mut().filter(|(_, key)| !key.revoked) {
             key.revoked = true;
             self.store.retire_key(id)?;
@@ -459,6 +460,7 @@ fn model_access(record: &super::store::Record) -> Result<Access, Error> {
         account: bundle.account.clone(),
         fedramp: bundle.fedramp,
         generation: record.generation,
+        link_generation: record.link_generation,
     })
 }
 
@@ -716,9 +718,13 @@ impl Record {
         })
     }
 
-    fn clear_limits(&mut self) {
+    pub(super) fn replace_link(&mut self) -> Result<(), Error> {
+        self.link_generation = self.link_generation.checked_add(1).ok_or(Error::Usage)?;
         self.limits.clear();
         self.plan_windows.clear();
+        self.resets_at = None;
+        self.last_call = None;
+        Ok(())
     }
 
     pub(super) fn observe_limits(&mut self, limits: BTreeMap<String, String>, at: Timestamp) {

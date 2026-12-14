@@ -754,3 +754,87 @@ async fn container_checkpoint_metadata_mismatch_keeps_compacted_answer() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn quota_outage_keeps_the_paid_ask_fork_past_lease_expiry() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let admin = MockServer::start().await;
+    let mut config = crate::config::tests::test_config();
+    config.codex_gateway = Some(
+        crate::gateway::client::Admin::new(admin.uri().parse().unwrap(), "fixture-admin".into())
+            .unwrap(),
+    );
+    let state = crate::state::AppState::with_queue(config, Db::in_memory().await.unwrap());
+    let db = &state.db;
+    let job = ask_job(db, "u1").await;
+    analytic(db, Some(90_000)).await;
+    link(db, "u1").await;
+    let request = ClaimRequest {
+        accept_job: true,
+        runner_id: "fixture".into(),
+        retired: vec![],
+    };
+    let poll = |now| claim(db, &state.config, &Packs, &request, now);
+    let first = poll(Timestamp::now()).await.unwrap().claim.unwrap();
+    let mut preflight = first
+        .spec
+        .working_session
+        .as_ref()
+        .unwrap()
+        .preflight
+        .clone()
+        .unwrap();
+    assert_eq!(preflight.state, PreflightState::Pending);
+    preflight.state = PreflightState::Done;
+    let mut answer = result(
+        &first.spec,
+        SessionReport {
+            thread_id: "compacted".into(),
+            outcome: SessionOutcome::Started,
+            last_context: None,
+            preflight: Some(Box::new(preflight)),
+        },
+    );
+    answer.outcome = JobOutcome::UsageLimited {
+        resets_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
+    };
+    answer.usage = Some(contracts::job::result::Usage {
+        input_tokens: 90_000,
+        ..Default::default()
+    });
+    let mut status = db.llm_credentials().status("u1").await.unwrap().unwrap();
+    status.telemetry.link_generation = Some(1);
+    db.llm_credentials()
+        .put_status(db::repo::DEFAULT_TENANT, "u1", &status)
+        .await
+        .unwrap();
+    let unavailable = Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount_as_scoped(&admin)
+        .await;
+    crate::test_support::replay_result(&state, first.job_token.expose(), &answer).await;
+    assert!(admin.received_requests().await.unwrap().is_empty());
+    let after = first.lease_expires_at + SignedDuration::from_secs(5);
+    for now in [Timestamp::now(), after] {
+        assert!(poll(now).await.unwrap().claim.is_none());
+    }
+    assert_eq!(admin.received_requests().await.unwrap().len(), 2);
+    let stored = db.jobs().get(job.id).await.unwrap();
+    assert_eq!(stored.attempt, 1);
+    assert_eq!(stored.result.unwrap().usage, answer.usage);
+    drop(unavailable);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&status))
+        .expect(1)
+        .mount(&admin)
+        .await;
+    let retry = poll(after + SignedDuration::from_secs(30))
+        .await
+        .unwrap()
+        .claim
+        .unwrap();
+    assert_eq!((retry.spec.job_id, retry.spec.attempt), (job.id, 2));
+    let working = retry.spec.working_session.unwrap();
+    assert_eq!(working.thread_id.as_deref(), Some("compacted"));
+    assert_eq!(working.preflight.unwrap().state, PreflightState::Done);
+}

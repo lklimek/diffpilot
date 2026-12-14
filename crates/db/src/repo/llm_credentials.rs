@@ -20,12 +20,23 @@ pub struct LlmCredentials<'a> {
 pub struct CredentialRecord {
     /// The credential.
     pub payer: UserId,
+    /// Whether this account can supply a runner credential.
+    pub linked: bool,
+    /// The gateway must reconcile a usage limit before another claim.
+    pub quota_sync_pending: bool,
     /// Paused by a usage limit until then.
     pub paused_until: Option<Timestamp>,
     /// Unusable since then (refresh failed; the owner must sign in again).
     pub unusable_since: Option<Timestamp>,
     /// Outcome of the last call made with it.
     pub last_call: Option<LlmCallOutcome>,
+}
+
+impl CredentialRecord {
+    /// Temporary claim blockers shared by queued jobs and waiting payers.
+    pub fn claims_paused(&self, now: Timestamp) -> bool {
+        self.quota_sync_pending || self.paused_until.is_some_and(|until| until > now)
+    }
 }
 
 fn optional_ts(row: &SqliteRow, column: &'static str) -> Result<Option<Timestamp>, DbError> {
@@ -58,17 +69,107 @@ fn updated(result: SqliteQueryResult) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Local link and quota version observed before a Settings request to the gateway.
+#[derive(Debug)]
+pub struct StatusRead {
+    user: String,
+    before: Option<(u32, i64)>,
+}
+
+/// A short reservation for one gateway status read, invalidated by a new limit or a retry.
+#[derive(Debug)]
+pub struct QuotaSync {
+    user: String,
+    /// Link that must be covered by the gateway observation.
+    pub generation: u32,
+    version: i64,
+}
+
 impl LlmCredentials<'_> {
     /// Payers linked by the gateway; runner claims cannot create or revive credentials.
     pub async fn linked_payers(&self) -> Result<Vec<String>, DbError> {
+        Ok(self.claim_payers(Timestamp::now()).await?.0)
+    }
+
+    /// The ordinary payer lookup also finds the oldest due check for queued work.
+    pub async fn claim_payers(
+        &self,
+        now: Timestamp,
+    ) -> Result<(Vec<String>, Option<UserId>), DbError> {
         let mut tx = super::read_tx(self.pool).await?;
-        let users = sqlx::query_scalar(
-            "SELECT user_id FROM llm_credentials WHERE state='linked' ORDER BY user_id",
+        let users: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT user_id, CASE WHEN quota_sync_due <= ? THEN
+                CASE WHEN EXISTS (SELECT 1 FROM jobs j WHERE j.payer_id=c.user_id AND j.state='queued')
+                    THEN quota_sync_due END END
+             FROM llm_credentials c WHERE state='linked' ORDER BY user_id",
         )
+        .bind(ts(now))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(users)
+        let due = users
+            .iter()
+            .filter_map(|(id, due)| Some((due.as_ref()?, id)))
+            .min()
+            .map(|(_, id)| UserId(id.clone()));
+        Ok((users.into_iter().map(|(id, _)| id).collect(), due))
+    }
+
+    /// Reserve a single due check. A disconnected caller leaves a bounded retry delay.
+    pub async fn reserve_quota_sync(
+        &self,
+        user: &str,
+        now: Timestamp,
+        retry: Timestamp,
+    ) -> Result<Option<QuotaSync>, DbError> {
+        let mut tx = super::write_tx(self.pool).await?;
+        let row: Option<(u32, i64)> = sqlx::query_as(
+            "UPDATE llm_credentials SET quota_sync_due=?, quota_sync_version=quota_sync_version+1
+             WHERE user_id=? AND state='linked' AND quota_sync_due<=?
+             RETURNING link_generation, quota_sync_version",
+        )
+        .bind(ts(retry))
+        .bind(user)
+        .bind(ts(now))
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(|(generation, version)| QuotaSync {
+            user: user.to_owned(),
+            generation,
+            version,
+        }))
+    }
+
+    /// Apply a current observation and clear its admission hold in the same transaction.
+    pub async fn reconcile_quota(
+        &self,
+        check: QuotaSync,
+        status: &contracts::gateway::CredentialStatus,
+    ) -> Result<(), DbError> {
+        if status.telemetry.link_generation.unwrap_or_default() < check.generation {
+            return Ok(());
+        }
+        let mut tx = super::write_tx(self.pool).await?;
+        let tenant: Option<String> = sqlx::query_scalar(
+            "UPDATE llm_credentials SET quota_sync_due=NULL
+             WHERE user_id=? AND state='linked' AND link_generation=? AND quota_sync_version=?
+             AND quota_sync_due IS NOT NULL RETURNING tenant_id",
+        )
+        .bind(&check.user)
+        .bind(check.generation)
+        .bind(check.version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(tenant) = tenant {
+            let read = StatusRead {
+                user: check.user,
+                before: Some((check.generation, check.version)),
+            };
+            Self::merge_status(&mut tx, &tenant, read, status).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Removes local status after an explicit gateway unlink; this never revokes an upstream credential.
@@ -84,16 +185,65 @@ impl LlmCredentials<'_> {
         Ok(removed)
     }
 
-    /// Merges gateway status, retaining longer pauses and calls without a newer gateway observation.
+    /// Snapshot the link before network I/O. A concurrent settlement can invalidate the read.
+    pub async fn begin_status_read(&self, user: &str) -> Result<StatusRead, DbError> {
+        let before = sqlx::query_as(
+            "SELECT link_generation, quota_sync_version FROM llm_credentials WHERE user_id=?",
+        )
+        .bind(user)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(StatusRead {
+            user: user.to_owned(),
+            before,
+        })
+    }
+
+    /// Store a status already in hand. For a remote read, take the snapshot before requesting it.
     pub async fn put_status(
         &self,
         tenant: &str,
         user: &str,
         status: &contracts::gateway::CredentialStatus,
     ) -> Result<(), DbError> {
+        self.finish_status_read(tenant, self.begin_status_read(user).await?, status)
+            .await
+    }
+
+    /// Merge current-link observations, discarding the old account's quota and health on replacement.
+    pub async fn finish_status_read(
+        &self,
+        tenant: &str,
+        read: StatusRead,
+        status: &contracts::gateway::CredentialStatus,
+    ) -> Result<(), DbError> {
         let mut tx = super::write_tx(self.pool).await?;
-        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message)
-            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,relink_reason=excluded.relink_reason,
+        Self::merge_status(&mut tx, tenant, read, status).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn merge_status(
+        tx: &mut sqlx::SqliteConnection,
+        tenant: &str,
+        read: StatusRead,
+        status: &contracts::gateway::CredentialStatus,
+    ) -> Result<(), DbError> {
+        let user = &read.user;
+        let generation = status.telemetry.link_generation.unwrap_or_default();
+        let replaced: Option<(u32, i64)> = sqlx::query_as(
+            "DELETE FROM llm_credentials WHERE user_id=? AND link_generation<?
+             RETURNING link_generation, quota_sync_version",
+        )
+        .bind(user)
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // A limit may have arrived after the replacement's snapshot but before this write.
+        // Recheck the new account before releasing work instead of copying the previous pause.
+        let recheck = replaced.is_some() && replaced != read.before;
+        sqlx::query("INSERT INTO llm_credentials(user_id,tenant_id,state,relink_reason,plan,label,paused_until,last_call_at,last_call_ok,last_call_message,link_generation,quota_sync_due)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state,relink_reason=excluded.relink_reason,
             plan=excluded.plan,label=excluded.label,
             paused_until=CASE WHEN excluded.paused_until IS NULL THEN llm_credentials.paused_until
                 ELSE MAX(COALESCE(llm_credentials.paused_until,excluded.paused_until),excluded.paused_until) END,
@@ -104,14 +254,16 @@ impl LlmCredentials<'_> {
             last_call_message=CASE WHEN excluded.last_call_at>COALESCE(llm_credentials.last_call_at,'')
                 THEN excluded.last_call_message ELSE llm_credentials.last_call_message END,
             last_call_failure=CASE WHEN excluded.last_call_at>COALESCE(llm_credentials.last_call_at,'')
-                THEN NULL ELSE llm_credentials.last_call_failure END")
+                THEN NULL ELSE llm_credentials.last_call_failure END
+            WHERE excluded.link_generation = llm_credentials.link_generation")
             .bind(user).bind(tenant).bind(crate::repo::jobs::wire_name(status.state)?)
             .bind(status.relink_reason.map(crate::repo::jobs::wire_name).transpose()?).bind(&status.plan).bind(&status.label)
             .bind(status.paused_until.map(ts)).bind(status.last_call.as_ref().map(|c|ts(c.at)))
             .bind(status.last_call.as_ref().map(|c|matches!(c.status,LlmCallStatus::Working)))
             .bind(status.last_call.as_ref().and_then(|c|match &c.status {LlmCallStatus::Working=>None,LlmCallStatus::NotWorking {message}=>Some(message)}))
+            .bind(generation)
+            .bind(recheck.then(|| ts(Timestamp::now())))
             .execute(&mut *tx).await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -128,7 +280,11 @@ impl LlmCredentials<'_> {
         tx.commit().await?;
         row.map(|r| {
             Ok(contracts::gateway::CredentialStatus {
-                telemetry: Default::default(),
+                telemetry: contracts::gateway::CredentialTelemetry {
+                    link_generation: Some(r.try_get::<u32, _>("link_generation")?)
+                        .filter(|&g| g != 0),
+                    ..Default::default()
+                },
                 challenge: None,
                 mode: contracts::gateway::CredentialMode::ChatgptPlan,
                 state: crate::repo::jobs::parse_wire(
@@ -179,7 +335,7 @@ impl LlmCredentials<'_> {
     pub async fn get(&self, id: &str) -> Result<CredentialRecord, DbError> {
         let mut tx = super::read_tx(self.pool).await?;
         let row = sqlx::query(
-            "SELECT user_id AS id, paused_until, relink_needed_at AS unusable_since, last_call_at, last_call_ok, last_call_message
+            "SELECT user_id AS id, state, quota_sync_due IS NOT NULL AS quota_sync_pending, paused_until, relink_needed_at AS unusable_since, last_call_at, last_call_ok, last_call_message
              FROM llm_credentials WHERE user_id = ?",
         )
         .bind(id)
@@ -188,6 +344,8 @@ impl LlmCredentials<'_> {
         tx.commit().await?;
         Ok(CredentialRecord {
             payer: contracts::ids::UserId(row.try_get("id")?),
+            linked: row.try_get::<&str, _>("state")? == "linked",
+            quota_sync_pending: row.try_get("quota_sync_pending")?,
             paused_until: optional_ts(&row, "paused_until")?,
             unusable_since: optional_ts(&row, "unusable_since")?,
             last_call: last_call_from_row(&row)?,
