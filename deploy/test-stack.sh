@@ -21,7 +21,17 @@ docker compose -p "$project" --env-file "$tmp/stack.env" -f "$repo/deploy/compos
 # shellcheck disable=SC2016 # jq program, no shell expansion
 jq -e --arg project "$project" '
   .services as $s |
-  ($s | keys | sort) == ["codex-gateway","egress-proxy","launcher","runner","server"] and
+  ($s | keys | sort) == ["codex-gateway","egress-proxy","fetch-image","launcher","runner","server","worker-image"] and
+  ($s.launcher.depends_on | has("worker-image") and has("fetch-image")) and
+  ($s["worker-image"].image == $s.launcher.environment.SR_WORKER_IMAGE) and
+  ($s["fetch-image"].image == $s.launcher.environment.SR_FETCH_IMAGE) and
+  ([$s["worker-image"], $s["fetch-image"]] | all(
+    .entrypoint == ["/bin/sleep", "infinity"] and .restart == "unless-stopped" and
+    .pull_policy == "never" and .network_mode == "none" and .read_only and
+    .user == "10002:10002" and .cap_drop == ["ALL"] and
+    (.security_opt | index("no-new-privileges:true")) != null and
+    ((.volumes // []) | length == 0) and ((.environment // {}) | length == 0)
+  )) and
   $s.launcher.network_mode == "none" and
   ($s.launcher.volumes | any(.target == "/var/run/docker.sock")) and
   ([ $s | to_entries[] | select(.key != "launcher") | .value.volumes[]? |

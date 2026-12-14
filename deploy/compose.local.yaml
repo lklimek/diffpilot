@@ -1,8 +1,30 @@
 # Local test variant of deploy/compose.yaml on http://localhost (never on the production host):
 #   docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.local.yaml up -d
-# with SR_PUBLIC_URL=http://localhost:<SR_HTTP_PORT> in that .env. The only difference: published on loopback only.
-# Container isolation, runtime state and caches use the production configuration.
+# Set SR_PUBLIC_URL=http://localhost:<SR_HTTP_PORT> in that .env.
+# The idle containers keep the launcher's exact images in use across host container and image pruning.
+x-retain-image: &retain-image
+  entrypoint: ["/bin/sleep", "infinity"]
+  init: true
+  restart: unless-stopped
+  pull_policy: never
+  network_mode: none
+  user: "10002:10002"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 4
+  mem_limit: 16m
 services:
   server:
     ports: !override
       - "127.0.0.1:${SR_HTTP_PORT:-3000}:3000"
+  launcher:
+    depends_on:
+      - worker-image
+      - fetch-image
+  worker-image:
+    <<: *retain-image
+    image: ${SR_WORKER_IMAGE:?set digest-pinned worker image}
+  fetch-image:
+    <<: *retain-image
+    image: ${SR_FETCH_IMAGE:?set digest-pinned fetch image}
