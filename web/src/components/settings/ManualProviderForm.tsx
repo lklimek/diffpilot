@@ -97,25 +97,36 @@ export function ManualProviderForm({
                 className="min-w-0 rounded border border-border bg-surface p-1"
               />
             </label>
-            <button
-              type="button"
-              className={buttonClass("plain", true)}
-              disabled={busy}
-              aria-label={"Remove header " + (index + 1)}
-              onClick={() => setRows(rows.filter((r) => r !== id))}
-            >
-              Remove
-            </button>
+            <Tooltip tip={busyTip("Remove this header from the configuration.", busy)}>
+              <button
+                type="button"
+                className={buttonClass("plain", true)}
+                disabled={busy}
+                aria-label={"Remove header " + (index + 1)}
+                onClick={() => setRows(rows.filter((r) => r !== id))}
+              >
+                Remove
+              </button>
+            </Tooltip>
           </div>
         ))}
-        <button
-          type="button"
-          className={buttonClass("plain", true)}
-          disabled={busy || rows.length >= 8}
-          onClick={() => setRows([...rows, nextRow.current++])}
+        <Tooltip
+          tip={busyTip(
+            rows.length >= 8
+              ? "Up to eight headers are allowed."
+              : "Send another header to the API provider.",
+            busy,
+          )}
         >
-          Add header
-        </button>
+          <button
+            type="button"
+            className={buttonClass("plain", true)}
+            disabled={busy || rows.length >= 8}
+            onClick={() => setRows([...rows, nextRow.current++])}
+          >
+            Add header
+          </button>
+        </Tooltip>
       </fieldset>
       <div className="flex flex-wrap items-center gap-2">
         <label>

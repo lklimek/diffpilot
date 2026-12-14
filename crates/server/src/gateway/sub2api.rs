@@ -42,6 +42,21 @@ impl super::Upstream {
     }
 }
 
+// Compare validated keys directly, including their lengths, without a password digest.
+fn same_key(saved: &str, submitted: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    fn padded(key: &str) -> Option<[u8; 513]> {
+        let mut bytes = [0; 513];
+        *bytes.get_mut(key.len())? = 1;
+        bytes[..key.len()].copy_from_slice(key.as_bytes());
+        Some(bytes)
+    }
+    match (padded(saved), padded(submitted)) {
+        (Some(a), Some(b)) => a.ct_eq(&b).into(),
+        _ => false,
+    }
+}
+
 pub(super) async fn connect(
     State(g): State<Arc<Gateway>>,
     Path(user): Path<String>,
@@ -114,7 +129,7 @@ pub(super) async fn connect_validated(
             .record
             .sub2api
             .as_ref()
-            .is_some_and(|saved| crate::secrets::secrets_equal(saved.expose(), key))
+            .is_some_and(|saved| same_key(saved.expose(), key))
     {
         return Ok(StatusCode::NO_CONTENT);
     }
