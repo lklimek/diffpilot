@@ -201,6 +201,20 @@ test.describe("My work (msw)", () => {
     await expect(status(page)).toHaveAccessibleName("Status: All");
   });
 
+  test("rapid filter clicks compose before the next browser paint", async ({ page }) => {
+    await open(page, "v14");
+    const row = main(page).locator('[data-item="acme~node-client~pr~482"]');
+    await expect(row.getByRole("button", { name: "Filter by size medium" })).toBeVisible();
+    await row.evaluate((element) => {
+      for (const name of ["size medium", "label CI failing", "repo acme/node-client"]) {
+        element.querySelector<HTMLButtonElement>(`[aria-label="Filter by ${name}"]`)!.click();
+      }
+    });
+    await expect(page).toHaveURL(
+      (url) => url.searchParams.get("f") === "size:medium,label:ci_failing,repo:acme/node-client",
+    );
+  });
+
   test("filters combine in the URL, survive reload and clear from the chip row with Escape", async ({
     page,
   }) => {
