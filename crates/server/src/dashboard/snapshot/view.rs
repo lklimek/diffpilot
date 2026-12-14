@@ -11,7 +11,7 @@ use contracts::api::dashboard::{
 };
 use contracts::common::RepoRef;
 use contracts::time::Timestamp;
-use db::repo::dashboard::{RefreshRecord, Snooze};
+use db::repo::dashboard::{AlarmIdentity, RefreshRecord, Snooze};
 use jiff::SignedDuration;
 use jiff::tz::TimeZone;
 
@@ -170,6 +170,17 @@ enum Source<'a> {
     Todo(&'a StoredTodo),
 }
 
+impl Source<'_> {
+    fn alarm_token(&self) -> Option<String> {
+        let identity = match self {
+            Self::Pr(pr) => AlarmIdentity::github(pr.node_id.as_deref()?),
+            Self::Issue(issue) => AlarmIdentity::github(issue.node_id.as_deref()?),
+            Self::Todo(todo) => Some(AlarmIdentity::todo(todo.facts.id)),
+        }?;
+        Some(super::alarm_token(&identity))
+    }
+}
+
 /// Scores and ranks the snapshot's items with `judgements` at its scan time. `memcan_ui` is `SR_MEMCAN_UI_URL`;
 /// `overlay` holds the plug-in statements shown now (ADR-022): notes on pull requests, Ready to merge holds and
 /// whose move a pull request is (Waiting on others).
@@ -294,6 +305,9 @@ pub(crate) fn build_excluded_page(
             if let Some(text) = &mut view_item.item.llm {
                 text.alarm = None;
             }
+        }
+        if view_item.item.p0_suppressed || view_item.item.score.tier == Tier::P0 {
+            view_item.item.p0_target = source.alarm_token();
         }
         if let Source::Pr(pr) = source {
             view_item.item.plugin_notes = overlay.notes(&pr.facts.repo, pr.facts.number);
@@ -503,6 +517,11 @@ fn excluded_item(
         merged_into: e.merged_into,
         snoozed_until,
         p0_suppressed,
+        p0_target: if p0_suppressed {
+            source.alarm_token()
+        } else {
+            None
+        },
     }
 }
 
@@ -682,6 +701,7 @@ fn work_item(
     ViewItem {
         item: WorkItem {
             p0_suppressed: false,
+            p0_target: None,
             judgement: None,
             live: None,
             stack,
@@ -996,6 +1016,10 @@ fn awaiting(rules: &ScoreRules, snapshot: &Snapshot, overlay: &Overlay) -> Vec<A
                 .iter()
                 .find(|pr| pr.facts.repo == f.repo && pr.facts.number == f.number)?;
             let (reason, waiting_on) = waiting(rules, f, overlay)?;
+            let p0_restore_key = stored
+                .item_ref()
+                .pr_key()
+                .filter(|key| snapshot.p0_suppressions.contains(key));
             Some(AwaitingItem {
                 id: rules.display_id(&f.repo, f.number),
                 repo: f.repo.clone(),
@@ -1005,11 +1029,10 @@ fn awaiting(rules: &ScoreRules, snapshot: &Snapshot, overlay: &Overlay) -> Vec<A
                 waiting_on,
                 reason,
                 waiting_since: since,
-                p0_restore_key: item_key(ItemTarget::PullRequest {
-                    repo: f.repo.clone(),
-                    number: f.number,
-                })
-                .filter(|key| snapshot.p0_suppressions.contains(key)),
+                p0_target: p0_restore_key
+                    .as_ref()
+                    .and_then(|_| Source::Pr(stored).alarm_token()),
+                p0_restore_key,
                 tags: ci_tag(stored).into_iter().collect(),
                 change_size: score::size_mark(f),
                 // Never ranked (K15).

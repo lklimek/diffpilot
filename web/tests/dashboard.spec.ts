@@ -81,22 +81,47 @@ test.describe("My work (msw)", () => {
     await expect(removed).toHaveCount(0);
   });
 
-  test("P0 preferences distinguish excluded snapshot rows from unknown rows", async ({ page }) => {
+  test("P0 preferences distinguish missing targets, stale identities and unknown rows", async ({ page }) => {
     await open(page, "v14");
     const statuses = await page.evaluate(async () => {
-      const request = (key: string, method: "PUT" | "DELETE") =>
-        fetch(`/api/v1/dashboard/items/${key}/p0-suppression`, {
+      const request = (key: string, method: "PUT" | "DELETE", query = "?target=stale") =>
+        fetch(`/api/v1/dashboard/items/${key}/p0-suppression${query}`, {
           method,
           headers: { "X-CSRF-Token": "fixture-csrf-token-482" },
         }).then((response) => response.status);
       return Promise.all([
+        request("acme~wallet-ui~pr~330", "PUT", ""),
+        request("acme~wallet-ui~pr~330", "DELETE", ""),
         request("acme~wallet-ui~pr~330", "PUT"),
         request("acme~wallet-ui~pr~330", "DELETE"),
         request("outside~snapshot~issue~1", "PUT"),
         request("outside~snapshot~issue~1", "DELETE"),
       ]);
     });
-    expect(statuses).toEqual([409, 204, 404, 404]);
+    expect(statuses).toEqual([400, 400, 409, 409, 404, 404]);
+  });
+
+  test("restores the last excluded P0 on the next page without changing the first", async ({ page }) => {
+    await open(page, "excluded-suppressed");
+    await chooseStatus(page, /^Excluded and snoozed/);
+    const first = main(page).getByRole("button", { name: "Restore P0 WUI-1001" });
+    const last = main(page).getByRole("button", { name: "Restore P0 WUI-1201" });
+    const next = main(page).getByRole("button", { name: "Next exclusions" });
+    await expect(first).toBeVisible();
+    await expect(last).toHaveCount(0);
+    await next.click();
+    await expect(first).toHaveCount(0);
+    const restore = page.waitForRequest(
+      (request) => request.method() === "DELETE" && request.url().includes("/p0-suppression"),
+    );
+    await last.click();
+    const url = new URL((await restore).url());
+    expect(url.pathname).toBe("/api/v1/dashboard/items/acme~wallet-ui~pr~1201/p0-suppression");
+    expect(url.searchParams.get("target")).toBe("fixture-pr-1201");
+    await expect(first).toBeVisible();
+    await next.click();
+    await expect(main(page).getByRole("link", { name: "Open WUI-1201 on GitHub" })).toBeVisible();
+    await expect(last).toHaveCount(0);
   });
 
   test("restoring a snoozed P0 by keyboard preserves its original wake time", async ({ page }) => {
@@ -117,7 +142,10 @@ test.describe("My work (msw)", () => {
     await page.evaluate(() => {
       const originalFetch = window.fetch;
       window.fetch = async (input, init) => {
-        if (init?.method !== "DELETE" || !String(input).endsWith("/p0-suppression")) {
+        if (
+          init?.method !== "DELETE" ||
+          !new URL(String(input), location.href).pathname.endsWith("/p0-suppression")
+        ) {
           return originalFetch(input, init);
         }
         window.fetch = originalFetch;
@@ -644,7 +672,7 @@ test.describe("My work (msw)", () => {
     const unjudged = main(page).getByRole("menuitemradio", { name: /^Not judged yet/ });
     await expect(unjudged).toHaveAccessibleDescription(/resets at 25 Nov 2026, 23:00/);
     await unjudged.click();
-    await expect(main(page).getByText("◌ not judged · daily limit")).toBeVisible();
+    await expect(main(page).getByText("◌ not judged · ranking limit")).toBeVisible();
   });
 
   test("an unknown stored zone leaves My work usable and names the browser fallback", async ({ page }) => {

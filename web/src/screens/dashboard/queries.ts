@@ -7,7 +7,14 @@ import { useEffect, useRef, useState } from "react";
 import { judgementRunning } from "../../api/dashboard-judgement";
 import { useReviewSession } from "../../api/queries";
 import { ApiError, api } from "../../api/client";
-import type { DashboardSummary, PrRef, RefreshId, RefreshStatus, WorkItem } from "../../api/generated/types";
+import type {
+  DashboardSummary,
+  ItemPage,
+  PrRef,
+  RefreshId,
+  RefreshStatus,
+  WorkItem,
+} from "../../api/generated/types";
 
 /** Query key of the summary (R1). */
 export const SUMMARY_KEY = ["dashboard"] as const;
@@ -147,34 +154,42 @@ export function useSnapshotRefresh(summary: DashboardSummary | undefined, scope:
   });
 }
 
-/** Every item of one revision with the first page's ETag. */
+interface CachedItemPage {
+  cursor: string | null;
+  etag: string | null;
+  body: ItemPage;
+}
+
+/** Every ranked item and the pages used to validate the next read. */
 export interface LoadedItems {
   revision: string;
   items: WorkItem[];
-  etag: string | null;
+  pages: CachedItemPage[];
 }
 
-/**
- * Reads every page of the ranked list. `previous` (the same query's last answer) is sent as `If-None-Match`: a
- * 304 keeps it. Review-loop counts can change within a revision. A cursor of an
- * older revision (409 `cursor_expired`) restarts the paging.
- */
+/** Revalidates each page independently. An expired cursor restarts the read at the current revision. */
 export async function loadAllItems(previous: LoadedItems | undefined, scope: number): Promise<LoadedItems> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      const first = await api.listDashboardItems({ limit: ITEM_PAGE_LIMIT }, scope, previous?.etag ?? null);
-      if (first.unchanged) {
-        if (previous) return previous;
-        throw new ApiError(304, "internal", "The server gave an unexpected answer. Retry later.");
-      }
-      const items = [...first.body.items];
-      for (let cursor = first.body.next_cursor; cursor !== null;) {
-        const page = await api.listDashboardItems({ limit: ITEM_PAGE_LIMIT, cursor }, scope);
-        if (page.unchanged) throw new ApiError(304, "internal", "The server gave an unexpected answer.");
-        items.push(...page.body.items);
+      const pages: CachedItemPage[] = [];
+      let cursor: string | null = null;
+      do {
+        const prior = previous?.pages[pages.length];
+        const cached: CachedItemPage | undefined = prior?.cursor === cursor && prior.etag ? prior : undefined;
+        const response = await api.listDashboardItems(
+          { limit: ITEM_PAGE_LIMIT, cursor: cursor ?? undefined },
+          scope,
+          cached?.etag,
+        );
+        const page: CachedItemPage | undefined = response.unchanged
+          ? cached
+          : { cursor, etag: response.etag, body: response.body };
+        if (!page) throw new ApiError(304, "internal", "The server gave an unexpected answer. Retry later.");
+        pages.push(page);
         cursor = page.body.next_cursor;
-      }
-      return { revision: first.body.revision, items, etag: first.etag };
+      } while (cursor !== null);
+      if (previous && pages.every((page, i) => page === previous.pages[i])) return previous;
+      return { revision: pages[0]!.body.revision, items: pages.flatMap((page) => page.body.items), pages };
     } catch (error) {
       if (error instanceof ApiError && error.code === "cursor_expired" && attempt < CURSOR_RESTARTS) continue;
       throw error;
@@ -483,16 +498,24 @@ export function useWatchItem(scope: number | undefined) {
 export function useP0Suppression(scope: number | undefined) {
   const mutationKey = ["p0-suppression", scope];
   const client = useQueryClient();
-  const [failure, setFailure] = useState<{ key: string; error: Error; suppressed: boolean } | null>(null);
+  const [failures, setFailures] = useState<{ key: string; error: Error; scope: number | undefined }[]>([]);
+  const dismissError = (key: string) =>
+    setFailures((rows) => rows.filter((row) => row.key !== key || row.scope !== scope));
   const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
     mutationKey,
-    mutationFn: async ({ key, suppressed, scope }: ScopedItem & { suppressed: boolean }) => {
+    mutationFn: async ({
+      key,
+      target,
+      suppressed,
+      scope,
+    }: ScopedItem & { target: string; suppressed: boolean }) => {
       try {
-        await api.setP0Suppressed(key, suppressed, api.requireSessionScope(scope));
-        setFailure((current) => (current?.key === key ? null : current));
+        await api.setP0Suppressed(key, target, suppressed, api.requireSessionScope(scope));
+        dismissError(key);
       } catch (error) {
-        setFailure({ key, error: error instanceof Error ? error : new Error(String(error)), suppressed });
+        const failure = { key, scope, error: error instanceof Error ? error : new Error(String(error)) };
+        setFailures((rows) => [...rows.filter((row) => row.key !== key || row.scope !== scope), failure]);
         throw error;
       }
     },
@@ -502,7 +525,7 @@ export function useP0Suppression(scope: number | undefined) {
         client.invalidateQueries({ queryKey: ["dashboard-items", scope] }),
       ]),
   });
-  return { ...mutation, pendingKeys, failure, dismissError: () => setFailure(null) };
+  return { ...mutation, pendingKeys, failures: failures.filter((row) => row.scope === scope), dismissError };
 }
 
 /** Snooze of a ranked item (R12, owner SN1): persists server-side; the summary is read again. */

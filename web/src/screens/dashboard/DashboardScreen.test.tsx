@@ -76,6 +76,7 @@ it("opens the next excluded page and restores its alarm independently", async ()
     number: n,
     reason: "snoozed",
     p0_suppressed: true,
+    p0_target: `opaque-${n}`,
   });
   const first = Array.from({ length: 200 }, (_, index) => row(index + 1));
   server.use(
@@ -89,8 +90,8 @@ it("opens the next excluded page and restores its alarm independently", async ()
       };
       return HttpResponse.json({ ...summary, snapshot: { ...summary.snapshot, exclusions } });
     }),
-    http.delete("/api/v1/dashboard/items/:key/p0-suppression", ({ params }) => {
-      restored.push(String(params.key));
+    http.delete("/api/v1/dashboard/items/:key/p0-suppression", ({ params, request }) => {
+      restored.push(`${params.key}/${new URL(request.url).searchParams.get("target")}`);
       return new HttpResponse(null, { status: 204 });
     }),
   );
@@ -119,7 +120,7 @@ it("opens the next excluded page and restores its alarm independently", async ()
   expect(screen.getByRole("button", { name: "Restore P0 WUI-1" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Next exclusions" }));
   await user.click(await screen.findByRole("button", { name: "Restore P0 WUI-201" }));
-  await waitFor(() => expect(restored).toEqual(["acme~wallet-ui~pr~201"]));
+  await waitFor(() => expect(restored).toEqual(["acme~wallet-ui~pr~201/opaque-201"]));
 });
 
 it("explains how to retry a failed exclusions page", async () => {
@@ -191,12 +192,14 @@ it("restores a waiting PR's alarm by keyboard and keeps it waiting", async () =>
         ...summary,
         snapshot: {
           ...summary.snapshot,
-          awaiting: [{ ...waiting, p0_restore_key: restored.length ? undefined : key }],
+          awaiting: [
+            { ...waiting, p0_restore_key: restored.length ? undefined : key, p0_target: "waiting-target" },
+          ],
         },
       }),
     ),
-    http.delete("/api/v1/dashboard/items/:key/p0-suppression", ({ params }) => {
-      restored.push(String(params.key));
+    http.delete("/api/v1/dashboard/items/:key/p0-suppression", ({ params, request }) => {
+      restored.push(`${params.key}/${new URL(request.url).searchParams.get("target")}`);
       return new HttpResponse(null, { status: 204 });
     }),
   );
@@ -206,7 +209,7 @@ it("restores a waiting PR's alarm by keyboard and keeps it waiting", async () =>
   action.focus();
   await userEvent.keyboard("{Enter}");
   await waitFor(() => expect(screen.queryByRole("button", { name: label })).toBeNull());
-  expect(restored).toEqual([key]);
+  expect(restored).toEqual([`${key}/waiting-target`]);
   expect(screen.getByText(waiting.title)).toBeVisible();
 });
 
@@ -235,6 +238,7 @@ it.each([
                 number: pr.number,
                 id: pr.id,
                 p0_restore_key: pr.key,
+                p0_target: "pr-target",
               },
             ],
           },
@@ -252,13 +256,14 @@ it.each([
                     judgement: { state: "needs_assessment", judged_at: null, outdated_because: null },
                   },
                 ]
-              : [{ ...pr, score: { ...pr.score, tier: "p0" } }],
+              : [{ ...pr, p0_target: "pr-target", score: { ...pr.score, tier: "p0" } }],
         }),
       ),
       http[method](`/api/v1/dashboard/items/${pr.key}/${route}`, ({ request }) => {
         const token = request.headers.get("X-CSRF-Token");
         tokens.push(token);
         if (method === "post") expect(new URL(request.url).searchParams.get("localize")).toBe("true");
+        else expect(new URL(request.url).searchParams.get("target")).toBe("pr-target");
         if (token !== login)
           return HttpResponse.json({ code: "csrf_rejected", message: "Sign-in changed." }, { status: 403 });
         applied.push(login);
@@ -306,6 +311,7 @@ it.each(["failed", "pending", "pending on return"] as const)(
                 ...waiting,
                 title: `${login}'s waiting PR`,
                 p0_restore_key: "shared-pr",
+                p0_target: "shared-target",
               },
             ],
           },

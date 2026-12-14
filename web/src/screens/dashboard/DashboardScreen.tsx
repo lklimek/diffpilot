@@ -245,16 +245,28 @@ function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSess
           </Tooltip>
         </StatusMessage>
       )}
-      {page.p0Suppression.failure && (
-        <StatusMessage kind="error">
-          Could not update this P0 alarm. {errorText(page.p0Suppression.failure.error)}{" "}
-          <Tooltip tip="Dismiss this P0 alarm error message">
-            <button type="button" className="underline" onClick={page.p0Suppression.dismissError}>
-              Dismiss
-            </button>
-          </Tooltip>
-        </StatusMessage>
-      )}
+      {page.p0Suppression.failures.map(({ key, error }) => {
+        const label =
+          allItems?.find((item) => item.key === key)?.id ??
+          snapshot?.awaiting.find((item) => item.p0_restore_key === key)?.id ??
+          snapshot?.exclusions?.items?.find((item) => item.key === key)?.id ??
+          key;
+        return (
+          <StatusMessage key={key} kind="error">
+            {label} — Could not update this P0 alarm. {errorText(error)}{" "}
+            <Tooltip tip="Dismiss this P0 alarm error message">
+              <button
+                type="button"
+                className="underline"
+                aria-label={`Dismiss P0 error for ${label}`}
+                onClick={() => page.p0Suppression.dismissError(key)}
+              >
+                Dismiss
+              </button>
+            </Tooltip>
+          </StatusMessage>
+        );
+      })}
       {page.snooze.isError && (
         <StatusMessage kind="error">
           {snoozeErrorText(page.snooze.error)}{" "}
@@ -362,8 +374,8 @@ function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSess
               />
             )
           }
-          onSetP0Suppressed={(key, suppressed) =>
-            page.p0Suppression.mutate({ key, suppressed, scope: page.scope })
+          onSetP0Suppressed={(target, key, suppressed) =>
+            page.p0Suppression.mutate({ key, target, suppressed, scope: page.scope })
           }
           p0PendingKeys={page.p0Suppression.pendingKeys}
           onSnooze={(item, days) => page.snooze.mutate({ key: item.key, days, scope: page.scope })}
@@ -413,7 +425,9 @@ function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSess
           <SidePanel main={main} railText={railText(snapshot)}>
             <WaitingOnOthers
               items={snapshot.awaiting}
-              onRestoreP0={(key) => page.p0Suppression.mutate({ key, suppressed: false, scope: page.scope })}
+              onRestoreP0={(target, key) =>
+                page.p0Suppression.mutate({ key, target, suppressed: false, scope: page.scope })
+              }
               p0PendingKeys={page.p0Suppression.pendingKeys}
               now={now}
               slackNames={page.slackNames}

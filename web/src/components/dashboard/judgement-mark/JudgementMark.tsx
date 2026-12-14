@@ -29,7 +29,9 @@ export function JudgementMark({
           : "Judgement inputs changed";
     const tip =
       state === "needs_assessment"
-        ? "The provisional points come from an assessment in another language. Request the assessment in your selected language."
+        ? onRejudge
+          ? "The provisional points come from an assessment in another language. Request the assessment in your selected language."
+          : "These points come from an assessment in another language. Request an assessment from My work."
         : `${reason} after the LLM judged this${date ? ` on ${date}` : ""}. ${
             onRejudge
               ? `Click to judge this item again; uses one judgement from today’s limit.`
@@ -62,7 +64,10 @@ export function JudgementMark({
         : state === "queued"
           ? ["◌ not judged yet · queued", "This item is queued for LLM judgement."]
           : state === "capped"
-            ? ["◌ not judged · daily limit", "The daily LLM ranking limit has been reached."]
+            ? [
+                "◌ not judged · ranking limit",
+                "This refresh or today’s ranking allowance reached its limit. Check My work for details.",
+              ]
             : state === "not_judged"
               ? [
                   "◌ not judged yet",

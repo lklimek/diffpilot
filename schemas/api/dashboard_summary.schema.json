@@ -937,6 +937,13 @@
             }
           ]
         },
+        "p0_target": {
+          "description": "Opaque immutable target to send when changing this row's P0 alarm preference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reason": {
           "description": "Why it waits on others.",
           "$ref": "#/$defs/AwaitingReason"
@@ -1525,6 +1532,13 @@
         "p0_suppressed": {
           "description": "The reader suppressed this item's P0 alarm, independently of its exclusion reason.",
           "type": "boolean"
+        },
+        "p0_target": {
+          "description": "Opaque immutable target to send when changing this row's P0 alarm preference.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "snoozed_until": {
           "description": "When the snooze ends (`snoozed` only).",

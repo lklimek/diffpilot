@@ -6,11 +6,12 @@ mod page;
 mod view;
 
 use contracts::api::dashboard::{
-    DashboardSettings, HistoryEvent, ItemKey, KindCounts, ScanNote, TodosState, TodosStatus,
+    DashboardSettings, HistoryEvent, ItemKey, ItemTarget, KindCounts, ScanNote, TodosState,
+    TodosStatus,
 };
 use contracts::time::Timestamp;
 use db::error::DbError;
-use db::repo::dashboard::{RefreshRecord, Snooze};
+use db::repo::dashboard::{AlarmIdentity, RefreshRecord, Snooze};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -88,6 +89,41 @@ pub struct Snapshot {
     /// Reader-only alarm preferences, overlaid on every read and never persisted in the scan document.
     #[serde(skip)]
     pub p0_suppressions: std::collections::BTreeSet<ItemKey>,
+}
+
+/// Opaque identifier shared by an alarm control and its mutation precondition.
+pub(crate) fn alarm_token(identity: &AlarmIdentity) -> String {
+    hex::encode(crate::secrets::sha256(identity.as_str().as_bytes()))
+}
+
+impl Snapshot {
+    /// Map current locators to the immutable item identities observed by this reader.
+    pub(crate) fn alarm_targets(&self) -> impl Iterator<Item = (ItemKey, Option<AlarmIdentity>)> {
+        let pulls = self.pull_requests.iter().filter_map(|pr| {
+            Some((
+                pr.item_ref().pr_key()?,
+                pr.node_id.as_deref().and_then(AlarmIdentity::github),
+            ))
+        });
+        let issues = self.issues.iter().filter_map(|issue| {
+            let item = ItemTarget::Issue {
+                repo: issue.facts.repo.clone(),
+                number: issue.facts.number,
+            };
+            Some((
+                ItemKey::new(&item).ok()?,
+                issue.node_id.as_deref().and_then(AlarmIdentity::github),
+            ))
+        });
+        let todos = self.todos.iter().filter_map(|todo| {
+            let id = todo.facts.id;
+            Some((
+                ItemKey::new(&ItemTarget::Todo(id)).ok()?,
+                Some(AlarmIdentity::todo(id)),
+            ))
+        });
+        pulls.chain(issues).chain(todos)
+    }
 }
 
 /// A pull request of the snapshot.
@@ -297,11 +333,17 @@ pub async fn load(
         .into_iter()
         .filter(|s| super::snooze::ended(s, &snapshot, &[], now).is_none())
         .collect();
-    snapshot.p0_suppressions = state
+    let suppressed = state
         .db
         .dashboard()
         .p0_suppressions(tenant_id, user_id)
         .await?;
+    if !suppressed.is_empty() {
+        snapshot.p0_suppressions = snapshot
+            .alarm_targets()
+            .filter_map(|(key, identity)| suppressed.contains(&identity?).then_some(key))
+            .collect();
+    }
     Ok(Some((record, snapshot)))
 }
 

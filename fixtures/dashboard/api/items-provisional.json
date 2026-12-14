@@ -28,6 +28,7 @@
     {
       "id": "PLAT-1187",
       "key": "acme~platform~issue~1187",
+      "p0_target": "fixture-issue-A",
       "kind": "issue",
       "repo": {
         "owner": "acme",

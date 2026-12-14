@@ -49,7 +49,7 @@ export function WaitingOnOthers({
   slackNames?: SlackName[];
   prHref?: (pr: PrRef) => string | undefined;
   onNavigate?: Navigate;
-  onRestoreP0?: (key: string) => void;
+  onRestoreP0?: (target: string, key: string) => void;
   p0PendingKeys?: string[];
 }) {
   const sorted = [...items].sort((a, b) => a.waiting_since.localeCompare(b.waiting_since));
@@ -95,7 +95,7 @@ export function WaitingOnOthers({
                   label="Restore P0"
                   tip="Allow P0 alarms when this pull request needs your work again."
                   pendingKeys={p0PendingKeys}
-                  onAction={onRestoreP0}
+                  onAction={item.p0_target ? onRestoreP0?.bind(null, item.p0_target) : undefined}
                 />
               </div>
               <WorkTitleLink

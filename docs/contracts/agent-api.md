@@ -104,10 +104,10 @@ Cheap polling (plan §E.5 E5-5):
    ignored ones, nothing to answer, no ready label); they are in the items too
    (`snapshot.merge_state_pending`: how many merge states GitHub had not computed yet). Pull request items carry
    `change_size` (`tiny` … `huge` with `additions`/`deletions`); filter by it on the client.
-2. Only when `revision` differs from the last one seen: read the items (step 3). The snapshot changes after a
-   refresh (manual or the daily automatic one) and again when the LLM ranking lands.
-3. `GET /api/v1/dashboard/items?…` page by page (below). Keep the weak `ETag` of the answer and send it back as
-   `If-None-Match`: an unchanged page answers `304 Not Modified` with no body.
+2. A change to `revision` means the snapshot or ranking changed. Reader access and review counts can change
+   within a revision, so revalidate each page when polling for current items.
+3. Read `GET /api/v1/dashboard/items?…` page by page (below). Keep the weak `ETag` for each request and send it
+   back as `If-None-Match`. A `304 Not Modified` validates that page alone. Follow its cached `next_cursor`.
 
 Items come in rank order: tier `p0` (alarm) first, then `p1` ≥ 65, `p2` 35–<65, `p3` < 35 points
 (`score.total_tenths` is tenths of a point; `score.parts` lists the twelve components with `source` and `basis`).

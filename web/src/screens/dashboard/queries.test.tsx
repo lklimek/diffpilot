@@ -90,8 +90,57 @@ describe("loadAllItems (R1b: cursor paging, ETag)", () => {
       }),
     );
     const loaded = await loadAllItems(undefined, scope);
-    expect(loaded).toEqual({ revision: "r1", items: ITEMS.slice(0, 3), etag: 'W/"a"' });
+    expect(loaded).toMatchObject({ revision: "r1", items: ITEMS.slice(0, 3) });
+    expect(loaded.pages[0]?.etag).toBe('W/"a"');
     expect(queries).toEqual(["?limit=500", "?limit=500&cursor=r1%3A2"]);
+  });
+
+  it("removes catalogue points and release text from row 501 when only the last page changes", async () => {
+    const rows = Array.from({ length: 501 }, (_, i) => ({
+      ...ITEMS[0]!,
+      id: `PLAT-${i + 1}`,
+      key: `acme~platform~issue~${i + 1}`,
+      number: i + 1,
+    }));
+    const last = rows[500]!;
+    const release = "highest stable release 3.2.1";
+    let admitted = true;
+    server.use(
+      http.get("/api/v1/dashboard/items", ({ request }) => {
+        const first = !new URL(request.url).searchParams.has("cursor");
+        const tag = first ? '"first"' : admitted ? '"admitted"' : '"expired"';
+        if (request.headers.get("If-None-Match") === tag) return new HttpResponse(null, { status: 304 });
+        const score: WorkItem["score"] = {
+          ...last.score,
+          tier: "p3",
+          state: "unjudged",
+          total_tenths: admitted ? 200 : 0,
+          parts: [
+            {
+              component: "milestone_bonus",
+              source: admitted ? "computed" : "llm",
+              status: admitted ? "computed" : "pending",
+              points_tenths: admitted ? 200 : null,
+              basis: admitted ? release : "milestone mapping unknown",
+            },
+          ],
+        };
+        return HttpResponse.json(
+          page(first ? rows.slice(0, 500) : [{ ...last, score }], "r1", first ? "last" : null),
+          { headers: { ETag: tag } },
+        );
+      }),
+    );
+    const before = await loadAllItems(undefined, scope);
+    expect(before.items[500]?.score.parts[0]?.basis).toBe(release);
+    admitted = false;
+    const after = await loadAllItems(before, scope);
+    expect(after.items.map((row) => row.key)).toEqual(rows.map((row) => row.key));
+    expect(after.items[500]?.score).toMatchObject({
+      total_tenths: 0,
+      parts: [{ points_tenths: null, status: "pending", basis: "milestone mapping unknown" }],
+    });
+    expect(await loadAllItems(after, scope)).toBe(after);
   });
 
   it("starts again from the first page when the revision changed under the cursor", async () => {
@@ -114,7 +163,7 @@ describe("loadAllItems (R1b: cursor paging, ETag)", () => {
   it("keeps the previous list on 304 for its ETag (the mock's weak ETag)", async () => {
     const first = await loadAllItems(undefined, scope);
     expect(first.items).toHaveLength(ITEMS.length);
-    expect(first.etag).toMatch(/^W\//);
+    expect(first.pages[0]?.etag).toMatch(/^W\//);
     let status = 0;
     server.events.on("response:mocked", ({ response }) => {
       status = response.status;
@@ -539,18 +588,32 @@ it("keeps real hide failures and clears them after another hide succeeds", async
 
 it("keeps a P0 failure when a later update of another row succeeds first", async () => {
   const { wrapper: w } = wrapper();
+  const targets = new Map<string, string[]>();
   const replies = new Map<string, (response: Response) => void>();
   server.use(
-    http.put(
-      "/api/v1/dashboard/items/:key/p0-suppression",
-      ({ params }) => new Promise<Response>((resolve) => replies.set(String(params.key), resolve)),
-    ),
+    http.put("/api/v1/dashboard/items/:key/p0-suppression", ({ params, request }) => {
+      const key = String(params.key);
+      targets.set(key, new URL(request.url).searchParams.getAll("target"));
+      return new Promise<Response>((resolve) => replies.set(key, resolve));
+    }),
   );
   const hook = renderHook(() => useP0Suppression(scope), { wrapper: w });
-  const first = hook.result.current.mutateAsync({ key: "first", suppressed: true, scope });
+  const first = hook.result.current.mutateAsync({
+    key: "first",
+    target: "first-target",
+    suppressed: true,
+    scope,
+  });
   await waitFor(() => expect(replies.has("first")).toBe(true));
-  const second = hook.result.current.mutateAsync({ key: "second", suppressed: true, scope });
+  const second = hook.result.current.mutateAsync({
+    key: "second",
+    target: "second-target",
+    suppressed: true,
+    scope,
+  });
   await waitFor(() => expect(replies.size).toBe(2));
+  expect(targets.get("first")).toEqual(["first-target"]);
+  expect(targets.get("second")).toEqual(["second-target"]);
   await act(async () => {
     replies.get("second")!(new HttpResponse(null, { status: 204 }));
     await second;
@@ -559,8 +622,29 @@ it("keeps a P0 failure when a later update of another row succeeds first", async
     replies.get("first")!(HttpResponse.json({ code: "internal", message: "Try again" }, { status: 500 }));
     await expect(first).rejects.toMatchObject({ status: 500 });
   });
-  await waitFor(() => expect(hook.result.current.failure?.key).toBe("first"));
-  expect(hook.result.current.failure?.suppressed).toBe(true);
+  const failed = () => hook.result.current.failures.map((row) => row.key);
+  await waitFor(() => expect(failed()).toEqual(["first"]));
+  const updateSecond = async (response: Response) => {
+    replies.delete("second");
+    const request = hook.result.current.mutateAsync({
+      key: "second",
+      target: "second-target",
+      suppressed: true,
+      scope,
+    });
+    await waitFor(() => expect(replies.has("second")).toBe(true));
+    await act(async () => {
+      replies.get("second")!(response);
+      if (response.ok) await request;
+      else await expect(request).rejects.toMatchObject({ status: 500 });
+    });
+  };
+  await updateSecond(new HttpResponse(null, { status: 500 }));
+  await waitFor(() => expect(failed()).toEqual(["first", "second"]));
+  await updateSecond(new HttpResponse(null, { status: 204 }));
+  await waitFor(() => expect(failed()).toEqual(["first"]));
+  act(() => hook.result.current.dismissError("first"));
+  expect(failed()).toEqual([]);
 });
 
 describe("hidden My work presence", () => {

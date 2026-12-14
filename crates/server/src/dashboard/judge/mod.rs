@@ -242,22 +242,7 @@ async fn rank(state: AppState, run: RankRun) {
         attempt: run.attempt,
         armed: true,
     };
-    let mut ranking = Ranking {
-        state: &state,
-        run: &run,
-        counts: JudgeCounts::default(),
-        live: RankingState::Running,
-        zone: TimeZone::UTC,
-        language: LlmLanguage::En,
-        left_provisional_keys: Vec::new(),
-        bulk_rejudge_keys: Vec::new(),
-        reader_only: HashMap::new(),
-        repairs: HashMap::new(),
-        private_access: Default::default(),
-        unclaimed_since: None,
-        provisional: None,
-        left_provisional_by: None,
-    };
+    let mut ranking = Ranking::new(&state, &run);
     let end = match ranking.run().await {
         Ok(None) => {
             guard.armed = false;
@@ -316,6 +301,25 @@ struct Ranking<'a> {
 }
 
 impl<'a> Ranking<'a> {
+    fn new(state: &'a AppState, run: &'a RankRun) -> Self {
+        Self {
+            state,
+            run,
+            counts: JudgeCounts::default(),
+            live: RankingState::Running,
+            zone: TimeZone::UTC,
+            language: LlmLanguage::En,
+            left_provisional_keys: Vec::new(),
+            bulk_rejudge_keys: Vec::new(),
+            reader_only: HashMap::new(),
+            repairs: HashMap::new(),
+            private_access: Default::default(),
+            unclaimed_since: None,
+            provisional: None,
+            left_provisional_by: None,
+        }
+    }
+
     fn scope(&self) -> (&'a str, &'a str) {
         (&self.run.scope.tenant_id, &self.run.scope.user_id)
     }

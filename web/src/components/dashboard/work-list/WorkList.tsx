@@ -79,7 +79,7 @@ interface WorkListProps {
   /** State of the MemCan TODOs in the snapshot (marks TODO rows MemCan could not refresh). */
   todos?: TodosState;
   empty?: ReactNode;
-  onSetP0Suppressed?: (key: string, suppressed: boolean) => void;
+  onSetP0Suppressed?: (target: string, key: string, suppressed: boolean) => void;
   p0PendingKeys?: string[];
   /** P0 alarms are never snoozed. */
   onSnooze?: (item: WorkItem, days: number) => void;
@@ -265,8 +265,7 @@ export function WorkList({
     else targets.current.delete(key);
   };
   const rowProps = (item: WorkItem) => ({
-    onSetP0Suppressed:
-      onSetP0Suppressed && ((suppressed: boolean) => onSetP0Suppressed(item.key, suppressed)),
+    onSetP0Suppressed: item.p0_target ? onSetP0Suppressed?.bind(null, item.p0_target, item.key) : undefined,
     changingP0: p0PendingKeys.includes(item.key),
     commentsHref: item.kind === "pr" ? commentsHref?.(item) : undefined,
     onWatch: onWatch && ((watching: boolean) => onWatch(item, watching)),
@@ -421,7 +420,7 @@ export function WorkList({
             guideOrigin={guideOrigin}
             onWake={onWake}
             wakingKeys={wakingKeys}
-            onRestoreP0={onSetP0Suppressed && ((key) => onSetP0Suppressed(key, false))}
+            onRestoreP0={onSetP0Suppressed && ((target, key) => onSetP0Suppressed(target, key, false))}
             p0PendingKeys={p0PendingKeys}
             onNavigate={onNavigate}
             prHref={prHref}
