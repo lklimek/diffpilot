@@ -75,7 +75,7 @@ fn limits(total: u64) -> Limits {
 pub(crate) type LookupPermit = Arc<tokio::sync::OwnedSemaphorePermit>;
 
 /// Bound preparation and immutable reads. Blocking reads and parsing retain admission on cancellation.
-pub(crate) async fn reserve() -> Result<LookupPermit, MirrorError> {
+pub(crate) async fn reserve() -> Result<LookupPermit, LinesError> {
     reserve_after(std::future::ready(()))
         .await
         .map(|(_, permit)| permit)
@@ -84,7 +84,7 @@ pub(crate) async fn reserve() -> Result<LookupPermit, MirrorError> {
 /// Bound the combined wait for a revision election and a lookup slot.
 pub(crate) async fn reserve_after<T>(
     turn: impl Future<Output = T>,
-) -> Result<(T, LookupPermit), MirrorError> {
+) -> Result<(T, LookupPermit), LinesError> {
     reserve_on(&SLOTS, turn).await
 }
 
@@ -92,7 +92,7 @@ pub(crate) async fn reserve_after<T>(
 pub(crate) async fn reserve_on<T>(
     slots: &Arc<Semaphore>,
     turn: impl Future<Output = T>,
-) -> Result<(T, LookupPermit), MirrorError> {
+) -> Result<(T, LookupPermit), LinesError> {
     tokio::time::timeout(WAIT, async {
         let turn = turn.await;
         let permit = slots
@@ -103,27 +103,22 @@ pub(crate) async fn reserve_on<T>(
         Ok((turn, Arc::new(permit)))
     })
     .await
-    .map_err(|_| MirrorError::Timeout {
-        operation: "symbol lookup",
-        timeout: WAIT,
-    })?
+    .map_err(|_| LinesError::SymbolBudget)?
 }
 
 async fn parse_in_slot<T: Send + 'static>(
     permit: LookupPermit,
     parse: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, MirrorError> {
+) -> Result<T, LinesError> {
     let parser = tokio::time::timeout(WAIT, PARSER.lock())
         .await
-        .map_err(|_| MirrorError::Timeout {
-            operation: "Rust parser",
-            timeout: WAIT,
-        })?;
+        .map_err(|_| LinesError::SymbolBudget)?;
     mirror::in_read_slot(move || {
         let _hold = (permit, parser);
         parse()
     })
     .await
+    .map_err(Into::into)
 }
 
 impl Resolver {
@@ -164,9 +159,13 @@ impl Resolver {
         };
         let (path, line, column) = (position.path.clone(), position.line, position.column);
         let plan = parse_in_slot(permit.clone(), move || {
-            plugin_for(&path).symbol_lookup(&path, std::str::from_utf8(&bytes).ok()?, line, column)
+            let Ok(source) = std::str::from_utf8(&bytes) else {
+                return Ok(None);
+            };
+            plugin_for(&path).try_symbol_lookup(&path, source, line, column)
         })
-        .await?;
+        .await?
+        .map_err(|_| LinesError::SymbolBudget)?;
         let Some(plan) = plan else {
             return Ok(Found::default());
         };
@@ -389,11 +388,32 @@ impl Resolver {
 }
 
 #[cfg(test)]
+fn fixture_git(directory: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(directory)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use analysis::diff::{FileDiff, FileStatus};
     use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
-    use std::{fs, process::Command};
+    use std::fs;
 
     #[test]
     fn visibility_tracks_renames_and_hidden_paths_on_each_side() {
@@ -453,25 +473,7 @@ mod tests {
     #[tokio::test]
     async fn pinned_git_lookups_project_custom_extension_definitions_by_side() {
         let dir = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .current_dir(dir.path())
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
+        let git = |args: &[&str]| super::fixture_git(dir.path(), args);
         git(&["init", "-q"]);
         fs::create_dir(dir.path().join("src")).unwrap();
         fs::write(

@@ -19,6 +19,10 @@ pub use rust::conversions::{
 };
 pub use rust::navigation::{DeclarationIndex, SymbolDefinition, SymbolLookup};
 
+/// Parsing or verification ran out of work or time before reaching a conclusion.
+#[derive(Debug)]
+pub struct SymbolBudgetExceeded;
+
 /// A language plugin.
 pub trait TechPlugin: Send + Sync {
     /// Plugin name.
@@ -31,14 +35,28 @@ pub trait TechPlugin: Send + Sync {
     /// Callers and callees of a symbol; `None` when the plugin cannot tell.
     fn call_hierarchy(&self, symbol: &SymbolAt) -> Option<CallHierarchy>;
     /// Plan a lookup at a 1-based line and zero-based UTF-8 byte column.
+    /// Best effort for clients that do not distinguish an exhausted budget from a miss.
     fn symbol_lookup(
+        &self,
+        path: &str,
+        text: &str,
+        line: u32,
+        column: u32,
+    ) -> Option<SymbolLookup> {
+        self.try_symbol_lookup(path, text, line, column)
+            .ok()
+            .flatten()
+    }
+
+    /// Preserve the retryable budget outcome for interactive lookups.
+    fn try_symbol_lookup(
         &self,
         _path: &str,
         _text: &str,
         _line: u32,
         _column: u32,
-    ) -> Option<SymbolLookup> {
-        None
+    ) -> Result<Option<SymbolLookup>, SymbolBudgetExceeded> {
+        Ok(None)
     }
 
     /// Lines immediately above the item starting at the 1-based `first_line`.

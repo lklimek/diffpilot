@@ -37,13 +37,13 @@ impl TechPlugin for Rust {
         None
     }
 
-    fn symbol_lookup(
+    fn try_symbol_lookup(
         &self,
         path: &str,
         text: &str,
         line: u32,
         column: u32,
-    ) -> Option<navigation::SymbolLookup> {
+    ) -> Result<Option<navigation::SymbolLookup>, super::SymbolBudgetExceeded> {
         navigation::lookup(path, text, line, column)
     }
 

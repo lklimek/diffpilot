@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
 import { rustSymbolCode, rustSymbolRows } from "./rustSymbolCode";
@@ -16,7 +17,7 @@ const target = {
   signature: "fn run()",
   documentation: "**Examples** and `safe` <img src=x>",
   in_files: true,
-  href: "/review#lines?file=src/lib.rs&line=9",
+  open: vi.fn(async () => {}),
 };
 
 it("keeps the next row inspectable after a line comment describing delimiters in a partial hunk", () => {
@@ -141,7 +142,7 @@ it("looks up the exact UTF-8 column on explicit activation, preserves text and r
   const dialog = screen.getByRole("dialog", { name: "Rust definition" });
   expect(dialog).toHaveTextContent("Examples and safe <img src=x>");
   expect(dialog.querySelector("img")).toBeNull();
-  expect(screen.getByRole("link", { name: /Open api::run/ })).toHaveAttribute("target", "_blank");
+  expect(screen.getByRole("link", { name: /Open api::run/ })).not.toHaveAttribute("href");
 });
 
 it("requests direct navigation during the modified click", () => {
@@ -156,10 +157,7 @@ it("shows individual ambiguous candidates and explains an unavailable lookup", a
     .fn()
     .mockResolvedValueOnce({
       precise: false,
-      candidates: [
-        target,
-        { ...target, label: "other::run", href: "https://github.com/acme/fork/blob/sha/src/lib.rs#L20" },
-      ],
+      candidates: [target, { ...target, label: "other::run", line: 20 }],
     })
     .mockRejectedValueOnce(new Error("offline"));
   render(<SingleLine text="run(); next()" tokens={undefined} side="head" line={1} lookup={lookup} />);
@@ -168,6 +166,78 @@ it("shows individual ambiguous candidates and explains an unavailable lookup", a
   fireEvent.keyDown(screen.getByRole("button", { name: "Inspect next" }), { key: "Enter" });
   expect(await screen.findByText(/lookup unavailable/i)).toBeVisible();
 });
+
+it.each(["{Enter}", "[Space]"])("returns focus and retries with %s after a failed open", async (retry) => {
+  const user = userEvent.setup();
+  const open = vi.fn().mockRejectedValue(Error("offline"));
+  const lookup = vi.fn(async () => ({ precise: true, candidates: [{ ...target, open }] }));
+  render(<SingleLine text="run()" tokens={undefined} side="head" line={1} lookup={lookup} />);
+  const word = screen.getByRole("button", { name: "Inspect run" });
+  word.focus();
+  await user.keyboard("{Enter}{Enter}");
+  expect(screen.getByRole("link")).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText("Source lookup unavailable.")).toBeVisible();
+  expect(word).toHaveFocus();
+  await user.keyboard(retry);
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("link")).toBeVisible();
+  expect(open).toHaveBeenCalledOnce();
+});
+
+it("keeps the second candidate focused when the first open fails late", async () => {
+  const user = userEvent.setup();
+  let fail!: (reason: Error) => void;
+  const first = new Promise<void>((_, reject) => {
+    fail = reject;
+  });
+  const second = vi.fn(async () => {});
+  const lookup = async () => ({
+    precise: false,
+    candidates: [
+      { ...target, open: () => first },
+      { ...target, label: "other::run", line: 20, open: second },
+    ],
+  });
+  render(<SingleLine text="run()" tokens={undefined} side="head" line={1} lookup={lookup} />);
+  screen.getByRole("button", { name: "Inspect run" }).focus();
+  await user.keyboard("{Enter}{Enter}{Enter}{Tab}{Enter}");
+  const link = screen.getByRole("link", { name: /Open other::run/ });
+  expect(second).toHaveBeenCalledOnce();
+  expect(link).toHaveFocus();
+  await act(async () => fail(Error("offline")));
+  expect(link).toHaveFocus();
+  expect(screen.queryByText("Source lookup unavailable.")).toBeNull();
+});
+
+it.each([false, true])(
+  "reports an open failure only for the current result (changed: %s)",
+  async (changed) => {
+    let fail!: (reason: Error) => void;
+    const opening = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    const lookup = vi
+      .fn()
+      .mockResolvedValueOnce({ precise: true, candidates: [{ ...target, open: () => opening }] })
+      .mockResolvedValueOnce({ precise: true, candidates: [{ ...target, label: "api::next" }] });
+    render(<SingleLine text="run(); next()" tokens={undefined} side="head" line={1} lookup={lookup} />);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect run" }));
+    const link = await screen.findByRole("link", { name: /Open api::run/ });
+    link.focus();
+    fireEvent.click(link);
+    const next = screen.getByRole("button", { name: "Inspect next" });
+    next.focus();
+    if (changed) {
+      fireEvent.click(next);
+      await screen.findByRole("link", { name: /Open api::next/ });
+    }
+    await act(async () => fail(Error("offline")));
+    expect(next).toHaveFocus();
+    if (changed) expect(screen.getByRole("link", { name: /Open api::next/ })).toBeVisible();
+    else expect(screen.getByText("Source lookup unavailable.")).toBeVisible();
+  },
+);
 
 it("accepts assistive activation without requiring pointer hover", async () => {
   const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));

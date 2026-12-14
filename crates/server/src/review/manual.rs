@@ -439,8 +439,14 @@ mod tests {
         let reserve = || reserve_on(&slots, admitted.symbol_turn(&views));
         let start = Instant::now();
         let (first, second) = tokio::join!(reserve(), reserve());
-        assert!(matches!(first, Err(MirrorError::Timeout { .. })));
-        assert!(matches!(second, Err(MirrorError::Timeout { .. })));
+        assert!(matches!(
+            first,
+            Err(crate::pipeline::lines::LinesError::SymbolBudget)
+        ));
+        assert!(matches!(
+            second,
+            Err(crate::pipeline::lines::LinesError::SymbolBudget)
+        ));
         assert_eq!(start.elapsed(), Duration::from_secs(3));
         assert!(matches!(
             admitted.symbol_turn(&views).await,
@@ -461,7 +467,10 @@ mod tests {
         };
         let start = Instant::now();
         let (result, ()) = tokio::join!(reserve_on(&slots, admitted.symbol_turn(&views)), release);
-        assert!(matches!(result, Err(MirrorError::Timeout { .. })));
+        assert!(matches!(
+            result,
+            Err(crate::pipeline::lines::LinesError::SymbolBudget)
+        ));
         assert_eq!(start.elapsed(), Duration::from_secs(3));
         assert!(admitted.code.gate.try_lock().is_ok());
     }

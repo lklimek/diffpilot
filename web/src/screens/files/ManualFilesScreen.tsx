@@ -1,5 +1,5 @@
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { ApiError, api, errorText } from "../../api/client";
 import { routes } from "../../api/generated/routes";
@@ -166,7 +166,8 @@ function ManualReview({
 }) {
   const { pr, files, threads, threads_status: threadsStatus, analysis_id: analysis } = reply;
   const location = useLocation();
-  const subject = prOfParams(useParams());
+  const { owner, repo, number } = useParams();
+  const subject = useMemo(() => prOfParams({ owner, repo, number }), [owner, repo, number]);
   const openHash = useRef(location.hash);
   useEffect(() => {
     openHash.current = location.hash;
@@ -174,12 +175,16 @@ function ManualReview({
   const navigate = useNavigate();
   const client = useQueryClient();
   const key = manualFilesKey(subject, scope);
-  const revision = { base_sha: pr.base_sha, head_sha: pr.head_sha };
-  const source: ManualCodeRevision = {
-    pr: subject,
-    revision,
-    sessionScope: scope,
-  };
+  // Progress updates must not replace the lookup for an unchanged reader and revision.
+  const source = useMemo<ManualCodeRevision>(
+    () => ({
+      pr: subject,
+      revision: { base_sha: pr.base_sha, head_sha: pr.head_sha },
+      sessionScope: scope,
+    }),
+    [subject, pr.base_sha, pr.head_sha, scope],
+  );
+  const { revision } = source;
   const [layout, setLayout] = useState(loadLayout);
   const [filter, setFilter] = useState("");
   const [oldCode, setOldCode] = useState(false);

@@ -4,6 +4,7 @@ mod layout;
 mod receiver;
 mod targets;
 mod visibility;
+use super::super::SymbolBudgetExceeded;
 use generics::{Nominal, blanket_arity};
 use layout::Layout;
 use receiver::{Receiver, method_receiver};
@@ -1060,9 +1061,7 @@ fn value_scopes<'a, 'tree: 'a>(
         .take_while(|n| n.kind() != "mod_item")
         .map(move |scope| {
             let visible = locals_visible;
-            if (scope.kind().ends_with("_item") || scope.kind() == "associated_type")
-                && associated_container(scope).is_none()
-            {
+            if item_scope(scope) && associated_container(scope).is_none() {
                 locals_visible = false;
             }
             (scope, visible)
@@ -1263,7 +1262,8 @@ fn receiver_type<'tree>(
         ) {
             return None;
         }
-        let gate = attached(work, binding, s);
+        let attributes = item_attributes(work, binding, s);
+        let gate = attributes.membership;
         if gate == Gate::Inactive {
             return Some(gate);
         }
@@ -1276,6 +1276,21 @@ fn receiver_type<'tree>(
         }
         let ty = binding.child_by_field_name("type")?;
         let form = Receiver::from_type(work, ty);
+        let ty = if matches!(binding.kind(), "parameter" | "let_declaration")
+            && attributes.expansion == Expansion::None
+            && receiver::is_self_type(ty, s)
+        {
+            ancestors(work, binding)
+                .find(|scope| item_scope(*scope))
+                .and_then(associated_container)
+                .filter(|item| {
+                    item.kind() == "impl_item" && item.child_by_field_name("trait").is_none()
+                })
+                .and_then(|item| item.child_by_field_name("type"))
+                .unwrap_or(ty)
+        } else {
+            ty
+        };
         if let Some((other, other_form)) = candidate
             && (form != other_form
                 || !type_path(work, path, ty, s)?.agrees(work, &type_path(work, path, other, s)?))
@@ -1451,9 +1466,11 @@ fn literal_doc(node: Node<'_>, s: &str) -> Option<String> {
         return None;
     }
     let raw = text(node, s);
-    let value = raw.get(raw.find('"')?.checked_add(1)?..raw.rfind('"')?)?;
+    let value = raw
+        .get(raw.find('"')?.checked_add(1)?..raw.rfind('"')?)?
+        .replace("\r\n", "\n");
     if node.kind() == "raw_string_literal" {
-        return Some(value.into());
+        return Some(value);
     }
     if node.kind() != "string_literal" {
         return None;
@@ -1603,6 +1620,10 @@ fn definition(
         documentation: docs(work, node, s),
     })
 }
+fn item_scope(node: Node<'_>) -> bool {
+    node.kind().ends_with("_item") || node.kind() == "associated_type"
+}
+
 fn associated_container(node: Node<'_>) -> Option<Node<'_>> {
     node.parent()?
         .parent()
@@ -2011,7 +2032,12 @@ impl SymbolLookup {
     }
 }
 
-pub(super) fn lookup(path: &str, s: &str, line: u32, column: u32) -> Option<SymbolLookup> {
+pub(super) fn lookup(
+    path: &str,
+    s: &str,
+    line: u32,
+    column: u32,
+) -> Result<Option<SymbolLookup>, SymbolBudgetExceeded> {
     lookup_with_work(path, s, line, column, Work::default())
 }
 fn lookup_with_work(
@@ -2020,12 +2046,16 @@ fn lookup_with_work(
     line: u32,
     column: u32,
     mut budget: Work,
-) -> Option<SymbolLookup> {
+) -> Result<Option<SymbolLookup>, SymbolBudgetExceeded> {
     let contextual = !budget.layout.roots.is_empty();
     if !contextual {
         budget.layout = Layout::for_origin(path);
     }
-    lookup_in(path, s, line, column, &budget, contextual)
+    let plan = lookup_in(path, s, line, column, &budget, contextual);
+    budget
+        .complete()
+        .then_some(plan)
+        .ok_or(SymbolBudgetExceeded)
 }
 
 fn lookup_in(
@@ -2237,15 +2267,34 @@ mod budget_tests {
     }
 
     #[test]
+    fn deep_sibling_exhausts_origin_verification_instead_of_reporting_a_miss() {
+        let src = format!(
+            "fn hit(){{}} fn outer(){{hit();}}{}{}",
+            "mod nested {".repeat(25),
+            "}".repeat(25)
+        );
+        let col = src.find("hit();").unwrap() as u32;
+        assert!(matches!(
+            lookup("src/lib.rs", &src, 1, col),
+            Err(SymbolBudgetExceeded)
+        ));
+        assert!(matches!(lookup("src/lib.rs", &src, 1, 0), Ok(None)));
+    }
+
+    #[test]
     fn ordinary_nested_call_respects_the_shared_work_counter() {
         let src = "fn run(){} fn outer(){ if true { run(); } }";
         let col = src.rfind("run()").unwrap() as u32;
-        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default()).unwrap();
+        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(q.local[0].label, "run");
         let work = Work::default();
         work.remaining.set(3);
-        assert!(lookup_with_work("src/lib.rs", src, 1, col, work).is_none());
-        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default()).unwrap();
+        assert!(lookup_with_work("src/lib.rs", src, 1, col, work).is_err());
+        let q = lookup_with_work("src/lib.rs", src, 1, col, Work::default())
+            .unwrap()
+            .unwrap();
         q.work.remaining.set(0);
         assert!(q.clone().resolve_round([]).is_none());
         assert_eq!(q.resolve([]).0.len(), 0);

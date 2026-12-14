@@ -708,12 +708,12 @@
           "const": "final"
         },
         {
-          "description": "Some LLM part is carried over from before a change, or a computed default awaits confirmation (`~N`).",
+          "description": "The assessment is outdated or in another language, a part is unresolved, or eligibility is unverified.",
           "type": "string",
           "const": "provisional"
         },
         {
-          "description": "New item the LLM has not judged; computed parts plus named estimates (group \"Not judged yet\").",
+          "description": "No usable assessment. The score uses computed parts and named estimates.",
           "type": "string",
           "const": "unjudged"
         }
@@ -884,7 +884,7 @@
           "const": "overridden"
         },
         {
-          "description": "Carried over from a judgement made before the item changed; re-judged later.",
+          "description": "Points from an outdated assessment or a compatible PR assessment in another language.",
           "type": "string",
           "const": "inherited"
         },
