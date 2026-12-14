@@ -41,8 +41,12 @@ export const useMe = () =>
   });
 
 /** The reader's own analyses, the latest per PR, newest first (Recent reviews); disabled while signed out. */
-export const useMyAnalyses = (enabled: boolean, limit?: number) =>
-  useQuery({ queryKey: ["my-analyses", limit], queryFn: () => api.listMyAnalyses({ limit }), enabled });
+export const useMyAnalyses = (enabled: boolean, limit: number, scope: number) =>
+  useQuery({
+    queryKey: ["my-analyses", limit, scope],
+    queryFn: () => api.listMyAnalyses({ limit }, scope),
+    enabled,
+  });
 
 /** The review-ready analysis's tour, including pending flow placeholders. */
 export const useTour = (id: AnalysisId, enabled = true) =>
@@ -176,7 +180,7 @@ export function useReviewSession() {
   }, [client, current, scope]);
   const reader =
     me.data?.user && scope === current ? { login: me.data.user.login, sessionScope: current } : undefined;
-  return { reader, isPending: me.isPending || (scope !== current && me.isFetching), error: me.error };
+  return { me, reader, isPending: me.isPending || (scope !== current && me.isFetching), error: me.error };
 }
 
 const questionsKey = (id: AnalysisId, scope: number | undefined) => ["questions", id, scope] as const;

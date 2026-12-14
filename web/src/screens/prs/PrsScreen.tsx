@@ -4,7 +4,7 @@ import { AssessmentQuotaText } from "../../components/comments/AssessmentQuotaTe
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { api, errorText } from "../../api/client";
-import { useMe, useMyAnalyses } from "../../api/queries";
+import { useReviewSession, useMyAnalyses } from "../../api/queries";
 import { useWatches } from "../../api/review-loop";
 import type { PrRef } from "../../api/generated/types";
 import { useNow } from "../../app/now";
@@ -62,7 +62,7 @@ export function LegacyWatchingRedirect() {
 }
 
 export function PrsScreen() {
-  const me = useMe();
+  const { me, reader } = useReviewSession();
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const initialUrl = params.get("pr");
@@ -82,7 +82,7 @@ export function PrsScreen() {
       {me.isPending && <StatusMessage kind="loading">Loading…</StatusMessage>}
       {me.isError && <StatusMessage kind="error">{errorText(me.error)}</StatusMessage>}
       {me.isSuccess && !me.data.user && <SignInCard loginHref="/auth/github/login" />}
-      {me.data?.user && (
+      {reader && (
         <>
           <PrUrlForm
             key={initialUrl}
@@ -97,7 +97,7 @@ export function PrsScreen() {
               return true;
             }}
           />
-          <History params={params} setParams={setParams} go={go} />
+          <History scope={reader.sessionScope} params={params} setParams={setParams} go={go} />
         </>
       )}
     </div>
@@ -105,31 +105,33 @@ export function PrsScreen() {
 }
 
 function History({
+  scope,
   params,
   setParams,
   go,
 }: {
+  scope: number;
   params: URLSearchParams;
   setParams: ReturnType<typeof useSearchParams>[1];
   go: (href: string) => void;
 }) {
   const client = useQueryClient();
-  const watches = useWatches();
+  const watches = useWatches(scope);
   const quota = useAssessmentSettings().data?.quota;
   const history = useInfiniteQuery({
-    queryKey: ["pr-history"],
+    queryKey: ["pr-history", scope],
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) =>
-      api.listMyPrs({ limit: PR_HISTORY_PAGE_SIZE, cursor: pageParam ?? undefined }, signal),
+      api.listMyPrs({ limit: PR_HISTORY_PAGE_SIZE, cursor: pageParam ?? undefined }, scope, signal),
     getNextPageParam: (page) => page?.next_cursor ?? undefined,
     retry: false,
     refetchInterval: (query) => (query.state.data?.pages[0] === null ? false : 60_000),
   });
   const fallback = history.data?.pages[0] === null;
-  const analyses = useMyAnalyses(fallback, 100);
+  const analyses = useMyAnalyses(fallback, 100, scope);
   const watch = useMutation({
-    mutationFn: ({ pr, enabled }: { pr: PrRef; enabled: boolean }) =>
-      enabled ? api.watchPr(pr) : api.unwatchPr(pr),
+    mutationFn: ({ pr, enabled, scope }: { pr: PrRef; enabled: boolean; scope: number }) =>
+      enabled ? api.watchPr(pr, scope) : api.unwatchPr(pr, scope),
     onSuccess: (_data, { pr }) =>
       Promise.all([
         client.invalidateQueries({ queryKey: ["watches"] }),
@@ -268,7 +270,7 @@ function History({
           now={now}
           busy={watch.isPending}
           canWatch={Boolean(watches.data)}
-          onWatch={(pr, enabled) => watch.mutate({ pr, enabled })}
+          onWatch={(pr, enabled) => watch.mutate({ pr, enabled, scope })}
           onNavigate={go}
         />
       )}

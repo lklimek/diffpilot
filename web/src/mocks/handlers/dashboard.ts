@@ -7,6 +7,7 @@ import type {
   MeResponse,
   DashboardSummary,
   ItemPage,
+  PrRef,
   RefreshStatus,
   ScanStep,
   SnapshotMeta,
@@ -107,6 +108,7 @@ const noTimeZone = (): Base => ({
 const SCENARIOS = {
   /** A finished manual refresh of 08:12, ranked at 08:15. */
   normal: (): Base => ({ summary: SUMMARY, items: ITEMS }),
+  "waiting-suppressed": (): Base => ({ summary: SUMMARY, items: ITEMS }),
   v14: (): Base => ({ summary: SUMMARY, items: ITEMS }),
   "v14-no-app": (): Base => ({ summary: SUMMARY, items: ITEMS }),
   "v14-rejudge-error": (): Base => ({ summary: SUMMARY, items: ITEMS }),
@@ -345,6 +347,7 @@ export function resetDashboard(): void {
   hiddenMentions.clear();
   snoozed.clear();
   suppressedAlarms.clear();
+  if (scenarioName === "waiting-suppressed") suppressedAlarms.add("acme~platform~pr~1176");
   watchedPrs.clear();
   rejudgedAt.clear();
   timeZone = null;
@@ -474,6 +477,10 @@ function findRefresh(id: unknown): RefreshStatus | undefined {
   return FIXTURE_REFRESHES.find((r) => r.id === id);
 }
 
+function prKey(pr: PrRef): string {
+  return `${pr.repo.owner}~${pr.repo.name}~pr~${pr.number}`.toLowerCase();
+}
+
 function withP0Suppressions(view: Base): Base {
   const snapshot = view.summary.snapshot;
   if (!snapshot || !suppressedAlarms.size) return view;
@@ -498,9 +505,13 @@ function withP0Suppressions(view: Base): Base {
       Number(b.score.tier === "p0") - Number(a.score.tier === "p0") ||
       b.score.total_tenths - a.score.total_tenths,
   );
+  const awaiting = snapshot.awaiting.map((pr) => {
+    const key = prKey(pr);
+    return suppressedAlarms.has(key) ? { ...pr, p0_restore_key: key } : pr;
+  });
   const revision = `${view.items.revision}-p0${hashOf([...suppressedAlarms].sort())}`;
   return {
-    summary: { ...view.summary, revision, snapshot: { ...snapshot, item_counts: counts } },
+    summary: { ...view.summary, revision, snapshot: { ...snapshot, awaiting, item_counts: counts } },
     items: { ...view.items, revision, items },
   };
 }
@@ -632,12 +643,47 @@ function store(refresh: RefreshStatus): RefreshStatus {
 }
 
 /** `GET /api/v1/dashboard`. */
-export const getDashboard = route("getDashboard", () => {
+export const getDashboard = route("getDashboard", ({ request }) => {
   const { summary } = current();
+  const query = new URL(request.url).searchParams;
+  const limit = 200;
+  const cursor = query.get("excluded_cursor");
+  let offset = 0;
+  if (cursor !== null) {
+    const parts = /^(.*):(\d+)$/.exec(cursor);
+    if (!parts || Number(parts[2]) % limit !== 0)
+      return apiError(400, "invalid_request", "The cursor is not valid.");
+    if (parts[1] !== summary.revision)
+      return apiError(409, "cursor_expired", "The list changed; load it again from the start.");
+    offset = Number(parts[2]);
+  }
+  let snapshot = summary.snapshot;
+  if (snapshot?.exclusions) {
+    const exclusions = snapshot.exclusions;
+    const listed = (exclusions.items ?? []).map((row) =>
+      suppressedAlarms.has(row.key) ? { ...row, p0_suppressed: true } : row,
+    );
+    const restoresAlarm = (row: ExcludedItem) => Number(!!row.p0_suppressed);
+    const priority = listed.toSorted((a, b) => restoresAlarm(b) - restoresAlarm(a));
+    const preview = new Set(priority.slice(0, limit));
+    const rows = listed.filter((row) => preview.has(row) === (offset === 0));
+    const start = Math.max(0, offset - limit);
+    const include = cursor !== null || query.get("excluded") === "true";
+    const next = offset + limit;
+    snapshot = {
+      ...snapshot,
+      exclusions: {
+        ...exclusions,
+        items: include ? rows.slice(start, start + limit) : undefined,
+        next_cursor: include && next < listed.length ? `${summary.revision}:${next}` : undefined,
+      },
+    };
+  }
   const time_zone = timeZone ?? summary.schedule.time_zone;
   const next_run_at = summary.schedule.next_run_at ?? (time_zone ? SUMMARY.schedule.next_run_at : null);
   return HttpResponse.json({
     ...summary,
+    snapshot,
     mentions: (summary.mentions ?? []).filter((m) => !hiddenMentions.has(m.id)),
     schedule: { ...summary.schedule, time_zone, next_run_at },
   });
@@ -898,27 +944,33 @@ export const wakeDashboardItem = route("wakeDashboardItem", ({ params }) => {
 
 function p0SnapshotRows(key: string) {
   const view = current();
+  const snapshot = view.summary.snapshot;
   return {
     ranked: view.items.items.find((row) => row.key === key),
-    excluded: view.summary.snapshot?.exclusions?.items?.find((row) => row.key === key),
+    excluded: snapshot?.exclusions?.items?.find((row) => row.key === key),
+    awaiting: snapshot?.awaiting.some((pr) => prKey(pr) === key) ?? false,
   };
 }
 
-export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) => {
-  const key = String(params.key);
-  const { ranked, excluded } = p0SnapshotRows(key);
-  if (!ranked && !excluded) return apiError(404, "not_found", "The requested item was not found.");
-  const suppressed = suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
-  if (!suppressed && ranked?.score.tier !== "p0")
-    return apiError(409, "conflict", "This item no longer has a P0 alarm.");
-  suppressedAlarms.add(key);
+function setP0Suppressed(key: string, suppressed: boolean) {
+  const { ranked, excluded, awaiting } = p0SnapshotRows(key);
+  if (!ranked && !excluded && !awaiting)
+    return apiError(404, "not_found", "The requested item was not found.");
+  if (suppressed) {
+    const alreadySuppressed = suppressedAlarms.has(key) || ranked?.p0_suppressed || excluded?.p0_suppressed;
+    if (!alreadySuppressed && ranked?.score.tier !== "p0")
+      return apiError(409, "conflict", "This item no longer has a P0 alarm.");
+    suppressedAlarms.add(key);
+  } else {
+    suppressedAlarms.delete(key);
+  }
   return new HttpResponse(null, { status: 204 });
-});
+}
 
-export const restoreDashboardP0 = route("restoreDashboardP0", ({ params }) => {
-  const key = String(params.key);
-  const { ranked, excluded } = p0SnapshotRows(key);
-  if (!ranked && !excluded) return apiError(404, "not_found", "The requested item was not found.");
-  suppressedAlarms.delete(key);
-  return new HttpResponse(null, { status: 204 });
-});
+export const suppressDashboardP0 = route("suppressDashboardP0", ({ params }) =>
+  setP0Suppressed(String(params.key), true),
+);
+
+export const restoreDashboardP0 = route("restoreDashboardP0", ({ params }) =>
+  setP0Suppressed(String(params.key), false),
+);

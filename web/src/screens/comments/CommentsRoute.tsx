@@ -17,7 +17,7 @@ import {
 } from "react-router";
 import { ApiError, errorText } from "../../api/client";
 import type { AnalysisId, CommentItem, PrRef, CommentsOverview } from "../../api/generated/types";
-import { useFiles, useMe } from "../../api/queries";
+import { useFiles, useReviewSession } from "../../api/queries";
 import {
   useAnalysisOnce,
   useCommentItems,
@@ -56,6 +56,7 @@ import { GithubThreadRoute } from "./GithubThreadRoute";
 /** What every Comments page gets from the layout. */
 export interface CommentsContext {
   pr: PrRef;
+  scope: number;
   overview: CommentsOverview;
   items: CommentItem[];
   needsYou: number;
@@ -122,7 +123,8 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
   const { pathname } = useLocation();
   const [search] = useSearchParams();
   const navigate = useNavigate();
-  const me = useMe();
+  const { me, reader } = useReviewSession();
+  const scope = reader?.sessionScope;
   const login = me.data?.user?.login ?? "anonymous";
   const { mutate: recordVisit, isPending: recordingVisit, error: visitError } = useVisitComments(pr);
   const [canRead, setCanRead] = useState(false);
@@ -144,13 +146,13 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
   }, [visit]);
   const uncertain = visitUnconfirmed(visitError);
   const retryingVisit = canRead && recordingVisit;
-  const overview = useCommentsOverview(pr, canRead);
+  const overview = useCommentsOverview(pr, canRead, scope);
   // Load items after the initial overview identifies the stored PR.
   const overviewRead = canRead && overview.isFetchedAfterMount;
   const items = useCommentItems(pr, overviewRead);
   const showImports = search.get("imported_unseen") === "true";
   const imports = useImportedCommentItems(pr, overviewRead && showImports);
-  const page = usePrPage(pr);
+  const page = usePrPage(pr, scope);
   const read = useReadComments(pr, setAssessmentIssue);
   const watch = useWatchPr(pr);
   const statusHost = useRef<HTMLDivElement>(null);
@@ -209,7 +211,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
   const error = (uncertain ? null : visitError) ?? (overviewRead ? (overview.error ?? items.error) : null);
   const failed = error ? errorText(error) : null;
   const body = (count: (id: string) => number) => {
-    if (!o || !items.data)
+    if (!o || !items.data || scope === undefined)
       return failed ? (
         <StatusMessage kind="error">{failed}</StatusMessage>
       ) : (
@@ -217,6 +219,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
       );
     const context: CommentsContext = {
       pr,
+      scope,
       overview: o,
       items: items.data,
       needsYou,
@@ -336,7 +339,7 @@ function CommentsVisit({ pr }: { pr: PrRef }) {
                 watch={o.watch ?? null}
                 now={now}
                 busy={watch.isPending}
-                onChange={(on) => watch.mutate(on)}
+                onChange={(on) => watch.mutate({ watch: on, scope })}
               />
             </div>
           </div>

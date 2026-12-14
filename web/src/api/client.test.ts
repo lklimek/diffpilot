@@ -181,6 +181,34 @@ describe("api client", () => {
     },
   );
 
+  it("rejects every stale dashboard action before sending when the new session is already known", async () => {
+    const api = createApiClient(BASE);
+    server.use(me("alice"));
+    const { sessionScope } = await api.getBrowserSession();
+    server.use(me("bob"));
+    await api.getBrowserSession();
+    let writes = 0;
+    server.use(
+      http.all(`${BASE}/api/v1/*`, () => {
+        writes++;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    const pr = { repo: { owner: "acme", name: "shared" }, number: 42 };
+    const key = "acme~shared~pr~42";
+    for (const send of [
+      () => api.snoozeDashboardItem(key, 3, sessionScope),
+      () => api.wakeDashboardItem(key, sessionScope),
+      () => api.watchPr(pr, sessionScope),
+      () => api.unwatchPr(pr, sessionScope),
+      () => api.hideDashboardMention("shared-mention", sessionScope),
+      () => api.setDashboardTimeZone({ time_zone: "UTC" }, sessionScope),
+    ]) {
+      await expect(send()).rejects.toMatchObject({ code: "csrf_rejected" });
+    }
+    expect(writes).toBe(0);
+  });
+
   it("uses the initiating session for analysis pending-review reads and writes", async () => {
     const seen: [string, string | null][] = [];
     server.use(

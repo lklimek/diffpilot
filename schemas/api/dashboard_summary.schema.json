@@ -926,6 +926,17 @@
             "type": "string"
           }
         },
+        "p0_restore_key": {
+          "description": "Key for restoring this reader's suppressed P0 alarm, when active.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "reason": {
           "description": "Why it waits on others.",
           "$ref": "#/$defs/AwaitingReason"
@@ -1369,7 +1380,7 @@
           }
         },
         "items": {
-          "description": "With `?excluded=true` only: the items by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].",
+          "description": "When listing exclusions: one page by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].",
           "type": [
             "array",
             "null"
@@ -1377,6 +1388,13 @@
           "items": {
             "$ref": "#/$defs/ExcludedItem"
           }
+        },
+        "next_cursor": {
+          "description": "Opaque cursor for the next page of exclusions in this revision, when more items remain.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1505,7 +1523,7 @@
           ]
         },
         "p0_suppressed": {
-          "description": "The reader suppressed this snoozed item's P0 alarm.",
+          "description": "The reader suppressed this item's P0 alarm, independently of its exclusion reason.",
           "type": "boolean"
         },
         "snoozed_until": {

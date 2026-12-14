@@ -14,7 +14,11 @@ import type { Navigate } from "../common/navigate";
 import { httpUrl } from "../common/OpenExternal";
 import { ToggleGroup } from "../common/ToggleGroup";
 import { WorkItemRow } from "../work-item/WorkItemRow";
-import { ExcludedItems, exclusionDescription } from "../excluded-items/ExcludedItems";
+import {
+  ExcludedItems,
+  exclusionDescription,
+  type ExcludedItemsProps,
+} from "../excluded-items/ExcludedItems";
 import { FilterChips } from "../filter-chips/FilterChips";
 import {
   addFilter,
@@ -45,6 +49,7 @@ interface WorkListProps {
   statusCounts: StatusCounts;
   statusDescriptions?: Partial<Record<WorkStatus, string>>;
   exclusions?: Exclusions | null;
+  exclusionList?: ComponentType<ExcludedItemsProps>;
   guideOrigin?: string;
   onWake?: (key: string) => void;
   wakingKeys?: string[];
@@ -127,6 +132,7 @@ export function WorkList({
   statusCounts,
   statusDescriptions,
   exclusions,
+  exclusionList: ExclusionList = ExcludedItems,
   guideOrigin,
   onWake,
   wakingKeys,
@@ -410,7 +416,7 @@ export function WorkList({
         )}
         {notJudged.length > 0 && group("Not judged yet", "", notJudged)}
         {status === "excluded" ? (
-          <ExcludedItems
+          <ExclusionList
             exclusions={exclusions}
             guideOrigin={guideOrigin}
             onWake={onWake}

@@ -41,7 +41,7 @@ pub struct View {
     pub(crate) repository_counts: (u32, u32),
     /// Counts by kind and tier.
     pub item_counts: ItemCounts,
-    /// Items left out of the ranking: counts per rule and the capped list.
+    /// Full exclusion counts per rule and the requested page of items.
     pub exclusions: Exclusions,
     /// The user's pull requests waiting on others.
     pub awaiting: Vec<AwaitingItem>,
@@ -126,16 +126,22 @@ impl View {
         counts
     }
 
-    /// `SnapshotMeta` of the snapshot held by `record`; the excluded items are listed only when `list_excluded`.
+    /// Snapshot metadata with a continuation for the requested exclusions page.
     pub fn meta(
         &self,
         snapshot: &Snapshot,
         record: &RefreshRecord,
-        list_excluded: bool,
+        excluded_offset: Option<usize>,
+        revision: &str,
     ) -> SnapshotMeta {
         let exclusions = Exclusions {
-            items: self.exclusions.items.clone().filter(|_| list_excluded),
-            ..self.exclusions.clone()
+            items: excluded_offset.and_then(|_| self.exclusions.items.clone()),
+            next_cursor: excluded_offset.and_then(|offset| {
+                let next = offset.saturating_add(EXCLUDED_ITEMS_LIMIT);
+                (next < self.exclusions.total as usize).then(|| super::page::cursor(revision, next))
+            }),
+            counts: self.exclusions.counts.clone(),
+            total: self.exclusions.total,
         };
         SnapshotMeta {
             refresh_id: record.id,
@@ -173,6 +179,18 @@ pub fn build(
     memcan_ui: Option<&str>,
     overlay: &Overlay,
     record: Option<&RefreshRecord>,
+) -> View {
+    build_excluded_page(snapshot, judgements, memcan_ui, overlay, record, 0)
+}
+
+/// Builds the ranked view and projects only the requested window of excluded rows.
+pub(crate) fn build_excluded_page(
+    snapshot: &Snapshot,
+    judgements: &HashMap<ItemKey, ItemJudgement>,
+    memcan_ui: Option<&str>,
+    overlay: &Overlay,
+    record: Option<&RefreshRecord>,
+    excluded_offset: usize,
 ) -> View {
     let ranking_live = record.is_some_and(|record| record.state == RefreshState::Ranking);
     let capped: HashSet<_> = record
@@ -299,7 +317,13 @@ pub fn build(
         items,
         repository_counts: (0, 0),
         item_counts: counts,
-        exclusions: exclusions(ranking.excluded, &sources, snapshot, memcan_ui),
+        exclusions: exclusions(
+            ranking.excluded,
+            &sources,
+            snapshot,
+            memcan_ui,
+            excluded_offset,
+        ),
         awaiting,
         ready_to_merge,
         merge_state_pending,
@@ -367,17 +391,16 @@ fn snoozed(mut item: Scored, snoozes: &[Snooze]) -> Scored {
     item
 }
 
-/// Counts per rule and a bounded preview in rule and display-id order (B4).
+/// Full counts and one page of exclusions in rule and display-id order (B4).
 fn exclusions(
     mut left_out: Vec<score::Excluded>,
     sources: &HashMap<ItemKey, Source<'_>>,
     snapshot: &Snapshot,
     memcan_ui: Option<&str>,
+    offset: usize,
 ) -> Exclusions {
     left_out.sort_by_key(|e| e.rule);
-    let restorable = |item: &score::Excluded| {
-        item.rule == ExclusionReason::Snoozed && snapshot.p0_suppressions.contains(&item.key)
-    };
+    let restorable = |item: &score::Excluded| snapshot.p0_suppressions.contains(&item.key);
     let mut counts: Vec<ExclusionCount> = Vec::new();
     let mut restore_count = 0;
     for item in &left_out {
@@ -392,19 +415,30 @@ fn exclusions(
     }
     // Reserve room for Restore P0 without changing the order of the rows shown.
     let mut ordinary_slots = 0..EXCLUDED_ITEMS_LIMIT.saturating_sub(restore_count);
+    let mut restore_slots = 0..EXCLUDED_ITEMS_LIMIT;
+    let first_page = offset == 0;
     let items = left_out
         .into_iter()
-        .filter(|item| restorable(item) || ordinary_slots.next().is_some())
+        .filter(|item| {
+            let slots = if restorable(item) {
+                &mut restore_slots
+            } else {
+                &mut ordinary_slots
+            };
+            slots.next().is_some() == first_page
+        })
+        .skip(offset.saturating_sub(EXCLUDED_ITEMS_LIMIT))
+        .take(EXCLUDED_ITEMS_LIMIT)
         .filter_map(|e| {
             let source = sources.get(&e.key)?;
             Some(excluded_item(e, source, snapshot, memcan_ui))
         })
-        .take(EXCLUDED_ITEMS_LIMIT)
         .collect();
     Exclusions {
         total: counts.iter().map(|c| c.count).sum(),
         counts,
         items: Some(items),
+        next_cursor: None,
     }
 }
 
@@ -446,18 +480,16 @@ fn excluded_item(
             None,
         ),
     };
-    let (snoozed_until, p0_suppressed) = if e.rule == ExclusionReason::Snoozed {
-        (
-            snapshot
-                .snoozes
-                .iter()
-                .find(|s| s.key == e.key)
-                .map(|s| s.until),
-            snapshot.p0_suppressions.contains(&e.key),
-        )
+    let snoozed_until = if e.rule == ExclusionReason::Snoozed {
+        snapshot
+            .snoozes
+            .iter()
+            .find(|s| s.key == e.key)
+            .map(|s| s.until)
     } else {
-        (None, false)
+        None
     };
+    let p0_suppressed = snapshot.p0_suppressions.contains(&e.key);
     ExcludedItem {
         key: e.key,
         kind,
@@ -973,6 +1005,11 @@ fn awaiting(rules: &ScoreRules, snapshot: &Snapshot, overlay: &Overlay) -> Vec<A
                 waiting_on,
                 reason,
                 waiting_since: since,
+                p0_restore_key: item_key(ItemTarget::PullRequest {
+                    repo: f.repo.clone(),
+                    number: f.number,
+                })
+                .filter(|key| snapshot.p0_suppressions.contains(key)),
                 tags: ci_tag(stored).into_iter().collect(),
                 change_size: score::size_mark(f),
                 // Never ranked (K15).

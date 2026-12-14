@@ -1172,6 +1172,7 @@ async fn full_refresh_stores_the_expected_snapshot() {
                 count: 1
             }],
             items: None,
+            next_cursor: None,
         }),
         "counts only without ?excluded=true"
     );
@@ -2738,6 +2739,37 @@ async fn unread_event_feed_is_not_reported_as_reaching_back_to_the_window_start(
         !notes.iter().any(|n| n.contains("which reach back to")),
         "an unread feed is described as read back to a date: {notes:?}"
     );
+}
+
+#[tokio::test]
+async fn excluded_cursor_rejects_malformed_and_misaligned_offsets() {
+    let w = world().await;
+    let revision = w.summary(ALICE).await.revision;
+    let misaligned = URL_SAFE_NO_PAD.encode(format!("{revision}~201"));
+    for cursor in ["garbage!", &misaligned] {
+        let path = format!("/api/v1/dashboard?excluded_cursor={cursor}");
+        let (status, code) = w.error_code("GET", &path, ALICE).await;
+        assert_eq!(
+            (status, code),
+            (StatusCode::BAD_REQUEST, json!("invalid_request"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn dashboard_reads_validate_the_browser_session_when_supplied() {
+    let world = world().await;
+    for uri in ["/api/v1/dashboard", "/api/v1/dashboard/items"] {
+        let read = world
+            .send("GET", uri, ALICE, &[("x-csrf-token", "previous-session")])
+            .await;
+        assert_eq!(read.status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(read.body["code"], "csrf_rejected");
+        let current = world
+            .send("GET", uri, ALICE, &[("x-csrf-token", "csrf")])
+            .await;
+        assert_eq!(current.status, StatusCode::OK, "{uri}");
+    }
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use contracts::routes::{LIST_MY_PRS, RESOLVE_PR};
 use contracts::time::Timestamp;
 
 use crate::api::analyses::{AnalysisApiError, ApiResult, failure};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, SessionCsrf};
 use crate::github::rest::parse_pr_url;
 use crate::pipeline::ingest;
 use crate::state::AppState;
@@ -37,7 +37,7 @@ async fn resolve(
 
 async fn history(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     query: Result<Query<PrHistoryQuery>, QueryRejection>,
 ) -> ApiResult<Json<PrHistory>> {
     let Query(query) = query.map_err(failure)?;

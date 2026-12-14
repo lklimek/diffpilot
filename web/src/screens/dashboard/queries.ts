@@ -2,18 +2,21 @@ import { useMutationState } from "@tanstack/react-query";
 // Data of the dashboard screen (plan §E, docs/contracts/http-api.md "Dashboard", sse-events.md): the summary (R1),
 // every item of its revision (R1b, cursor paging, ETag), live refresh events (R5), Refresh (R2), Cancel (R3),
 // re-judgement (v1.4 C2) and the browser's time zone on the first visit (R6b).
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { judgementRunning } from "../../api/dashboard-judgement";
+import { useReviewSession } from "../../api/queries";
 import { ApiError, api } from "../../api/client";
 import type { DashboardSummary, PrRef, RefreshId, RefreshStatus, WorkItem } from "../../api/generated/types";
 
 /** Query key of the summary (R1). */
 export const SUMMARY_KEY = ["dashboard"] as const;
+export const summaryKey = (scope: number | undefined) => [...SUMMARY_KEY, scope] as const;
 /** Query key of one refresh's status (R2b). */
 export const refreshKey = (id: RefreshId | null) => ["dashboard-refresh", id] as const;
 /** Query key of the items of one revision (R1b). */
-export const itemsKey = (revision: string | null) => ["dashboard-items", revision] as const;
+export const itemsKey = (scope: number | undefined, revision: string | null) =>
+  ["dashboard-items", scope, revision] as const;
 
 /** Page size of the item list: the server's maximum, so a list usually is one request. */
 export const ITEM_PAGE_LIMIT = 500;
@@ -74,7 +77,7 @@ export const summaryRefetchInterval = (summary: DashboardSummary | undefined, no
  * read again every minute in visible tabs to pick up snapshot and plug-in changes. While a plug-in is not current,
  * the summary is read sooner so a returning reader sees its statements within seconds (`summaryRefetchInterval`).
  */
-export function useDashboardSummary(enabled: boolean) {
+export function useDashboardSummary(scope: number | undefined) {
   const client = useQueryClient();
   const [visible, setVisible] = useState(() => document.visibilityState === "visible");
   useEffect(() => {
@@ -84,17 +87,44 @@ export function useDashboardSummary(enabled: boolean) {
   }, []);
   const notCurrentReads = useRef(0);
   return useQuery({
-    queryKey: SUMMARY_KEY,
-    queryFn: async () => {
-      const summary = await api.getDashboard();
-      notCurrentReads.current = pluginNotCurrent(summary) ? notCurrentReads.current + 1 : 0;
-      const kept = client.getQueryData<DashboardSummary>(SUMMARY_KEY)?.latest_refresh;
-      return summary.latest_refresh && isOlderStatus(summary.latest_refresh, kept)
-        ? { ...summary, latest_refresh: kept! }
-        : summary;
-    },
-    enabled: enabled && visible,
+    queryKey: summaryKey(scope),
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : async () => {
+            const summary = await api.getDashboard(scope);
+            notCurrentReads.current = pluginNotCurrent(summary) ? notCurrentReads.current + 1 : 0;
+            const kept = client.getQueryData<DashboardSummary>(summaryKey(scope))?.latest_refresh;
+            return summary.latest_refresh && isOlderStatus(summary.latest_refresh, kept)
+              ? { ...summary, latest_refresh: kept! }
+              : summary;
+          },
+    enabled: scope !== undefined && visible,
     refetchInterval: (query) => summaryRefetchInterval(query.state.data, notCurrentReads.current),
+  });
+}
+
+/** Reads one more page of exclusions. An expired cursor refreshes the dashboard's first page. */
+export function useExcludedPage(cursor: string | undefined) {
+  const scope = useReviewSession().reader?.sessionScope;
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: ["dashboard-exclusions", scope, cursor],
+    enabled: scope !== undefined && cursor !== undefined,
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : async () => {
+            try {
+              const summary = await api.getDashboard(scope, cursor);
+              return summary.snapshot?.exclusions ?? null;
+            } catch (error) {
+              if (error instanceof ApiError && error.code === "cursor_expired")
+                await client.invalidateQueries({ queryKey: SUMMARY_KEY });
+              throw error;
+            }
+          },
+    retry: false,
   });
 }
 
@@ -128,17 +158,17 @@ export interface LoadedItems {
  * 304 keeps it. Review-loop counts can change within a revision. A cursor of an
  * older revision (409 `cursor_expired`) restarts the paging.
  */
-export async function loadAllItems(previous: LoadedItems | undefined): Promise<LoadedItems> {
+export async function loadAllItems(previous: LoadedItems | undefined, scope: number): Promise<LoadedItems> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      const first = await api.listDashboardItems({ limit: ITEM_PAGE_LIMIT }, previous?.etag ?? null);
+      const first = await api.listDashboardItems({ limit: ITEM_PAGE_LIMIT }, scope, previous?.etag ?? null);
       if (first.unchanged) {
         if (previous) return previous;
         throw new ApiError(304, "internal", "The server gave an unexpected answer. Retry later.");
       }
       const items = [...first.body.items];
       for (let cursor = first.body.next_cursor; cursor !== null;) {
-        const page = await api.listDashboardItems({ limit: ITEM_PAGE_LIMIT, cursor });
+        const page = await api.listDashboardItems({ limit: ITEM_PAGE_LIMIT, cursor }, scope);
         if (page.unchanged) throw new ApiError(304, "internal", "The server gave an unexpected answer.");
         items.push(...page.body.items);
         cursor = page.body.next_cursor;
@@ -152,13 +182,20 @@ export async function loadAllItems(previous: LoadedItems | undefined): Promise<L
 }
 
 /** The items of `revision` (none to read without a snapshot); the previous list stays shown while a new loads. */
-export function useDashboardItems(revision: string | undefined, hasSnapshot: boolean) {
+export function useDashboardItems(
+  revision: string | undefined,
+  hasSnapshot: boolean,
+  scope: number | undefined,
+) {
   const client = useQueryClient();
   return useQuery({
-    queryKey: itemsKey(revision ?? null),
-    queryFn: ({ queryKey }) => loadAllItems(client.getQueryData<LoadedItems>(queryKey)),
-    enabled: revision !== undefined && hasSnapshot,
-    placeholderData: (previous) => previous,
+    queryKey: itemsKey(scope, revision ?? null),
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : ({ queryKey }) => loadAllItems(client.getQueryData<LoadedItems>(queryKey), scope),
+    enabled: scope !== undefined && revision !== undefined && hasSnapshot,
+    placeholderData: (previous, query) => (query?.queryKey[1] === scope ? previous : undefined),
     refetchInterval: (query) =>
       query.state.data?.items.some(({ judgement }) => judgementRunning(judgement?.state))
         ? 5_000
@@ -177,9 +214,13 @@ const revisionMayChange = (before: RefreshStatus, after: RefreshStatus) =>
  * Applies a refresh status from the stream or a mutation to the cached summary and refresh unless it is older than
  * the cached one; the summary is read again when the change can move its revision (progress alone does not).
  */
-export function applyRefreshStatus(client: QueryClient, status: RefreshStatus): void {
+export function applyRefreshStatus(
+  client: QueryClient,
+  scope: number | undefined,
+  status: RefreshStatus,
+): void {
   let reread = false;
-  client.setQueryData<DashboardSummary>(SUMMARY_KEY, (summary) => {
+  client.setQueryData<DashboardSummary>(summaryKey(scope), (summary) => {
     if (!summary || summary.latest_refresh?.id !== status.id) return summary;
     if (isOlderStatus(status, summary.latest_refresh)) return summary;
     reread = revisionMayChange(summary.latest_refresh, status);
@@ -198,7 +239,7 @@ export function applyRefreshStatus(client: QueryClient, status: RefreshStatus): 
  * connections itself; when it gives up, or no event arrived for `REFRESH_SILENCE_MS`, the summary is read again
  * and a new stream opens after `REFRESH_RECONNECT_MS`. The stream closes when the refresh ends.
  */
-export function useRefreshEvents(refresh: RefreshStatus | null | undefined): void {
+export function useRefreshEvents(refresh: RefreshStatus | null | undefined, scope: number | undefined): void {
   const client = useQueryClient();
   const id = refresh && isLive(refresh) ? refresh.id : null;
   useEffect(() => {
@@ -225,7 +266,8 @@ export function useRefreshEvents(refresh: RefreshStatus | null | undefined): voi
       close = api.subscribeDashboardRefresh(id!, {
         onEvent: (event) => {
           watch();
-          if (event.event === "refresh" && event.status.id === id) applyRefreshStatus(client, event.status);
+          if (event.event === "refresh" && event.status.id === id)
+            applyRefreshStatus(client, scope, event.status);
         },
         onError: (closed) => {
           if (closed) {
@@ -242,17 +284,20 @@ export function useRefreshEvents(refresh: RefreshStatus | null | undefined): voi
       clearTimeout(watchdog);
       close();
     };
-  }, [client, id]);
+  }, [client, id, scope]);
 }
 
 /** Starts a refresh (R2); the summary is read again whatever the answer (409 `refresh_running` shows the scan). */
 export function useStartRefresh() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (rejudgeOutdated: boolean) =>
-      rejudgeOutdated ? api.startDashboardRefresh({ rejudge_outdated: true }) : api.startDashboardRefresh(),
-    onSuccess: (status) =>
-      client.setQueryData<DashboardSummary>(SUMMARY_KEY, (s) => s && { ...s, latest_refresh: status }),
+    mutationFn: ({ rejudgeOutdated, scope }: { rejudgeOutdated: boolean; scope: number | undefined }) =>
+      api.startDashboardRefresh(
+        api.requireSessionScope(scope),
+        rejudgeOutdated ? { rejudge_outdated: true } : undefined,
+      ),
+    onSuccess: (status, { scope }) =>
+      client.setQueryData<DashboardSummary>(summaryKey(scope), (s) => s && { ...s, latest_refresh: status }),
     onSettled: () => client.invalidateQueries({ queryKey: SUMMARY_KEY }),
   });
 }
@@ -261,8 +306,9 @@ export function useStartRefresh() {
 export function useCancelRefresh() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: api.cancelDashboardRefresh,
-    onSuccess: (status) => applyRefreshStatus(client, status),
+    mutationFn: ({ id, scope }: { id: RefreshId; scope: number | undefined }) =>
+      api.cancelDashboardRefresh(id, api.requireSessionScope(scope)),
+    onSuccess: (status, { scope }) => applyRefreshStatus(client, scope, status),
     onSettled: () => client.invalidateQueries({ queryKey: SUMMARY_KEY }),
   });
 }
@@ -271,18 +317,21 @@ export function useCancelRefresh() {
 export function useRetryRanking() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: api.rankDashboardRefresh,
-    onSuccess: (status) => {
-      applyRefreshStatus(client, status);
+    mutationFn: ({ id, scope }: { id: RefreshId; scope: number | undefined }) =>
+      api.rankDashboardRefresh(id, api.requireSessionScope(scope)),
+    onSuccess: (status, { scope }) => {
+      applyRefreshStatus(client, scope, status);
       client.setQueryData<RefreshStatus>(refreshKey(status.id), (kept) => kept ?? status);
     },
-    onSettled: (_, error, id) =>
+    onSettled: (_, error, { id }) =>
       Promise.all([
         client.invalidateQueries({ queryKey: SUMMARY_KEY }),
         error && client.invalidateQueries({ queryKey: refreshKey(id) }),
       ]),
   });
 }
+
+type ScopedItem = { key: string; scope: number | undefined };
 
 /** Requests a fresh LLM judgement; subsequent item pages carry the state and new judgement. */
 export function useRejudgeItem() {
@@ -291,8 +340,8 @@ export function useRejudgeItem() {
   const pendingKeys = usePendingKeys("rejudge-item");
   const mutation = useMutation({
     mutationKey: ["rejudge-item"],
-    mutationFn: ({ key, localize }: { key: string; localize?: boolean }) =>
-      api.rejudgeDashboardItem(key, localize),
+    mutationFn: ({ key, localize, scope }: ScopedItem & { localize: boolean }) =>
+      api.rejudgeDashboardItem(key, localize, api.requireSessionScope(scope)),
     onError: setError,
     onSuccess: () => {
       setError(null);
@@ -314,9 +363,9 @@ export function browserTimeZone(): string | null {
   }
 }
 
-/** Zones sent during this page load: a refused one is not sent again until the page reloads. */
+/** Session and zone pairs attempted during this page load. */
 const sentZones = new Set<string>();
-/** Zones whose save failed during this page load. */
+/** Failed saves, retained across dashboard remounts for the same reader and zone. */
 const failedZones = new Set<string>();
 
 /** Forgets the zones sent (tests). */
@@ -325,34 +374,31 @@ export function resetSentTimeZones(): void {
   failedZones.clear();
 }
 
-/** The browser's zone cannot be saved in this page load: unknown to the browser, or refused or failed before. */
-const cannotSave = () => {
-  const zone = browserTimeZone();
-  return zone === null || failedZones.has(zone);
-};
-
 /**
  * Sends the browser's time zone once while the summary has none (R6b, plan §A.5); then reads the summary again.
  * `failed`: the browser gives no zone, or the server refused (422) or could not be reached.
  */
-export function useSaveBrowserTimeZone(summary: DashboardSummary | undefined): { failed: boolean } {
+export function useSaveBrowserTimeZone(
+  summary: DashboardSummary | undefined,
+  scope: number | undefined,
+): { failed: boolean } {
   const client = useQueryClient();
-  const [failed, setFailed] = useState(cannotSave);
+  const zone = browserTimeZone();
+  const [failure, setFailure] = useState<string>();
+  const key = `${scope}:${zone}`;
   const missing = summary !== undefined && summary.schedule.time_zone === null;
   useEffect(() => {
-    if (!missing) return;
-    const zone = browserTimeZone();
-    if (zone === null || sentZones.has(zone)) return;
-    sentZones.add(zone);
-    api.setDashboardTimeZone({ time_zone: zone }).then(
-      () => client.invalidateQueries({ queryKey: SUMMARY_KEY }),
+    if (!missing || scope === undefined || zone === null || sentZones.has(key)) return;
+    sentZones.add(key);
+    api.setDashboardTimeZone({ time_zone: zone }, scope).then(
+      () => client.invalidateQueries({ queryKey: summaryKey(scope) }),
       () => {
-        failedZones.add(zone);
-        setFailed(true);
+        failedZones.add(key);
+        setFailure(key);
       },
     );
-  }, [client, missing]);
-  return { failed };
+  }, [client, key, missing, scope, zone]);
+  return { failed: zone === null || failure === key || failedZones.has(key) };
 }
 
 /**
@@ -373,13 +419,13 @@ export function useHideMention() {
   const [error, setError] = useState<Error | null>(null);
   const pendingIds = useMutationState({
     filters: { mutationKey: ["hide-mention"], status: "pending" },
-    select: (m) => m.state.variables as string,
+    select: (m) => (m.state.variables as { id: string }).id,
   });
   const mutation = useMutation({
     mutationKey: ["hide-mention"],
-    mutationFn: async (id: string) => {
+    mutationFn: async ({ id, scope }: { id: string; scope: number | undefined }) => {
       try {
-        await api.hideDashboardMention(id);
+        await api.hideDashboardMention(id, api.requireSessionScope(scope));
       } catch (error) {
         if (!(error instanceof ApiError && error.status === 404)) throw error;
       }
@@ -408,9 +454,10 @@ export function useWatchItem() {
   const pendingKeys = usePendingKeys("watch-item");
   const mutation = useMutation({
     mutationKey: ["watch-item"],
-    mutationFn: async ({ pr, watching }: { key: string; pr: PrRef; watching: boolean }) => {
-      if (watching) await api.watchPr(pr);
-      else await api.unwatchPr(pr);
+    mutationFn: async ({ pr, watching, scope }: ScopedItem & { pr: PrRef; watching: boolean }) => {
+      const session = api.requireSessionScope(scope);
+      if (watching) await api.watchPr(pr, session);
+      else await api.unwatchPr(pr, session);
     },
     onError: (error, { key, watching }) => setFailure({ key, error, watching }),
     onSuccess: (_, { key }) => {
@@ -432,9 +479,9 @@ export function useP0Suppression() {
   const pendingKeys = usePendingKeys("p0-suppression");
   const mutation = useMutation({
     mutationKey: ["p0-suppression"],
-    mutationFn: async ({ key, suppressed }: { key: string; suppressed: boolean }) => {
+    mutationFn: async ({ key, suppressed, scope }: ScopedItem & { suppressed: boolean }) => {
       try {
-        await api.setP0Suppressed(key, suppressed);
+        await api.setP0Suppressed(key, suppressed, api.requireSessionScope(scope));
         setFailure((current) => (current?.key === key ? null : current));
       } catch (error) {
         setFailure({ key, error: error instanceof Error ? error : new Error(String(error)), suppressed });
@@ -457,7 +504,8 @@ export function useSnoozeItem() {
   const pendingKeys = usePendingKeys("snooze-item");
   const mutation = useMutation({
     mutationKey: ["snooze-item"],
-    mutationFn: ({ key, days }: { key: string; days: number }) => api.snoozeDashboardItem(key, days),
+    mutationFn: ({ key, days, scope }: ScopedItem & { days: number }) =>
+      api.snoozeDashboardItem(key, days, api.requireSessionScope(scope)),
     onError: setError,
     onSuccess: () => {
       setError(null);
@@ -474,7 +522,7 @@ export function useWakeItem() {
   const pendingKeys = usePendingKeys("wake-item");
   const mutation = useMutation({
     mutationKey: ["wake-item"],
-    mutationFn: ({ key }: { key: string }) => api.wakeDashboardItem(key),
+    mutationFn: ({ key, scope }: ScopedItem) => api.wakeDashboardItem(key, api.requireSessionScope(scope)),
     onError: setError,
     onSuccess: () => {
       setError(null);

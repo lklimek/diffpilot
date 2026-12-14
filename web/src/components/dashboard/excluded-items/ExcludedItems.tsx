@@ -6,14 +6,13 @@ import type {
   PrRef,
 } from "../../../api/generated/types";
 import { navigateOnClick, type Navigate } from "../common/navigate";
-import { Tooltip } from "../../tooltip/Tooltip";
+import { RowActionButton } from "../common/RowActionButton";
 import { helpHref, type HelpTopic } from "../../settings/settingsHelp";
 import { OpenExternal, openLabel } from "../common/OpenExternal";
-import { buttonClass, busyTip } from "../../button/button";
 import { dateTimeText } from "../../format/time";
 import { WorkTitleLink } from "../common/WorkTitleLink";
 
-interface ExcludedItemsProps {
+export interface ExcludedItemsProps {
   /** The snapshot's exclusions; absent when the snapshot did not record them. */
   exclusions: Exclusions | null | undefined;
   guideOrigin?: string;
@@ -183,22 +182,28 @@ function Group({
               {item.reason === "snoozed" && item.snoozed_until && (
                 <span className="shrink-0 text-muted">Snoozed until {dateTimeText(item.snoozed_until)}</span>
               )}
-              {item.reason === "snoozed" && onWake && (
-                <ActionButton
-                  item={item}
+              {item.reason === "snoozed" && (
+                <RowActionButton
+                  id={item.id}
+                  itemKey={item.key}
                   label="Wake now"
                   tip="Ends the snooze: the item is back in your list now."
-                  busy={wakingKeys.includes(item.key)}
-                  onClick={() => onWake(item.key)}
+                  pendingKeys={wakingKeys}
+                  onAction={onWake}
                 />
               )}
-              {item.reason === "snoozed" && item.p0_suppressed && onRestoreP0 && (
-                <ActionButton
-                  item={item}
+              {item.p0_suppressed && (
+                <RowActionButton
+                  id={item.id}
+                  itemKey={item.key}
                   label="Restore P0"
-                  tip="Show the alarm if the current assessment still raises it. Keep the snooze."
-                  busy={p0PendingKeys.includes(item.key)}
-                  onClick={() => onRestoreP0(item.key)}
+                  tip={
+                    item.reason === "snoozed"
+                      ? "Show the alarm if the current assessment still raises it. Keep the snooze."
+                      : "Allow P0 alarms when this item is eligible again."
+                  }
+                  pendingKeys={p0PendingKeys}
+                  onAction={onRestoreP0}
                 />
               )}
             </li>
@@ -206,35 +211,5 @@ function Group({
         </ul>
       )}
     </div>
-  );
-}
-
-function ActionButton({
-  item,
-  label,
-  tip,
-  busy,
-  onClick,
-}: {
-  item: ExcludedItem;
-  label: string;
-  tip: string;
-  busy: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <Tooltip tip={busyTip(tip, busy)}>
-      <button
-        type="button"
-        aria-label={`${label} ${item.id}`}
-        aria-disabled={busy || undefined}
-        onClick={() => {
-          if (!busy) onClick();
-        }}
-        className={`${buttonClass("plain", true)} shrink-0`}
-      >
-        {label}
-      </button>
-    </Tooltip>
   );
 }

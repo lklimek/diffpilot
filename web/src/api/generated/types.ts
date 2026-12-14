@@ -1142,6 +1142,10 @@ url: string,
  */
 waiting_on: Array<string>,
 /**
+ * Key for restoring this reader's suppressed P0 alarm, when active.
+ */
+p0_restore_key?: ItemKey,
+/**
  * Why it waits on others.
  */
 reason: AwaitingReason,
@@ -3526,7 +3530,7 @@ reason: ExclusionReason,
  */
 merged_into: string | null,
 /**
- * The reader suppressed this snoozed item's P0 alarm.
+ * The reader suppressed this item's P0 alarm, independently of its exclusion reason.
  */
 p0_suppressed?: boolean,
 /**
@@ -3566,9 +3570,13 @@ total: number,
  */
 counts: Array<ExclusionCount>,
 /**
- * With `?excluded=true` only: the items by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].
+ * When listing exclusions: one page by reason, then display id, at most [`EXCLUDED_ITEMS_LIMIT`].
  */
-items?: Array<ExcludedItem>, };
+items?: Array<ExcludedItem>,
+/**
+ * Opaque cursor for the next page of exclusions in this revision, when more items remain.
+ */
+next_cursor?: string, };
 
 /**
  * Who executes an effect.
@@ -8808,7 +8816,11 @@ export type SummaryQuery = {
 /**
  * List the excluded items (`snapshot.exclusions.items`); without it only their counts are sent.
  */
-excluded?: boolean, };
+excluded?: boolean,
+/**
+ * Continue listing exclusions from the previous page's `next_cursor`. Implies `excluded=true`.
+ */
+excluded_cursor?: string, };
 
 /**
  * A definition from the immutable source tree.

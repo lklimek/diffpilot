@@ -142,6 +142,25 @@ describe("ExcludedItems", () => {
     expect(onWake).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["draft", "Drafts"],
+    ["merged_into_another", "Merged into another item"],
+    ["judged_not_eligible", "Judged outside your areas (LLM)"],
+    ["excluded_author", "Excluded authors"],
+    ["outside_owned_areas", "Outside your areas"],
+  ] as const)("restores a suppressed alarm while retaining the %s exclusion", async (reason, title) => {
+    const row = item(8, reason, { p0_suppressed: true });
+    const exclusions = { total: 1, counts: [{ reason, count: 1 }], items: [row] };
+    const restore = vi.fn();
+    render(<ExcludedItems exclusions={exclusions} onWake={vi.fn()} onRestoreP0={restore} />);
+    expect(screen.queryByRole("button", { name: /Wake now/ })).toBeNull();
+    const group = within(screen.getByRole("group", { name: `${title}: 1` }));
+    const action = group.getByRole("button", { name: "Restore P0 PLAT-8" });
+    expect(action).not.toHaveAccessibleDescription(/snooze/i);
+    await userEvent.click(action);
+    expect(restore).toHaveBeenCalledWith(row.key);
+  });
+
   it("a snapshot without the record says so instead of 0; none excluded is a fact too", () => {
     const { rerender } = render(<ExcludedItems exclusions={undefined} />);
     expect(screen.getByText("Exclusions were not recorded in this snapshot.")).toBeTruthy();

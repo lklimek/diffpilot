@@ -153,6 +153,19 @@ test.describe("My work (msw)", () => {
     expect(repeated).toBe(204);
   });
 
+  test("restores a waiting PR's P0 alarm by keyboard", async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await open(page, "waiting-suppressed");
+    const panel = page.getByRole("complementary");
+    const row = panel.getByRole("listitem").filter({ hasText: "PLAT-1176" });
+    const restore = row.getByRole("button", { name: "Restore P0 PLAT-1176" });
+    await restore.focus();
+    await expect(page.getByRole("tooltip", { name: /Allow P0 alarms/ })).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(restore).toHaveCount(0);
+    await expect(row.getByText("feat(sync): parallel header download")).toBeVisible();
+  });
+
   test("normal: shell, ranked list with every kind on, side panel, keyboard tooltips", async ({ page }) => {
     await open(page);
     await expect(

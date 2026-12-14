@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
+import { useReviewSession } from "../../api/queries";
 import { errorText } from "../../api/client";
 import type { HistoryKind, PrRef, RepoRef } from "../../api/generated/types";
 import { AlarmRow } from "../../components/dashboard/alarm-row/AlarmRow";
@@ -11,7 +12,13 @@ import { WorkItemRow } from "../../components/dashboard/work-item/WorkItemRow";
 import { dateTimeText } from "../../components/format/time";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { useMentionBots } from "../dashboard/mentions";
-import { useDashboardItems, useDashboardSummary, useHideMention, useSlackNames } from "../dashboard/queries";
+import {
+  useDashboardItems,
+  useDashboardSummary,
+  useHideMention,
+  useP0Suppression,
+  useSlackNames,
+} from "../dashboard/queries";
 import { WorkItemPathLinks } from "../dashboard/WorkItemPathLinks";
 import { LLM_USAGE_PATH } from "../shell/paths";
 import { commentsPath, prPath, samePr } from "./paths";
@@ -31,11 +38,14 @@ function matches(pr: PrRef, item: { repo: RepoRef | null; number: number | null 
 export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
   const navigate = useNavigate();
   const go = (href: string) => void navigate(href);
-  const summary = useDashboardSummary(true);
+  const scope = useReviewSession().reader?.sessionScope;
+  const summary = useDashboardSummary(scope);
   const snapshot = summary.data?.snapshot;
-  const items = useDashboardItems(summary.data?.revision, snapshot != null);
+  const items = useDashboardItems(summary.data?.revision, snapshot != null, scope);
   const slackNames = useSlackNames(Boolean(snapshot?.awaiting.some((item) => matches(pr, item))));
   const hide = useHideMention();
+  const p0Suppression = useP0Suppression();
+  const restoreP0 = (key: string) => p0Suppression.mutate({ key, suppressed: false, scope });
   const [withBots, setWithBots] = useMentionBots();
   const [mentionsExpanded, setMentionsExpanded] = useState(true);
   const [expanded, setExpanded] = useState(true);
@@ -47,7 +57,7 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
   const excluded = snapshot?.exclusions?.items?.find((item) => item.kind === "pr" && matches(pr, item));
   const id = `${pr.repo.owner}/${pr.repo.name}#${pr.number}`.toLowerCase();
   const events = snapshot?.history.filter((event) => event.item_id.toLowerCase() === id) ?? [];
-  const error = summary.error ?? items.error ?? hide.error;
+  const error = summary.error ?? items.error ?? hide.error ?? p0Suppression.error;
   const ranking = entry && {
     item: entry,
     expanded,
@@ -86,15 +96,25 @@ export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
         onWithBotsChange={setWithBots}
         expanded={mentionsExpanded}
         onExpandedChange={setMentionsExpanded}
-        onHide={(mention) => hide.mutate(mention)}
+        onHide={(id) => hide.mutate({ id, scope })}
         hidingIds={hide.pendingIds}
         now={now}
       />
-      {awaiting.length > 0 && <WaitingOnOthers items={awaiting} now={now} slackNames={slackNames.data} />}
+      {awaiting.length > 0 && (
+        <WaitingOnOthers
+          items={awaiting}
+          now={now}
+          slackNames={slackNames.data}
+          onRestoreP0={restoreP0}
+          p0PendingKeys={p0Suppression.pendingKeys}
+        />
+      )}
       {ready.length > 0 && <ReadyToMerge items={ready} pending={0} plugins={summary.data?.plugins} />}
       {excluded && (
         <ExcludedItems
           exclusions={{ total: 1, counts: [{ reason: excluded.reason, count: 1 }], items: [excluded] }}
+          onRestoreP0={restoreP0}
+          p0PendingKeys={p0Suppression.pendingKeys}
           guideOrigin={prPath(pr)}
           onNavigate={go}
         />

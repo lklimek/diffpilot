@@ -2,7 +2,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../../api/client";
-import { useMe } from "../../api/queries";
+import { useReviewSession } from "../../api/queries";
 import type { RefreshStatus } from "../../api/generated/types";
 import { useNow } from "../../app/now";
 import { ALL_KINDS, type ItemKind } from "../../components/dashboard/work-list/WorkList";
@@ -144,16 +144,17 @@ export function useDashboardPage() {
   const [withBots, setWithBots] = useMentionBots();
   const [mentionsExpanded, setMentionsExpanded] = useMentionsExpanded();
   const client = useQueryClient();
-  const me = useMe();
+  const { me, reader } = useReviewSession();
+  const scope = reader?.sessionScope;
   const user = me.data?.user ?? null;
-  const summary = useDashboardSummary(user !== null);
+  const summary = useDashboardSummary(scope);
   const slackNames = useSlackNames(user !== null);
   const data = summary.data;
   const snapshotRefresh = useSnapshotRefresh(data);
-  const items = useDashboardItems(data?.revision, data?.snapshot != null);
-  useRefreshEvents(data?.latest_refresh);
-  useRefreshEvents(snapshotRefresh.data);
-  const timeZoneSave = useSaveBrowserTimeZone(data);
+  const items = useDashboardItems(data?.revision, data?.snapshot != null, scope);
+  useRefreshEvents(data?.latest_refresh, scope);
+  useRefreshEvents(snapshotRefresh.data, scope);
+  const timeZoneSave = useSaveBrowserTimeZone(data, scope);
   const now = useNow();
   const [filter, setFilter] = useKindFilter();
   const start = useStartRefresh();
@@ -188,6 +189,7 @@ export function useDashboardPage() {
     hideMention,
     snooze,
     p0Suppression,
+    scope,
     wake,
     watch,
     rejudge,
@@ -210,18 +212,18 @@ export function useDashboardPage() {
     now: nowDate,
     notice,
     refresh: {
-      start: () => start.mutate(false),
-      rejudgeOutdated: () => start.mutate(true),
+      start: () => start.mutate({ rejudgeOutdated: false, scope }),
+      rejudgeOutdated: () => start.mutate({ rejudgeOutdated: true, scope }),
       starting: start.isPending,
       error: actionError(start.error, "refresh"),
     },
     retryRanking: {
-      run: (id: string) => rank.mutate(id),
+      run: (id: string) => rank.mutate({ id, scope }),
       pending: rank.isPending,
       error: actionError(rank.error, "rank"),
     },
     cancel: {
-      run: (id: string) => cancel.mutate(id),
+      run: (id: string) => cancel.mutate({ id, scope }),
       pending: cancel.isPending,
       error: actionError(cancel.error, "cancel"),
     },
