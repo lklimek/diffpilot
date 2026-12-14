@@ -582,17 +582,56 @@ async fn rejected_token_is_refreshed_once() {
     assert_eq!(tokens.rejections(), 1, "concurrent 401s refresh once");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn token_rejected_after_refresh_fails() {
     let fake = Fake::start().await;
     let tokens = TestTokens::new(STALE, None);
 
+    let db = db::repo::Db::in_memory().await.unwrap();
+    let tenant = db::repo::DEFAULT_TENANT;
+    db.users()
+        .upsert_member(
+            tenant,
+            "reader",
+            &db::repo::users::GithubProfile {
+                github_id: 1,
+                login: "reader".into(),
+                name: None,
+                avatar_url: None,
+            },
+            contracts::time::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    let reader = || ReaderAccess::new(db.clone(), tenant, "reader", [].into_iter(), [].into_iter());
+    let mut recovered = fake
+        .client_with(TestTokens::new(STALE, Some(&fake.token)))
+        .with_access(reader());
+    recovered.search_interval = Duration::ZERO;
+    recovered
+        .search_pull_requests(&logins(&["alice"]))
+        .await
+        .unwrap();
+    assert!(
+        db.dashboard()
+            .denied_since(tenant, "reader", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let error = fake
         .client_with(tokens.clone())
+        .with_access(reader())
         .search_pull_requests(&logins(&["alice"]))
         .await
         .unwrap_err();
-
+    assert!(
+        db.dashboard()
+            .denied_since(tenant, "reader", 0)
+            .await
+            .unwrap()
+            .contains(&db::repo::dashboard::PrivateSource::SignIn.marker())
+    );
     assert!(matches!(error, WorkError::Unauthorized), "{error:?}");
     assert!(error.ends_refresh());
     assert_eq!(tokens.rejections(), 1);

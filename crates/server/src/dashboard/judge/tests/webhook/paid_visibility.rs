@@ -7,13 +7,14 @@ async fn reader_scoped_repair_requires_current_access() {
         issue, neutral, now, read, repo, signal, snapshot, succeeded,
     };
 
-    for (webhook, elapsed, live_response, repairs, public_catalogue) in [
-        (true, 601, "omitted", 0, false),
-        (false, 601, "omitted", 0, true),
-        (false, 30, "omitted", 1, false),
-        (true, 30, "omitted", 0, false),
-        (true, 601, "internal", 1, false),
-        (true, 601, "internal_private_flag", 1, false),
+    for (webhook, elapsed, event_visibility, live_response, repairs, public_catalogue) in [
+        (true, 601, "internal", "omitted", 0, false),
+        (false, 601, "internal", "omitted", 0, true),
+        (false, 30, "internal", "omitted", 1, false),
+        (true, 30, "internal", "omitted", 0, false),
+        (true, 601, "internal", "internal", 1, false),
+        (true, 601, "internal", "internal_private_flag", 1, false),
+        (true, 601, "granted", "internal", 0, false),
     ] {
         let (h, github, mut snap) = private_read_world().await;
         snap.pull_requests.truncate(1);
@@ -38,6 +39,7 @@ async fn reader_scoped_repair_requires_current_access() {
         let charged = h.sent_since(now()).await;
         h.state.dashboard.advance_seconds(elapsed);
         if webhook {
+            *github.private_mode.lock().unwrap() = Some(event_visibility);
             let at = Instant::now();
             let mut dispatcher = Dispatcher::default();
             enqueue(
@@ -51,6 +53,10 @@ async fn reader_scoped_repair_requires_current_access() {
             let current = read(&h, "u1").await;
             assert!(current.last_event_at.unwrap() > snap.scanned_at);
             assert_eq!(current.pull_requests, snap.pull_requests);
+            assert_eq!(
+                super::denials(h.db(), "u1").await.contains("github:42"),
+                event_visibility != "internal"
+            );
         }
         *github.private_mode.lock().unwrap() = Some(live_response);
         h.complete_with_usage(

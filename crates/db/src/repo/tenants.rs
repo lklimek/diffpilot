@@ -83,16 +83,6 @@ impl Tenants<'_> {
                 continue;
             }
             if let Some(github_id) = github_id {
-                for sql in [
-                    concat!("DELETE FROM sessions WHERE ", of_user!()),
-                    concat!("DELETE FROM user_tokens WHERE ", of_user!()),
-                ] {
-                    sqlx::query(sql)
-                        .bind(tenant_id)
-                        .bind(github_id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
                 sqlx::query(concat!(
                     "UPDATE access_tokens SET revoked_at = ?3 WHERE revoked_at IS NULL AND ",
                     of_user!()
@@ -112,11 +102,20 @@ impl Tenants<'_> {
         }
         // A user without a bound entry has no access (an entry removed outside this function, then listed again,
         // is unbound): end whatever credential such a user still holds.
-        for sql in [
-            concat!("DELETE FROM sessions WHERE ", without_binding!()),
-            concat!("DELETE FROM user_tokens WHERE ", without_binding!()),
-        ] {
-            sqlx::query(sql).bind(tenant_id).execute(&mut *tx).await?;
+        sqlx::query(concat!("DELETE FROM sessions WHERE ", without_binding!()))
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        let removed: Vec<String> = sqlx::query_scalar(concat!(
+            "DELETE FROM user_tokens WHERE ",
+            without_binding!(),
+            " RETURNING user_id"
+        ))
+        .bind(tenant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for user in removed {
+            super::dashboard::record_sign_in_denial(&mut tx, &user).await?;
         }
         sqlx::query(concat!(
             "UPDATE access_tokens SET revoked_at = ?2 WHERE revoked_at IS NULL AND ",
@@ -396,6 +395,20 @@ mod tests {
             .await
             .expect("remove alice");
         assert_eq!(change.removed, logins(&["alice"]));
+        assert!(
+            db.dashboard()
+                .denied_since(DEFAULT_TENANT, "u-alice", 0)
+                .await
+                .unwrap()
+                .contains(&crate::repo::dashboard::PrivateSource::SignIn.marker())
+        );
+        assert!(
+            db.dashboard()
+                .denied_since(DEFAULT_TENANT, "u-bob", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // Back on the list, and alice signs in again with the same GitHub id.
         tenants
             .reconcile_logins(DEFAULT_TENANT, &logins(&["bob", "alice"]), Timestamp::now())

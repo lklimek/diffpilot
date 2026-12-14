@@ -384,6 +384,60 @@ async fn changed_probe_reads_the_pull_request_and_makes_a_pass_due() {
     assert!(watched.pass_due_at.is_some() || watched.state == WatchState::JobRunning);
 }
 
+#[tokio::test]
+async fn watch_records_private_transition_of_public_repository() {
+    let w = world().await;
+    watched_482(&w).await;
+    let mut answer = probe_answer("2026-11-12T10:40:12Z");
+    let row = &mut answer["data"]["a0"];
+    row["databaseId"] = json!(100000482);
+    row["fullDatabaseId"] = json!(100000482);
+    row["nameWithOwner"] = json!("acme/node-client");
+    row["isPrivate"] = json!(true);
+    row["visibility"] = json!("PRIVATE");
+    mount_probe(&w.server, answer).await;
+    watch::tick_at(&w.state, Timestamp::now()).await.unwrap();
+    let denied = w
+        .state
+        .db
+        .dashboard()
+        .denied_since(DEFAULT_TENANT, "u1", 0)
+        .await
+        .unwrap();
+    assert!(denied.contains("github:100000482"), "{denied:?}");
+}
+
+#[tokio::test]
+async fn watch_records_terminal_rejection_after_token_rotation() {
+    let w = world().await;
+    let pr = watched_482(&w).await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token":"rotated", "refresh_token":"rotated-refresh",
+            "expires_in":3600,"refresh_token_expires_in":86400
+        })))
+        .mount(&w.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_string_contains(PROBE_MARKER))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&w.server)
+        .await;
+    watch::tick_at(&w.state, Timestamp::now()).await.unwrap();
+    assert_eq!(received(&w.server, PROBE_MARKER).await.len(), 2);
+    assert_eq!(the_watch(&w, pr).await.state, WatchState::Paused);
+    let versions = w
+        .state
+        .db
+        .dashboard()
+        .denial_versions(DEFAULT_TENANT, "u1", 0)
+        .await
+        .unwrap();
+    assert!(versions.contains_key(&db::repo::dashboard::PrivateSource::SignIn.marker()));
+}
+
 /// T27: the probe and the reads it starts only query GitHub; nothing is written there.
 #[tokio::test]
 async fn watch_probe_sends_no_mutation() {
@@ -644,6 +698,15 @@ async fn a_rate_limited_user_is_not_probed_until_the_reset() {
         .mount(&w.server)
         .await;
     watch::tick_at(&w.state, now).await.expect("limited tick");
+    assert!(
+        w.state
+            .db
+            .dashboard()
+            .denied_since(DEFAULT_TENANT, "u1", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(received(&w.server, PROBE_MARKER).await.len(), 1);
     for minutes in [1, 6, 44] {
         watch::tick_at(&w.state, now + SignedDuration::from_mins(minutes))

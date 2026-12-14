@@ -200,6 +200,17 @@ pub struct StoredLinkedIssue {
     pub title: String,
 }
 
+/// The repository and denial floor established by an authenticated issue read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueAccess {
+    /// Immutable GitHub repository ID.
+    pub repository_id: i64,
+    /// Start of the authenticated issue read.
+    pub observed_at: Timestamp,
+    /// Denials through this generation were reconciled with this observation.
+    pub generation: i64,
+}
+
 /// An issue of the snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredIssue {
@@ -207,6 +218,9 @@ pub struct StoredIssue {
     pub facts: IssueFacts,
     /// From a private repository, as far as the scan saw (pull request details tell a repository's privacy).
     pub private: bool,
+    /// Immutable repository and start of the authenticated read admitting paid issue work.
+    #[serde(default)]
+    pub access: Option<IssueAccess>,
     /// Comment count.
     pub comments: u32,
     /// Opened; absent in snapshots stored before it was recorded.

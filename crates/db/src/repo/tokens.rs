@@ -224,6 +224,7 @@ impl UserTokens<'_> {
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+        super::dashboard::record_sign_in_denial(&mut tx, user_id).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -257,6 +258,9 @@ impl UserTokens<'_> {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if deleted == 1 {
+            super::dashboard::record_sign_in_denial(&mut tx, user_id).await?;
+        }
         tx.commit().await?;
         Ok(deleted == 1)
     }
@@ -527,6 +531,13 @@ mod tests {
     #[tokio::test]
     async fn end_session_deletes_the_pair_with_the_last_live_session() {
         let db = db_with_signed_in_user().await;
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, created_at) VALUES ('other', 'Other', 't');
+            INSERT INTO memberships (tenant_id, user_id, created_at) VALUES ('other', 'u-1', 't')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
         let tokens = db.user_tokens();
         let now = Timestamp::now();
         crate::repo::tenants::testing::allow_login(&db, DEFAULT_TENANT, "lklimek", 42)
@@ -558,6 +569,13 @@ mod tests {
             "another live session keeps the pair"
         );
         assert!(tokens.get("u-1").await.expect("get").is_some());
+        assert!(
+            db.dashboard()
+                .denied_since(DEFAULT_TENANT, "u-1", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(session_count(&db).await, 2);
         assert!(
             !tokens
@@ -574,6 +592,10 @@ mod tests {
                 .expect("end"),
             "the last live session takes the pair with it"
         );
+        for tenant in [DEFAULT_TENANT, "other"] {
+            let denied = db.dashboard().denied_since(tenant, "u-1", 0).await.unwrap();
+            assert!(denied.contains(&crate::repo::dashboard::PrivateSource::SignIn.marker()));
+        }
         assert_eq!(tokens.get("u-1").await.expect("get"), None);
     }
 
@@ -682,6 +704,23 @@ mod tests {
                 .tokens,
             pair(7)
         );
+    }
+
+    #[tokio::test]
+    async fn current_schema_requires_the_reader_denial_to_end_sign_in() {
+        let db = db_with_signed_in_user().await;
+        sqlx::query("DROP TABLE dashboard_private_pr_denials")
+            .execute(&db.pool)
+            .await
+            .expect("simulate damaged schema");
+
+        let result = db
+            .user_tokens()
+            .end_sign_in("u-1", PairCondition::Any)
+            .await;
+        assert!(result.is_err());
+        assert!(db.user_tokens().get("u-1").await.unwrap().is_some());
+        assert_eq!(session_count(&db).await, 1);
     }
 
     #[tokio::test]

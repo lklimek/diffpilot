@@ -343,9 +343,15 @@ impl<'a> Ranking<'a> {
             let rows = dashboard.judgements(tenant, user, &keys).await?;
             let scan = matches!(self.run.mode, RankMode::Scan | RankMode::ScanWithRejudge)
                 .then_some(&self.private_access);
-            let invalid =
-                shared::invalid_imports(self.state, &self.run.scope, &candidates, &rows, scan)
-                    .await?;
+            let invalid = shared::invalid_imports(
+                self.state,
+                &self.run.scope,
+                &candidates,
+                &rows,
+                &self.private_access.public,
+                scan,
+            )
+            .await?;
             self.reader_only.extend(rows.iter().filter_map(|r| {
                 self.private_access
                     .request_proof(r)
@@ -634,7 +640,7 @@ impl<'a> Ranking<'a> {
             && snapshot
                 .last_event_at
                 .is_none_or(|at| at <= holder.started_at);
-        if snapshot.pull_requests.is_empty() {
+        if snapshot.pull_requests.is_empty() && snapshot.issues.is_empty() {
             return Ok(Default::default());
         }
         let (tenant, user) = self.scope();
@@ -642,19 +648,28 @@ impl<'a> Ranking<'a> {
             .reader_only
             .values()
             .flatten()
-            .fold(generation, |floor, p| floor.min(p.generation));
+            .map(|p| p.generation)
+            .chain(
+                snapshot
+                    .issues
+                    .iter()
+                    .filter_map(|i| Some(i.access?.generation)),
+            )
+            .fold(generation, i64::min);
         let denied = self
             .state
             .db
             .dashboard()
             .denial_versions(tenant, user, floor)
             .await?;
-        Ok(shared::PrivateAccess::from_scan(
+        let mut access = shared::PrivateAccess::from_scan(
             candidates,
             fresh.then_some((holder.started_at, snapshot.scanned_at)),
             generation,
             denied,
-        ))
+        );
+        access.public = shared::public_observations(snapshot);
+        Ok(access)
     }
 
     /// Rebuild private source evidence from the snapshot protected by the caller's reader writer.
@@ -688,6 +703,8 @@ impl<'a> Ranking<'a> {
                 .is_none_or(|p| !self.private_access.current(key, p, now)),
             None => {
                 self.private_access.denied_targets.contains(key)
+                    // Only PRs can renew missing evidence during this ranking.
+                    || (self.private_access.unverified(key) && matches!(key.target(), ItemTarget::Issue { .. }))
                     || self
                         .private_access
                         .scan_expiry(key)
@@ -718,10 +735,16 @@ impl<'a> Ranking<'a> {
                 q.neutral
                     .as_ref()
                     .filter(|n| self.private_access.can_lookup(n, now))
-                    .map(|n| n.lookup_key(q.source.0))
+                    .map(|n| n.lookup_key())
             })
             .collect();
-        let mut hits = shared::lookup(&self.state.db, &self.run.scope, &keys).await?;
+        let mut hits = shared::lookup(
+            &self.state.db,
+            &self.run.scope,
+            &keys,
+            &self.private_access.public,
+        )
+        .await?;
         // Events and plug-in rereads can replace the snapshot while a ranking waits. Re-prove every
         // source against the current document and serialize the reader's import with those writes.
         let unknown: HashSet<_> = queue
@@ -733,9 +756,14 @@ impl<'a> Ranking<'a> {
             })
             .map(|q| q.item.key.clone())
             .collect();
-        let _writer = if !unknown.is_empty() || hits.values().flatten().any(shared::is_private) {
+        let _writer = if !unknown.is_empty() || !hits.is_empty() {
             let writer = self.state.dashboard.readers().writer(&self.run.scope).await;
             let snapshot = self.reload_private_access().await?;
+            hits.values_mut().for_each(|rows| {
+                rows.retain(|r| {
+                    shared::matches_public_sources(&self.private_access.public, &r.version.public)
+                })
+            });
             queue.retain(|q| self.private_access.matches(q));
             let requested = queue
                 .iter()
@@ -945,7 +973,7 @@ impl<'a> Ranking<'a> {
             queue.push(Queued {
                 scan_expires_at: self.private_access.scan_expiry(&item.key),
                 source: (
-                    self.private_access.generation,
+                    self.private_access.floor(&item.key),
                     self.private_access.paid_markers(&item.key, None),
                 ),
                 item: candidate.neutral.as_ref().map_or(item, |n| n.item.clone()),
@@ -1333,10 +1361,14 @@ impl<'a> Ranking<'a> {
             }
         };
         // A result can contain generated prose influenced by any sibling in the actual prompt.
-        let public_batch = pending
+        let public_sources = pending
             .iter()
-            .all(|q| q.neutral.as_ref().is_some_and(|n| n.confirmed_public));
-        let public_inputs = public_batch.then(|| pending.clone());
+            .map(|q| {
+                let source = q.neutral.as_ref().filter(|n| n.confirmed_public)?;
+                Some((q.item.key.clone(), source.public_source?))
+            })
+            .collect::<Option<std::collections::BTreeMap<_, _>>>();
+        let public_inputs = public_sources.as_ref().map(|_| pending.clone());
         let private_sources = self
             .private_access
             .batch_sources(&pending, self.state.dashboard.now())
@@ -1377,7 +1409,7 @@ impl<'a> Ranking<'a> {
             .into_iter()
             .map(|(queued, answer)| {
                 let body = serde_json::to_value(Body::of(answer, &queued.item, self.language))?;
-                if (public_batch || private_sources.is_some())
+                if (public_sources.is_some() || private_sources.is_some())
                     && let Some(n) = &queued.neutral
                 {
                     shared_answers.push(SharedPrAssessment {
@@ -1388,7 +1420,7 @@ impl<'a> Ranking<'a> {
                         body: if let Some(sources) = &private_sources {
                             shared::private_body(sources, &body)?
                         } else {
-                            body.clone()
+                            serde_json::json!({"public_sources": public_sources, "answer": body})
                         },
                         model: model.clone(),
                         judged_at: now,
@@ -1415,7 +1447,7 @@ impl<'a> Ranking<'a> {
         let writer = self.state.dashboard.readers().writer(&self.run.scope).await;
         // A click or reread can revoke an input while the producer waits. Publish only under the
         // same current proofs as an import. Its paid judgement still belongs to this user.
-        if private_sources.is_some() || public_batch {
+        if private_sources.is_some() || public_sources.is_some() {
             let (tenant, user) = self.scope();
             let (holder, current) = snapshot::load(self.state, tenant, user)
                 .await?
@@ -1674,7 +1706,9 @@ async fn judgements(
         .dashboard()
         .judgements(&scope.tenant_id, &scope.user_id, &keys)
         .await?;
-    let invalid = shared::invalid_imports(state, scope, &candidates, &stored, None).await?;
+    let observed = shared::public_observations(snapshot);
+    let invalid =
+        shared::invalid_imports(state, scope, &candidates, &stored, &observed, None).await?;
     let mut applying = HashMap::new();
     let family_keys: Vec<_> = asked
         .values()
@@ -1682,14 +1716,18 @@ async fn judgements(
             c.neutral
                 .as_ref()
                 .filter(|n| n.confirmed_public)
-                .map(|n| n.lookup_key(snapshot.private_generation.unwrap_or(0)))
+                .map(|n| n.lookup_key())
         })
         .collect();
-    let hits = shared::lookup(&state.db, scope, &family_keys).await?;
+    let hits = shared::lookup(&state.db, scope, &family_keys, &observed).await?;
     let mut stored: HashMap<_, _> = stored
         .into_iter()
         .filter(|r| {
             !invalid.affected.contains(&r.item_key)
+                && invalid
+                    .import_deadlines
+                    .get(&r.item_key)
+                    .is_none_or(|at| *at > state.dashboard.now())
                 && asked
                     .get(&r.item_key)
                     .is_some_and(|c| shared::usable_record(c, r))
@@ -1777,6 +1815,8 @@ async fn judgements(
 pub(crate) enum RejudgeError {
     #[error("the item's judgement is not outdated")]
     NotOutdated,
+    #[error("refresh the dashboard to confirm access to this issue")]
+    RefreshIssue,
     #[error("today's ranking limit has been reached")]
     DailyCap,
     #[error(transparent)]
@@ -1825,10 +1865,18 @@ pub(super) async fn request_rejudge(
         .into_iter()
         .next()
         .filter(|r| shared::usable_record(candidate, r));
-    let invalid = shared::invalid_imports(state, scope, &candidates, record.as_slice(), None)
-        .await?
-        .affected
-        .contains(key);
+    let observed = shared::public_observations(&snapshot);
+    let invalid = shared::invalid_imports(
+        state,
+        scope,
+        &candidates,
+        record.as_slice(),
+        &observed,
+        None,
+    )
+    .await?
+    .affected
+    .contains(key);
     if localize
         && invalid
         && candidate
@@ -1836,6 +1884,7 @@ pub(super) async fn request_rejudge(
             .as_ref()
             .is_some_and(|n| n.confirmed_public)
     {
+        // A public translation needs a currently usable source, including for a warm reader copy.
         record = None;
     }
     if localize && let Some(r) = &record {
@@ -1860,12 +1909,7 @@ pub(super) async fn request_rejudge(
         let lookup =
             compatible && (n.confirmed_public || (localize && record.is_some() && n.is_private()));
         let mut hits = if lookup {
-            shared::lookup(
-                &state.db,
-                scope,
-                &[n.lookup_key(snapshot.private_generation.unwrap_or(0))],
-            )
-            .await?
+            shared::lookup(&state.db, scope, &[n.lookup_key()], &observed).await?
         } else {
             HashMap::new()
         };
@@ -1927,6 +1971,24 @@ pub(super) async fn request_rejudge(
     let record = record
         .filter(|r| (invalid || !candidate_fresh(r, candidate)) && body_of(r).is_some())
         .ok_or(RejudgeError::NotOutdated)?;
+    if let input::Source::Issue(issue) = candidate.source {
+        let proof = issue
+            .access
+            .filter(|p| {
+                p.repository_id > 0 && shared::expires_at(p.observed_at) > state.dashboard.now()
+            })
+            .ok_or(RejudgeError::RefreshIssue)?;
+        let denied = dashboard
+            .denied_since(tenant, user, proof.generation)
+            .await?;
+        use db::repo::dashboard::PrivateSource;
+        if denied.contains(key.as_str())
+            || denied.contains(&PrivateSource::SignIn.marker())
+            || denied.contains(&PrivateSource::Repository(proof.repository_id).marker())
+        {
+            return Err(RejudgeError::RefreshIssue);
+        }
+    }
     if holder.state == RefreshState::Ranking {
         let targets =
             state
@@ -2034,6 +2096,7 @@ pub(crate) async fn capped_count(
         },
         &candidates,
         &judged,
+        &shared::public_observations(&snapshot),
         None,
     )
     .await?;

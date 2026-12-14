@@ -147,7 +147,7 @@ fn lookup(pr: &PrRef) -> crate::github::work::Field {
     crate::github::work::Field::pull_with_parent(
         &pr.repo,
         pr.number,
-        "databaseId isPrivate ",
+        "databaseId isPrivate nameWithOwner fullDatabaseId visibility ",
         "state headRefOid updatedAt reviewThreads { totalCount } comments { totalCount } reviews(last: 1) { nodes { id } }",
     )
 }
@@ -262,10 +262,13 @@ pub async fn presence(state: &AppState) -> Result<(), DbError> {
     Ok(())
 }
 
-fn by_user<'a>(watches: &[&'a WatchRecord]) -> BTreeMap<&'a str, Vec<&'a WatchRecord>> {
-    let mut users: BTreeMap<&str, Vec<&WatchRecord>> = BTreeMap::new();
+fn by_user<'a>(watches: &[&'a WatchRecord]) -> BTreeMap<(&'a str, &'a str), Vec<&'a WatchRecord>> {
+    let mut users: BTreeMap<_, Vec<&WatchRecord>> = BTreeMap::new();
     for watch in watches {
-        users.entry(watch.user_id.as_str()).or_default().push(watch);
+        users
+            .entry((watch.tenant_id.as_str(), watch.user_id.as_str()))
+            .or_default()
+            .push(watch);
     }
     users
 }
@@ -289,7 +292,7 @@ pub(crate) async fn tick_at(state: &AppState, now: Timestamp) -> Result<(), DbEr
                     .is_none_or(|at| now.duration_since(at) >= PROBE_INTERVAL)
         })
         .collect();
-    for (user, list) in by_user(&without_live_updates(state, &due).await?) {
+    for ((_, user), list) in by_user(&without_live_updates(state, &due).await?) {
         if !waits_for_limit(user, now) {
             probe(state, user, &list, now, ProbeTrigger::Poll).await;
         }
@@ -337,7 +340,7 @@ pub async fn plugin_changed(state: &AppState, changed: &HashSet<PrKey>) {
     let now = Timestamp::now();
     match without_live_updates(state, &hit).await {
         Ok(watches) => {
-            for (user, list) in by_user(&watches) {
+            for ((_, user), list) in by_user(&watches) {
                 if !waits_for_limit(user, now) {
                     probe(state, user, &list, now, ProbeTrigger::Poll).await;
                 }
@@ -465,12 +468,11 @@ async fn refresh_lifecycle(
             .unwrap_or_default()
             .max(budget.blocked_for(instant, now).await);
         if wait.is_zero() {
-            let client = WorkClient::new(
-                state.config.github.api_url.clone(),
-                UserTokens {
-                    state: state.clone(),
-                    user_id: target.user_id.clone(),
-                },
+            let client = watch_client(
+                state,
+                &target.tenant_id,
+                &target.user_id,
+                std::iter::once((&target.pr, target.repository_id)),
             )?
             .with_event_budget(budget.clone(), instant);
             let read_at = Timestamp::now();
@@ -615,6 +617,38 @@ enum ProbeOutcome {
     Deferred(Duration),
 }
 
+fn watch_client<'a>(
+    state: &AppState,
+    tenant: &str,
+    user: &str,
+    tracked: impl Iterator<Item = (&'a PrRef, i64)>,
+) -> Result<WorkClient<UserTokens>, WorkError> {
+    let access = crate::github::work::ReaderAccess::new(
+        state.db.clone(),
+        tenant,
+        user,
+        tracked.map(|(pr, id)| {
+            (
+                crate::github::work::ItemRef {
+                    repo: pr.repo.clone(),
+                    number: pr.number,
+                },
+                Some(id),
+                Some("PUBLIC"),
+            )
+        }),
+        std::iter::empty(),
+    );
+    Ok(WorkClient::new(
+        state.config.github.api_url.clone(),
+        UserTokens {
+            state: state.clone(),
+            user_id: user.into(),
+        },
+    )?
+    .with_access(state.dashboard.readers().sources.track(access)))
+}
+
 /// Probes `watches` of `user` and handles each answer; a user without a usable token pair is paused.
 async fn probe(
     state: &AppState,
@@ -623,12 +657,16 @@ async fn probe(
     now: Timestamp,
     trigger: ProbeTrigger<'_>,
 ) -> ProbeOutcome {
-    let client = match WorkClient::new(
-        state.config.github.api_url.clone(),
-        UserTokens {
-            state: state.clone(),
-            user_id: user.to_owned(),
-        },
+    let Some(first) = watches.first() else {
+        return ProbeOutcome::Complete;
+    };
+    let client = match watch_client(
+        state,
+        &first.tenant_id,
+        user,
+        watches
+            .iter()
+            .filter_map(|watch| Some((&watch.pr, watch.repository_id?))),
     ) {
         Ok(client) => client,
         Err(error) => {

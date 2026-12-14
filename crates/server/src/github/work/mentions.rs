@@ -98,6 +98,7 @@ impl<T: TokenSource> WorkClient<T> {
                     &item.repo,
                     format!("issue(number: {}) {{ {DISCUSSION} }}", item.number),
                 )
+                .numbered_issue(item.number)
             })
             .await?;
         let mut result = Fetched::default();

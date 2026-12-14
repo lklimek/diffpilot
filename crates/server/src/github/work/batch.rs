@@ -42,6 +42,15 @@ pub(super) enum Lookup {
     Value { value: Value, complete: bool },
 }
 
+impl Lookup {
+    pub(super) fn value_and_completeness(self) -> (Value, bool) {
+        match self {
+            Self::Value { value, complete } => (value, complete),
+            Self::Absent(value) => (value, false),
+        }
+    }
+}
+
 impl QueryData {
     pub(super) fn scoped_to(&self, aliases: &[impl AsRef<str>]) -> bool {
         self.errors.iter().all(|error| {
@@ -49,10 +58,11 @@ impl QueryData {
         })
     }
 
-    /// Only a returned null repository or PR can prove absence. A child error may bubble up to either.
-    pub(super) fn take_lookup(&mut self, alias: &str, scoped: bool) -> Lookup {
+    /// A null repository, PR or issue can prove absence unless a child error caused the null.
+    /// A confirmed closed issue also counts as absent.
+    pub(super) fn take_lookup(&mut self, alias: &str, scoped: bool, field: &str) -> Lookup {
         let value = self.fields.remove(alias);
-        let evidence = self.evidence(alias, value.as_ref(), true, scoped);
+        let evidence = self.item_evidence(alias, value.as_ref(), Some(field), scoped);
         let value = value.unwrap_or(Value::Null);
         match evidence {
             Evidence::Denied(_) => Lookup::Absent(value),
@@ -178,7 +188,10 @@ impl<T: TokenSource> WorkClient<T> {
             let resolved = chunk
                 .iter()
                 .zip(aliases)
-                .map(|(key, alias)| observe(key, data.take_lookup(&alias, scoped)))
+                .zip(&lookups)
+                .map(|((key, alias), field)| {
+                    observe(key, data.take_lookup(&alias, scoped, field.item_field()))
+                })
                 .collect();
             Answers {
                 resolved,

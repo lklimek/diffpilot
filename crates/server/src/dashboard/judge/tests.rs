@@ -137,6 +137,11 @@ fn issue(number: u32, title: &str) -> StoredIssue {
             milestone_context: MilestoneContext::default(),
         },
         private: true,
+        access: Some(snapshot::IssueAccess {
+            repository_id: 42,
+            observed_at: now(),
+            generation: 0,
+        }),
         comments: 2,
         opened_at: None,
     }
@@ -2554,16 +2559,7 @@ async fn unclaimed_judge_job_ends_the_ranking() {
         .expect("queued, within the limit");
     assert_eq!(ranking.live, RankingState::Running);
     ranking.unclaimed_since = Some(long_ago);
-    h.db()
-        .llm_credentials()
-        .register(
-            DEFAULT_TENANT,
-            &contracts::ids::UserId("u2".into()),
-            true,
-            now(),
-        )
-        .await
-        .unwrap();
+    h.link_payer("u2").await;
     let candidates = runtime_candidates(&h.state, "u1", &snap, LlmLanguage::En)
         .await
         .unwrap();
@@ -3125,7 +3121,25 @@ async fn retry_ranking_judges_what_is_left() {
 async fn recovery_cancels_orphan_judge_jobs() {
     let h = harness().await;
     let finished = h.stored("u1", &snapshot(vec![], vec![], vec![])).await;
-    h.reserve(finished, JobId::new_random(), now()).await;
+    let mut orphan = db::repo::analyses::testing::judge_spec(finished);
+    orphan.payer.0 = CREDENTIAL_ID.to_owned();
+    h.reserve(finished, orphan.job_id, now()).await;
+    let orphan = h
+        .state
+        .executor
+        .submit(JobRequest {
+            spec: orphan,
+            priority: JobPriority::Interactive,
+            stage: JobStage::Judge {
+                refresh: finished,
+                batch: 1,
+            },
+            generation: 0,
+            pr_repo: None,
+        })
+        .await
+        .expect("submit before cancellation")
+        .job_id;
     assert_eq!(
         h.db()
             .dashboard()
@@ -3172,6 +3186,7 @@ async fn recovery_cancels_orphan_judge_jobs() {
         1,
         "only the claimed job can still report tokens"
     );
+    handles.push(orphan);
     for job in handles {
         let record = h.db().jobs().get(job).await.expect("job");
         assert!(record.cancel_requested, "{job}");
@@ -3255,6 +3270,98 @@ async fn another_users_items_never_enter_a_batch() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn private_issue_paid_source_requires_reader_and_repository() {
+    let snap = snapshot(vec![], vec![issue(7, "Private issue")], vec![]);
+    let items = candidates(&snap, LlmLanguage::En);
+    let access =
+        shared::PrivateAccess::from_scan(&items, Some((now(), now())), 0, Default::default());
+    let key = &items[0].item.key;
+    assert!(access.requires_reader(key));
+    let markers = access.paid_markers(key, None);
+    assert!(markers.contains(&db::repo::dashboard::PrivateSource::SignIn.marker()));
+    assert!(markers.contains(&db::repo::dashboard::PrivateSource::Repository(42).marker()));
+    assert!(access.scan_expiry(key).is_some());
+}
+
+#[tokio::test]
+async fn private_issue_reservation_checks_the_reader_again_at_first_claim() {
+    use crate::dashboard::plugin::PrKey;
+    use db::repo::dashboard::PrivateSource;
+    for marker in [PrivateSource::SignIn, PrivateSource::Repository(42)] {
+        let mut h = harness().await;
+        let at = Timestamp::now();
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(at),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        let mut item = issue(7, "Private issue");
+        item.access = Some(snapshot::IssueAccess {
+            repository_id: 42,
+            observed_at: at,
+            generation: 0,
+        });
+        let mut probe = pr(201, "Draft");
+        probe.auto_judge_blocked = true;
+        let mut snap = snapshot(vec![probe], vec![item], vec![]);
+        snap.scanned_at = at;
+        let id = h.rank("u1", &snap).await;
+        tokio::time::timeout(WAIT, async {
+            while h.jobs(id).await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("issue is queued");
+        let jobs = h.jobs(id).await;
+        assert_eq!(
+            JudgeWorkInput::from_prompt(&jobs[0].spec.prompt)
+                .unwrap()
+                .items[0]
+                .facts
+                .title,
+            "Private issue"
+        );
+        if marker == PrivateSource::SignIn {
+            let error = refresh::reread::reread(
+                &h.state,
+                &scope("u1"),
+                &[PrKey::new(&repo("wallet-ui"), 201)].into(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, refresh::reread::RereadError::Github(e) if e.sign_in_required())
+            );
+        } else {
+            h.db()
+                .queue_source_denials(DEFAULT_TENANT, "u1", [marker.marker()].into())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let claimed = h
+            .db()
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u1".to_owned()],
+                job_token_hash: b"hash",
+                lease_until: at + SignedDuration::from_hours(1),
+                now: at,
+            })
+            .await
+            .unwrap();
+        assert!(claimed.is_none());
+        assert_eq!(
+            h.db().jobs().get(jobs[0].id).await.unwrap().state,
+            JobState::Cancelled
+        );
+        assert_eq!(h.sent_since(at).await, 0);
+    }
 }
 
 #[tokio::test]
@@ -4263,6 +4370,9 @@ fn shared_hash_covers_model_effort_language_and_pr_data() {
         .unwrap();
         items.remove(0).neutral.unwrap()
     };
+    let mut unbound = snap.clone();
+    unbound.pull_requests[0].repository_id = None;
+    assert!(shared::public_observations(&unbound)[&key(1)].is_none());
     let original = hash("model-a", ReasoningEffort::Low, LlmLanguage::En, &snap);
     let translated = hash("model-a", ReasoningEffort::Low, LlmLanguage::Pl, &snap);
     assert_eq!(original.item, translated.item);
@@ -4378,16 +4488,7 @@ async fn cold_public_prs_pack_across_repositories_and_unknown_visibility_is_isol
 #[tokio::test]
 async fn rejected_shared_work_releases_a_waiting_reader_to_judge_the_pr() {
     let h = harness().await;
-    h.db()
-        .llm_credentials()
-        .register(
-            DEFAULT_TENANT,
-            &contracts::ids::UserId("u2".into()),
-            true,
-            now(),
-        )
-        .await
-        .unwrap();
+    h.link_payer("u2").await;
     let snap = snapshot(prs(1), vec![], vec![]);
     let first = h.rank("u1", &snap).await;
     let invalid = h.claim().await;
@@ -4582,6 +4683,119 @@ async fn fresh_private_scan_reuses_validated_batch_for_both_supported_language_p
             assert!(row.judgement.parts.iter().all(|p| p.basis.is_empty()));
             assert!(row.judgement.eligibility.is_none() && row.judgement.also.is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn passive_reader_copy_expires_while_own_judgement_remains() {
+    let mut h = harness().await;
+    produce_private_batch(&h).await;
+    let pair = private_pair(h.state.dashboard.now());
+    let run = h.rank_private("u2", &pair).await;
+    assert_eq!(h.ranked("u2", run).await.reused, 2);
+    assert!(h.judgements("u2", &pair).await.contains_key(&key(201)));
+    let mut legacy = h
+        .db()
+        .dashboard()
+        .judgements(DEFAULT_TENANT, "u2", &[key(202)])
+        .await
+        .unwrap();
+    legacy[0].body["private_import"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expires_at");
+    h.db()
+        .dashboard()
+        .save_judgements(DEFAULT_TENANT, "u2", &legacy)
+        .await
+        .unwrap();
+    assert!(!h.judgements("u2", &pair).await.contains_key(&key(202)));
+    h.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(pair.scanned_at + SignedDuration::from_secs(600)),
+        SCAN_LIMIT,
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    assert!(!h.judgements("u2", &pair).await.contains_key(&key(201)));
+    assert!(h.judgements("u1", &pair).await.contains_key(&key(201)));
+}
+
+#[tokio::test]
+async fn public_projection_respects_current_sibling_visibility_and_identity() {
+    let h = harness().await;
+    h.link_payer("u2").await;
+    let mut snap = snapshot(prs(2), vec![], vec![]);
+    snap.pull_requests[1].facts.repo = repo("sibling");
+    snap.pull_requests[1].repository_id = Some(43);
+    h.rank_all("u1", &snap).await;
+    assert!(h.judgements("u2", &snap).await.contains_key(&key(1)));
+    let imported = h.rank("u2", &snap).await;
+    assert_eq!(h.ranked("u2", imported).await.reused, 2);
+    let mut edited = snap.clone();
+    edited.pull_requests[1]
+        .facts
+        .body
+        .push_str(" Fresh sibling detail.");
+    assert!(!h.judgements("u2", &edited).await.contains_key(&key(1)));
+    assert!(h.judgements("u1", &edited).await.contains_key(&key(1)));
+    h.stored("u2", &edited).await;
+    assert_eq!(
+        h.localize("u2", key(1)).await,
+        axum::http::StatusCode::CONFLICT
+    );
+    for private in [true, false] {
+        let mut current = snap.clone();
+        let sibling = &mut current.pull_requests[1];
+        sibling.facts.review_requested_from_others = vec!["mira".into()];
+        sibling.confirmed_public = !private;
+        sibling.private = private;
+        sibling.repository_id = Some(if private { 43 } else { 44 });
+        assert!(!h.judgements("u2", &current).await.contains_key(&key(1)));
+        if !private {
+            let id = h.stored("u2", &current).await;
+            assert_eq!(
+                h.localize("u2", key(1)).await,
+                axum::http::StatusCode::CONFLICT
+            );
+            h.rank_stored("u2", id, RankMode::Scan);
+            let (job, input) = h.claim_input("u2").await;
+            assert_eq!(input.items.len(), 1);
+            assert_eq!(input.items[0].key, key(1));
+            h.complete(&job, succeeded(neutral(&input))).await;
+            assert_eq!(h.ranked("u2", id).await.reused, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_issue_rejudge_requests_a_dashboard_refresh() {
+    use axum::http::StatusCode;
+    for private in [true, false] {
+        let mut h = harness().await;
+        let mut issue = issue(7, "Assigned issue");
+        issue.private = private;
+        let snap = snapshot(vec![], vec![issue], vec![]);
+        let (id, _) = h.rank_all("u1", &snap).await;
+        let key = ItemKey::parse("acme~wallet-ui~issue~7").unwrap();
+        let dash = h.db().dashboard();
+        let mut rows = dash
+            .judgements(DEFAULT_TENANT, "u1", std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        rows[0].prompt_version -= 1;
+        dash.save_judgements(DEFAULT_TENANT, "u1", &rows)
+            .await
+            .unwrap();
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(snap.scanned_at + SignedDuration::from_secs(660)),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        let (status, body) = h.click("u1", key).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.to_string().to_lowercase().contains("refresh"));
+        assert_eq!(h.jobs(id).await.len(), 1);
     }
 }
 
@@ -5185,5 +5399,141 @@ async fn source_access_ended_github_signin_fences_paid_localization() {
         assert_eq!(h.localize("u2", key(201)).await, StatusCode::NOT_FOUND);
         assert!(h.jobs(refresh).await.is_empty());
         assert!(!h.judgements("u2", &pair).await.contains_key(&key(202)));
+    }
+}
+
+async fn logout_everywhere(h: &Harness, user: &str) {
+    assert!(h.db().user_tokens().get(user).await.unwrap().is_some());
+    let (status, _) = h
+        .post(user, "/auth/logout", Some(r#"{"everywhere":true}"#))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(h.db().user_tokens().get(user).await.unwrap().is_none());
+    assert!(
+        h.db()
+            .llm_credentials()
+            .linked_payers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|id| id == user)
+    );
+}
+
+#[tokio::test]
+async fn source_access_logout_hides_private_import_but_keeps_payer_answer() {
+    let h = harness().await;
+    webhook::sign_in(&h, "u2").await;
+    produce_private_batch(&h).await;
+    let pair = private_pair(h.state.dashboard.now());
+    let refresh = h.rank_private("u2", &pair).await;
+    h.ranked("u2", refresh).await;
+    assert!(h.jobs(refresh).await.is_empty());
+    assert_eq!(h.judgements("u2", &pair).await.len(), 2);
+
+    logout_everywhere(&h, "u2").await;
+    assert!(h.judgements("u2", &pair).await.is_empty());
+    assert_eq!(h.judgements("u1", &pair).await.len(), 2);
+}
+
+#[tokio::test]
+async fn source_access_logout_fences_private_pr_before_first_claim_but_rotation_keeps_it() {
+    use crate::github::work::{ReaderAccess, UserTokens, WorkClient};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, path},
+    };
+
+    for logout in [false, true] {
+        let github = MockServer::start().await;
+        let mut h = harness_with_url(&github.uri()).await;
+        // Linked claims check source expiry against wall time.
+        h.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(Timestamp::now()),
+            SCAN_LIMIT,
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        webhook::sign_in(&h, "u1").await;
+        let pair = private_pair(h.state.dashboard.now());
+        let refresh = h.rank_private("u1", &pair).await;
+        let queued = tokio::time::timeout(WAIT, async {
+            loop {
+                if let [job] = h.jobs(refresh).await.as_slice() {
+                    assert_eq!(job.state, JobState::Queued);
+                    return job.id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("private batch queued");
+        assert_eq!(h.sent_since(pair.scanned_at).await, 2);
+
+        if logout {
+            logout_everywhere(&h, "u1").await;
+        } else {
+            for (token, status) in [("fake-u1", 401), ("refreshed", 200)] {
+                Mock::given(path("/repos/acme/wallet-ui/releases"))
+                    .and(header("authorization", format!("Bearer {token}")))
+                    .respond_with(ResponseTemplate::new(status).set_body_json(json!([])))
+                    .expect(1)
+                    .mount(&github)
+                    .await;
+            }
+            Mock::given(path("/login/oauth/access_token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"access_token":"refreshed", "refresh_token":"refresh2",
+                    "expires_in":3600,"refresh_token_expires_in":86400}),
+                ))
+                .expect(1)
+                .mount(&github)
+                .await;
+            WorkClient::new(
+                h.state.config.github.api_url.clone(),
+                UserTokens {
+                    state: h.state.clone(),
+                    user_id: "u1".into(),
+                },
+            )
+            .unwrap()
+            .with_access(ReaderAccess::new(
+                h.db().clone(),
+                DEFAULT_TENANT,
+                "u1",
+                [].into_iter(),
+                [].into_iter(),
+            ))
+            .releases(&repo("wallet-ui"))
+            .await
+            .unwrap();
+        }
+
+        let now = h.state.dashboard.now();
+        let claimed = h
+            .db()
+            .jobs()
+            .claim_linked(ClaimParams {
+                payer_ids: &["u1".into()],
+                job_token_hash: b"test",
+                now,
+                lease_until: now + SignedDuration::from_secs(60),
+            })
+            .await
+            .unwrap();
+        if logout {
+            assert!(
+                claimed.is_none(),
+                "signed-out reader's private prompt escaped"
+            );
+            assert_eq!(
+                h.db().jobs().get(queued).await.unwrap().state,
+                JobState::Cancelled
+            );
+            assert_eq!(h.sent_since(pair.scanned_at).await, 0);
+        } else {
+            assert_eq!(claimed.unwrap().id, queued);
+            assert_eq!(h.sent_since(pair.scanned_at).await, 2);
+        }
     }
 }

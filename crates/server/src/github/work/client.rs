@@ -179,7 +179,7 @@ pub struct WorkClient<T> {
     http: Client,
     api_url: Url,
     tokens: T,
-    token: Mutex<Option<SecretString>>,
+    rejection: Mutex<()>,
     /// Start of the last search attempt; held for a whole search, so searches run one at a time.
     last_search: Mutex<Option<Instant>>,
     calls: Semaphore,
@@ -283,11 +283,11 @@ impl ErrorEntry {
             .unwrap_or_default()
     }
 
-    pub(super) fn denies_pull(&self) -> bool {
+    pub(super) fn denies_item(&self, name: Option<&str>) -> bool {
         matches!(self.kind.as_deref(), Some("NOT_FOUND" | "FORBIDDEN"))
             && match self.path() {
                 [_] => true,
-                [_, field] => field == "pullRequest",
+                [_, field] => field.as_str().is_some_and(|f| Some(f) == name),
                 _ => false,
             }
     }
@@ -322,7 +322,7 @@ impl<T: TokenSource> WorkClient<T> {
             http,
             api_url,
             tokens,
-            token: Mutex::new(None),
+            rejection: Mutex::new(()),
             last_search: Mutex::new(None),
             calls: Semaphore::new(MAX_CONCURRENT_CALLS),
             event_budget: None,
@@ -340,33 +340,34 @@ impl<T: TokenSource> WorkClient<T> {
         self
     }
 
-    async fn current_token(&self) -> Result<SecretString, WorkError> {
-        let mut held = self.token.lock().await;
-        if let Some(token) = held.as_ref() {
-            return Ok(token.clone());
+    /// Concurrent 401s invalidate the same token only once. The retry reads the rotated pair.
+    async fn reject_if_current(&self, rejected: &SecretString) -> Result<(), WorkError> {
+        let _guard = self.rejection.lock().await;
+        let current = self.tokens.token().await?;
+        if secrets_equal(current.expose_secret(), rejected.expose_secret()) {
+            self.tokens.rejected(rejected).await;
         }
-        let token = self.tokens.token().await?;
-        *held = Some(token.clone());
-        Ok(token)
-    }
-
-    /// Replaces `rejected` with a refreshed token; concurrent callers with the same rejected token refresh once.
-    async fn replace_rejected(&self, rejected: &SecretString) -> Result<(), WorkError> {
-        let mut held = self.token.lock().await;
-        if let Some(token) = held.as_ref()
-            && !secrets_equal(token.expose_secret(), rejected.expose_secret())
-        {
-            return Ok(());
-        }
-        *held = None;
-        self.tokens.rejected(rejected).await;
-        *held = Some(self.tokens.token().await?);
         Ok(())
     }
 
     /// Sends one call with the user's token: searches serial and paced, other calls limited to four at once; a
     /// 401 refreshes the token once, a secondary limit is retried after `retry-after` or 60 s, then 120 s.
     async fn send(
+        &self,
+        kind: CallKind,
+        build: impl Fn(&Client) -> RequestBuilder,
+    ) -> Result<Response, WorkError> {
+        let result = self.send_attempts(kind, build).await;
+        if let Err(error) = &result
+            && error.sign_in_required()
+            && let Some(reader) = &self.access
+        {
+            reader.deny_sign_in().await?;
+        }
+        result
+    }
+
+    async fn send_attempts(
         &self,
         kind: CallKind,
         build: impl Fn(&Client) -> RequestBuilder,
@@ -394,7 +395,8 @@ impl<T: TokenSource> WorkClient<T> {
                 ),
                 CallKind::Search => None,
             };
-            let token = self.current_token().await?;
+            // A sign-out can end the credential between discovery and a later source read.
+            let token = self.tokens.token().await?;
             let response = build(&self.http)
                 .bearer_auth(token.expose_secret())
                 .header(USER_AGENT, CLIENT_NAME)
@@ -411,7 +413,7 @@ impl<T: TokenSource> WorkClient<T> {
                     "GitHub rejected the user token during the scan; refreshing it once"
                 );
                 refreshed = true;
-                self.replace_rejected(&token).await?;
+                self.reject_if_current(&token).await?;
                 continue;
             }
             if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {

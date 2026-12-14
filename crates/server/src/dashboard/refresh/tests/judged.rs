@@ -291,6 +291,98 @@ async fn invalid_output_leaves_the_provisional_order() {
 }
 
 #[tokio::test]
+async fn logout_during_discovery_fences_later_private_reads() {
+    let mut w = private_world().await;
+    w.state.dashboard = DashboardHub::testing(
+        Clock::starting_at(Timestamp::now()),
+        Duration::from_secs(120),
+        Arc::new(JudgeRanker),
+        Duration::ZERO,
+    );
+    link_judge_payer(&w).await;
+    let run = w.start_held().await;
+    let logout = api::router(w.state.clone())
+        .oneshot(
+            Request::post("/auth/logout")
+                .header("cookie", ALICE)
+                .header("x-csrf-token", "csrf")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"everywhere":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert!(w.state.db.user_tokens().get("u1").await.unwrap().is_none());
+    assert!(w.reader_denials().await.contains("github:sign-in"));
+    w.gate.open();
+
+    let status = w
+        .wait_until(run.id, |s| s.state != RefreshState::Scanning)
+        .await;
+    assert_eq!(
+        status.failure.map(|f| f.code),
+        Some(RefreshFailureCode::SignInRequired)
+    );
+    w.settle(run.id).await;
+    assert!(
+        w.state
+            .db
+            .jobs()
+            .list_for_refresh(run.id, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        w.state
+            .db
+            .dashboard()
+            .sent_today(DEFAULT_TENANT, "u1", run.started_at)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn full_scan_rejects_issue_closed_or_absent_in_discussion() {
+    for result in ["closed issue", "null issue", "partial issue"] {
+        let mut w = private_world().await;
+        w.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(w.state.dashboard.now()),
+            Duration::from_secs(120),
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        link_judge_payer(&w).await;
+        *w.gate.followup.lock().unwrap() = Some(("comments(last: 50)", result));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let runner = serve(w.state.clone(), sent.clone());
+        let done = w.refreshed().await;
+        runner.abort();
+        assert_eq!(done.ranking.unwrap().state, RankingState::Finished);
+        assert!(w.gate.followup.lock().unwrap().is_none());
+        let (_, snap) = plugin::stored(&w).await;
+        let granted = snap
+            .issues
+            .iter()
+            .any(|issue| issue.facts.number == 1187 && issue.access.is_some());
+        assert_eq!(granted, result == "partial issue", "{result}");
+        let sent = sent.lock().unwrap();
+        assert!(
+            sent.iter()
+                .any(|i| i.key.as_str() == "acme~platform~pr~1203")
+        );
+        assert_eq!(
+            sent.iter()
+                .any(|i| i.key.as_str() == "acme~platform~issue~1187"),
+            granted
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_scan_charges_only_for_prs_still_authorized_after_reach() {
     const REACH: &str = "id isPrivate";
     const HISTORY: &str = "orderBy: {field: UPDATED_AT";

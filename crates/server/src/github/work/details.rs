@@ -113,6 +113,12 @@ pub struct PullRepository {
     pub viewer_permission: Option<String>,
 }
 
+fn verified_repository_id(value: &Value, repo: &RepoRef) -> Option<i64> {
+    let identity = PullRepository::deserialize(value).ok()?;
+    identity.visibility_for(repo)?;
+    identity.github_id().filter(|id| *id > 0)
+}
+
 impl PullRepository {
     pub(crate) fn visibility_for(&self, repo: &RepoRef) -> Option<&'static str> {
         if !self.name_with_owner.eq_ignore_ascii_case(&repo_name(repo)) {
@@ -327,6 +333,7 @@ pub struct HeadRepository {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IssueDetail {
+    pub(crate) id: Option<String>,
     pub(crate) state: String,
     pub(crate) title: String,
     pub(crate) body: String,
@@ -338,6 +345,8 @@ pub(crate) struct IssueDetail {
     pub(crate) comments: Count,
     #[serde(skip)]
     pub(crate) private: Option<bool>,
+    #[serde(skip)]
+    pub(crate) repository_id: Option<i64>,
 }
 
 /// Details of one open pull request (Q2).
@@ -536,6 +545,8 @@ pub struct Reach {
     pub invisible_owners: Vec<String>,
     /// Visible repositories that are private.
     pub private_repositories: Vec<RepoRef>,
+    /// Immutable identities of repositories verified by the reach query.
+    pub repository_ids: BTreeMap<String, i64>,
     /// One note per invisible repository or owner, and per lookup that failed.
     pub notes: Vec<ScanNote>,
 }
@@ -778,7 +789,7 @@ impl<T: TokenSource> WorkClient<T> {
                 }
             };
             let scoped = data.scoped_to(&["a0"]);
-            let value = match data.take_lookup("a0", scoped) {
+            let value = match data.take_lookup("a0", scoped, "pullRequest") {
                 Lookup::Absent(_) => return Ok(true),
                 Lookup::Value { value, .. } => value,
             };
@@ -815,38 +826,48 @@ impl<T: TokenSource> WorkClient<T> {
     }
 
     /// Issue facts, with a null issue in a visible repository treated as absent.
-    pub(crate) async fn issues(
+    pub(crate) async fn issues<V>(
         &self,
         issues: &[ItemRef],
-    ) -> Result<Fetched<Option<IssueDetail>>, WorkError> {
+        observe: impl Fn(&ItemRef, Option<IssueDetail>) -> V,
+    ) -> Result<Fetched<V>, WorkError> {
         let answers = self
-            .batched(issues, PR_BATCH, "", |issue| {
+            .batched_observing(issues, PR_BATCH, "", |issue| {
                 Field::repository(
                     &issue.repo,
                     format!(
                         "isPrivate issue(number: {}) {{ state title body
                  author {{ login }} labels(first: 20) {{ nodes {{ name }} }}
                  comments {{ totalCount }}
-                 milestone {{ title number state }} createdAt updatedAt }}",
+                 milestone {{ title number state }} createdAt updatedAt number id }} nameWithOwner fullDatabaseId visibility",
                         issue.number
                     ),
-                )
-            })
-            .await?;
+                ).numbered_issue(issue.number)
+            }, |item, result| {
+                let detail = match result {
+                    Lookup::Absent(_) => Some(None),
+                    Lookup::Value { value, complete: true } => value.get("issue")
+                        .filter(|v| v["number"].as_u64() == Some(u64::from(item.number)))
+                        .filter(|v| ["author", "milestone"].iter().all(|field| v.get(field).is_some()))
+                        .and_then(|v| IssueDetail::deserialize(v).ok())
+                        .filter(|d| matches!(d.state.as_str(), "OPEN" | "CLOSED"))
+                        .and_then(|mut detail| {
+                            detail.private = value["isPrivate"].as_bool().map(|p| p || value["visibility"] == "INTERNAL");
+                            detail.repository_id = verified_repository_id(&value, &item.repo);
+                            // An incomplete open identity cannot confirm a replacement or renew access.
+                            (detail.state == "CLOSED" || detail.repository_id.is_some())
+                                .then_some(Some(detail))
+                        }),
+                    Lookup::Value { .. } => None,
+                };
+                (item.clone(), detail.map(|d| observe(item, d)))
+            }).await?;
         let mut fetched = Fetched::default();
-        for (issue, value) in answers.resolved {
-            match value
-                .get("issue")
-                .cloned()
-                .map(serde_json::from_value::<Option<IssueDetail>>)
-            {
-                Some(Ok(mut detail)) => {
-                    if let Some(detail) = &mut detail {
-                        detail.private = value["isPrivate"].as_bool();
-                    }
-                    fetched.found.insert(issue, detail);
-                }
-                _ => fetched.notes.push(left_out(&issue, "Details", true)),
+        for (item, result) in answers.resolved {
+            if let Some(result) = result {
+                fetched.found.insert(item, result);
+            } else {
+                fetched.notes.push(left_out(&item, "Details", true));
             }
         }
         for issue in answers.failed {
@@ -969,20 +990,37 @@ impl<T: TokenSource> WorkClient<T> {
             .chain(owners.iter().cloned().map(ReachKey::Owner))
             .collect();
         let answers = self
-            .batched(&keys, REACH_BATCH, "", |key| match key {
-                ReachKey::Repo(repo) => {
-                    Field::repository(repo, "id isPrivate nameWithOwner fullDatabaseId visibility")
-                }
-                ReachKey::Owner(login) => Field::owner(login, "id"),
-            })
+            .batched_observing(
+                &keys,
+                REACH_BATCH,
+                "",
+                |key| match key {
+                    ReachKey::Repo(repo) => Field::repository(
+                        repo,
+                        "id isPrivate nameWithOwner fullDatabaseId visibility",
+                    ),
+                    ReachKey::Owner(login) => Field::owner(login, "id"),
+                },
+                |key, result| {
+                    let (value, complete) = result.value_and_completeness();
+                    (key.clone(), value, complete)
+                },
+            )
             .await?;
         let mut reach = Reach::default();
-        for (key, value) in answers.resolved {
+        for (key, value, complete) in answers.resolved {
             if !value.is_null() {
-                if let ReachKey::Repo(repo) = key
-                    && value["isPrivate"].as_bool() == Some(true)
-                {
-                    reach.private_repositories.push(repo);
+                if let ReachKey::Repo(repo) = key {
+                    if complete && let Some(id) = verified_repository_id(&value, &repo) {
+                        reach
+                            .repository_ids
+                            .insert(repo_name(&repo).to_ascii_lowercase(), id);
+                    }
+                    if value["isPrivate"].as_bool() == Some(true)
+                        || value["visibility"] == "INTERNAL"
+                    {
+                        reach.private_repositories.push(repo);
+                    }
                 }
                 continue;
             }

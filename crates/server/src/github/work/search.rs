@@ -90,6 +90,8 @@ impl PrCandidate {
 /// An open issue found by search or enumeration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueCandidate {
+    /// Opaque GitHub issue identity shared by every discovery relation.
+    pub node_id: Option<String>,
     /// Found by mention search.
     pub mention_candidate: bool,
     /// Refused logins with real text mentions; checked only if the issue has no ranking relation.
@@ -166,6 +168,9 @@ impl Candidates {
     pub fn add_issue(&mut self, item: ItemRef, issue: IssueCandidate) {
         match self.issues.get_mut(&item) {
             Some(found) => {
+                if found.node_id != issue.node_id {
+                    found.node_id = None;
+                }
                 found.relations.extend(issue.relations);
                 found.mention_candidate |= issue.mention_candidate;
                 found
@@ -239,6 +244,7 @@ pub struct HistorySearch {
 /// A REST search item (issues and pull requests share the shape).
 #[derive(Deserialize)]
 struct SearchItem {
+    node_id: Option<String>,
     number: u32,
     title: String,
     html_url: String,
@@ -285,6 +291,7 @@ impl SearchItem {
 
     fn issue(self, relation: IssueRelation) -> IssueCandidate {
         IssueCandidate {
+            node_id: self.node_id,
             mention_candidate: relation == IssueRelation::Mentioned,
             fallback_mention_logins: BTreeSet::new(),
             title: self.title,

@@ -1477,6 +1477,47 @@ async fn refresh_keeps_the_rotated_pair_while_the_database_is_busy() {
     }
 }
 
+#[tokio::test]
+async fn busy_pending_rotation_cannot_restore_a_signed_out_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = file_backed_with_busy_timeout(dir.path(), Duration::from_millis(100))
+        .await
+        .unwrap();
+    let h = harness_on(db, "https://review.example.test", &[]).await;
+    let user = h.sign_in("lklimek", 1001).await.user_id;
+    store_pair(&h, &user, grant("ghu_expiring", 60, "ghr_current")).await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(token_response("ghu_rotated", "ghr_rotated"))
+        .expect(1)
+        .mount(&h.github)
+        .await;
+    let busy = hold_write_lock(&h.state.db).await.unwrap();
+    assert_eq!(
+        user_access_token(&h.state, &user)
+            .await
+            .unwrap()
+            .expose_secret(),
+        "ghu_rotated"
+    );
+    // Prevent the background retry from persisting the pair before logout.
+    let guard = lock_user(&user).await;
+    drop(busy);
+    h.state
+        .db
+        .user_tokens()
+        .end_sign_in(&user, db::repo::tokens::PairCondition::Any)
+        .await
+        .unwrap();
+    let _busy = hold_write_lock(&h.state.db).await.unwrap();
+    drop(guard);
+    let result = user_access_token(&h.state, &user).await;
+    assert!(
+        matches!(result, Err(UserTokenError::SignInRequired)),
+        "{result:?}"
+    );
+}
+
 /// A pair that no longer decrypts (`SR_SECRET_KEY` replaced, ADR-001) ends the sign-in instead of failing forever.
 #[tokio::test]
 async fn unreadable_tokens_ask_to_sign_in_again() {

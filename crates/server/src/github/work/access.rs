@@ -20,6 +20,7 @@ pub(crate) struct Field {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
     Other,
+    Issue(u32),
     History,
     OwnerRepositories,
 }
@@ -48,6 +49,17 @@ impl Field {
         );
         field.target = Some((repo.clone(), Some(number)));
         field
+    }
+    pub fn numbered_issue(mut self, number: u32) -> Self {
+        self.projection = Projection::Issue(number);
+        self
+    }
+    pub(super) fn item_field(&self) -> &'static str {
+        if matches!(self.projection, Projection::Issue(_)) {
+            "issue"
+        } else {
+            "pullRequest"
+        }
     }
     pub fn history(mut self) -> Self {
         self.projection = Projection::History;
@@ -714,6 +726,27 @@ impl ReaderAccess {
             bindings: Arc::new(Mutex::new(bindings)),
         }
     }
+    pub fn track_repositories(self, repositories: impl Iterator<Item = (RepoRef, i64)>) -> Self {
+        {
+            let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+            for (repo, id) in repositories {
+                let name = repo_name(&repo).to_ascii_lowercase();
+                bindings.names.entry(name.clone()).or_default().insert(id);
+                bindings.identities.entry(id).or_insert((name, None));
+                bindings.keys.entry(id).or_default();
+            }
+        }
+        self
+    }
+
+    pub(super) async fn deny_sign_in(&self) -> Result<(), WorkError> {
+        self.db
+            .queue_sign_in_denial(&self.tenant, &self.user)
+            .await
+            .map_err(|_| WorkError::Interrupted)??;
+        Ok(())
+    }
+
     pub fn tick(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::Relaxed)
     }
@@ -782,6 +815,19 @@ impl ReaderAccess {
                     }
                     continue;
                 };
+                if let Projection::Issue(n) = field.projection
+                    && matches!(
+                        data.item_evidence(&alias, Some(value), Some("issue"), true),
+                        Evidence::Denied(_)
+                    )
+                    && let Some(key) = (ItemRef {
+                        repo: repo.clone(),
+                        number: n,
+                    })
+                    .issue_key()
+                {
+                    receipt.denied.insert(key.to_string());
+                }
                 let evidence = data.evidence(&alias, Some(value), number.is_some(), true);
                 let details = floor.is_some();
                 let parent: &[&str] = if details {
@@ -837,7 +883,7 @@ impl ReaderAccess {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Boundary {
     Repository,
-    Pull,
+    Item,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Evidence {
@@ -883,14 +929,30 @@ impl QueryData {
         pull: bool,
         scoped: bool,
     ) -> Evidence {
+        self.item_evidence(alias, value, pull.then_some("pullRequest"), scoped)
+    }
+
+    pub(super) fn item_evidence(
+        &self,
+        alias: &str,
+        value: Option<&Value>,
+        item: Option<&str>,
+        scoped: bool,
+    ) -> Evidence {
         let Some(value) = value.filter(|_| scoped) else {
             return Evidence::Partial;
         };
-        let pull_absent = pull && value.get("pullRequest") == Some(&Value::Null);
+        if item == Some("issue")
+            && value["issue"]["state"] == "CLOSED"
+            && !self.field_failed(alias, &["issue"], None, &["state"])
+        {
+            return Evidence::Denied(Boundary::Item);
+        }
+        let item_absent = item.is_some_and(|field| value.get(field) == Some(&Value::Null));
         let mut boundary = None;
         for error in self.errors.iter().filter(|e| e.field() == alias) {
-            // A failed selected repository scalar cannot have nulled its sibling pullRequest.
-            if pull_absent
+            // A failed selected repository scalar cannot have nulled the sibling item.
+            if item_absent
                 && let [_, field] = error.path()
                 && field.as_str().is_some_and(|f| {
                     REPOSITORY_IDENTITY_FIELDS.contains(&f) && value.get(f).is_some()
@@ -898,13 +960,14 @@ impl QueryData {
             {
                 continue;
             }
-            if !error.denies_pull() {
+            if !error.denies_item(item) {
                 return Evidence::Partial;
             }
             let current = if error.path().len() == 1 && value.is_null() {
                 Boundary::Repository
-            } else if pull && error.path().len() == 2 && (value.is_null() || pull_absent) {
-                Boundary::Pull
+            } else if item.is_some() && error.path().len() == 2 && (value.is_null() || item_absent)
+            {
+                Boundary::Item
             } else {
                 return Evidence::Partial;
             };
@@ -916,7 +979,7 @@ impl QueryData {
         match boundary {
             Some(scope) => Evidence::Denied(scope),
             None if value.is_null() => Evidence::Denied(Boundary::Repository),
-            None if pull_absent => Evidence::Denied(Boundary::Pull),
+            None if item_absent => Evidence::Denied(Boundary::Item),
             None => Evidence::Complete,
         }
     }

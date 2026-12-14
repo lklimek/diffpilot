@@ -51,6 +51,7 @@ struct OpenPull {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OpenIssue {
+    id: Option<String>,
     number: u32,
     title: String,
     url: String,
@@ -88,7 +89,7 @@ struct PageInfo {
 
 const PULL_NODES: &str = "number title url updatedAt author { login } assignees(first: 20) { nodes { login } } \
 reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }";
-const ISSUE_NODES: &str = "number title url body createdAt updatedAt authorAssociation author { login } \
+const ISSUE_NODES: &str = "number title url id body createdAt updatedAt authorAssociation author { login } \
 assignees(first: 20) { nodes { login } } labels(first: 20) { nodes { name } } \
 comments(last: 50) { totalCount nodes { body } } milestone { title number state }";
 
@@ -483,6 +484,7 @@ impl<T: TokenSource> WorkClient<T> {
                 found.add_issue(
                     item,
                     IssueCandidate {
+                        node_id: issue.id,
                         mention_candidate: false,
                         fallback_mention_logins,
                         title: issue.title,
