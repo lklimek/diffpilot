@@ -1125,12 +1125,12 @@
           "const": "small"
         },
         {
-          "description": "500 to 2999 changed lines.",
+          "description": "500 to 3999 changed lines.",
           "type": "string",
           "const": "medium"
         },
         {
-          "description": "3000 to 9999 changed lines.",
+          "description": "4000 to 9999 changed lines.",
           "type": "string",
           "const": "large"
         },

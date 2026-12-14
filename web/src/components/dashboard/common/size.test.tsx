@@ -14,16 +14,16 @@ describe("size marks", () => {
   it("one shared list gives the classes and the rule text", () => {
     expect(ALL_SIZES).toEqual(["tiny", "small", "medium", "large", "huge"]);
     expect(SIZE_RULE).toBe(
-      "tiny < 150, small 150–499, medium 500–2999, large 3000–9999, huge ≥ 10 000 changed lines",
+      "tiny < 150, small 150–499, medium 500–3999, large 4000–9999, huge ≥ 10 000 changed lines",
     );
   });
 
   it("a pill names the size and its lines; the tooltip gives the evidence and the thresholds", () => {
-    render(<SizePill mark={mark("large", 3200, 400)} />);
-    const pill = screen.getByText("large").closest("[data-size-pill]")!;
-    expect(pill).toHaveAccessibleName("Change size: large, 3600 changed lines");
+    render(<SizePill mark={mark("medium", 3200, 400)} />);
+    const pill = screen.getByText("medium").closest("[data-size-pill]")!;
+    expect(pill).toHaveAccessibleName("Change size: medium, 3600 changed lines");
     expect(pill).toHaveAccessibleDescription(
-      "3600 changed lines (+3200 −400); tiny < 150, small 150–499, medium 500–2999, large 3000–9999, huge ≥ 10 000 changed lines",
+      "3600 changed lines (+3200 −400); tiny < 150, small 150–499, medium 500–3999, large 4000–9999, huge ≥ 10 000 changed lines",
     );
     expect(pill.className).toContain("rounded-full");
   });
