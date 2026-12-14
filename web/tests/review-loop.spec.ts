@@ -36,7 +36,13 @@ test("the group and bulk confirmation use the visible GitHub proposals", async (
   await expect(page.getByText(/@alice-relay proposes: Resolve/)).toBeVisible();
   await page.getByRole("button", { name: "Decide 2 items" }).click();
   await expect(page.getByText(/2 items: decision recorded/)).toBeVisible();
-  await page.getByRole("button", { name: /^Decide the rest \(/ }).click();
+  // Hold the queue button while the next question appears, then release to open the proposals.
+  const rest = page.getByRole("button", { name: /^Decide the rest \(/ });
+  await rest.hover();
+  await page.mouse.down();
+  await expect(page.getByRole("heading", { name: /^C21 · Retry cap/ })).toBeVisible();
+  await expect(rest).toBeFocused();
+  await page.mouse.up();
   await expect(page.getByText(/@alice proposes: Reject/)).toBeVisible();
   const apply = page.getByRole("button", { name: /^Apply \d+ decisions$/ });
   await expect(apply).toHaveAttribute("aria-disabled", "true");

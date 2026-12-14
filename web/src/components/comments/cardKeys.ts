@@ -8,9 +8,14 @@ export const isTypingField = (target: EventTarget | null) =>
     target.isContentEditable ||
     (target instanceof HTMLInputElement && !["radio", "checkbox"].includes(target.type)));
 
-/** A refreshed card leaves keyboard focus with the reader while Queue Status is in use. */
+/** Queue Status keeps keyboard focus, and focusing a refreshed card must not scroll a pressed control away. */
 export function focusQuestionHeading(heading: HTMLElement | null) {
-  if (!document.activeElement?.closest("[data-queue-status]")) heading?.focus();
+  if (
+    document.activeElement?.closest("[data-queue-status]") ||
+    document.querySelector("button:active, a:active")
+  )
+    return;
+  heading?.focus();
 }
 
 /** What a card's keys do; a key without its handler does nothing. */
