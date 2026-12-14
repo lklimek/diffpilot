@@ -5,7 +5,7 @@
 
 use analysis::diff::{FileDiff, FileStatus};
 use contracts::api::review_loop::{
-    AuthorKind, BotThreadStatus, CarryEvidence, CommentItemKind, ReaskReason,
+    AuthorKind, BotThreadStatus, CarryEvidence, CommentItemKind, ItemState, ReaskReason,
 };
 use contracts::common::LineRange;
 use contracts::ids::CommitSha;
@@ -30,7 +30,13 @@ pub fn raised(previous: &ItemRecord, observed: &ObservedItem) -> Option<Raised> 
     let status_removed = previous.github.bot_status.is_some_and(|status| {
         status != BotThreadStatus::Disputed && observed.github.bot_status.is_none()
     });
-    let rewritten = previous.body_hash != observed.body_hash;
+    let completed_resolution =
+        previous.state == ItemState::Done && observed.github.resolved == Some(true);
+    let rewritten = previous.body_hash != observed.body_hash
+        && (!completed_resolution || {
+            let current = super::markers::finding_content(&observed.body);
+            !current.is_empty() && current != super::markers::finding_content(&previous.body)
+        });
     let unresolved_again =
         previous.github.resolved == Some(true) && observed.github.resolved == Some(false);
     let bot = previous.author_kind == AuthorKind::Bot;
@@ -158,7 +164,7 @@ pub fn verdict(
 #[cfg(test)]
 mod tests {
     use analysis::diff::{Hunk, LineSpan};
-    use contracts::api::review_loop::{ItemGithubFacts, ItemLocation, ItemState};
+    use contracts::api::review_loop::{ItemGithubFacts, ItemLocation};
     use contracts::ids::{CommentItemId, HunkId};
     use contracts::time::Timestamp;
 
