@@ -38,10 +38,16 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   srp_<id>_<secret>`; `RouteAuth::SessionOrToken(TokenScope::Read)`, named `read` in `routes.ts`). Only `GET` routes
   of the public listener are `read` (contract test); a token never lists or mints tokens (R8 is `session`). Rules
   of the token check: "Dashboard (v1.1)" below.
-- For dashboard summary and item pages, PR pages and comment overviews, the reader’s PR history, analysis list and watch list,
-  and private Ask history and pending-review reads on analyses or PRs,
-  a browser may send `X-CSRF-Token` to bind the response to the session that opened the view. A mismatch returns
-  403 `csrf_rejected`. Cookie requests without the header and personal access tokens use normal read authentication.
+- A browser may bind a read to the session that opened its view by sending `X-CSRF-Token`.
+  This covers the dashboard summary and items, account and repository settings, LLM activity, PR pages, Comments lists,
+  sources, context, GitHub threads, comparisons, logs and decision previews, the reader’s PR history and watches, analysis lists,
+  summaries, tours, files, source ranges, diffs, symbols, dependencies, feedback, review state, historical refreshes,
+  and private Ask and pending-review reads. A mismatch returns 403 `csrf_rejected`. Ordinary JSON reads retain cookie
+  and read-token authentication.
+- For personalized browser streams, send the `X-Stream-Reader` value from the signed-in `GET /api/v1/me`
+  response once as the `reader` query parameter. A repeated or mismatched value returns 403 even with a
+  valid CSRF header. When `reader` is absent, cookie clients must supply a matching `X-CSRF-Token`.
+  Clients using read tokens need neither. See [server-sent events](sse-events.md).
 
 ## Routes
 | Method | Path | Auth | Request | Response |
@@ -50,12 +56,12 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | GET | `/auth/github/login` | public | – | 302 to GitHub |
 | GET | `/auth/github/callback` | public | `code`, `state` | 302 to `/` or `/?login_error=<LoginError>` |
 | POST | `/auth/logout` | session_csrf | `LogoutRequest` | 204 |
-| GET | `/api/v1/me` | public | – | `MeResponse` |
+| GET | `/api/v1/me` | public | – | `MeResponse`, with `X-Stream-Reader` only for a signed-in browser session |
 | POST | `/api/v1/pr/resolve` | session_csrf | `ResolvePrRequest` | `ResolvePrResponse` |
 | POST | `/api/v1/analyses` | session_csrf | `CreateAnalysisRequest` | 201 `AnalysisSummary` |
 | GET | `/api/v1/analyses` | read | `MyAnalysesQuery` (`limit` 1–100, default 20) | `MyAnalyses`: the reader's own analyses (requested by them, this tenant), the latest per pull request, newest first; title, stored status and request time only (Recent reviews) |
 | GET | `/api/v1/analyses/{id}` | read | – | `AnalysisSummary` |
-| GET | `/api/v1/analyses/{id}/events` | read | – | SSE (`sse-events.md`) |
+| GET | `/api/v1/analyses/{id}/events` | read | optional `reader` query (browser) | SSE (`sse-events.md`) |
 | PUT | `/api/v1/settings/llm` | session_csrf | `ModelChoice` | Authenticated payer's `LlmSelection` |
 | PUT | `/api/v1/settings/llm/job-slots` | session_csrf | `LlmJobSlots` | Saved `LlmJobSlots` |
 | PUT | `/api/v1/settings/llm/ask-effort` | session_csrf | `SetAskEffortRequest` | Authenticated payer's `LlmSelection` with updated `ask_effort` |
@@ -485,7 +491,7 @@ Body `ApiError {code, message}`; `message` is plain text for the user, never int
 | `range_too_large` | 400 | range over 2000 lines; a diff with over 2000 changed lines of the other side |
 | `unauthenticated` | 401 | no or expired session |
 | `login_not_allowed` | 403 | login not in the tenant allowlist |
-| `csrf_rejected` | 403 | missing or wrong `X-CSRF-Token` |
+| `csrf_rejected` | 403 | required `X-CSRF-Token` missing, supplied token incorrect, or stream `reader` mismatched or repeated |
 | `not_found` | 404 | unknown or not visible |
 | `conflict` | 409 | state conflict (e.g. analysis already live for this head) |
 | `analysis_not_finished` | 409 | tour, files, questions, review-state writes before `finished`; lines, diff before the analysis is ready (stored base is the merge base); repository settings without a stored pre-pass |
@@ -799,7 +805,7 @@ HTTP type (the drift test covers them). Fixtures: `fixtures/dashboard/` (README 
 | R2b | GET | `/api/v1/dashboard/refreshes/{id}` | read | – | `RefreshStatus` |
 | R3 | POST | `/api/v1/dashboard/refreshes/{id}/cancel` | session_csrf | – | `RefreshStatus`; 409 `conflict` once the refresh ended |
 | R4 | POST | `/api/v1/dashboard/refreshes/{id}/rank` | session_csrf | – | 202 `RefreshStatus` (Retry ranking of that snapshot); 409 `conflict` or `refresh_running` (Refresh states) |
-| R5 | GET | `/api/v1/dashboard/refreshes/{id}/events` | read | – | SSE `DashboardEvent` (`sse-events.md`) |
+| R5 | GET | `/api/v1/dashboard/refreshes/{id}/events` | read | optional `reader` query (browser) | SSE `DashboardEvent` (`sse-events.md`) |
 | R6 | GET / PUT | `/api/v1/settings/dashboard` | read / session_csrf | – / `DashboardSettings` | `DashboardSettingsView` (PUT: 422 `invalid_dashboard_settings`) |
 | R6b | PUT | `/api/v1/settings/dashboard/time-zone` | session_csrf | `SetTimeZoneRequest` | 204 (422 `invalid_dashboard_settings` for a name that is not an exact IANA name of the bundled tz database) |
 | R7 | PUT | `/api/v1/settings/llm/judge-effort` | session_csrf | `SetJudgeEffortRequest` | `LlmSelection` |
@@ -1039,7 +1045,7 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | C19 | GET | `/api/v1/review-loop/not-a-review-point` | read | `MarkedItemsQuery` | `MarkedItems` lists active marks for the caller’s tenant, newest first, up to 100 per page. Send `next_cursor` as `cursor` for the next page. 400 `invalid_request` for an invalid cursor. |
 | RW1 | PUT / DELETE | `…/watch` | session_csrf | – | 204; 409 `watch_limit_reached` |
 | RW2 | GET | `/api/v1/watches` | read | – | `WatchList` (with the reader's assessment passes of the last 24 h and the daily limit) |
-| RW3 | GET | `/api/v1/events` | read | – | SSE `UserStreamEvent`: `user_event`, `heartbeat`, `llm_activity` (`sse-events.md`) |
+| RW3 | GET | `/api/v1/events` | read | optional `reader` query (browser) | SSE `UserStreamEvent`: `user_event`, `heartbeat`, `llm_activity` (`sse-events.md`) |
 | RN1 | GET | `/api/v1/settings/notifications` | session | – | `NotificationSettings` (secrets as `secret_last4` only) |
 | RN2 | PUT / DELETE | `/api/v1/settings/notifications/channels/{kind}` | session_csrf | `PutChannelRequest` / – | `NotificationChannel` / 204; 422 `scheme_not_allowed`; 400 `invalid_request` for a URL with credentials, a loopback, link-local or reserved address or a denied private address, a bad ntfy topic or secret; 422 `secret_required` when a kept secret would follow a changed URL scheme, host or port; 409 `conflict` when the stored target changed while the request was checked; `secret` is a `SecretChange` (absent or `keep`, `replace`, `remove`) |
 | RN3 | POST | `…/channels/{kind}/test` | session_csrf | – | `ChannelTestResult` (one attempt); 429 `rate_limited` with `Retry-After` when 30 messages went to the channel within the hour (nothing sent, health unchanged) |

@@ -190,14 +190,22 @@ const itemQueryParams = (query: ItemQuery): Record<string, string> =>
  * name; anything else is dropped and the stream stays open. Returns the function that closes it.
  */
 function openEventStream<E>(
-  path: string,
+  path: string | null,
+  current: () => boolean,
   names: readonly string[],
   onEvent: (event: E) => void,
   onError: (closed: boolean) => void,
   onReconnect?: () => void,
 ): () => void {
+  if (!path) {
+    const timer = setTimeout(() => {
+      if (current()) onError(true);
+    }, 0);
+    return () => clearTimeout(timer);
+  }
   const source = new EventSource(path);
   const onMessage = (message: MessageEvent<string>) => {
+    if (!current()) return;
     let event: unknown;
     try {
       event = JSON.parse(message.data);
@@ -218,10 +226,10 @@ function openEventStream<E>(
   let disconnected = false;
   source.onerror = () => {
     disconnected = true;
-    onError(source.readyState === EventSource.CLOSED);
+    if (current()) onError(source.readyState === EventSource.CLOSED);
   };
   source.onopen = () => {
-    if (disconnected) onReconnect?.();
+    if (disconnected && current()) onReconnect?.();
     disconnected = false;
   };
   return () => source.close();
@@ -282,6 +290,7 @@ export function createApiClient(baseUrl = "") {
   let csrfToken: string | null | undefined;
   // Private forms and cache keys use this local identifier instead of the session token.
   let sessionScope = 0;
+  let streamReader: string | null = null;
   let sessionRead = 0;
   let lastSessionRead = 0;
   const sessionListeners = new Set<() => void>();
@@ -410,13 +419,25 @@ export function createApiClient(baseUrl = "") {
 
   async function getBrowserSession(signal?: AbortSignal) {
     const read = ++sessionRead;
-    const me = await call<MeResponse>("getMe", { signal });
+    const response = await request("getMe", { signal });
+    if (!response.ok) throw await errorOf(response);
+    const me = (await response.json()) as MeResponse;
     signal?.throwIfAborted();
-    if (read < lastSessionRead && csrfToken !== me.csrf_token)
+    const reader = response.headers.get("X-Stream-Reader");
+    const changed = csrfToken !== me.csrf_token || streamReader !== reader;
+    if (read < lastSessionRead && changed)
       throw new ApiError(403, "csrf_rejected", "Your sign-in changed. Reload this page and try again.");
     lastSessionRead = Math.max(lastSessionRead, read);
-    if (csrfToken !== me.csrf_token) changeSession(me.csrf_token);
+    streamReader = reader;
+    if (changed) changeSession(me.csrf_token);
     return { ...me, sessionScope };
+  }
+
+  function streamPath(name: RouteName, scope: number, params?: Record<string, string>) {
+    requireSessionScope(scope);
+    // A server without a discriminator cannot safely serve personalized browser streams.
+    if (!streamReader) return null;
+    return baseUrl + routePath(name, params) + "?" + new URLSearchParams({ reader: streamReader });
   }
 
   async function getMe(): Promise<MeResponse> {
@@ -438,35 +459,41 @@ export function createApiClient(baseUrl = "") {
     listMyPrs: (query: PrHistoryQuery, sessionScope: number, signal?: AbortSignal) =>
       optional<PrHistory>("listMyPrs", { query: definedParams(query), signal, sessionScope }),
     /** Ends the session (`POST /auth/logout`); the CSRF token of the old session is dropped. */
-    logout: async (body: LogoutRequest) => {
-      await call<void>("authLogout", { body });
+    logout: async (body: LogoutRequest, sessionScope: number) => {
+      await call<void>("authLogout", { body, sessionScope });
       lastSessionRead = ++sessionRead;
       changeSession(undefined);
     },
-    resolvePr: (body: ResolvePrRequest) => call<ResolvePrResponse>("resolvePr", { body }),
-    createAnalysis: (body: CreateAnalysisRequest) => call<AnalysisSummary>("createAnalysis", { body }),
+    resolvePr: (body: ResolvePrRequest, sessionScope: number) =>
+      call<ResolvePrResponse>("resolvePr", { body, sessionScope }),
+    createAnalysis: (body: CreateAnalysisRequest, sessionScope: number) =>
+      call<AnalysisSummary>("createAnalysis", { body, sessionScope }),
     listMyAnalyses: (query: MyAnalysesQuery, sessionScope: number) =>
       call<MyAnalyses>("listMyAnalyses", { query: { ...query }, sessionScope }),
-    getAnalysis: (id: AnalysisId) => call<AnalysisSummary>("getAnalysis", { params: { id } }),
-    getTour: (id: AnalysisId) => call<Tour>("getTour", { params: { id } }),
-    getLines: (id: AnalysisId, query: RangeQuery) =>
-      call<LinesResponse>("getLines", { params: { id }, query: { ...query } }),
-    getDiff: (id: AnalysisId, query: RangeQuery) =>
-      call<DiffResponse>("getDiff", { params: { id }, query: { ...query } }),
-    getReviewState: (id: AnalysisId) => call<ReviewState>("getReviewState", { params: { id } }),
-    putReviewState: (id: AnalysisId, body: ReviewState) =>
-      call<void>("putReviewState", { params: { id }, body }),
+    getAnalysis: (id: AnalysisId, sessionScope: number) =>
+      call<AnalysisSummary>("getAnalysis", { params: { id }, sessionScope }),
+    getTour: (id: AnalysisId, sessionScope?: number) =>
+      call<Tour>("getTour", { params: { id }, sessionScope }),
+    getLines: (id: AnalysisId, query: RangeQuery, sessionScope: number) =>
+      call<LinesResponse>("getLines", { sessionScope, params: { id }, query: { ...query } }),
+    getDiff: (id: AnalysisId, query: RangeQuery, sessionScope: number) =>
+      call<DiffResponse>("getDiff", { sessionScope, params: { id }, query: { ...query } }),
+    getReviewState: (id: AnalysisId, sessionScope: number) =>
+      call<ReviewState>("getReviewState", { sessionScope, params: { id } }),
+    putReviewState: (id: AnalysisId, body: ReviewState, sessionScope: number) =>
+      call<void>("putReviewState", { sessionScope, params: { id }, body }),
     listQuestions: (id: AnalysisId, sessionScope: number, signal?: AbortSignal) =>
       call<AskQuestion[]>("listQuestions", { params: { id }, sessionScope, signal }),
     askQuestion: (id: AnalysisId, stepId: StepId, body: AskRequest, sessionScope: number) =>
       call<AskQuestion>("askQuestion", { params: { id, step_id: stepId }, body, sessionScope }),
     askAnchored: (id: AnalysisId, body: AnchoredAskRequest, sessionScope: number) =>
       call<AskQuestion>("askAnchored", { params: { id }, body, sessionScope }),
-    getFiles: (id: AnalysisId) => call<FilesResponse>("getFiles", { params: { id } }),
+    getFiles: (id: AnalysisId, sessionScope: number) =>
+      call<FilesResponse>("getFiles", { params: { id }, sessionScope }),
     getPrFiles: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
       call<ManualFilesResponse>("getPrFiles", { params: prParams(pr), sessionScope, signal }),
-    getSymbol: (id: AnalysisId, query: SymbolQuery) =>
-      call<SymbolResponse>("getSymbol", { params: { id }, query: { ...query } }),
+    getSymbol: (id: AnalysisId, query: SymbolQuery, sessionScope: number) =>
+      call<SymbolResponse>("getSymbol", { sessionScope, params: { id }, query: { ...query } }),
     getPrSymbol: (pr: PrRef, query: ManualSymbolQuery, sessionScope: number) =>
       call<SymbolResponse>("getPrSymbol", { params: prParams(pr), query: { ...query }, sessionScope }),
     getPrFileLines: (pr: PrRef, query: ManualRangeQuery, sessionScope: number) =>
@@ -493,14 +520,16 @@ export function createApiClient(baseUrl = "") {
       call<PrAnalysisWork>("getPrAnalysisWork", { params: prParams(pr), sessionScope, signal }),
     setPrAnalysisWork: (pr: PrRef, body: SetPrAnalysisWork, sessionScope: number) =>
       call<PrAnalysisWork>("setPrAnalysisWork", { params: prParams(pr), body, sessionScope }),
-    setFileViewed: (id: AnalysisId, body: SetViewedRequest) =>
-      call<void>("setFileViewed", { params: { id }, body }),
-    getDependencies: (id: AnalysisId) => call<DependencyView>("getDependencies", { params: { id } }),
-    listFeedback: (id: AnalysisId) => call<Feedback[]>("listFeedback", { params: { id } }),
-    postFeedback: (id: AnalysisId, body: FeedbackRequest) =>
-      call<Feedback>("postFeedback", { params: { id }, body }),
-    deleteFeedback: (id: AnalysisId, feedbackId: FeedbackId) =>
-      call<void>("deleteFeedback", { params: { id, feedback_id: feedbackId } }),
+    setFileViewed: (id: AnalysisId, body: SetViewedRequest, sessionScope: number) =>
+      call<void>("setFileViewed", { params: { id }, body, sessionScope }),
+    getDependencies: (id: AnalysisId, sessionScope: number) =>
+      call<DependencyView>("getDependencies", { sessionScope, params: { id } }),
+    listFeedback: (id: AnalysisId, sessionScope: number) =>
+      call<Feedback[]>("listFeedback", { sessionScope, params: { id } }),
+    postFeedback: (id: AnalysisId, body: FeedbackRequest, sessionScope: number) =>
+      call<Feedback>("postFeedback", { sessionScope, params: { id }, body }),
+    deleteFeedback: (id: AnalysisId, feedbackId: FeedbackId, sessionScope: number) =>
+      call<void>("deleteFeedback", { sessionScope, params: { id, feedback_id: feedbackId } }),
     getPendingReview: (id: AnalysisId, sessionScope: number, signal?: AbortSignal) =>
       call<PendingReview>("getPendingReview", { params: { id }, sessionScope, signal }),
     translateComment: async (text: string, signal: AbortSignal, sessionScope: number) =>
@@ -550,18 +579,25 @@ export function createApiClient(baseUrl = "") {
         query: { ...query },
         sessionScope,
       }),
-    cancelAnalysis: (id: AnalysisId) => call<AnalysisSummary>("cancelAnalysis", { params: { id } }),
-    retryAnalysis: (id: AnalysisId) => call<AnalysisSummary>("retryAnalysis", { params: { id } }),
+    cancelAnalysis: (id: AnalysisId, sessionScope: number) =>
+      call<AnalysisSummary>("cancelAnalysis", { sessionScope, params: { id } }),
+    retryAnalysis: (id: AnalysisId, sessionScope: number) =>
+      call<AnalysisSummary>("retryAnalysis", { sessionScope, params: { id } }),
     getCodex: () => call<CredentialStatus>("getCodex"),
-    getCodexLink: () => call<CredentialStatus>("getCodexLink"),
-    linkCodex: () => call<DeviceLink>("linkCodex", { body: { mode: "chatgpt_plan" } }),
-    unlinkCodex: () => call<void>("deleteCodex"),
-    getAssessmentSettings: () => call<AssessmentSettings>("getAssessmentSettings"),
-    setAssessmentSettings: (body: AssessmentSettingsUpdate) =>
-      call<AssessmentSettings>("setAssessmentSettings", { body }),
-    getAssessmentComparison: async (pr: PrRef) => {
+    getCodexLink: (sessionScope: number) => call<CredentialStatus>("getCodexLink", { sessionScope }),
+    linkCodex: (sessionScope: number) =>
+      call<DeviceLink>("linkCodex", { sessionScope, body: { mode: "chatgpt_plan" } }),
+    unlinkCodex: (sessionScope: number) => call<void>("deleteCodex", { sessionScope }),
+    getAssessmentSettings: (sessionScope: number) =>
+      call<AssessmentSettings>("getAssessmentSettings", { sessionScope }),
+    setAssessmentSettings: (body: AssessmentSettingsUpdate, sessionScope: number) =>
+      call<AssessmentSettings>("setAssessmentSettings", { sessionScope, body }),
+    getAssessmentComparison: async (pr: PrRef, sessionScope: number) => {
       try {
-        return await call<AssessmentComparison>("getAssessmentComparison", { params: prParams(pr) });
+        return await call<AssessmentComparison>("getAssessmentComparison", {
+          sessionScope,
+          params: prParams(pr),
+        });
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) return null;
         throw error;
@@ -569,31 +605,40 @@ export function createApiClient(baseUrl = "") {
     },
     getSettings: (sessionScope?: number, signal?: AbortSignal) =>
       call<Settings>("getSettings", { sessionScope, signal }),
-    getGithubWebhook: (signal?: AbortSignal) => optional<GithubWebhook>("getGithubWebhook", { signal }),
-    getRepositoryInstallations: (signal?: AbortSignal) =>
-      optional<RepositoryInstallations>("getRepositoryInstallations", { signal }),
-    getLlmActivity: (signal?: AbortSignal) => optional<LlmActivity>("getLlmActivity", { signal }),
-    getRankingUsage: (signal?: AbortSignal) => optional<RankingUsage>("getRankingUsage", { signal }),
-    resetRankingUsage: () => call<RankingUsage>("resetRankingUsage"),
+    getGithubWebhook: (sessionScope: number, signal?: AbortSignal) =>
+      optional<GithubWebhook>("getGithubWebhook", { sessionScope, signal }),
+    getRepositoryInstallations: (sessionScope: number, signal?: AbortSignal) =>
+      optional<RepositoryInstallations>("getRepositoryInstallations", { sessionScope, signal }),
+    getLlmActivity: (sessionScope: number, signal?: AbortSignal) =>
+      optional<LlmActivity>("getLlmActivity", { sessionScope, signal }),
+    getRankingUsage: (sessionScope: number, signal?: AbortSignal) =>
+      optional<RankingUsage>("getRankingUsage", { sessionScope, signal }),
+    resetRankingUsage: (sessionScope: number) => call<RankingUsage>("resetRankingUsage", { sessionScope }),
     setLlm: (body: import("./generated/types").ModelChoice, sessionScope: number) =>
       call<import("./generated/types").LlmSelection>("setLlm", { body, sessionScope }),
     setLlmJobSlots: (slots: number, sessionScope: number) =>
       call<import("./generated/types").LlmJobSlots>("setLlmJobSlots", { body: { slots }, sessionScope }),
-    requestFlow: (id: AnalysisId, flow: string) =>
-      call<AnalysisSummary>("requestFlow", { params: { id, flow } }),
-    setBackgroundAnalysis: (id: AnalysisId, enabled: boolean) =>
-      call<AnalysisSummary>("setBackgroundAnalysis", { params: { id }, body: { enabled } }),
-    pauseAnalysis: (id: AnalysisId) => call<AnalysisSummary>("pauseAnalysis", { params: { id } }),
-    resumeAnalysis: (id: AnalysisId) => call<AnalysisSummary>("resumeAnalysis", { params: { id } }),
+    requestFlow: (id: AnalysisId, flow: string, sessionScope: number) =>
+      call<AnalysisSummary>("requestFlow", { sessionScope, params: { id, flow } }),
+    setBackgroundAnalysis: (id: AnalysisId, enabled: boolean, sessionScope: number) =>
+      call<AnalysisSummary>("setBackgroundAnalysis", { sessionScope, params: { id }, body: { enabled } }),
+    pauseAnalysis: (id: AnalysisId, sessionScope: number) =>
+      call<AnalysisSummary>("pauseAnalysis", { sessionScope, params: { id } }),
+    resumeAnalysis: (id: AnalysisId, sessionScope: number) =>
+      call<AnalysisSummary>("resumeAnalysis", { sessionScope, params: { id } }),
     setLanguage: (body: SetLanguageRequest, sessionScope: number) =>
       call<void>("setLanguage", { body, sessionScope }),
-    setControlledOwners: (body: SetControlledOwnersRequest) =>
-      call<import("./generated/types").ControlledOwners>("setControlledOwners", { body }),
-    getRepoSettings: (repo: RepoRef) =>
-      call<RepoSettings>("getRepoSettings", { params: { owner: repo.owner, name: repo.name } }),
-    getDashboardSettings: () => call<DashboardSettingsView>("getDashboardSettings"),
-    setDashboardSettings: (body: DashboardSettings, section?: DashboardSettingsSection) =>
-      call<DashboardSettingsView>("setDashboardSettings", { body, query: section && { section } }),
+    setControlledOwners: (body: SetControlledOwnersRequest, sessionScope: number) =>
+      call<import("./generated/types").ControlledOwners>("setControlledOwners", { sessionScope, body }),
+    getRepoSettings: (repo: RepoRef, sessionScope: number) =>
+      call<RepoSettings>("getRepoSettings", { sessionScope, params: { owner: repo.owner, name: repo.name } }),
+    getDashboardSettings: (sessionScope: number) =>
+      call<DashboardSettingsView>("getDashboardSettings", { sessionScope }),
+    setDashboardSettings: (
+      body: DashboardSettings,
+      section: DashboardSettingsSection,
+      sessionScope: number,
+    ) => call<DashboardSettingsView>("setDashboardSettings", { sessionScope, body, query: { section } }),
     setAskEffort: (reasoning_effort: ReasoningEffort, sessionScope: number) =>
       call<import("./generated/types").LlmSelection>("setAskEffort", {
         body: { reasoning_effort },
@@ -604,14 +649,18 @@ export function createApiClient(baseUrl = "") {
         body: { reasoning_effort },
         sessionScope,
       }),
-    listAccessTokens: () => call<AccessToken[]>("listAccessTokens"),
+    listAccessTokens: (sessionScope: number) => call<AccessToken[]>("listAccessTokens", { sessionScope }),
     /** The only call whose answer carries a token secret (ADR-019); callers must not cache or store it. */
-    createAccessToken: (body: CreateAccessToken) => call<CreatedAccessToken>("createAccessToken", { body }),
-    revokeAccessToken: (id: string) => call<void>("revokeAccessToken", { params: { id } }),
+    createAccessToken: (body: CreateAccessToken, sessionScope: number) =>
+      call<CreatedAccessToken>("createAccessToken", { sessionScope, body }),
+    revokeAccessToken: (id: string, sessionScope: number) =>
+      call<void>("revokeAccessToken", { sessionScope, params: { id } }),
     /** Opens the analysis event stream (docs/contracts/sse-events.md); returns a function that closes it. */
-    subscribeAnalysis(id: AnalysisId, handlers: AnalysisStreamHandlers): () => void {
+    subscribeAnalysis(id: AnalysisId, scope: number, handlers: AnalysisStreamHandlers): () => void {
+      const path = streamPath("analysisEvents", scope, { id });
       return openEventStream<AnalysisEvent>(
-        baseUrl + routePath("analysisEvents", { id }),
+        path,
+        () => scope === sessionScope,
         ["analysis", "question", "heartbeat"] satisfies AnalysisEvent["event"][],
         handlers.onEvent,
         handlers.onError,
@@ -651,7 +700,8 @@ export function createApiClient(baseUrl = "") {
         sessionScope,
         query: localize ? { localize: "true" } : undefined,
       }),
-    getDashboardRefresh: (id: RefreshId) => call<RefreshStatus>("getDashboardRefresh", { params: { id } }),
+    getDashboardRefresh: (id: RefreshId, sessionScope: number) =>
+      call<RefreshStatus>("getDashboardRefresh", { sessionScope, params: { id } }),
     cancelDashboardRefresh: (id: RefreshId, sessionScope: number) =>
       call<RefreshStatus>("cancelDashboardRefresh", { params: { id }, sessionScope }),
     rankDashboardRefresh: (id: RefreshId, sessionScope: number) =>
@@ -662,67 +712,91 @@ export function createApiClient(baseUrl = "") {
       call<PrPage>("getPrPage", { params: prParams(pr), sessionScope }),
     getComments: (pr: PrRef, sessionScope: number) =>
       call<CommentsOverview>("getComments", { params: prParams(pr), sessionScope }),
-    getGithubThread: async (pr: PrRef, thread: string) => {
+    getGithubThread: async (pr: PrRef, thread: string, sessionScope: number) => {
       // Dot segments are normalised by the browser to a different, stateful Comments endpoint.
       if (!thread || thread === "." || thread === "..")
         throw new ApiError(404, "not_found", "This GitHub thread was not found on this pull request.");
-      return call<GithubThreadDetail>("getGithubThread", { params: { ...prParams(pr), thread } });
+      return call<GithubThreadDetail>("getGithubThread", {
+        params: { ...prParams(pr), thread },
+        sessionScope,
+      });
     },
-    visitComments: (pr: PrRef) => optional<void>("visitComments", { params: prParams(pr) }),
-    startCommentAssessment: (pr: PrRef, signal?: AbortSignal) =>
-      call("startCommentAssessment", { params: prParams(pr), signal }, true, (response) =>
+    visitComments: (pr: PrRef, sessionScope: number) =>
+      optional<void>("visitComments", { params: prParams(pr), sessionScope }),
+    startCommentAssessment: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
+      call("startCommentAssessment", { params: prParams(pr), sessionScope, signal }, true, (response) =>
         response.status === 204 ? "skipped" : "queued",
       ),
-    readComments: (pr: PrRef) => call<void>("readComments", { params: prParams(pr) }),
-    listCommentItems: (pr: PrRef, query: ItemsQuery = { state: null, kind: null }) =>
-      call<CommentItem[]>("listCommentItems", { params: prParams(pr), query: definedParams(query) }),
-    getCommentContext: (pr: PrRef, no: number, query: ContextQuery = { from: null, to: null }) =>
-      call<CodeContext>("getCommentContext", { params: itemParams(pr, no), query: definedParams(query) }),
-    assessComment: (pr: PrRef, no: number) => call<void>("assessComment", { params: itemParams(pr, no) }),
-    decideComment: (pr: PrRef, no: number, body: DecideRequest) =>
-      call<Decision>("decideComment", { params: itemParams(pr, no), body }),
-    undoCommentDecision: (pr: PrRef, no: number, body: ItemActionRequest) =>
-      call<CommentItem>("undoCommentDecision", { params: itemParams(pr, no), body }),
-    reopenCommentItem: (pr: PrRef, no: number, body: ItemActionRequest) =>
-      call<CommentItem>("reopenCommentItem", { params: itemParams(pr, no), body }),
-    skipCommentItem: (pr: PrRef, no: number, body: ItemActionRequest) =>
-      call<void>("skipCommentItem", { params: itemParams(pr, no), body }),
-    markCommentGate: (pr: PrRef, no: number, body: GateMarkRequest) =>
-      call<CommentItem>("markCommentGate", { params: itemParams(pr, no), body }),
+    readComments: (pr: PrRef, sessionScope: number) =>
+      call<void>("readComments", { params: prParams(pr), sessionScope }),
+    listCommentItems: (pr: PrRef, query: ItemsQuery = { state: null, kind: null }, sessionScope: number) =>
+      call<CommentItem[]>("listCommentItems", {
+        params: prParams(pr),
+        query: definedParams(query),
+        sessionScope,
+      }),
+    getCommentContext: (
+      pr: PrRef,
+      no: number,
+      query: ContextQuery = { from: null, to: null },
+      sessionScope: number,
+    ) =>
+      call<CodeContext>("getCommentContext", {
+        sessionScope,
+        params: itemParams(pr, no),
+        query: definedParams(query),
+      }),
+    assessComment: (pr: PrRef, no: number, sessionScope: number) =>
+      call<void>("assessComment", { params: itemParams(pr, no), sessionScope }),
+    decideComment: (pr: PrRef, no: number, body: DecideRequest, sessionScope: number) =>
+      call<Decision>("decideComment", { sessionScope, params: itemParams(pr, no), body }),
+    undoCommentDecision: (pr: PrRef, no: number, body: ItemActionRequest, sessionScope: number) =>
+      call<CommentItem>("undoCommentDecision", { sessionScope, params: itemParams(pr, no), body }),
+    reopenCommentItem: (pr: PrRef, no: number, body: ItemActionRequest, sessionScope: number) =>
+      call<CommentItem>("reopenCommentItem", { sessionScope, params: itemParams(pr, no), body }),
+    skipCommentItem: (pr: PrRef, no: number, body: ItemActionRequest, sessionScope: number) =>
+      call<void>("skipCommentItem", { sessionScope, params: itemParams(pr, no), body }),
+    markCommentGate: (pr: PrRef, no: number, body: GateMarkRequest, sessionScope: number) =>
+      call<CommentItem>("markCommentGate", { sessionScope, params: itemParams(pr, no), body }),
     /** Asks about a review-comment item; with an analysis of the head its Ask session answers, else a question pass. */
     askPrQuestion: (pr: PrRef, body: AnchoredAskRequest, sessionScope: number) =>
       call<AskQuestion>("askPrQuestion", { params: prParams(pr), body, sessionScope }),
     /** The reader's own questions about the PR's review-comment items, oldest first. */
     listPrQuestions: (pr: PrRef, sessionScope: number, signal?: AbortSignal) =>
       call<AskQuestion[]>("listPrQuestions", { params: prParams(pr), sessionScope, signal }),
-    decideCommentBatch: (pr: PrRef, body: DecisionBatchRequest) =>
-      call<Decision[]>("decideCommentBatch", { params: prParams(pr), body }),
+    decideCommentBatch: (pr: PrRef, body: DecisionBatchRequest, sessionScope: number) =>
+      call<Decision[]>("decideCommentBatch", { sessionScope, params: prParams(pr), body }),
     /** The effects the server plans for the rows, with the reply texts it would post; nothing is stored (RC16). */
-    previewCommentEffects: (pr: PrRef, body: EffectsPreviewRequest) =>
-      call<EffectsPreview[]>("previewCommentEffects", { params: prParams(pr), body }),
+    previewCommentEffects: (pr: PrRef, body: EffectsPreviewRequest, sessionScope: number) =>
+      call<EffectsPreview[]>("previewCommentEffects", { sessionScope, params: prParams(pr), body }),
     /** The server's "Decide the rest per recommendation" list and the items it leaves out (RC17). */
-    getDecideRest: (pr: PrRef) => call<DecideRest>("getDecideRest", { params: prParams(pr) }),
-    getCommentLog: (pr: PrRef) => call<CommentLog>("getCommentLog", { params: prParams(pr) }),
-    listMarkedItems: (cursor: string | null) =>
-      call<MarkedItems>("listMarkedItems", { query: definedParams({ cursor }) }),
-    listCarryOvers: (query: CarryOverQuery) =>
-      call<CarryOverPage>("listCarryOvers", { query: definedParams(query) }),
+    getDecideRest: (pr: PrRef, sessionScope: number) =>
+      call<DecideRest>("getDecideRest", { sessionScope, params: prParams(pr) }),
+    getCommentLog: (pr: PrRef, sessionScope: number) =>
+      call<CommentLog>("getCommentLog", { sessionScope, params: prParams(pr) }),
+    listMarkedItems: (cursor: string | null, sessionScope: number) =>
+      call<MarkedItems>("listMarkedItems", { sessionScope, query: definedParams({ cursor }) }),
+    listCarryOvers: (query: CarryOverQuery, sessionScope: number) =>
+      call<CarryOverPage>("listCarryOvers", { sessionScope, query: definedParams(query) }),
     watchPr: (pr: PrRef, sessionScope: number) =>
       call<void>("watchPr", { params: prParams(pr), sessionScope }),
     unwatchPr: (pr: PrRef, sessionScope: number) =>
       call<void>("unwatchPr", { params: prParams(pr), sessionScope }),
     listWatches: (sessionScope: number) => call<WatchList>("listWatches", { sessionScope }),
-    getNotificationSettings: () => call<NotificationSettings>("getNotificationSettings"),
-    putNotificationChannel: (kind: ChannelKind, body: PutChannelRequest) =>
-      call<NotificationChannel>("putNotificationChannel", { params: { kind }, body }),
-    deleteNotificationChannel: (kind: ChannelKind) =>
-      call<void>("deleteNotificationChannel", { params: { kind } }),
-    testNotificationChannel: (kind: ChannelKind) =>
-      call<ChannelTestResult>("testNotificationChannel", { params: { kind } }),
+    getNotificationSettings: (sessionScope: number) =>
+      call<NotificationSettings>("getNotificationSettings", { sessionScope }),
+    putNotificationChannel: (kind: ChannelKind, body: PutChannelRequest, sessionScope: number) =>
+      call<NotificationChannel>("putNotificationChannel", { sessionScope, params: { kind }, body }),
+    deleteNotificationChannel: (kind: ChannelKind, sessionScope: number) =>
+      call<void>("deleteNotificationChannel", { sessionScope, params: { kind } }),
+    testNotificationChannel: (kind: ChannelKind, sessionScope: number) =>
+      call<ChannelTestResult>("testNotificationChannel", { sessionScope, params: { kind } }),
     /** Opens the per-user event stream (RW3); returns a function that closes it. */
-    subscribeUserEvents(handlers: UserEventHandlers): () => void {
+    subscribeUserEvents(scope: number, handlers: UserEventHandlers): () => void {
+      const path = streamPath("userEvents", scope);
       return openEventStream<UserStreamEvent>(
-        baseUrl + routePath("userEvents"),
+        path,
+        () => scope === sessionScope,
         USER_STREAM_NAMES,
         (event) => {
           if (event.event === "user_event") handlers.onEvent(event.user_event);
@@ -733,9 +807,11 @@ export function createApiClient(baseUrl = "") {
       );
     },
     /** Opens a refresh's event stream; returns a function that closes it. */
-    subscribeDashboardRefresh(id: RefreshId, handlers: DashboardStreamHandlers): () => void {
+    subscribeDashboardRefresh(id: RefreshId, scope: number, handlers: DashboardStreamHandlers): () => void {
+      const path = streamPath("dashboardRefreshEvents", scope, { id });
       return openEventStream<DashboardEvent>(
-        baseUrl + routePath("dashboardRefreshEvents", { id }),
+        path,
+        () => scope === sessionScope,
         ["refresh", "heartbeat"] satisfies DashboardEvent["event"][],
         handlers.onEvent,
         handlers.onError,

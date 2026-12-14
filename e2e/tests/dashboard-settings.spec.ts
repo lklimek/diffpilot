@@ -277,9 +277,10 @@ test("a second user sees none of the first user's dashboard, refreshes, events o
     expect(summary.snapshot).toBeNull();
     const items = (await (await bob.request.get("/api/v1/dashboard/items")).json()) as { items: unknown[] };
     expect(items.items).toEqual([]);
+    const reader = (await bob.request.get("/api/v1/me")).headers()["x-stream-reader"];
     for (const path of [
       `/api/v1/dashboard/refreshes/${refresh.id}`,
-      `/api/v1/dashboard/refreshes/${refresh.id}/events`,
+      `/api/v1/dashboard/refreshes/${refresh.id}/events?reader=${reader}`,
     ]) {
       expect([path, (await bob.request.get(path)).status()]).toEqual([path, 404]);
     }

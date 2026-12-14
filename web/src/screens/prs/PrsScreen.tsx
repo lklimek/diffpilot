@@ -117,7 +117,7 @@ function History({
 }) {
   const client = useQueryClient();
   const watches = useWatches(scope);
-  const quota = useAssessmentSettings().data?.quota;
+  const quota = useAssessmentSettings(scope).data?.quota;
   const history = useInfiniteQuery({
     queryKey: ["pr-history", scope],
     initialPageParam: null as string | null,

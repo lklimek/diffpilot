@@ -29,11 +29,11 @@ import { StatusMessage } from "../../components/status/StatusMessage";
 import { LLM_USAGE_SECTION } from "../shell/paths";
 import { useShellSlots } from "../shell/ShellRoute";
 
-export function AccountPage() {
+export function AccountPage({ scope }: { scope: number }) {
   const user = useMe().data?.user;
   const { signOut } = useShellSlots();
-  const tokens = useAccessTokens();
-  const tokenActions = useAccessTokenActions();
+  const tokens = useAccessTokens(scope);
+  const tokenActions = useAccessTokenActions(scope);
   return (
     <>
       {user && (
@@ -61,15 +61,21 @@ export function AccountPage() {
   );
 }
 
-export function LlmPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
+export function LlmPage({
+  onDirtyChange,
+  scope,
+}: {
+  scope: number;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
   const client = useQueryClient();
   const settings = useSettings();
   const dashboard = useDashboardSettings();
-  const assessment = useAssessmentSettings();
+  const assessment = useAssessmentSettings(scope);
   const now = new Date(useNow());
-  const codex = useCodexAccount(now.getTime());
+  const codex = useCodexAccount(now.getTime(), scope);
   const codexError = codex.link.error ?? codex.unlink.error ?? codex.status.error;
-  const ranking = useQuery(rankingUsageQuery);
+  const ranking = useQuery(rankingUsageQuery(scope));
   const setLlm = useSetLlm();
   const setAskEffort = useSetAskEffort();
   const setJudgeEffort = useSetJudgeEffort();
@@ -91,9 +97,9 @@ export function LlmPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => 
           rankingError={ranking.isError ? errorText(ranking.error) : undefined}
           rankingZone={dashboard.data?.settings.time_zone ?? undefined}
           onReset={async () => {
-            const usage = await api.resetRankingUsage();
-            await client.cancelQueries({ queryKey: rankingUsageQuery.queryKey });
-            client.setQueryData(rankingUsageQuery.queryKey, usage);
+            const usage = await api.resetRankingUsage(scope);
+            await client.cancelQueries({ queryKey: rankingUsageQuery(scope).queryKey });
+            client.setQueryData(rankingUsageQuery(scope).queryKey, usage);
           }}
           quota={assessment.data?.quota}
           quotaError={assessment.isError ? errorText(assessment.error) : undefined}
@@ -137,10 +143,16 @@ export function LlmPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => 
   );
 }
 
-export function MemcanPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
+export function MemcanPage({
+  onDirtyChange,
+  scope,
+}: {
+  scope: number;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
   const settings = useSettings();
   const dashboard = useDashboardSettings();
-  const save = useSaveDashboardSettings("memcan");
+  const save = useSaveDashboardSettings("memcan", scope);
   return (
     <>
       <Section title="MemCan status">

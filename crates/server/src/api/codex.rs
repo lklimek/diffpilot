@@ -2,7 +2,7 @@
 
 use super::{error::ApiFailure, settings::SettingsApiError};
 use crate::{
-    auth::{Session, SessionCsrf},
+    auth::{ScopedReadSession, Session, SessionCsrf},
     state::AppState,
 };
 use axum::{
@@ -85,7 +85,10 @@ async fn enrich(state: &AppState, session: &Session, status: &mut CredentialStat
     Ok(())
 }
 
-async fn status(State(state): State<AppState>, session: Session) -> Result<Json<CredentialStatus>> {
+async fn status(
+    State(state): State<AppState>,
+    ScopedReadSession(session): ScopedReadSession,
+) -> Result<Json<CredentialStatus>> {
     let _guard = lock(&UserId(session.user_id.clone())).await;
     let mut status = sync(&state, &session).await?;
     enrich(&state, &session, &mut status).await?;
@@ -94,7 +97,7 @@ async fn status(State(state): State<AppState>, session: Session) -> Result<Json<
 
 async fn link_status(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> Result<Json<CredentialStatus>> {
     let _guard = lock(&UserId(session.user_id.clone())).await;
     // Admission follows usable credentials even while an old usable link is being replaced.

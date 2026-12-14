@@ -41,7 +41,10 @@ describe("api client", () => {
       }),
     );
     const api = createApiClient(BASE);
-    await api.resolvePr({ url: "https://github.com/acme/node-client/pull/482" });
+    await api.resolvePr(
+      { url: "https://github.com/acme/node-client/pull/482" },
+      (await api.getBrowserSession()).sessionScope,
+    );
     expect(header).toBe("tok-1");
   });
 
@@ -58,7 +61,10 @@ describe("api client", () => {
         return new HttpResponse(null, { status: 204 });
       }),
     );
-    await expect(createApiClient(BASE).deleteFeedback("a1", "fb 1")).resolves.toBeUndefined();
+    const api = createApiClient(BASE);
+    await expect(
+      api.deleteFeedback("a1", "fb 1", (await api.getBrowserSession()).sessionScope),
+    ).resolves.toBeUndefined();
     expect(seen).toEqual({ method: "DELETE", path: "/api/v1/analyses/a1/feedback/fb%201", csrf: "tok-1" });
   });
 
@@ -77,10 +83,11 @@ describe("api client", () => {
     );
     const api = createApiClient(BASE);
     const pr = { repo: { owner: "acme", name: "node-client" }, number: 482 };
-    await api.getCommentContext(pr, 14);
-    await api.undoCommentDecision(pr, 14, { item_revision: 3 });
-    await api.reopenCommentItem(pr, 15, { item_revision: 1 });
-    await api.markCommentGate(pr, 16, { gate: "G-FUNDS", marked: true, item_revision: 2 });
+    const { sessionScope } = await api.getBrowserSession();
+    await api.getCommentContext(pr, 14, undefined, sessionScope);
+    await api.undoCommentDecision(pr, 14, { item_revision: 3 }, sessionScope);
+    await api.reopenCommentItem(pr, 15, { item_revision: 1 }, sessionScope);
+    await api.markCommentGate(pr, 16, { gate: "G-FUNDS", marked: true, item_revision: 2 }, sessionScope);
     expect(paths.map((path) => path.replace("/api/v1/prs/acme/node-client/482/comments/items/", ""))).toEqual(
       ["C14/context", "C14/undo", "C15/reopen", "C16/gates"],
     );
@@ -100,8 +107,9 @@ describe("api client", () => {
     );
     const api = createApiClient(BASE);
     const pr = { repo: { owner: "acme", name: "node-client" }, number: 482 };
-    await expect(api.readComments(pr)).resolves.toBeUndefined();
-    await expect(api.assessComment(pr, 14)).resolves.toBeUndefined();
+    const { sessionScope } = await api.getBrowserSession();
+    await expect(api.readComments(pr, sessionScope)).resolves.toBeUndefined();
+    await expect(api.assessComment(pr, 14, sessionScope)).resolves.toBeUndefined();
   });
 
   it("does not send the CSRF header on GET routes", async () => {
@@ -118,24 +126,28 @@ describe("api client", () => {
 
   it("refreshes the CSRF token once when the server rejects it", async () => {
     const seen: (string | null)[] = [];
-    let token = "old";
+    const token = "same-session";
     server.use(
       http.get(`${BASE}/api/v1/me`, () => HttpResponse.json({ user: null, csrf_token: token })),
       http.post(`${BASE}/api/v1/analyses`, ({ request }) => {
         seen.push(request.headers.get("X-CSRF-Token"));
-        if (request.headers.get("X-CSRF-Token") !== "new") {
-          token = "new";
+        if (seen.length === 1) {
           return HttpResponse.json({ code: "csrf_rejected", message: "Reload the page." }, { status: 403 });
         }
         return HttpResponse.json({ id: "a1" }, { status: 201 });
       }),
     );
-    const result = await createApiClient(BASE).createAnalysis({
-      pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
-      head_sha: "0".repeat(40),
-    });
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    const result = await api.createAnalysis(
+      {
+        pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
+        head_sha: "0".repeat(40),
+      },
+      sessionScope,
+    );
     expect(result.id).toBe("a1");
-    expect(seen).toEqual(["old", "new"]);
+    expect(seen).toEqual([token, token]);
   });
 
   it.each([
@@ -181,7 +193,41 @@ describe("api client", () => {
     },
   );
 
-  it("rejects every stale dashboard action before sending when the new session is already known", async () => {
+  it("retires the submitting reader before retrying private feedback", async () => {
+    let actor = "first";
+    const seen: (string | null)[] = [];
+    let release!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sending = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    server.use(
+      http.get(`${BASE}/api/v1/me`, () => HttpResponse.json({ user: { login: actor }, csrf_token: actor })),
+      http.post(`${BASE}/api/v1/analyses/a1/feedback`, async ({ request }) => {
+        seen.push(request.headers.get("X-CSRF-Token"));
+        started();
+        await pending;
+        return HttpResponse.json({ code: "csrf_rejected", message: "Reload." }, { status: 403 });
+      }),
+    );
+    const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
+    const writing = api.postFeedback(
+      "a1",
+      { target: { target: "step", step_id: "s1" }, value: "correct", note: "fixture" },
+      sessionScope,
+    );
+    await sending;
+    actor = "second";
+    release();
+    await expect(writing).rejects.toMatchObject({ code: "csrf_rejected" });
+    expect(seen).toEqual(["first"]);
+  });
+
+  it("rejects stale dashboard and PR actions before sending when the new session is already known", async () => {
     const api = createApiClient(BASE);
     server.use(me("alice"));
     const { sessionScope } = await api.getBrowserSession();
@@ -197,6 +243,21 @@ describe("api client", () => {
     const pr = { repo: { owner: "acme", name: "shared" }, number: 42 };
     const key = "acme~shared~pr~42";
     for (const send of [
+      () => api.resolvePr({ url: "https://github.com/acme/shared/pull/42" }, sessionScope),
+      () => api.createAnalysis({ pr, head_sha: "0".repeat(40) }, sessionScope),
+      () => api.readComments(pr, sessionScope),
+      () => api.visitComments(pr, sessionScope),
+      () => api.listCommentItems(pr, undefined, sessionScope),
+      () => api.startCommentAssessment(pr, sessionScope),
+      () => api.assessComment(pr, 1, sessionScope),
+      () => api.undoCommentDecision(pr, 1, { item_revision: 1 }, sessionScope),
+      () => api.reopenCommentItem(pr, 1, { item_revision: 1 }, sessionScope),
+      () => api.skipCommentItem(pr, 1, { item_revision: 1 }, sessionScope),
+      () => api.markCommentGate(pr, 1, { gate: "G-FUNDS", marked: true, item_revision: 1 }, sessionScope),
+      () => api.pauseAnalysis("analysis", sessionScope),
+      () => api.resumeAnalysis("analysis", sessionScope),
+      () => api.setBackgroundAnalysis("analysis", false, sessionScope),
+      () => api.linkCodex(sessionScope),
       () => api.snoozeDashboardItem(key, 3, sessionScope),
       () => api.wakeDashboardItem(key, sessionScope),
       () => api.watchPr(pr, sessionScope),
@@ -343,12 +404,18 @@ describe("api client", () => {
   it("passes query parameters of range routes", async () => {
     let url = "";
     server.use(
+      me("fixture"),
       http.get(`${BASE}/api/v1/analyses/:id/lines`, ({ request }) => {
         url = request.url;
         return HttpResponse.json({});
       }),
     );
-    await createApiClient(BASE).getLines("a1", { path: "src/a b.rs", side: "head", from: 3, to: 9 });
+    const api = createApiClient(BASE);
+    await api.getLines(
+      "a1",
+      { path: "src/a b.rs", side: "head", from: 3, to: 9 },
+      (await api.getBrowserSession()).sessionScope,
+    );
     const query = new URL(url).searchParams;
     expect([query.get("path"), query.get("side"), query.get("from"), query.get("to")]).toEqual([
       "src/a b.rs",
@@ -418,8 +485,9 @@ describe("api client", () => {
 
     it("retries an idempotent GET once after the Retry-After delay", async () => {
       const busy = busyThen(1, "1", () => HttpResponse.json({ ticked_steps: [], last_viewed: null }));
-      server.use(http.get(`${BASE}/api/v1/analyses/:id/review-state`, busy.respond));
-      await expect(createApiClient(BASE).getReviewState("a1")).resolves.toEqual({
+      server.use(me("fixture"), http.get(`${BASE}/api/v1/analyses/:id/review-state`, busy.respond));
+      const api = createApiClient(BASE);
+      await expect(api.getReviewState("a1", (await api.getBrowserSession()).sessionScope)).resolves.toEqual({
         ticked_steps: [],
         last_viewed: null,
       });
@@ -437,8 +505,9 @@ describe("api client", () => {
         http.delete(`${BASE}/api/v1/analyses/:id/feedback/:feedback_id`, del.respond),
       );
       const api = createApiClient(BASE);
-      await api.putReviewState("a1", { ticked_steps: [], last_viewed: null });
-      await api.deleteFeedback("a1", "fb-1");
+      const { sessionScope } = await api.getBrowserSession();
+      await api.putReviewState("a1", { ticked_steps: [], last_viewed: null }, sessionScope);
+      await api.deleteFeedback("a1", "fb-1", sessionScope);
       expect(put.calls).toHaveLength(2);
       expect(del.calls).toHaveLength(2);
     });
@@ -456,8 +525,12 @@ describe("api client", () => {
     it("never retries a POST and shows the server's sentence", async () => {
       const busy = busyThen(1, "0", () => HttpResponse.json({}));
       server.use(me("tok-1"), http.post(`${BASE}/api/v1/pr/resolve`, busy.respond));
-      const error = await createApiClient(BASE)
-        .resolvePr({ url: "https://github.com/acme/node-client/pull/482" })
+      const api = createApiClient(BASE);
+      const error = await api
+        .resolvePr(
+          { url: "https://github.com/acme/node-client/pull/482" },
+          (await api.getBrowserSession()).sessionScope,
+        )
         .catch((e: unknown) => e);
       expect(error).toBeInstanceOf(ApiError);
       expect(error).toMatchObject({ status: 503, code: "unavailable", message: BUSY });

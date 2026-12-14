@@ -31,7 +31,8 @@ describe("msw handlers from fixtures/pr-482", () => {
   it("keeps an individual's mark when the primary is marked and undone", async () => {
     setScenario("comments-v14");
     const api = createApiClient(BASE);
-    const items = await api.listCommentItems(PR);
+    const { sessionScope } = await api.getBrowserSession();
+    const items = await api.listCommentItems(PR, undefined, sessionScope);
     const request = (no: number, reason: string | null): DecideRequest => ({
       kind: "not_a_review_point",
       reason,
@@ -42,13 +43,18 @@ describe("msw handlers from fixtures/pr-482", () => {
       reply_text: null,
       comment: null,
     });
-    const individual = await api.decideComment(PR, 30, request(30, null));
-    await api.decideComment(PR, 14, request(14, "Fixture only."));
-    const marked = await api.listCommentItems(PR);
+    const individual = await api.decideComment(PR, 30, request(30, null), sessionScope);
+    await api.decideComment(PR, 14, request(14, "Fixture only."), sessionScope);
+    const marked = await api.listCommentItems(PR, undefined, sessionScope);
     expect(marked.find((item) => item.no === 31)?.not_a_review_point?.follows).toBe(14);
-    await api.undoCommentDecision(PR, 14, { item_revision: marked.find((item) => item.no === 14)!.revision });
+    await api.undoCommentDecision(
+      PR,
+      14,
+      { item_revision: marked.find((item) => item.no === 14)!.revision },
+      sessionScope,
+    );
 
-    const log = await api.getCommentLog(PR);
+    const log = await api.getCommentLog(PR, sessionScope);
     expect(log.marks?.filter((mark) => mark.item_no === 30)).toEqual([
       expect.objectContaining({ id: individual.id, undone_at: null }),
     ]);
@@ -81,22 +87,31 @@ describe("msw handlers from fixtures/pr-482", () => {
 
   it("remove one feedback value of the analysis; an unknown id is not_found", async () => {
     const api = createApiClient(BASE);
-    const created = await api.postFeedback(ID, {
-      target: { target: "step", step_id: "f1.5" },
-      value: "wrong",
-      note: null,
-    });
-    await api.postFeedback(ID, {
-      target: { target: "step", step_id: "f1.5" },
-      value: "irrelevant",
-      note: null,
-    });
-    await api.deleteFeedback(ID, created.id);
-    const left = (await api.listFeedback(ID)).filter(
+    const { sessionScope } = await api.getBrowserSession();
+    const created = await api.postFeedback(
+      ID,
+      {
+        target: { target: "step", step_id: "f1.5" },
+        value: "wrong",
+        note: null,
+      },
+      sessionScope,
+    );
+    await api.postFeedback(
+      ID,
+      {
+        target: { target: "step", step_id: "f1.5" },
+        value: "irrelevant",
+        note: null,
+      },
+      sessionScope,
+    );
+    await api.deleteFeedback(ID, created.id, sessionScope);
+    const left = (await api.listFeedback(ID, sessionScope)).filter(
       (f) => JSON.stringify(f.target) === '{"target":"step","step_id":"f1.5"}',
     );
     expect(left.map((f) => f.value)).toEqual(["irrelevant"]);
-    await expect(api.deleteFeedback(ID, created.id)).rejects.toMatchObject({
+    await expect(api.deleteFeedback(ID, created.id, sessionScope)).rejects.toMatchObject({
       status: 404,
       code: "not_found",
     });
@@ -111,13 +126,19 @@ describe("msw handlers from fixtures/pr-482", () => {
       setScenario(name);
       vi.useFakeTimers({ toFake: ["Date"] });
       const api = createApiClient(BASE);
-      const created = await api.postFeedback(ID, {
-        target: { target: "step", step_id: "f1.5" },
-        value: "correct",
-        note: null,
-      });
+      const { sessionScope } = await api.getBrowserSession();
+      const created = await api.postFeedback(
+        ID,
+        {
+          target: { target: "step", step_id: "f1.5" },
+          value: "correct",
+          note: null,
+        },
+        sessionScope,
+      );
       expect(created.memory).toBe("pending");
-      const memoryOf = async () => (await api.listFeedback(ID)).find((f) => f.id === created.id)!.memory;
+      const memoryOf = async () =>
+        (await api.listFeedback(ID, sessionScope)).find((f) => f.id === created.id)!.memory;
       expect(await memoryOf()).toBe("pending");
       vi.setSystemTime(Date.now() + MEMCAN_SYNC_MS);
       expect(await memoryOf()).toBe(outcome);
@@ -152,12 +173,19 @@ describe("msw handlers from fixtures/pr-482", () => {
 
   it("answer the slice flow: resolve, create, tour", async () => {
     const api = createApiClient(BASE);
-    const resolved = await api.resolvePr({ url: "https://github.com/acme/node-client/pull/482" });
+    const { sessionScope } = await api.getBrowserSession();
+    const resolved = await api.resolvePr(
+      { url: "https://github.com/acme/node-client/pull/482" },
+      sessionScope,
+    );
     expect(resolved.analysis).toBeNull();
-    const created = await api.createAnalysis({
-      pr: { repo: resolved.pr.repo, number: 482 },
-      head_sha: resolved.pr.head_sha,
-    });
+    const created = await api.createAnalysis(
+      {
+        pr: { repo: resolved.pr.repo, number: 482 },
+        head_sha: resolved.pr.head_sha,
+      },
+      sessionScope,
+    );
     expect(created.state).toEqual({ state: "planning" });
     setLiveState({ state: "finished", total: 5 });
     const tour = await api.getTour(created.id);
@@ -173,10 +201,17 @@ describe("msw handlers from fixtures/pr-482", () => {
   it("serve the selected fixture state", async () => {
     setFixtureState("resume");
     const api = createApiClient(BASE);
-    expect((await api.getReviewState(ID)).ticked_steps).toEqual(["f2.1"]);
-    expect((await api.resolvePr({ url: "https://github.com/acme/node-client/pull/482" })).analysis?.id).toBe(
-      ID,
+    expect((await api.getReviewState(ID, (await api.getBrowserSession()).sessionScope)).ticked_steps).toEqual(
+      ["f2.1"],
     );
+    expect(
+      (
+        await api.resolvePr(
+          { url: "https://github.com/acme/node-client/pull/482" },
+          (await api.getBrowserSession()).sessionScope,
+        )
+      ).analysis?.id,
+    ).toBe(ID);
   });
 
   it("answer not_found for another analysis id", async () => {
@@ -188,12 +223,17 @@ describe("msw handlers from fixtures/pr-482", () => {
   });
 
   it("slice lines to the requested range with the gutter facts inside it", async () => {
-    const lines = await createApiClient(BASE).getLines(ID, {
-      path: "src/rpc/client.rs",
-      side: "head",
-      from: 88,
-      to: 96,
-    });
+    const api = createApiClient(BASE);
+    const lines = await api.getLines(
+      ID,
+      {
+        path: "src/rpc/client.rs",
+        side: "head",
+        from: 88,
+        to: 96,
+      },
+      (await api.getBrowserSession()).sessionScope,
+    );
     expect(lines).toMatchObject({ from: 88, to: 96, total_lines: 224 });
     expect(lines.lines).toHaveLength(9);
     expect(lines.lines[0]).toContain("impl RpcClient");
@@ -202,20 +242,26 @@ describe("msw handlers from fixtures/pr-482", () => {
   });
 
   it("clamp the end of a range to the file", async () => {
-    const lines = await createApiClient(BASE).getLines(ID, {
-      path: "src/rpc/client.rs",
-      side: "head",
-      from: 220,
-      to: 400,
-    });
+    const api = createApiClient(BASE);
+    const lines = await api.getLines(
+      ID,
+      {
+        path: "src/rpc/client.rs",
+        side: "head",
+        from: 220,
+        to: 400,
+      },
+      (await api.getBrowserSession()).sessionScope,
+    );
     expect(lines.to).toBe(224);
     expect(lines.lines).toHaveLength(5);
   });
 
   it("reject ranges over 2000 lines, inverted ranges and unknown files", async () => {
     const api = createApiClient(BASE);
+    const { sessionScope } = await api.getBrowserSession();
     const ask = (from: number, to: number, path = "src/rpc/client.rs") =>
-      api.getLines(ID, { path, side: "head", from, to }).catch((e: unknown) => e);
+      api.getLines(ID, { path, side: "head", from, to }, sessionScope).catch((e: unknown) => e);
     expect(await ask(1, 2001)).toMatchObject({ status: 400, code: "range_too_large" });
     expect(await ask(9, 3)).toMatchObject({ status: 400, code: "invalid_request" });
     expect(await ask(1, 5, "src/nope.rs")).toMatchObject({ status: 404, code: "not_found" });
@@ -258,7 +304,8 @@ const states = (events: AnalysisEvent[]) =>
 describe("msw handlers of the screens", () => {
   it("resolve: not a PR URL, private repository, unknown PR", async () => {
     const api = createApiClient(BASE);
-    const ask = (url: string) => api.resolvePr({ url }).catch((e: unknown) => e);
+    const { sessionScope } = await api.getBrowserSession();
+    const ask = (url: string) => api.resolvePr({ url }, sessionScope).catch((e: unknown) => e);
     expect(await ask("https://github.com/acme/node-client/issues/5")).toMatchObject({
       status: 400,
       code: "not_a_pr_url",
@@ -276,16 +323,19 @@ describe("msw handlers of the screens", () => {
   it("resolve follows the scenario (head moved, no App)", async () => {
     const api = createApiClient(BASE);
     setScenario("head-moved");
-    const moved = await api.resolvePr({ url: PR_URL });
+    const { sessionScope } = await api.getBrowserSession();
+    const moved = await api.resolvePr({ url: PR_URL }, sessionScope);
     expect(moved).toMatchObject({ head_moved: true, pr: { head_sha: MOVED_HEAD } });
     expect(moved.analysis?.pr.head_sha).not.toBe(MOVED_HEAD);
     setScenario("no-app");
-    expect((await api.resolvePr({ url: PR_URL })).commenting_available).toBe(false);
+    expect((await api.resolvePr({ url: PR_URL }, sessionScope)).commenting_available).toBe(false);
   });
 
   it("me: nobody signed in in scenario signed-out", async () => {
     setScenario("signed-out");
     expect(await createApiClient(BASE).getMe()).toEqual({ user: null, csrf_token: null });
+    const response = await fetch(BASE + "/api/v1/me");
+    expect(response.headers.has("X-Stream-Reader")).toBe(false);
   });
 
   it(
@@ -293,10 +343,13 @@ describe("msw handlers of the screens", () => {
     async () => {
       setFixtureState("resume");
       const api = createApiClient(BASE);
-      await api.createAnalysis({
-        pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
-        head_sha: "x",
-      });
+      await api.createAnalysis(
+        {
+          pr: { repo: { owner: "acme", name: "node-client" }, number: 482 },
+          head_sha: "x",
+        },
+        (await api.getBrowserSession()).sessionScope,
+      );
       const stream = await openEvents();
       const events = await stream.take(9);
       stream.close();
@@ -324,11 +377,15 @@ describe("msw handlers of the screens", () => {
   it("a pinned scenario state does not run; cancel and retry change it and reach the stream", async () => {
     setScenario("failed");
     const api = createApiClient(BASE);
-    expect((await api.getAnalysis(ID)).state).toMatchObject({ state: "failed", flow: { id: "f3" } });
+    const { sessionScope } = await api.getBrowserSession();
+    expect((await api.getAnalysis(ID, sessionScope)).state).toMatchObject({
+      state: "failed",
+      flow: { id: "f3" },
+    });
     const stream = await openEvents();
     const snapshot = await stream.take(1);
-    expect((await api.retryAnalysis(ID)).state).toEqual({ state: "planning" });
-    await api.cancelAnalysis(ID);
+    expect((await api.retryAnalysis(ID, sessionScope)).state).toEqual({ state: "planning" });
+    await api.cancelAnalysis(ID, sessionScope);
     const events = [...snapshot, ...(await stream.take(2))];
     stream.close();
     expect(states(events)).toEqual([
@@ -336,7 +393,7 @@ describe("msw handlers of the screens", () => {
       { state: "planning" },
       { state: "cancelled" },
     ]);
-    expect(await api.retryAnalysis(ID).catch((e: unknown) => e)).toMatchObject({
+    expect(await api.retryAnalysis(ID, sessionScope).catch((e: unknown) => e)).toMatchObject({
       status: 409,
       code: "conflict",
     });
@@ -351,53 +408,69 @@ describe("msw handlers of the screens", () => {
     const { sessionScope } = await api.getBrowserSession();
     await api.setLanguage({ language: "pl" }, sessionScope);
     expect((await api.getSettings()).language).toBe("pl");
-    expect((await api.getRepoSettings({ owner: "acme", name: "node-client" })).rules.length).toBeGreaterThan(
-      0,
-    );
     expect(
-      await api.getRepoSettings({ owner: "acme", name: "other" }).catch((e: unknown) => e),
+      (await api.getRepoSettings({ owner: "acme", name: "node-client" }, sessionScope)).rules.length,
+    ).toBeGreaterThan(0);
+    expect(
+      await api.getRepoSettings({ owner: "acme", name: "other" }, sessionScope).catch((e: unknown) => e),
     ).toMatchObject({ status: 404, code: "not_found" });
   });
 
   it("files (R12): every PR file with hunks; Viewed (R13) is set once GitHub confirmed and kept", async () => {
     const api = createApiClient(BASE);
-    const files = await api.getFiles(ID);
+    const { sessionScope } = await api.getBrowserSession();
+    const files = await api.getFiles(ID, sessionScope);
     expect(files.viewed_status).toBe("checked");
     expect(files.files.map((f) => f.path)).toContain("src/rpc/client.rs");
     expect(files.files.find((f) => f.path === "src/rpc/client.rs")?.viewed).toBe("unviewed");
-    await api.setFileViewed(ID, { path: "src/rpc/client.rs", viewed: true });
-    expect((await api.getFiles(ID)).files.find((f) => f.path === "src/rpc/client.rs")?.viewed).toBe("viewed");
+    await api.setFileViewed(ID, { path: "src/rpc/client.rs", viewed: true }, sessionScope);
     expect(
-      await api.setFileViewed(ID, { path: "src/nope.rs", viewed: true }).catch((e: unknown) => e),
+      (await api.getFiles(ID, sessionScope)).files.find((f) => f.path === "src/rpc/client.rs")?.viewed,
+    ).toBe("viewed");
+    expect(
+      await api
+        .setFileViewed(ID, { path: "src/nope.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
     setScenario("viewed-refused");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 422, code: "github_refused" });
     setScenario("viewed-busy");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 409, code: "conflict" });
     setScenario("viewed-signed-out");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({ status: 401, code: "unauthenticated" });
     setScenario("viewed-head-unread");
     expect(
-      await api.setFileViewed(ID, { path: "src/lib.rs", viewed: true }).catch((e: unknown) => e),
+      await api
+        .setFileViewed(ID, { path: "src/lib.rs", viewed: true }, sessionScope)
+        .catch((e: unknown) => e),
     ).toMatchObject({
       status: 502,
       code: "github_unavailable",
       message:
         "Could not read the pull request from GitHub, so nothing was sent. Your mark is unchanged; try again.",
     });
-    expect((await api.getFiles(ID)).files.find((f) => f.path === "src/lib.rs")?.viewed).toBe("unviewed");
+    expect((await api.getFiles(ID, sessionScope)).files.find((f) => f.path === "src/lib.rs")?.viewed).toBe(
+      "unviewed",
+    );
   });
 
   it("files of a lazy tour: lines of a flow not analysed yet belong to that flow", async () => {
     setScenario("lazy-flows");
     const api = createApiClient(BASE);
-    const config = (await api.getFiles(ID)).files.find((f) => f.path === "src/config.rs")!;
+    const { sessionScope } = await api.getBrowserSession();
+    const config = (await api.getFiles(ID, sessionScope)).files.find((f) => f.path === "src/config.rs")!;
     expect(config.hunks[0]!.parts.map((p) => p.owner)).toContainEqual({ kind: "flow", flow_id: "f2" });
   });
 

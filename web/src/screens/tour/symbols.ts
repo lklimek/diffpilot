@@ -47,12 +47,17 @@ export function symbolLinks(
 }
 
 /** A cold modified click reserves its tab during the browser gesture. */
-export async function lookupDefinition(open: boolean | undefined, fetch: () => Promise<SymbolResult>) {
+export async function lookupDefinition(
+  open: boolean | undefined,
+  fetch: () => Promise<SymbolResult>,
+  checkSession: (navigating: boolean) => void | Promise<void>,
+) {
   const tab = open ? window.open("about:blank", "_blank") : null;
   if (tab) tab.opener = null;
   try {
     const result = await fetch();
     const href = result.precise && result.candidates.length === 1 && result.candidates[0]?.href;
+    await checkSession(Boolean(tab && href));
     if (tab) {
       if (href) tab.location.replace(href);
       else tab.close();

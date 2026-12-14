@@ -33,7 +33,7 @@ export function PrScreen() {
   const progressId = params.analysisId ?? legacyProgressId;
   usePrTabSubject(pr);
   const login = me.data?.user?.login ?? null;
-  const check = useResolvePr(prGithubUrl(pr), login !== null);
+  const check = useResolvePr(prGithubUrl(pr), scope);
   const warningId = useId();
   const sizeWarning = check.data?.size_warning ?? undefined;
   const sizeWarningId = sizeWarning ? warningId : undefined;
@@ -81,7 +81,7 @@ export function PrScreen() {
               <Link to={MY_WORK_PATH}>My work</Link>
             </>
           )}
-          {data && (
+          {data && scope !== undefined && (
             <>
               <div className="flex flex-wrap items-start gap-3">
                 <div className="min-w-0 flex-1">
@@ -111,7 +111,7 @@ export function PrScreen() {
                   now={now}
                   itemId={display}
                   busy={read.isPending}
-                  onRead={() => read.mutate()}
+                  onRead={() => read.mutate(scope)}
                 />
               </div>
               {read.isError && <StatusMessage kind="error">{errorText(read.error)}</StatusMessage>}
@@ -130,7 +130,8 @@ export function PrScreen() {
                   className="rounded-lg border border-border bg-surface px-4 pb-3.5"
                 >
                   <PrReviewPanel
-                    key={display}
+                    key={`${display}:${scope}`}
+                    scope={scope}
                     check={check}
                     pr={pr}
                     language={me.data?.user?.language}

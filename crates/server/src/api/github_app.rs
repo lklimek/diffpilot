@@ -9,7 +9,7 @@ use contracts::time::Timestamp;
 use db::error::DbError;
 
 use super::error::ApiFailure;
-use crate::auth::Session;
+use crate::auth::ScopedReadSession;
 use crate::dashboard::installations;
 use crate::state::AppState;
 
@@ -25,7 +25,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 async fn read(
     State(state): State<AppState>,
-    _: Session,
+    _: ScopedReadSession,
 ) -> Result<Json<GithubWebhook>, ApiFailure<DbError>> {
     let (last_delivery_at, dropped_deliveries) = state
         .webhook_metrics
@@ -46,7 +46,7 @@ async fn read(
 
 async fn repository_installations(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> Result<Json<RepositoryInstallations>, ApiFailure<DbError>> {
     let repositories = installations::for_tenant(&state, &session.tenant_id).await?;
     Ok(Json(RepositoryInstallations { repositories }))

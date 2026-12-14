@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { FakeEventSource } from "../__tests__/fake-event-source";
 import { seedFor } from "../mocks/fixtures";
 import type { AnalysisSummary, AskQuestion, MeResponse, Tour } from "./generated/types";
+import { api } from "./client";
 import { QUESTIONS_POLL_MS } from "./questionHistory";
 import { ANALYSIS_RECONNECT_MS, useAskInChat, useQuestionEvents, useQuestions, useTour } from "./queries";
 
@@ -26,7 +27,11 @@ let listed: () => Promise<AskQuestion[]> = async () => [];
 let asked: () => Promise<AskQuestion> = async () => q("new", "pending");
 let lists = 0;
 const server = setupServer(
-  http.get("/api/v1/me", () => HttpResponse.json(seedFor("default", "me") as MeResponse)),
+  http.get("/api/v1/me", () =>
+    HttpResponse.json(seedFor("default", "me") as MeResponse, {
+      headers: { "X-Stream-Reader": "fixture-stream" },
+    }),
+  ),
   http.get(`/api/v1/analyses/${ID}/questions`, async () => {
     lists += 1;
     return HttpResponse.json(await listed());
@@ -160,6 +165,7 @@ describe("question stream", () => {
   it("stops reconnecting after unmount", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { unmount } = setup();
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
     act(() => FakeEventSource.latest().fail());
     unmount();
     await act(() => vi.advanceTimersByTimeAsync(ANALYSIS_RECONNECT_MS * 2));
@@ -173,7 +179,10 @@ it("refreshes Tour usage from the existing Ask event stream", async () => {
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
   const tour = seedFor("default", "tour");
-  client.setQueryData(["tour", ID], tour);
+  const session = await api.getBrowserSession();
+  client.setQueryData(["me"], session);
+  const key = ["tour", ID, session.sessionScope];
+  client.setQueryData(key, tour);
   renderHook(() => useQuestionEvents(ID), { wrapper });
   const usage = {
     input_tokens: 100,
@@ -188,7 +197,7 @@ it("refreshes Tour usage from the existing Ask event stream", async () => {
       summary: { ...(seedFor("default", "analysis") as AnalysisSummary), usage },
     }),
   );
-  expect(client.getQueryData<{ analysis: { usage: unknown } }>(["tour", ID])?.analysis.usage).toEqual(usage);
+  expect(client.getQueryData<{ analysis: { usage: unknown } }>(key)?.analysis.usage).toEqual(usage);
 });
 
 it("stops showing partial results when Cancel removes review availability", async () => {

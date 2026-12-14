@@ -2,7 +2,7 @@ import { useRef, useState, type ComponentProps } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { ApiError, errorText } from "../../api/client";
 import type { LineRange, Step, StepFacts } from "../../api/generated/types";
-import { linesQuery, useLines } from "../../api/queries";
+import { linesQuery, useLines, useRevisionScope } from "../../api/queries";
 import { inApp } from "../../components/inApp";
 import { CONTEXT_ACTION, ContextFold } from "../../components/code-view/ContextFold";
 import { Tooltip } from "../../components/tooltip/Tooltip";
@@ -51,11 +51,13 @@ function useContextBatches(
 ) {
   const [count, setCount] = useState(0);
   const expand = useRef<HTMLButtonElement>(null);
+  const scope = useRevisionScope(analysisId);
   const make = (i: number) => batch(direction, edge, limit, i);
-  const ranges = enabled ? Array.from({ length: count }, (_, i) => make(i)).filter(present) : [];
+  const ranges =
+    enabled && scope !== undefined ? Array.from({ length: count }, (_, i) => make(i)).filter(present) : [];
   const results = useQueries({
     queries: ranges.map((range) =>
-      linesQuery(analysisId, { path: file, side, from: range.start_line, to: range.end_line }),
+      linesQuery(analysisId, { path: file, side, from: range.start_line, to: range.end_line }, scope),
     ),
   });
   const rows = results.flatMap((q) => (q.data ? [{ lines: q.data, kind: "expanded" as const }] : []));

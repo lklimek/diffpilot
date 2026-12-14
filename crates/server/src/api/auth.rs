@@ -339,7 +339,7 @@ async fn me(
         user: None,
         csrf_token: None,
     };
-    let body = match session {
+    let body = match &session {
         None => signed_out,
         Some(session) => match state.db.users().get(&session.user_id).await {
             Ok(user) => MeResponse {
@@ -355,5 +355,47 @@ async fn me(
             Err(error) => return Err(error.into()),
         },
     };
-    Ok(([(CACHE_CONTROL, "no-store")], Json(body)).into_response())
+    let reader = session
+        .as_ref()
+        .filter(|_| body.csrf_token.is_some())
+        .map(Session::stream_reader);
+    let response = ([(CACHE_CONTROL, "no-store")], Json(body));
+    Ok(match reader {
+        Some(reader) => ([("x-stream-reader", reader)], response).into_response(),
+        None => response.into_response(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::extract::FromRequestParts;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+
+    use super::*;
+    use crate::state::tests::test_state;
+    use crate::test_support::other_user_cookie;
+
+    #[tokio::test]
+    async fn me_omits_stream_reader_when_the_session_user_is_gone() {
+        let state = test_state().await;
+        let cookie = other_user_cookie(&state).await;
+        let (mut parts, ()) = Request::get("/api/v1/me")
+            .header("cookie", cookie)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let mut session = Session::from_request_parts(&mut parts, &state)
+            .await
+            .unwrap();
+        // Model a user disappearing between session extraction and the handler's profile lookup.
+        session.user_id = "missing".into();
+        let response = me(State(state), Some(session)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, serde_json::json!({"user": null, "csrf_token": null}));
+        assert!(!parts.headers.contains_key("x-stream-reader"));
+    }
 }

@@ -1,7 +1,7 @@
 import { errorText } from "../../api/client";
 import { useEffect, useState } from "react";
 import { Link, Navigate, useBlocker, useLocation } from "react-router";
-import { useMe } from "../../api/queries";
+import { useReviewSession } from "../../api/queries";
 import { UnsavedChangesPrompt } from "../../components/dashboard/settings-dashboard/UnsavedChangesPrompt";
 import { SettingsHelpOrigin, settingsGuideHref } from "../../components/settings/helpOrigin";
 import { SignInCard } from "../../components/sign-in/SignInCard";
@@ -39,12 +39,14 @@ const PAGES = {
   repositories: RepositoriesPage,
   "review-loop": ReviewLoopPage,
   memcan: MemcanPage,
-} satisfies Record<SettingsPage, React.ComponentType<{ onDirtyChange: (dirty: boolean) => void }>>;
+} satisfies Record<
+  SettingsPage,
+  React.ComponentType<{ scope: number; onDirtyChange: (dirty: boolean) => void }>
+>;
 
 /** Settings page frame and the leave guard shared by editable sections. */
 export function SettingsScreen({ page }: { page: SettingsPage }) {
-  const me = useMe();
-  const user = me.data?.user;
+  const { me, reader } = useReviewSession();
   const { signOut } = useShellSlots();
   const [dirty, setDirty] = useState(false);
   const blocker = useBlocker(
@@ -74,10 +76,15 @@ export function SettingsScreen({ page }: { page: SettingsPage }) {
       )}
       {me.isPending && <StatusMessage kind="loading">Loading…</StatusMessage>}
       {me.isError && <StatusMessage kind="error">{errorText(me.error)}</StatusMessage>}
-      {me.isSuccess && !user && <SignInCard loginHref="/auth/github/login" />}
-      {user && (
+      {me.isSuccess && !me.data.user && (
+        <>
+          {signOut.everywhere && signOut.error && <p role="alert">Not signed out: {signOut.error}</p>}
+          <SignInCard loginHref="/auth/github/login" />
+        </>
+      )}
+      {reader && (
         <SettingsHelpOrigin value={origin}>
-          <Page onDirtyChange={setDirty} />
+          <Page key={reader.sessionScope} scope={reader.sessionScope} onDirtyChange={setDirty} />
         </SettingsHelpOrigin>
       )}
     </div>

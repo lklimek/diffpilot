@@ -21,6 +21,7 @@ RUN --mount=type=cache,id=diffpilot-npm,target=/root/.npm npm ci --prefix /src/n
 COPY web/ ./
 # The type check reads the recorded dashboard and GitHub data imported by the browser mocks.
 COPY fixtures/dashboard/api /src/fixtures/dashboard/api
+COPY fixtures/pr-482/api-seed/default/me.json /src/fixtures/pr-482/api-seed/default/me.json
 COPY fixtures/pr-482/github/graphql/review-threads.json /src/fixtures/pr-482/github/graphql/review-threads.json
 # The type check also reads the API schemas the settings help test imports.
 COPY schemas/api /src/schemas/api

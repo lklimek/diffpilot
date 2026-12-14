@@ -752,7 +752,9 @@ impl World {
             .method(method)
             .uri(uri)
             .header("cookie", cookie);
-        if method != "GET" && !extra.iter().any(|(name, _)| *name == "x-csrf-token") {
+        if (method != "GET" || uri.ends_with("/events"))
+            && !extra.iter().any(|(name, _)| *name == "x-csrf-token")
+        {
             request = request.header("x-csrf-token", "csrf");
         }
         for (name, value) in extra {
@@ -2060,6 +2062,7 @@ async fn sse_sends_the_status_then_each_change_until_finished() {
     let running = w.start_held().await;
     let request = Request::builder()
         .uri(path(running.id, "/events"))
+        .header("x-csrf-token", "csrf")
         .header("cookie", ALICE)
         .body(Body::empty())
         .expect("request");
@@ -2170,6 +2173,7 @@ async fn dashboard_of_another_user_is_never_served() {
 async fn statuses_until_ended(w: &World, cookie: &str, id: RefreshId) -> Vec<RefreshStatus> {
     let request = Request::builder()
         .uri(path(id, "/events"))
+        .header("x-csrf-token", "csrf")
         .header("cookie", cookie)
         .body(Body::empty())
         .expect("request");

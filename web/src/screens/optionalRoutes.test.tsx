@@ -49,7 +49,7 @@ it.each([
     try {
       renderRoute(page, client);
       await waitFor(() => {
-        const data = client.getQueryData(route === "listMyPrs" ? [...key, api.currentSessionScope()] : key);
+        const data = client.getQueryData([...key, api.currentSessionScope()]);
         if (missing === null) expect(data).toBeNull();
         else expect(data).toMatchObject(missing);
       });

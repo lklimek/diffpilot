@@ -8,6 +8,7 @@ import type {
   AnchoredAskRequest,
   AskQuestion,
   CreateAccessToken,
+  CreateAnalysisRequest,
   CreateCommentRequest,
   DashboardSettings,
   DashboardSettingsSection,
@@ -49,8 +50,14 @@ export const useMyAnalyses = (enabled: boolean, limit: number, scope: number) =>
   });
 
 /** The review-ready analysis's tour, including pending flow placeholders. */
-export const useTour = (id: AnalysisId, enabled = true) =>
-  useQuery({ queryKey: ["tour", id], queryFn: () => api.getTour(id), enabled });
+export const useTour = (id: AnalysisId, enabled = true) => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["tour", id, scope],
+    queryFn: scope === undefined ? skipToken : () => api.getTour(id, scope),
+    enabled,
+  });
+};
 
 /** Pinned manual review code, scoped to the current browser session. */
 export interface ManualCodeRevision {
@@ -71,8 +78,8 @@ export function useLineAnnotationWork(
   file: string | null = null,
 ) {
   const client = useQueryClient();
-  const me = useMe();
-  const scope = me.data?.user ? me.data.sessionScope : undefined;
+  const { me, reader } = useReviewSession();
+  const scope = reader?.sessionScope;
   const language = me.data?.user?.language;
   const prefix = [
     "line-annotations",
@@ -134,12 +141,15 @@ function refreshManualFilesOnMoved<T>(client: QueryClient, id: ManualCodeRevisio
   });
 }
 
+/** All source ranges a single rendered review can use for display or comment context. */
+export const linesKey = (id: CodeRevision, scope: number | undefined) => ["lines", id, scope] as const;
+
 /** The query of a range's lines, shared by `useLines` and one-off reads of the same cache entry. */
-export const linesQuery = (id: CodeRevision, query: RangeQuery) => ({
-  queryKey: ["lines", id, query],
+export const linesQuery = (id: CodeRevision, query: RangeQuery, scope: number | undefined) => ({
+  queryKey: [...linesKey(id, scope), query],
   queryFn: ({ client }: { client: QueryClient }) =>
     typeof id === "string"
-      ? api.getLines(id, query)
+      ? api.getLines(id, query, api.requireSessionScope(scope))
       : refreshManualFilesOnMoved(
           client,
           id,
@@ -149,24 +159,28 @@ export const linesQuery = (id: CodeRevision, query: RangeQuery) => ({
 });
 
 /** Lines of a range; disabled while `query` is undefined. */
-export const useLines = (id: CodeRevision, query: RangeQuery | undefined) =>
-  useQuery({ ...linesQuery(id, query!), enabled: query !== undefined });
+export const useLines = (id: CodeRevision, query: RangeQuery | undefined) => {
+  const scope = useRevisionScope(id);
+  return useQuery({ ...linesQuery(id, query!, scope), enabled: scope !== undefined && query !== undefined });
+};
 
 /** Classic diff of a range; disabled while `query` is undefined. */
-export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) =>
-  useQuery({
-    queryKey: ["diff", id, query],
+export const useDiff = (id: CodeRevision, query: RangeQuery | undefined) => {
+  const scope = useRevisionScope(id);
+  return useQuery({
+    queryKey: ["diff", id, query, scope],
     queryFn: ({ client }) =>
       typeof id === "string"
-        ? api.getDiff(id, query!)
+        ? api.getDiff(id, query!, api.requireSessionScope(scope))
         : refreshManualFilesOnMoved(
             client,
             id,
             api.getPrFileDiff(id.pr, { ...query!, ...id.revision }, id.sessionScope),
           ),
-    enabled: query !== undefined,
+    enabled: scope !== undefined && query !== undefined,
     staleTime: Infinity,
   });
+};
 
 /** The private reader, including session changes learned by a CSRF retry outside the me query. */
 export function useReviewSession() {
@@ -228,25 +242,37 @@ export const useAskInChat = (id: AnalysisId, pr?: PrRef) => {
 };
 
 /** The PR's files with their hunks and the user's GitHub Viewed marks; read again when the tab regains focus. */
-export const useFiles = (id: AnalysisId, enabled = true) =>
-  useQuery({ queryKey: ["files", id], queryFn: () => api.getFiles(id), refetchOnWindowFocus: true, enabled });
+export const useFiles = (id: AnalysisId, enabled = true) => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["files", id, scope],
+    queryFn: scope === undefined ? skipToken : () => api.getFiles(id, scope),
+    refetchOnWindowFocus: true,
+    enabled,
+  });
+};
 
 /** The Cargo map of the head commit with conversion facts and crate notes (ADR-021). */
-export const useDependencies = (id: AnalysisId) =>
-  useQuery({ queryKey: ["dependencies", id], queryFn: () => api.getDependencies(id) });
+export const useDependencies = (id: AnalysisId) => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["dependencies", id, scope],
+    queryFn: scope === undefined ? skipToken : () => api.getDependencies(id, scope),
+  });
+};
 
 /**
  * Marks or unmarks a file as viewed on GitHub. Nothing changes before GitHub confirmed; then the cached mark is
  * set and the list read again.
  */
-export const useSetFileViewed = (id: AnalysisId) => {
+export const useSetFileViewed = (id: AnalysisId, scope: number | undefined) => {
   const client = useQueryClient();
   return useMutation({
     mutationFn: ({ path, viewed }: { path: string; viewed: boolean }) =>
-      api.setFileViewed(id, { path, viewed }),
+      api.setFileViewed(id, { path, viewed }, api.requireSessionScope(scope)),
     onSuccess: (_, { path, viewed }) => {
       client.setQueryData<FilesResponse>(
-        ["files", id],
+        ["files", id, scope],
         (files) =>
           files && {
             ...files,
@@ -255,7 +281,7 @@ export const useSetFileViewed = (id: AnalysisId) => {
             ),
           },
       );
-      return client.invalidateQueries({ queryKey: ["files", id] });
+      return client.invalidateQueries({ queryKey: ["files", id, scope] });
     },
   });
 };
@@ -278,7 +304,8 @@ export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
       if (active && scope === api.currentSessionScope())
         await client.refetchQueries(filter, { cancelRefetch: false });
     };
-    const close = followAnalysisEvents(id, {
+    if (scope === undefined) return;
+    const close = followAnalysisEvents(id, scope, {
       onEvent: (event) => {
         setLost(false);
         if (
@@ -287,14 +314,14 @@ export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
           event.summary.review_ready !== undefined
         ) {
           // A flow accepted meanwhile changes who explains the lines of the Files view too.
-          void client.invalidateQueries({ queryKey: ["tour", id] });
-          void client.invalidateQueries({ queryKey: ["files", id] });
+          void client.invalidateQueries({ queryKey: ["tour", id, scope] });
+          void client.invalidateQueries({ queryKey: ["files", id, scope] });
         }
-        // Native EventSource reconnects with the current cookie and cannot carry our scope header.
+        // Re-read private history to merge a concurrent submission with the stream update.
         if (event.event === "question") void refresh();
         if (event.event === "analysis" && event.summary.id === id && event.summary.usage !== undefined) {
           client.setQueryData<Tour>(
-            ["tour", id],
+            ["tour", id, scope],
             (tour) =>
               tour && {
                 ...tour,
@@ -312,7 +339,7 @@ export function useQuestionEvents(id: AnalysisId): { lost: boolean } {
       onClosed: () => {
         setLost(true);
         return refresh()
-          .then(() => client.refetchQueries({ queryKey: ["tour", id] }))
+          .then(() => client.refetchQueries({ queryKey: ["tour", id, scope] }))
           .catch(() => {});
       },
     });
@@ -338,35 +365,36 @@ function feedbackPollInterval(entries: readonly Feedback[] | undefined): number 
 }
 
 /** Stored feedback of the analysis (user values and `missed_by_llm`). */
-export const useFeedback = (id: AnalysisId) =>
-  useQuery({
-    queryKey: ["feedback", id],
-    queryFn: () => api.listFeedback(id),
+export const useFeedback = (id: AnalysisId) => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["feedback", id, scope],
+    queryFn: scope === undefined ? skipToken : () => api.listFeedback(id, scope),
     // MemCan writes run after the response and failed ones are retried by the server: read again until written.
     refetchInterval: (query) => feedbackPollInterval(query.state.data),
     // Paused while the tab is hidden; a returning tab reads again on focus.
     refetchIntervalInBackground: false,
   });
-
-/** Stores a feedback value; the list is read again (the server merges values per target). */
-export const usePostFeedback = (id: AnalysisId) => {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: (request: FeedbackRequest) => api.postFeedback(id, request),
-    onSuccess: () => client.invalidateQueries({ queryKey: ["feedback", id] }),
-  });
 };
 
-/** Removes a stored feedback value; the list is read again. */
-export const useDeleteFeedback = (id: AnalysisId) => {
+/** Feedback writes and their invalidations use the session that rendered the Inspector. */
+export function useFeedbackActions(id: AnalysisId, scope: number | undefined) {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: (feedbackId: FeedbackId) => api.deleteFeedback(id, feedbackId),
-    onSuccess: () => client.invalidateQueries({ queryKey: ["feedback", id] }),
-  });
-};
+  const refresh = () => client.invalidateQueries({ queryKey: ["feedback", id, scope], exact: true });
+  return {
+    post: async (request: FeedbackRequest) => {
+      const entry = await api.postFeedback(id, request, api.requireSessionScope(scope));
+      await refresh();
+      return entry;
+    },
+    remove: async (feedbackId: FeedbackId) => {
+      await api.deleteFeedback(id, feedbackId, api.requireSessionScope(scope));
+      await refresh();
+    },
+  };
+}
 
-function usePendingReviewScope(id: CodeRevision) {
+export function useRevisionScope(id: CodeRevision) {
   const scope = useReviewSession().reader?.sessionScope;
   return typeof id === "string" || id.sessionScope === scope ? scope : undefined;
 }
@@ -376,7 +404,7 @@ const pendingReviewKey = (id: CodeRevision, scope: number | undefined) =>
 
 /** The user's GitHub pending review of the PR. */
 export const usePendingReview = (id: CodeRevision) => {
-  const scope = usePendingReviewScope(id);
+  const scope = useRevisionScope(id);
   return useQuery({
     queryKey: pendingReviewKey(id, scope),
     queryFn:
@@ -392,7 +420,7 @@ export const usePendingReview = (id: CodeRevision) => {
 /** Comment writes into the pending review; each refreshes the review, a new comment also the feedback. */
 export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) => void) => {
   const client = useQueryClient();
-  const scope = usePendingReviewScope(id);
+  const scope = useRevisionScope(id);
   const key = pendingReviewKey(id, scope);
   const session = () => api.requireSessionScope(scope);
   const refresh = () => client.invalidateQueries({ queryKey: key });
@@ -415,7 +443,7 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
         comments: [...r.comments.filter((c) => c.id !== response.comment.id), response.comment],
       }));
       if (response.missed_by_llm_recorded && api.currentSessionScope() === scope)
-        void client.invalidateQueries({ queryKey: ["feedback", id] });
+        void client.invalidateQueries({ queryKey: ["feedback", id, scope] });
       void refresh();
       return response;
     },
@@ -442,11 +470,19 @@ export const useCommentActions = (id: CodeRevision, onError?: (error: unknown) =
 
 /** Resolves a PR URL: the PR now, its latest analysis, head moved, commenting available. */
 export const prCheckKey = (url: string) => ["pr-check", url] as const;
-export const useResolvePr = (url: string, enabled: boolean) =>
-  useQuery({ queryKey: prCheckKey(url), queryFn: () => api.resolvePr({ url }), retry: false, enabled });
+export const useResolvePr = (url: string, scope: number | undefined) =>
+  useQuery({
+    queryKey: [...prCheckKey(url), scope],
+    queryFn: scope === undefined ? skipToken : () => api.resolvePr({ url }, scope),
+    retry: false,
+  });
 
 /** Requests a fresh analysis of a PR at the head the user saw. */
-export const useCreateAnalysis = () => useMutation({ mutationFn: api.createAnalysis });
+export const useCreateAnalysis = () =>
+  useMutation({
+    mutationFn: ({ body, scope }: { body: CreateAnalysisRequest; scope: number }) =>
+      api.createAnalysis(body, scope),
+  });
 
 /** Reading the PR table only observes work requested by reviewers. */
 export function usePrAnalysisWork(pr: PrRef, checkUrl: string) {
@@ -492,12 +528,6 @@ export function usePrAnalysisWork(pr: PrRef, checkUrl: string) {
   return { read, request };
 }
 
-/** Cancels an analysis (partial results are discarded). */
-export const useCancelAnalysis = () => useMutation({ mutationFn: api.cancelAnalysis });
-
-/** Retries a failed analysis; progress arrives on the event stream. */
-export const useRetryAnalysis = () => useMutation({ mutationFn: api.retryAnalysis });
-
 const settingsSessionPrefix = ["settings", "session"] as const;
 const settingsKey = (sessionScope: number | undefined) => [...settingsSessionPrefix, sessionScope];
 
@@ -507,8 +537,8 @@ const sessionRejected = (error: unknown) =>
 /** Settings belong to the browser session that read them. */
 export function useSettings() {
   const client = useQueryClient();
-  const me = useMe();
-  const sessionScope = me.data?.user ? me.data.sessionScope : undefined;
+  const { me, reader } = useReviewSession();
+  const sessionScope = reader?.sessionScope;
   const query = useQuery({
     queryKey: settingsKey(sessionScope),
     queryFn:
@@ -535,16 +565,20 @@ export function useSettings() {
 }
 
 /** Ranking usage shared by My work and the LLM settings. */
-export const rankingUsageQuery = {
-  queryKey: ["settings", "ranking-usage"] as const,
-  queryFn: ({ signal }: { signal: AbortSignal }) => api.getRankingUsage(signal),
-};
+export const rankingUsageQuery = (scope: number | undefined) =>
+  ({
+    queryKey: ["settings", "ranking-usage", scope] as const,
+    queryFn:
+      scope === undefined
+        ? skipToken
+        : ({ signal }: { signal: AbortSignal }) => api.getRankingUsage(scope, signal),
+  }) as const;
 
 /** Read-only settings of one repository; disabled while `repo` is undefined. */
-export const useRepoSettings = (repo: RepoRef | undefined) =>
+export const useRepoSettings = (repo: RepoRef | undefined, scope: number) =>
   useQuery({
-    queryKey: ["repo-settings", repo?.owner, repo?.name],
-    queryFn: () => api.getRepoSettings(repo!),
+    queryKey: ["repo-settings", repo?.owner, repo?.name, scope],
+    queryFn: () => api.getRepoSettings(repo!, scope),
     enabled: repo !== undefined,
   });
 
@@ -610,6 +644,7 @@ export interface FollowHandlers {
  */
 export function followAnalysisEvents(
   id: AnalysisId,
+  scope: number,
   handlers: FollowHandlers,
   silenceMs?: number,
 ): () => void {
@@ -628,8 +663,9 @@ export function followAnalysisEvents(
     }, silenceMs);
   };
   const connect = () => {
+    if (!active || scope !== api.currentSessionScope()) return;
     watch();
-    close = api.subscribeAnalysis(id, {
+    close = api.subscribeAnalysis(id, scope, {
       onEvent: (event) => {
         if (!active) return;
         watch();
@@ -665,20 +701,23 @@ export function followAnalysisEvents(
  * The browser retries dropped connections itself; when it gives up (HTTP error) the analysis is read once:
  * an API error is reported, otherwise a new stream opens after `ANALYSIS_RECONNECT_MS`.
  */
-export function useAnalysisLive(id: AnalysisId): AnalysisLive {
+export function useAnalysisLive(id: AnalysisId, scope: number): AnalysisLive {
   // Tagged with its analysis so a changed `id` never shows the previous analysis's state.
-  const [live, setLive] = useState<AnalysisLive & { id?: AnalysisId }>({ reconnecting: false });
+  const [live, setLive] = useState<AnalysisLive & { id?: AnalysisId; scope?: number }>({
+    reconnecting: false,
+  });
   useEffect(() => {
     let active = true;
     // State kept across an error only when it is this analysis's own.
-    const own = (current: AnalysisLive & { id?: AnalysisId }): Partial<AnalysisLive> =>
-      current.id === id ? current : {};
+    const own = (current: AnalysisLive & { id?: AnalysisId; scope?: number }): Partial<AnalysisLive> =>
+      current.id === id && current.scope === scope ? current : {};
     const arrived = (summary: AnalysisSummary, reconnecting: boolean) => {
       const now = Date.now();
       setLive((current) => ({
         clockOffset: null,
         ...own(current),
         id,
+        scope,
         summary,
         reconnecting,
         lastSignalAt: now,
@@ -686,6 +725,7 @@ export function useAnalysisLive(id: AnalysisId): AnalysisLive {
     };
     const stop = followAnalysisEvents(
       id,
+      scope,
       {
         onEvent: (event) => {
           const now = Date.now();
@@ -697,23 +737,24 @@ export function useAnalysisLive(id: AnalysisId): AnalysisLive {
               clockOffset: null,
               ...own(current),
               id,
+              scope,
               reconnecting: false,
               lastSignalAt: now,
               ...(Number.isNaN(at) ? {} : { clockOffset: now - at }),
             }));
           } else {
             // Any other event (questions, or a type this client does not know) still shows the stream is alive.
-            setLive((current) => ({ ...own(current), id, reconnecting: false, lastSignalAt: now }));
+            setLive((current) => ({ ...own(current), id, scope, reconnecting: false, lastSignalAt: now }));
           }
         },
-        onDrop: () => setLive((current) => ({ ...own(current), id, reconnecting: true })),
+        onDrop: () => setLive((current) => ({ ...own(current), id, scope, reconnecting: true })),
         onClosed: () =>
-          api.getAnalysis(id).then(
+          api.getAnalysis(id, scope).then(
             (summary) => {
               if (active) arrived(summary, true);
             },
             (error: unknown) => {
-              if (active) setLive((current) => ({ ...own(current), id, error, reconnecting: false }));
+              if (active) setLive((current) => ({ ...own(current), id, scope, error, reconnecting: false }));
               throw error;
             },
           ),
@@ -724,8 +765,8 @@ export function useAnalysisLive(id: AnalysisId): AnalysisLive {
       active = false;
       stop();
     };
-  }, [id]);
-  return live.id === id ? live : { reconnecting: false };
+  }, [id, scope]);
+  return live.id === id && live.scope === scope ? live : { reconnecting: false };
 }
 
 function useLlmSetting<Value, Result>(
@@ -750,15 +791,20 @@ const applySelection = (settings: Settings, llm_selection: LlmSelection) => ({ .
 export const useSetLlm = () => useLlmSetting(api.setLlm, applySelection);
 
 /** The user's dashboard settings (R6). */
-export const useDashboardSettings = () =>
-  useQuery({ queryKey: ["dashboard-settings"], queryFn: api.getDashboardSettings });
+export const useDashboardSettings = () => {
+  const scope = useReviewSession().reader?.sessionScope;
+  return useQuery({
+    queryKey: ["dashboard-settings", scope],
+    queryFn: scope === undefined ? skipToken : () => api.getDashboardSettings(scope),
+  });
+};
 
 /** Saves one settings section; the answer replaces the cached view. */
-export function useSaveDashboardSettings(section: DashboardSettingsSection) {
+export function useSaveDashboardSettings(section: DashboardSettingsSection, scope: number) {
   const client = useQueryClient();
   return (settings: DashboardSettings) =>
-    api.setDashboardSettings(settings, section).then((view) => {
-      client.setQueryData(["dashboard-settings"], view);
+    api.setDashboardSettings(settings, section, scope).then((view) => {
+      client.setQueryData(["dashboard-settings", scope], view);
       return view;
     });
 }
@@ -767,10 +813,10 @@ export function useSaveDashboardSettings(section: DashboardSettingsSection) {
 export const useSetAskEffort = () => useLlmSetting(api.setAskEffort, applySelection);
 
 /** Saves the installation-wide controlled owners; Dependencies and Settings read them again. */
-export function useSetControlledOwners() {
+export function useSetControlledOwners(scope: number) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (owners: string[]) => api.setControlledOwners({ owners }),
+    mutationFn: (owners: string[]) => api.setControlledOwners({ owners }, scope),
     onSuccess: () =>
       Promise.all([
         client.invalidateQueries({ queryKey: ["settings"] }),
@@ -787,23 +833,24 @@ export const useSetLlmJobSlots = () =>
   useLlmSetting(api.setLlmJobSlots, (settings, { slots }) => ({ ...settings, llm_job_slots: slots }));
 
 /** The user's access tokens (R8). */
-export const useAccessTokens = () => useQuery({ queryKey: ["access-tokens"], queryFn: api.listAccessTokens });
+export const useAccessTokens = (scope: number) =>
+  useQuery({ queryKey: ["access-tokens", scope], queryFn: () => api.listAccessTokens(scope) });
 
 /**
  * Create and revoke access tokens. Plain calls, no mutation cache: the created secret goes only to the caller
  * (ADR-019) and the list is refetched.
  */
-export function useAccessTokenActions() {
+export function useAccessTokenActions(scope: number) {
   const client = useQueryClient();
-  const refetch = () => client.invalidateQueries({ queryKey: ["access-tokens"] });
+  const refetch = () => client.invalidateQueries({ queryKey: ["access-tokens", scope] });
   return {
     create: async (body: CreateAccessToken) => {
-      const created = await api.createAccessToken(body);
+      const created = await api.createAccessToken(body, scope);
       void refetch();
       return created;
     },
     revoke: async (id: string) => {
-      await api.revokeAccessToken(id);
+      await api.revokeAccessToken(id, scope);
       await refetch();
     },
   };
@@ -811,62 +858,79 @@ export function useAccessTokenActions() {
 
 /** `POST /auth/logout`; `everywhere` also ends the other sessions and revokes the personal access tokens. */
 export const useSignOut = () =>
-  useMutation({ mutationFn: (everywhere: boolean) => api.logout({ everywhere }) });
-
-/** Pause future jobs; the current one finishes. */
-export const usePauseAnalysis = () => useMutation({ mutationFn: api.pauseAnalysis });
-/** Continue a user-paused analysis. */
-export const useResumeAnalysis = () => useMutation({ mutationFn: api.resumeAnalysis });
+  useMutation({
+    mutationFn: ({ everywhere, scope }: { everywhere: boolean; scope: number }) =>
+      api.logout({ everywhere }, scope),
+  });
 
 /** Durable flow demand, background preference, resume and retry from the Tour, each refreshing the tour. */
 /**
  * A flow analysed again loses its ticks (every user), questions and feedback on the server, and its new steps reuse
  * the step ids: forget its ticks here and read feedback and questions again.
  */
-function forgetFlow(client: QueryClient, id: AnalysisId, flow: FlowId): void {
-  reviewStates.forgetFlow(id, flow);
-  void client.invalidateQueries({ queryKey: ["feedback", id] });
-  void client.invalidateQueries({ queryKey: ["questions", id] });
+function forgetFlow(client: QueryClient, id: AnalysisId, flow: FlowId, scope: number | undefined): void {
+  if (scope === undefined || scope !== api.currentSessionScope()) return;
+  reviewStates.forgetFlow(id, scope, flow);
+  void client.invalidateQueries({ queryKey: ["feedback", id, scope] });
+  void client.invalidateQueries({ queryKey: questionsKey(id, scope) });
 }
 
 /** Forgets the flows of `tour` that stop being analysed (analysed again, by anyone) while it is shown. */
-export function useForgetReanalysedFlows(id: AnalysisId, tour: Tour | undefined): void {
+export function useForgetReanalysedFlows(
+  id: AnalysisId,
+  tour: Tour | undefined,
+  scope: number | undefined,
+): void {
   const client = useQueryClient();
-  const analysed = useRef<ReadonlySet<FlowId> | null>(null);
+  const analysed = useRef<{ id: AnalysisId; scope: number | undefined; flows: ReadonlySet<FlowId> } | null>(
+    null,
+  );
   useEffect(() => {
     if (!tour) return;
     const now = new Set(
       tour.flows.filter((f) => !f.analysis_status || f.analysis_status.state === "analysed").map((f) => f.id),
     );
     const before = analysed.current;
-    analysed.current = now;
-    for (const flow of before ?? []) {
-      if (!now.has(flow) && tour.flows.some((f) => f.id === flow)) forgetFlow(client, id, flow);
+    analysed.current = { id, scope, flows: now };
+    if (!before || before.id !== id || before.scope !== scope) return;
+    for (const flow of before.flows) {
+      if (!now.has(flow) && tour.flows.some((f) => f.id === flow)) forgetFlow(client, id, flow, scope);
     }
-  }, [client, id, tour]);
+  }, [client, id, tour, scope]);
 }
 
-export function useFlowWork(id: AnalysisId) {
+export function useFlowWork(id: AnalysisId, scope: number | undefined) {
   const client = useQueryClient();
   const refresh = () =>
     Promise.all([
-      client.invalidateQueries({ queryKey: ["tour", id] }),
-      client.invalidateQueries({ queryKey: ["files", id] }),
+      client.invalidateQueries({ queryKey: ["tour", id, scope] }),
+      client.invalidateQueries({ queryKey: ["files", id, scope] }),
     ]);
   return {
     request: useMutation({
-      mutationFn: (flow: string) => api.requestFlow(id, flow),
+      mutationFn: (flow: string) => api.requestFlow(id, flow, api.requireSessionScope(scope)),
       onSuccess: (_, flow) => {
-        forgetFlow(client, id, flow);
+        forgetFlow(client, id, flow, scope);
         return refresh();
       },
     }),
     background: useMutation({
-      mutationFn: (enabled: boolean) => api.setBackgroundAnalysis(id, enabled),
+      mutationFn: (enabled: boolean) =>
+        api.setBackgroundAnalysis(id, enabled, api.requireSessionScope(scope)),
       onSuccess: refresh,
     }),
-    resume: useMutation({ mutationFn: () => api.resumeAnalysis(id), onSuccess: refresh }),
-    pause: useMutation({ mutationFn: () => api.pauseAnalysis(id), onSuccess: refresh }),
-    retry: useMutation({ mutationFn: () => api.retryAnalysis(id), onSuccess: refresh }),
+    cancel: useMutation({ mutationFn: () => api.cancelAnalysis(id, api.requireSessionScope(scope)) }),
+    resume: useMutation({
+      mutationFn: () => api.resumeAnalysis(id, api.requireSessionScope(scope)),
+      onSuccess: refresh,
+    }),
+    pause: useMutation({
+      mutationFn: () => api.pauseAnalysis(id, api.requireSessionScope(scope)),
+      onSuccess: refresh,
+    }),
+    retry: useMutation({
+      mutationFn: () => api.retryAnalysis(id, api.requireSessionScope(scope)),
+      onSuccess: refresh,
+    }),
   };
 }

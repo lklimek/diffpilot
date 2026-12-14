@@ -23,6 +23,7 @@ import type {
 import {
   useCommentActions,
   useFiles,
+  linesKey,
   linesQuery,
   useFlowWork,
   useReviewSession,
@@ -99,7 +100,7 @@ export function FilesScreen() {
   const { reader } = useReviewSession();
   const tour = useTour(analysisId);
   const files = useFiles(analysisId);
-  const review = useReviewStateStore(analysisId);
+  const review = useReviewStateStore(analysisId, reader?.sessionScope);
   const login = reader?.login ?? null;
   const notFinished = [tour.error, files.error].some(
     (e) => e instanceof ApiError && e.code === "analysis_not_finished",
@@ -141,6 +142,7 @@ export function FilesScreen() {
   return (
     <FilesView
       key={JSON.stringify([analysisId, reader?.sessionScope])}
+      scope={reader?.sessionScope}
       analysisId={analysisId}
       tour={tour.data}
       files={files.data}
@@ -163,6 +165,7 @@ function Shell({ login, children }: { login: string | null; children: ReactNode 
 }
 
 interface FilesViewProps {
+  scope: number | undefined;
   analysisId: AnalysisId;
   tour: Tour;
   files: FilesResponse;
@@ -189,7 +192,7 @@ function subjectLines(
   return { side: l.side, from: l.start_line, to: l.end_line };
 }
 
-function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: FilesViewProps) {
+function FilesView({ scope, analysisId, tour, files, ticked, ticksUnread, login }: FilesViewProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -198,8 +201,8 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
   const askStatus = useAskLineStatuses();
   const pending = usePendingReview(analysisId);
   const comments = useCommentActions(analysisId);
-  const work = useFlowWork(analysisId);
-  const setViewed = useSetFileViewed(analysisId);
+  const work = useFlowWork(analysisId, scope);
+  const setViewed = useSetFileViewed(analysisId, scope);
   const [unresolved, setUnresolved] = useUnresolvedPosts(analysisId, login);
   const drafts = useCommentDrafts(analysisId, login);
   const [layout, setLayoutState] = useState(loadLayout);
@@ -405,7 +408,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
   // A changed line's displayed range in the cache (for `c` without a clicked line).
   const cachedLines = (side: LineSide, line: number): LinesResponse | undefined =>
     queryClient
-      .getQueriesData<LinesResponse>({ queryKey: ["lines", analysisId] })
+      .getQueriesData<LinesResponse>({ queryKey: linesKey(analysisId, scope) })
       .map(([, data]) => data)
       .find(
         (d) =>
@@ -532,7 +535,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
           });
           // The PR moved on, or the mark may have changed: read the list again (head, marks).
           if (code === "pr_head_changed" || code === "github_unavailable")
-            void queryClient.invalidateQueries({ queryKey: ["files", analysisId] });
+            void queryClient.invalidateQueries({ queryKey: ["files", analysisId, scope] });
         },
       },
     );
@@ -749,12 +752,16 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
   // Lines folded away (or of another file) are read first.
   const readLines = (path: string, side: LineSide, start_line: number, end_line: number) =>
     queryClient.fetchQuery(
-      linesQuery(analysisId, {
-        path,
-        side,
-        from: Math.max(start_line, end_line - MAX_RANGE_LINES + 1),
-        to: end_line,
-      }),
+      linesQuery(
+        analysisId,
+        {
+          path,
+          side,
+          from: Math.max(start_line, end_line - MAX_RANGE_LINES + 1),
+          to: end_line,
+        },
+        scope,
+      ),
     );
   const draftOn = (
     path: string,
@@ -767,7 +774,7 @@ function FilesView({ analysisId, tour, files, ticked, ticksUnread, login }: File
   ) => {
     const placed = draftAt(path, side, start_line, end_line, text);
     const draft = (data: LinesResponse) => {
-      if (chat.sessionScope !== undefined && chat.sessionScope !== api.currentSessionScope()) return;
+      if (chat.sessionScope !== api.currentSessionScope()) return;
       placed(data);
       done?.();
     };

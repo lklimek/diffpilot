@@ -10,7 +10,7 @@ use db::error::DbError;
 use jiff::civil::Time;
 
 use super::error::ApiFailure;
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::dashboard::judge::{DAILY_CAP, REFRESH_CAP, capped_count, day_start, ranking_zone};
 use crate::state::AppState;
 
@@ -22,7 +22,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 async fn usage(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> Result<Json<RankingUsage>, ApiFailure<DbError>> {
     Ok(Json(usage_for(&state, &session, false).await?))
 }

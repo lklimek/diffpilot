@@ -15,7 +15,7 @@ use contracts::routes::GET_DIFF;
 use crate::api::analyses::{AnalysisApiError, visible_analysis};
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::api::lines::check_range;
-use crate::auth::Session;
+use crate::auth::ScopedReadSession;
 use crate::pipeline::lines::{self, DiffReadError};
 use crate::state::AppState;
 
@@ -79,7 +79,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn diff(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
     query: Result<Query<RangeQuery>, QueryRejection>,
 ) -> Result<Json<DiffResponse>, ApiFailure<DiffApiError>> {

@@ -20,7 +20,7 @@ import type {
   RelocationRecommendation,
   RiskBand,
 } from "../../api/generated/types";
-import { useDiff, useLines, type CodeRevision } from "../../api/queries";
+import { useDiff, useLines, useRevisionScope, type CodeRevision } from "../../api/queries";
 import { highlight } from "../../app/highlight";
 import { ClassicDiff } from "../../components/code-view/ClassicDiff";
 import { CodeView } from "../../components/code-view/CodeView";
@@ -158,30 +158,38 @@ function useSymbolLookup(
   positionPath?: string,
   positionSide?: LineSide,
 ) {
+  const scope = useRevisionScope(revision);
   return useMemo<SymbolLookup | undefined>(() => {
     const pr = ctx.pr;
-    if (!pr || !positionPath || !positionSide) return;
+    if (scope === undefined || !pr || !positionPath || !positionSide) return;
     const displayed = ctx.files?.find((f) => pathOn(f, positionSide) === positionPath);
     const pathAt = (side: LineSide) => (displayed ? pathOn(displayed, side) : positionPath);
     const supports = (side: LineSide) => pathAt(side).endsWith(".rs");
     if (!supports("base") && !supports("head")) return;
     const lookup: SymbolLookup = (side, line, column, open) =>
-      lookupDefinition(open, async () => {
-        const path = pathAt(side);
-        const position = { path, side, line, column };
-        const response =
-          typeof revision === "string"
-            ? await api.getSymbol(revision, position)
-            : await api.getPrSymbol(
-                revision.pr,
-                { ...position, ...revision.revision },
-                revision.sessionScope,
-              );
-        return symbolLinks(pr, revision, side, response);
-      });
+      lookupDefinition(
+        open,
+        async () => {
+          const path = pathAt(side);
+          const position = { path, side, line, column };
+          const response =
+            typeof revision === "string"
+              ? await api.getSymbol(revision, position, scope)
+              : await api.getPrSymbol(
+                  revision.pr,
+                  { ...position, ...revision.revision },
+                  revision.sessionScope,
+                );
+          return symbolLinks(pr, revision, side, response);
+        },
+        async (navigating) => {
+          if (navigating) await api.getBrowserSession();
+          api.requireSessionScope(scope);
+        },
+      );
     lookup.supports = supports;
     return lookup;
-  }, [ctx.pr, ctx.files, positionPath, positionSide, revision]);
+  }, [ctx.pr, ctx.files, positionPath, positionSide, revision, scope]);
 }
 
 /** A code view of fetched lines, or their loading / error state; truncated removed blocks load on demand. */

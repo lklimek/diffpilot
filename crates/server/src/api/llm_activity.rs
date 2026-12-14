@@ -12,7 +12,7 @@ use db::repo::jobs::OwnJob;
 
 use super::error::ApiFailure;
 use super::settings::llm_status;
-use crate::auth::Session;
+use crate::auth::{ScopedReadSession, Session};
 use crate::frontend::{analysis_path, pr_path};
 use crate::github::rest::is_valid_repo;
 use crate::review_loop::notify::comments_path;
@@ -24,7 +24,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 async fn read_activity(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
 ) -> Result<Json<LlmActivity>, ApiFailure<DbError>> {
     Ok(Json(snapshot(&state, &session).await?))
 }

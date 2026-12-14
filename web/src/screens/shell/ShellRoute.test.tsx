@@ -164,7 +164,9 @@ it("uses LLM activity events without notification opt-in and refetches only on r
     await userEvent.click(await accountButton());
     await userEvent.click(screen.getByRole("button", { name: /^LLM activity/ }));
     expect(await screen.findByText("Idle")).toBeVisible();
-    const source = FakeEventSource.instances.find(({ url }) => url === "/api/v1/events")!;
+    const source = FakeEventSource.instances.find(
+      ({ url }) => url === "/api/v1/events?reader=fixture-stream",
+    )!;
     expect(source).toBeDefined();
     act(() => source.open());
     act(() =>

@@ -3,12 +3,12 @@ import { useEffect, useEffectEvent } from "react";
 import { useNavigate } from "react-router";
 import { api } from "../api/client";
 import type { LlmActivity, UserEvent } from "../api/generated/types";
-import { useMe } from "../api/queries";
+import { useReviewSession } from "../api/queries";
 import { prPath } from "../screens/pr/paths";
 import { SETTINGS_NOTIFICATIONS_PATH } from "../screens/shell/paths";
 import { notifyWorkDone, useNotifySetting, type WorkEvent } from "./workNotifications";
 
-export const llmActivityKey = (login: string) => ["llm-activity", login] as const;
+export const llmActivityKey = (scope: number | undefined) => ["llm-activity", scope] as const;
 
 /** The notification of a user event; its key is the event id, so every tab shows it once. */
 export function userEventNotice(event: UserEvent): WorkEvent {
@@ -22,21 +22,27 @@ export function userEventNotice(event: UserEvent): WorkEvent {
 
 /** Follow job activity and optional browser notifications on the signed-in user's stream. */
 export function useUserEvents(): void {
-  const login = useMe().data?.user?.login;
+  const scope = useReviewSession().reader?.sessionScope;
   const client = useQueryClient();
   const navigate = useNavigate();
   const { enabled } = useNotifySetting();
-  const notify = useEffectEvent((event: UserEvent) => {
-    if (enabled) void notifyWorkDone(userEventNotice(event), (path) => void navigate(path));
+  const notify = useEffectEvent((event: UserEvent, origin: number) => {
+    if (enabled) void notifyWorkDone(userEventNotice(event), (path) => void navigate(path), origin);
   });
   useEffect(() => {
-    if (!login || typeof EventSource === "undefined") return;
-    const queryKey = llmActivityKey(login);
-    return api.subscribeUserEvents({
-      onEvent: (event) => notify(event),
+    if (scope === undefined || typeof EventSource === "undefined") return;
+    const queryKey = llmActivityKey(scope);
+    return api.subscribeUserEvents(scope, {
+      onEvent: (event) => {
+        if (scope === api.currentSessionScope()) notify(event, scope);
+      },
       onActivity: (activity) => {
+        if (scope !== api.currentSessionScope()) return;
         void client.cancelQueries({ queryKey, exact: true });
         client.setQueryData(queryKey, activity);
+      },
+      onError: (closed) => {
+        if (closed) void client.invalidateQueries({ queryKey: ["me"], exact: true });
       },
       onReconnect: () => {
         if (client.getQueryData<LlmActivity | null>(queryKey) !== null) {
@@ -44,5 +50,5 @@ export function useUserEvents(): void {
         }
       },
     });
-  }, [client, login]);
+  }, [client, scope]);
 }

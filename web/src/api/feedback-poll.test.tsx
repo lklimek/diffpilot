@@ -5,7 +5,8 @@ import { setupServer } from "msw/node";
 import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Feedback, FeedbackMemory } from "./generated/types";
-import { FEEDBACK_POLL_MS, FEEDBACK_RETRY_POLL_MS, useFeedback } from "./queries";
+import { api } from "./client";
+import { linesKey, linesQuery, FEEDBACK_POLL_MS, FEEDBACK_RETRY_POLL_MS, useFeedback } from "./queries";
 
 const ID = "6d3a2f1e-0482-4c5e-9a7b-000000000482";
 const entry = (memory: FeedbackMemory): Feedback => ({
@@ -20,7 +21,9 @@ const entry = (memory: FeedbackMemory): Feedback => ({
 let stored: Feedback[] = [];
 let reads = 0;
 const server = setupServer(
-  http.get(`/api/v1/analyses/${ID}/feedback`, () => {
+  http.get("/api/v1/me", () => HttpResponse.json({ user: { login: "reader" }, csrf_token: "fixture" })),
+  http.get(`/api/v1/analyses/${ID}/feedback`, ({ request }) => {
+    expect(request.headers.get("X-CSRF-Token")).toBe("fixture");
     reads += 1;
     return HttpResponse.json(stored);
   }),
@@ -29,16 +32,55 @@ beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   vi.useRealTimers();
   reads = 0;
+  server.resetHandlers();
 });
 afterAll(() => server.close());
 
-function render() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function render(client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
   return renderHook(() => useFeedback(ID), { wrapper });
 }
+
+it("starts a separate feedback read and source cache entry for each reader of one analysis", async () => {
+  let reader = "first";
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let readingSecond = false;
+  server.use(
+    http.get("/api/v1/me", () => HttpResponse.json({ user: { login: reader }, csrf_token: reader })),
+    http.get(`/api/v1/analyses/${ID}/feedback`, async ({ request }) => {
+      const session = request.headers.get("X-CSRF-Token");
+      if (session === "second") {
+        readingSecond = true;
+        await waiting;
+      }
+      return HttpResponse.json([{ ...entry("written"), note: session }]);
+    }),
+    http.get(`/api/v1/analyses/${ID}/lines`, ({ request }) =>
+      HttpResponse.json({ lines: [request.headers.get("X-CSRF-Token")] }),
+    ),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { result } = render(client);
+  const range = { path: "lib.rs", side: "head" as const, from: 1, to: 1 };
+  await waitFor(() => expect(result.current.data?.[0]?.note).toBe("first"));
+  const source = () => client.fetchQuery(linesQuery(ID, range, api.currentSessionScope()));
+  expect((await source()).lines).toEqual(["first"]);
+  reader = "second";
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  await waitFor(() => expect(readingSecond).toBe(true));
+  expect(result.current.data).toBeUndefined();
+  expect((await source()).lines).toEqual(["second"]);
+  expect(
+    client.getQueriesData({ queryKey: linesKey(ID, api.currentSessionScope()) }).map(([, value]) => value),
+  ).toEqual([{ lines: ["second"] }]);
+  release();
+  await waitFor(() => expect(result.current.data?.[0]?.note).toBe("second"));
+});
 
 describe("useFeedback polling of the MemCan write", () => {
   it("re-reads a failed write until the server reports it written, then stops", async () => {

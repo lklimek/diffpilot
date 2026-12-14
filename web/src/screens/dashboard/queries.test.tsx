@@ -138,7 +138,7 @@ describe("useRefreshEvents (R5)", () => {
       initialProps: { refresh: SCANNING as RefreshStatus | null },
     });
     const source = FakeEventSource.latest();
-    expect(source.url).toBe(`/api/v1/dashboard/refreshes/${SCANNING.id}/events`);
+    expect(source.url).toBe(`/api/v1/dashboard/refreshes/${SCANNING.id}/events?reader=fixture-stream`);
 
     const progress = { ...SCANNING, percent: 60 };
     act(() =>
@@ -212,7 +212,7 @@ describe("useRefreshEvents silence watchdog", () => {
     });
     expect(first.readyState).toBe(FakeEventSource.CLOSED);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: SUMMARY_KEY });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: refreshKey(SCANNING.id) });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: refreshKey(SCANNING.id, scope) });
     expect(FakeEventSource.instances).toHaveLength(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(REFRESH_RECONNECT_MS);

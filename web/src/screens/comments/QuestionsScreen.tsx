@@ -89,16 +89,16 @@ export function QuestionsScreen() {
   };
   const navigate = useNavigate();
   const chat = useAskChat();
-  const decide = useDecide(pr);
-  const batch = useDecideBatch(pr);
-  const skipItems = useSkipCommentItems(pr);
-  const undoDecision = useUndoDecision(pr);
+  const decide = useDecide(pr, scope);
+  const batch = useDecideBatch(pr, scope);
+  const skipItems = useSkipCommentItems(pr, scope);
+  const undoDecision = useUndoDecision(pr, scope);
   const assessAgain = useAssessAgain(pr);
-  const markGate = useMarkGate(pr);
+  const markGate = useMarkGate(pr, scope);
   // What the last "Assess again" did, per item.
   const [assessNote, setAssessNote] = useState<{ no: number; text: string } | null>(null);
-  const log = useCommentLog(pr);
-  const decideRest = useDecideRest(pr);
+  const log = useCommentLog(pr, scope);
+  const decideRest = useDecideRest(pr, scope);
   // The decision drafted on the shown card; the server plans it (RC16).
   const [draft, setDraft] = useState<DecisionBatchRow[] | null>(null);
   // After Decide or Skip: the items that follow in the list; the first one still queued opens (plan §3.2 item 9).
@@ -164,7 +164,7 @@ export function QuestionsScreen() {
     () => (prLevel ? JSON.stringify(items.map((i) => [i.no, i.revision, i.state, i.gone_at ?? null])) : null),
     [prLevel, items],
   );
-  const planned = useEffectsPreview(pr, draft, inputs);
+  const planned = useEffectsPreview(pr, scope, draft, inputs);
   // The latest try failed without the input being at fault: tried again shortly, or at once on "Plan again".
   const failure = planned.isError
     ? planned.error
@@ -199,10 +199,17 @@ export function QuestionsScreen() {
   useAskPlace(single && single.kind !== "pr_question" ? { kind: "comment_item", item: single.id } : null);
   const range = lines.item === contextItem?.no ? lines : { from: null, to: null };
   const relocationRevision = single?.kind === "thread" ? overview.relocation_revision : undefined;
-  const context = useCommentContext(pr, contextItem, overview.head, relocationRevision, {
-    from: range.from,
-    to: range.to,
-  });
+  const context = useCommentContext(
+    pr,
+    contextItem,
+    overview.head,
+    relocationRevision,
+    {
+      from: range.from,
+      to: range.to,
+    },
+    scope,
+  );
   const contextState: ContextState = !contextItem
     ? { state: "none" }
     : context.isError
@@ -262,11 +269,14 @@ export function QuestionsScreen() {
     });
   };
   const assess = (item: CommentItem) =>
-    assessAgain.mutate(item.no, {
-      onSuccess: () =>
-        setAssessNote({ no: item.no, text: "Asked: diffpilot's LLM assesses this comment again." }),
-      onError: (failure) => setAssessNote({ no: item.no, text: errorText(failure) }),
-    });
+    assessAgain.mutate(
+      { no: item.no, scope },
+      {
+        onSuccess: () =>
+          setAssessNote({ no: item.no, text: "Asked: diffpilot's LLM assesses this comment again." }),
+        onError: (failure) => setAssessNote({ no: item.no, text: errorText(failure) }),
+      },
+    );
   const skip = () => {
     if (!entry || entry.skipped || skipItems.isPending) return;
     const next = itemsAfter(active, entry);

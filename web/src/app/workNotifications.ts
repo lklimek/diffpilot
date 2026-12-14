@@ -2,6 +2,7 @@
 // answer, a flow analysed, review ready, an analysis finished or failed. Opt-in per browser; needs a secure context
 // and the browser's permission, and an open diffpilot tab (no service worker). Screens feed their data.
 import { useEffect, useRef, useSyncExternalStore } from "react";
+import { api } from "../api/client";
 import { useNavigate } from "react-router";
 import type { AnalysisId, AnalysisSummary, AskQuestion, PrRef, Tour } from "../api/generated/types";
 import { filesHash } from "../components/files/model";
@@ -139,17 +140,23 @@ const exclusively = (run: () => void): Promise<void> =>
  * Shows `event` when the opt-in is on and this tab is hidden or unfocused, once across tabs: a watching tab claims
  * it silently. A click focuses the tab and opens the event's path with `open`.
  */
-export async function notifyWorkDone(event: WorkEvent, open: (path: string) => void): Promise<void> {
+export async function notifyWorkDone(
+  event: WorkEvent,
+  open: (path: string) => void,
+  scope = api.currentSessionScope(),
+): Promise<void> {
   if (!notificationsOn()) return;
   const watched = () => document.visibilityState === "visible" && document.hasFocus();
   if (!watched()) await new Promise((resolve) => setTimeout(resolve, NOTIFY_HANDOVER_MS));
   await exclusively(() => {
-    if (!claim(event.key) || watched()) return;
+    if (scope !== api.currentSessionScope() || !claim(event.key) || watched()) return;
     try {
       const shown = new window.Notification(event.title, { body: event.body, tag: `diffpilot:${event.key}` });
       shown.onclick = () => {
-        window.focus();
-        open(event.path);
+        if (scope === api.currentSessionScope()) {
+          window.focus();
+          open(event.path);
+        }
         shown.close();
       };
     } catch {
@@ -285,13 +292,14 @@ export function progressEvents(before: AnalysisSummary, after: AnalysisSummary, 
 /** Notifies of the events `diff` finds between the previous and the current `value` (none on the first). */
 function useEvents<T>(value: T | undefined, diff: (before: T, after: T) => WorkEvent[]): void {
   const navigate = useNavigate();
-  const previous = useRef(value);
+  const scope = useSyncExternalStore(api.subscribeSession, api.currentSessionScope);
+  const previous = useRef({ value, scope });
   useEffect(() => {
-    const before = previous.current;
-    previous.current = value;
+    const before = previous.current.scope === scope ? previous.current.value : undefined;
+    previous.current = { value, scope };
     if (before === undefined || value === undefined || before === value) return;
-    for (const event of diff(before, value)) void notifyWorkDone(event, (path) => void navigate(path));
-  }, [value, diff, navigate]);
+    for (const event of diff(before, value)) void notifyWorkDone(event, (path) => void navigate(path), scope);
+  }, [value, diff, navigate, scope]);
 }
 
 /** Notifications of the review screen: flows, the analysis's end and the user's Ask answers (screens only). */

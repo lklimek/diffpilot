@@ -387,7 +387,7 @@ async fn list_mine(
 
 async fn read(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
 ) -> ApiResult<Json<AnalysisSummary>> {
     let Path(id) = id.map_err(failure)?;

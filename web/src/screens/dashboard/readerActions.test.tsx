@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import items from "../../../../fixtures/dashboard/api/items.json";
 import summary from "../../../../fixtures/dashboard/api/summary.json";
+import { resolvedPr } from "../../mocks/handlers/resolve-pr";
 import { prPage, setWatched } from "../../mocks/review-loop";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
@@ -25,6 +26,13 @@ const snooze = `/api/v1/dashboard/items/${row.key}/snooze`;
 const watch = "/api/v1/prs/acme/node-client/482/watch";
 const hide = `/api/v1/dashboard/mentions/${mention.id}/hide`;
 
+function sessionResponse(login: string) {
+  return HttpResponse.json(
+    { user: { login, language: "en" }, csrf_token: login },
+    { headers: { "X-Stream-Reader": `public-${login}` } },
+  );
+}
+
 it.each([
   ["Snooze", "/", "put", snooze],
   ["Wake", "/", "delete", snooze],
@@ -41,7 +49,12 @@ it.each([
   const tokens: (string | null)[] = [];
   const applied: string[] = [];
   server.use(
-    http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+    http.get("/api/v1/me", () => sessionResponse(login)),
+    http.post("/api/v1/pr/resolve", ({ request }) =>
+      request.headers.get("X-CSRF-Token") === login
+        ? HttpResponse.json(resolvedPr())
+        : HttpResponse.json({ code: "csrf_rejected", message: "Sign-in changed." }, { status: 403 }),
+    ),
     http.post(
       "/api/v1/prs/acme/node-client/482/comments/visit",
       () => new HttpResponse(null, { status: 204 }),
@@ -116,6 +129,7 @@ it.each([
 
   await user.click(await control());
   await waitFor(() => expect(applied).toEqual(["bob"]));
+  expect(tokens).toEqual(["alice", "bob"]);
 });
 
 it("waits for the new reader's own Watch state on the same PR", async () => {
@@ -126,7 +140,7 @@ it("waits for the new reader's own Watch state on the same PR", async () => {
     release = resolve;
   });
   server.use(
-    http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+    http.get("/api/v1/me", () => sessionResponse(login)),
     http.get("/api/v1/prs/acme/node-client/482", async ({ request }) => {
       reads.push(request.headers.get("X-CSRF-Token"));
       if (login === "bob") await waiting;

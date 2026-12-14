@@ -1,6 +1,7 @@
 //! Review-loop routes (ADR-023, `docs/contracts/http-api.md` "Review loop"): the PR page, Comments and its pages,
-//! decisions and the owner's item actions. Reads accept a session or a `read` access token. The PR page,
-//! comment overview and watch list validate a browser's `X-CSRF-Token` when supplied (`ScopedReadSession`).
+//! decisions and the owner's item actions. Reads accept a session or a `read` access token. PR, Comments
+//! and watch list reads check a supplied browser CSRF header (`ScopedReadSession`). The user's event stream
+//! requires a bound browser connection (`StreamSession`).
 //! Token reads serve stored data without reading GitHub, requesting assessments or marking plug-in presence.
 //! Owner actions take the session and CSRF (T22). Agent submissions use
 //! their separate bearer scope. The work lives in `review_loop`.
@@ -365,7 +366,7 @@ async fn read_again(
 
 async fn items(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
     query: Result<Query<ItemsQuery>, QueryRejection>,
 ) -> ApiResult<Json<Vec<CommentItem>>> {
@@ -379,7 +380,7 @@ async fn items(
 
 async fn context(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: ItemPath,
     query: Result<Query<ContextQuery>, QueryRejection>,
 ) -> ApiResult<Json<CodeContext>> {
@@ -411,7 +412,7 @@ async fn submit_agent_comment(
 
 async fn github_thread(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: ItemPath,
 ) -> ApiResult<Json<GithubThreadDetail>> {
     let Path((owner, name, number, id)) = path?;
@@ -673,7 +674,7 @@ async fn preview(
 
 async fn decide_rest(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ApiResult<Json<DecideRest>> {
     let Path((owner, name, number)) = path?;
@@ -686,7 +687,7 @@ async fn decide_rest(
 
 async fn log(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ApiResult<Json<CommentLog>> {
     let Path((owner, name, number)) = path?;
@@ -697,7 +698,7 @@ async fn log(
 
 async fn carry_overs(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     query: Result<Query<CarryOverQuery>, QueryRejection>,
 ) -> ApiResult<Json<CarryOverPage>> {
     let Query(query) = query?;

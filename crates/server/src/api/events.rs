@@ -26,7 +26,7 @@ use tokio::sync::broadcast;
 use tokio::time::MissedTickBehavior;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
-use crate::auth::Session;
+use crate::auth::{Session, StreamSession};
 use crate::state::AppState;
 
 /// Interval of the `heartbeat` event, which also keeps proxies from closing an idle stream.
@@ -139,7 +139,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn analysis_events(
     State(state): State<AppState>,
-    session: Session,
+    StreamSession(session): StreamSession,
     path: Result<Path<AnalysisId>, PathRejection>,
 ) -> Response {
     let slot = match StreamSlot::open(&session) {
@@ -355,7 +355,9 @@ mod tests {
     fn events_request(analysis: AnalysisId, cookie: Option<&str>) -> Request<Body> {
         let mut request = Request::get(ANALYSIS_EVENTS.path.replace("{id}", &analysis.to_string()));
         if let Some(cookie) = cookie {
-            request = request.header("cookie", cookie);
+            request = request
+                .header("cookie", cookie)
+                .header("x-csrf-token", "csrf");
         }
         request.body(Body::empty()).expect("request")
     }
@@ -924,7 +926,9 @@ mod tests {
             let request = if with_token {
                 request.header("authorization", format!("Bearer {token}"))
             } else {
-                request.header("cookie", cookie)
+                request
+                    .header("cookie", cookie)
+                    .header("x-csrf-token", "csrf")
             };
             app.clone()
                 .oneshot(request.body(Body::empty()).expect("request"))
@@ -964,6 +968,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::get(&analysis_uri)
+                    .header("x-csrf-token", "csrf")
                     .header("cookie", other)
                     .body(Body::empty())
                     .expect("request"),

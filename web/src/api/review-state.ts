@@ -30,6 +30,8 @@ interface Entry {
   next: ReviewState | null;
   running: boolean;
   reading: boolean;
+  /** A flow changed while the GET was outstanding; read its new ticks before merging. */
+  readInvalidated: boolean;
   loadError: unknown;
   saveError: unknown;
   view: ReviewStateView;
@@ -37,6 +39,8 @@ interface Entry {
 }
 
 const EMPTY: ReviewState = { ticked_steps: [], last_viewed: null };
+
+const LOADING: ReviewStateView = { state: EMPTY, status: "loading", loadError: null, saveError: null };
 
 /** `state` without the ticks of `flow` (exact `<flow>.` prefix); a last viewed step of it becomes its intro. */
 function withoutFlow(state: ReviewState, flow: FlowId): ReviewState {
@@ -52,14 +56,16 @@ function withoutFlow(state: ReviewState, flow: FlowId): ReviewState {
 }
 
 /** The calls the store needs (the app's API client in production). */
-export type ReviewStateClient = Pick<typeof api, "getReviewState" | "putReviewState">;
+export type ReviewStateClient = Pick<typeof api, "getReviewState" | "putReviewState" | "currentSessionScope">;
 
 /** A store of review states per analysis over `client`. */
 export function createReviewStateStore(client: ReviewStateClient) {
-  const entries = new Map<AnalysisId, Entry>();
+  const entries = new Map<string, Entry>();
+  const key = (id: AnalysisId, scope: number) => JSON.stringify([id, scope]);
+  const current = (scope: number) => scope === client.currentSessionScope();
 
-  const entry = (id: AnalysisId): Entry => {
-    let e = entries.get(id);
+  const entry = (id: AnalysisId, scope: number): Entry => {
+    let e = entries.get(key(id, scope));
     if (!e) {
       e = {
         confirmed: null,
@@ -69,12 +75,13 @@ export function createReviewStateStore(client: ReviewStateClient) {
         next: null,
         running: false,
         reading: false,
+        readInvalidated: false,
         loadError: null,
         saveError: null,
-        view: { state: EMPTY, status: "loading", loadError: null, saveError: null },
+        view: LOADING,
         listeners: new Set(),
       };
-      entries.set(id, e);
+      entries.set(key(id, scope), e);
     }
     return e;
   };
@@ -89,23 +96,26 @@ export function createReviewStateStore(client: ReviewStateClient) {
     for (const listener of e.listeners) listener();
   };
 
-  // One queue per analysis: requests in order, only the newest waiting state is sent. A state the server refuses
+  // One queue per review and reader: requests in order, only the newest waiting state is sent. A state the server refuses
   // as naming steps no longer in the Tour (a flow analysed again) is dropped and the stored state read again.
-  const drain = async (id: AnalysisId, e: Entry) => {
+  const drain = async (id: AnalysisId, scope: number, e: Entry) => {
     if (e.running) return;
     e.running = true;
     let stale = false;
-    while (e.next) {
+    const live = () => current(scope) && entries.get(key(id, scope)) === e;
+    while (live() && e.next) {
       const sent = e.next;
       e.next = null;
       try {
-        await client.putReviewState(id, sent);
+        await client.putReviewState(id, sent, scope);
+        if (!live()) return;
         // A read that started before this write completed may hold the older state.
         e.version += 1;
         e.confirmed = sent;
         e.saveError = null;
         if (e.next === null && e.local === sent) e.local = null;
       } catch (error) {
+        if (!live()) return;
         e.saveError = error;
         if (error instanceof ApiError && error.code === "invalid_request") {
           stale = true;
@@ -116,7 +126,7 @@ export function createReviewStateStore(client: ReviewStateClient) {
       publish(e);
     }
     e.running = false;
-    if (stale) void read(id, true);
+    if (stale) void read(id, scope, true);
   };
 
   /**
@@ -124,10 +134,12 @@ export function createReviewStateStore(client: ReviewStateClient) {
    * and none is waiting. The first successful read merges changes made before it (ticks added, the local block
    * wins) and saves them. `background` keeps the view as it is while a failed first read is retried.
    */
-  const read = async (id: AnalysisId, background = false): Promise<void> => {
-    const e = entry(id);
+  const read = async (id: AnalysisId, scope: number, background = false): Promise<void> => {
+    if (!current(scope)) return;
+    const e = entry(id, scope);
     if (e.reading) return;
     e.reading = true;
+    e.readInvalidated = false;
     if (!background && !e.readOnce && e.loadError !== null) {
       // Retrying the first read on opening the screen: loading again, so it opens on what it finds.
       e.loadError = null;
@@ -135,7 +147,8 @@ export function createReviewStateStore(client: ReviewStateClient) {
     }
     const version = e.version;
     try {
-      const stored = await client.getReviewState(id);
+      const stored = await client.getReviewState(id, scope);
+      if (e.readInvalidated || !current(scope) || entries.get(key(id, scope)) !== e) return;
       if (!e.readOnce) {
         e.readOnce = true;
         e.loadError = null;
@@ -151,26 +164,31 @@ export function createReviewStateStore(client: ReviewStateClient) {
           };
           e.version += 1;
           e.next = e.local;
-          void drain(id, e);
+          void drain(id, scope, e);
         }
       } else if (e.version === version && e.local === null && !e.running && e.next === null) {
         e.confirmed = stored;
       }
     } catch (error) {
+      if (e.readInvalidated || !current(scope) || entries.get(key(id, scope)) !== e) return;
       if (!e.readOnce) e.loadError = error;
     } finally {
       e.reading = false;
+      if (e.readInvalidated && current(scope) && entries.get(key(id, scope)) === e)
+        void read(id, scope, true);
     }
     publish(e);
   };
 
   return {
     /** The current view (stable until the next change). */
-    view: (id: AnalysisId): ReviewStateView => entry(id).view,
+    view: (id: AnalysisId, scope: number | undefined): ReviewStateView =>
+      scope !== undefined && current(scope) ? entry(id, scope).view : LOADING,
 
     /** Calls `listener` on every change of the analysis's view; returns the unsubscribe function. */
-    subscribe(id: AnalysisId, listener: () => void): () => void {
-      const e = entry(id);
+    subscribe(id: AnalysisId, scope: number | undefined, listener: () => void): () => void {
+      if (scope === undefined || !current(scope)) return () => {};
+      const e = entry(id, scope);
       e.listeners.add(listener);
       return () => e.listeners.delete(listener);
     },
@@ -178,16 +196,17 @@ export function createReviewStateStore(client: ReviewStateClient) {
     read,
 
     /** Applies a local change; saved once the stored state was read (a change retries a failed first read). */
-    change(id: AnalysisId, update: (state: ReviewState) => ReviewState): void {
-      const e = entry(id);
+    change(id: AnalysisId, scope: number, update: (state: ReviewState) => ReviewState): void {
+      if (!current(scope)) return;
+      const e = entry(id, scope);
       const next = update(e.view.state);
       e.version += 1;
       e.local = next;
       if (e.readOnce) {
         e.next = next;
-        void drain(id, e);
+        void drain(id, scope, e);
       } else if (e.loadError !== null) {
-        void read(id, true);
+        void read(id, scope, true);
       }
       publish(e);
     },
@@ -196,42 +215,51 @@ export function createReviewStateStore(client: ReviewStateClient) {
      * Forgets the ticks of `flow` after it is analysed again (the server removed them; its new steps reuse the
      * ids). Unsaved changes are saved without them.
      */
-    forgetFlow(id: AnalysisId, flow: FlowId): void {
-      const e = entry(id);
+    forgetFlow(id: AnalysisId, scope: number, flow: FlowId): void {
+      if (!current(scope)) return;
+      const e = entry(id, scope);
+      if (e.reading) e.readInvalidated = true;
       if (e.confirmed) e.confirmed = withoutFlow(e.confirmed, flow);
       if (e.local) {
         e.local = withoutFlow(e.local, flow);
         e.version += 1;
         if (e.readOnce) {
           e.next = e.local;
-          void drain(id, e);
+          void drain(id, scope, e);
         }
       }
       publish(e);
     },
 
-    /** Forgets every analysis (tests). */
+    /** Retires the prior session's entries and subscribers together. */
     reset(): void {
+      const previous = [...entries.values()];
       entries.clear();
+      for (const e of previous) {
+        for (const listener of e.listeners) listener();
+      }
     },
   };
 }
 
 /** The app's review-state store. */
 export const reviewStates = createReviewStateStore(api);
+api.subscribeSession(reviewStates.reset);
 
 /** The review state of an analysis; reads it again on every mount. */
-export function useReviewStateStore(id: AnalysisId) {
+export function useReviewStateStore(id: AnalysisId, scope: number | undefined) {
   const view = useSyncExternalStore(
-    (listener) => reviewStates.subscribe(id, listener),
-    () => reviewStates.view(id),
+    (listener) => reviewStates.subscribe(id, scope, listener),
+    () => reviewStates.view(id, scope),
   );
   useEffect(() => {
-    void reviewStates.read(id);
-  }, [id]);
+    if (scope !== undefined) void reviewStates.read(id, scope);
+  }, [id, scope]);
   const change = useCallback(
-    (update: (state: ReviewState) => ReviewState) => reviewStates.change(id, update),
-    [id],
+    (update: (state: ReviewState) => ReviewState) => {
+      if (scope !== undefined) reviewStates.change(id, scope, update);
+    },
+    [id, scope],
   );
   return { ...view, change };
 }

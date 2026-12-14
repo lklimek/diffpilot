@@ -13,7 +13,7 @@ use contracts::ids::AnalysisId;
 use contracts::routes::{GET_LINES, GET_SYMBOL};
 
 use crate::api::analyses::{AnalysisApiError, ApiResult, failure, visible_analysis};
-use crate::auth::Session;
+use crate::auth::ScopedReadSession;
 use crate::github::mirror::is_tree_path;
 use crate::pipeline;
 use crate::state::AppState;
@@ -27,7 +27,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn lines(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
     query: Result<Query<RangeQuery>, QueryRejection>,
 ) -> ApiResult<Json<LinesResponse>> {
@@ -86,7 +86,7 @@ pub(super) async fn symbol_repo(
 
 async fn symbol(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     id: Result<Path<AnalysisId>, PathRejection>,
     query: Result<Query<SymbolQuery>, QueryRejection>,
 ) -> ApiResult<Json<SymbolResponse>> {

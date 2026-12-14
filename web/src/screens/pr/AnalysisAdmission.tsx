@@ -1,18 +1,26 @@
 import { Link, Navigate, Outlet, useLocation, useParams } from "react-router";
 import { ApiError, errorText } from "../../api/client";
 import { routes } from "../../api/generated/routes";
+import { useReviewSession } from "../../api/queries";
 import { useAnalysisOnce } from "../../api/review-loop";
 import { StatusMessage } from "../../components/status/StatusMessage";
 import { MY_WORK_PATH } from "../shell/paths";
 import { analysisPath, prOfParams, prPath, samePr } from "./paths";
 
 function AdmissionStatus({ error }: { error?: unknown }) {
+  const { me } = useReviewSession();
+  const failure =
+    error ??
+    me.error ??
+    (me.isSuccess && !me.data.user
+      ? new ApiError(401, "unauthenticated", "Sign in again to continue.")
+      : null);
   return (
     <main id="main" className="flex min-h-screen flex-col items-center justify-center gap-4 px-8">
-      {error ? (
+      {failure ? (
         <>
-          <StatusMessage kind="error">{errorText(error)}</StatusMessage>
-          {error instanceof ApiError && error.code === "unauthenticated" ? (
+          <StatusMessage kind="error">{errorText(failure)}</StatusMessage>
+          {failure instanceof ApiError && failure.code === "unauthenticated" ? (
             <a href={routes.authLogin.path}>Sign in again</a>
           ) : (
             <Link to={MY_WORK_PATH}>My work</Link>

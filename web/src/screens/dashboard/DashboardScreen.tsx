@@ -155,7 +155,7 @@ export function DashboardScreen() {
   );
   const holder = summary && refreshHoldingSnapshot(summary, page.snapshotRefresh);
   const rankingUsage = useQuery({
-    ...rankingUsageQuery,
+    ...rankingUsageQuery(page.scope),
     enabled: holder?.left_provisional_by === "daily",
     refetchInterval: 60_000,
   });

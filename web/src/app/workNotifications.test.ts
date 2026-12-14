@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AnalysisState, AnalysisSummary, AskQuestion, Flow, Tour } from "../api/generated/types";
+import { api } from "../api/client";
 import { expectTrustWording } from "../__tests__/wording";
 import {
   NOTIFY_HANDOVER_MS,
@@ -127,6 +128,15 @@ describe("notifyWorkDone", () => {
     const [shown] = FakeNotification.shown;
     expect(shown!.title).toBe(EVENT.title);
     expect(shown!.options).toMatchObject({ body: EVENT.body, tag: "diffpilot:a1:question:q1" });
+  });
+
+  it("checks the originating session again before a delayed notification reaches the OS", async () => {
+    visible = false;
+    const scope = vi.spyOn(api, "currentSessionScope").mockReturnValue(1);
+    const pending = notifyWorkDone(EVENT, vi.fn(), 1);
+    scope.mockReturnValue(2);
+    await settle(pending);
+    expect(FakeNotification.shown).toHaveLength(0);
   });
 
   it("a user back in the tab before the handover ends gets no notification", async () => {

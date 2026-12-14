@@ -27,7 +27,9 @@ export class FakeEventSource {
 
   /** The most recently created instance, optionally for a particular stream. */
   static latest(url?: string): FakeEventSource {
-    const latest = FakeEventSource.instances.findLast((source) => url === undefined || source.url === url);
+    const latest = FakeEventSource.instances.findLast(
+      (source) => url === undefined || source.url === url || source.url.split("?")[0] === url,
+    );
     if (!latest) throw new Error(`no EventSource was created${url ? ` for ${url}` : ""}`);
     return latest;
   }

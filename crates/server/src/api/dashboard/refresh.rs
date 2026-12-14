@@ -1,7 +1,7 @@
 //! Dashboard summary, items, refreshes and their events (R1–R5, `docs/contracts/http-api.md` "Dashboard"). Every
 //! request reads the signed-in user's own data; another user's refresh id answers `not_found` (T16). Reads accept
-//! a session cookie or a `read` personal access token. R1 and R1b validate a browser's `X-CSRF-Token`
-//! when supplied (`ScopedReadSession`). Writes require a session and CSRF.
+//! a session cookie or a `read` personal access token. R1, R1b and R2b check a supplied browser CSRF header
+//! (`ScopedReadSession`). R5 requires a bound browser stream (`StreamSession`). Writes require a session and CSRF.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -39,7 +39,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::api::error::{ApiErrorSource, ApiFailure};
 use crate::api::events::{StreamSlot, holding};
-use crate::auth::{ScopedReadSession, Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf, StreamSession};
 use crate::dashboard::refresh::rank::ItemJudgement;
 use crate::dashboard::refresh::{self, ControlError, Scope, StartError};
 use crate::dashboard::schedule::{Schedule, counted_run_date};
@@ -670,7 +670,7 @@ async fn rejudge(
 
 async fn refresh_status(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: Result<Path<RefreshId>, PathRejection>,
 ) -> DashboardResult<Json<RefreshStatus>> {
     let Path(id) = path?;
@@ -703,7 +703,7 @@ async fn rank(
 
 async fn events(
     State(state): State<AppState>,
-    session: Session,
+    StreamSession(session): StreamSession,
     path: Result<Path<RefreshId>, PathRejection>,
 ) -> Response {
     let slot = match StreamSlot::open(&session) {

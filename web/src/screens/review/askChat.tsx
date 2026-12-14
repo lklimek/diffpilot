@@ -247,7 +247,7 @@ export function AskChatProvider({ analysisId, children }: { analysisId: Analysis
   );
   // Comment items are named "Comment C14" with the PR's items, read only when a question is about one.
   const aboutItems = (questions.data ?? []).some((q) => q.anchor.kind === "comment_item");
-  const items = useCommentItems(theTour?.analysis.pr ?? null, aboutItems);
+  const items = useCommentItems(theTour?.analysis.pr ?? null, aboutItems, reader?.sessionScope);
   const numbers = useMemo<ItemNumbers>(
     () => new Map((items.data ?? []).map((item) => [item.id, item.no])),
     [items.data],

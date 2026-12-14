@@ -5,6 +5,7 @@ import { setupServer } from "msw/node";
 import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { listItems, resetReviewLoop } from "../mocks/review-loop";
+import { api } from "./client";
 import type { CommentItem, ItemActionRequest, MarkLogEntry, PrRef } from "./generated/types";
 import { useAssessAgain, useUndoDecision } from "./review-loop";
 
@@ -35,7 +36,11 @@ const server = setupServer(
         ),
   ),
 );
-beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
+let scope: number;
+beforeAll(async () => {
+  server.listen({ onUnhandledFrame: "error" });
+  scope = (await api.getBrowserSession()).sessionScope;
+});
 afterEach(() => {
   undone.length = 0;
   marks = [];
@@ -51,7 +56,7 @@ function setup() {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return renderHook(() => ({ undo: useUndoDecision(PR), assess: useAssessAgain(PR) }), { wrapper });
+  return renderHook(() => ({ undo: useUndoDecision(PR, scope), assess: useAssessAgain(PR) }), { wrapper });
 }
 
 /** C14 after the reader's decision `id`: its revision moved on from what the page showed. */
@@ -103,7 +108,8 @@ describe("Assess again (RC6, F2)", () => {
   it("is refused in plain words while a pass of the PR runs", async () => {
     assessStatus = 409;
     const { result } = setup();
-    act(() => result.current.assess.mutate(14));
+    const { sessionScope: scope } = await api.getBrowserSession();
+    act(() => result.current.assess.mutate({ no: 14, scope }));
     await waitFor(() => expect(result.current.assess.isError).toBe(true));
     expect(result.current.assess.error?.message).toMatch(/queued or running; assess again once it ends/);
   });

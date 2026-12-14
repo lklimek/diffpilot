@@ -142,13 +142,14 @@ it("conflicting settings refresh the revision without automatically replaying a 
 
 it("repeated link-status reads after unlink never create another connection", async () => {
   const { api } = await import("../../api/client");
-  expect((await api.getCodexLink()).state).toBe("relink_needed");
-  await api.linkCodex();
-  expect((await api.getCodexLink()).state).toBe("linking");
-  expect((await api.getCodexLink()).state).toBe("linked");
-  await api.unlinkCodex();
-  expect((await api.getCodexLink()).state).toBe("relink_needed");
-  expect((await api.getCodexLink()).state).toBe("relink_needed");
+  const { sessionScope } = await api.getBrowserSession();
+  expect((await api.getCodexLink(sessionScope)).state).toBe("relink_needed");
+  await api.linkCodex(sessionScope);
+  expect((await api.getCodexLink(sessionScope)).state).toBe("linking");
+  expect((await api.getCodexLink(sessionScope)).state).toBe("linked");
+  await api.unlinkCodex(sessionScope);
+  expect((await api.getCodexLink(sessionScope)).state).toBe("relink_needed");
+  expect((await api.getCodexLink(sessionScope)).state).toBe("relink_needed");
 });
 
 it("keeps edits through a conflicting primary and deadline change and reapplies them to the new revision", async () => {

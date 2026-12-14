@@ -150,7 +150,7 @@ export function useDashboardPage() {
   const summary = useDashboardSummary(scope);
   const slackNames = useSlackNames(user !== null);
   const data = summary.data;
-  const snapshotRefresh = useSnapshotRefresh(data);
+  const snapshotRefresh = useSnapshotRefresh(data, scope);
   const items = useDashboardItems(data?.revision, data?.snapshot != null, scope);
   useRefreshEvents(data?.latest_refresh, scope);
   useRefreshEvents(snapshotRefresh.data, scope);
