@@ -73,6 +73,8 @@ pub struct DashboardHub {
 
 struct Inner {
     clock: Clock,
+    #[cfg(test)]
+    offset_seconds: std::sync::atomic::AtomicI64,
     scan_limit: Duration,
     search_interval: Duration,
     ranker: Arc<dyn Ranker>,
@@ -373,6 +375,8 @@ impl DashboardHub {
         Self {
             inner: Arc::new(Inner {
                 clock,
+                #[cfg(test)]
+                offset_seconds: Default::default(),
                 scan_limit,
                 search_interval,
                 ranker,
@@ -393,7 +397,19 @@ impl DashboardHub {
 
     /// The current time.
     pub fn now(&self) -> Timestamp {
-        self.inner.clock.now()
+        let now = self.inner.clock.now();
+        #[cfg(test)]
+        let now =
+            now + SignedDuration::from_secs(self.inner.offset_seconds.load(Ordering::Relaxed));
+        now
+    }
+
+    /// Age dashboard observations without expiring unrelated Tokio timers such as SQL pool acquisitions.
+    #[cfg(test)]
+    pub(super) fn advance_seconds(&self, seconds: i64) {
+        self.inner
+            .offset_seconds
+            .fetch_add(seconds, Ordering::Relaxed);
     }
 
     /// How long a scan may take.

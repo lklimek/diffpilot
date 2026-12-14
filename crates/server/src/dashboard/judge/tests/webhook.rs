@@ -3308,30 +3308,39 @@ async fn refreshed_queue_drops_a_removed_private_payload() {
             renamed.facts.repo.name = "renamed-wallet".into();
             current.pull_requests.push(renamed);
         }
-        let id = h.rank_private("u2", &snap).await;
         let reader = scope("u2");
-        // Queue this update immediately behind the ranker's first snapshot read.
         let readers = h.state.dashboard.readers();
-        loop {
-            let lock = readers.writer(&reader);
-            tokio::pin!(lock);
-            if futures::poll!(&mut lock).is_pending() {
-                let _guard = lock.await;
-                let marker = if rename { "github:42" } else { "github:42#201" };
-                h.db()
-                    .queue_source_denials(DEFAULT_TENANT, "u2", [marker.into()].into())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                h.db()
-                    .dashboard()
-                    .replace_current_snapshot(DEFAULT_TENANT, "u2", id, &current)
-                    .await
-                    .unwrap();
-                break;
+        let candidates = runtime_candidates(&h.state, "u2", &snap, LlmLanguage::En)
+            .await
+            .unwrap();
+        let target = candidates.iter().find(|c| c.item.key == key(201)).unwrap();
+        let slot =
+            readers.assessment_slot(DEFAULT_TENANT, &target.neutral.as_ref().unwrap().family);
+        let claim = slot.clone().try_claim().unwrap();
+        let id = h.rank_private("u2", &snap).await;
+        // The old payload is in the ranker's queue and cannot reach reservation until we release its slot.
+        tokio::time::timeout(WAIT, async {
+            while !slot.has_ready_waiter() {
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
+        })
+        .await
+        .unwrap();
+        {
+            let _guard = readers.writer(&reader).await;
+            let marker = if rename { "github:42" } else { "github:42#201" };
+            h.db()
+                .queue_source_denials(DEFAULT_TENANT, "u2", [marker.into()].into())
+                .await
+                .unwrap()
+                .unwrap();
+            h.db()
+                .dashboard()
+                .replace_current_snapshot(DEFAULT_TENANT, "u2", id, &current)
+                .await
+                .unwrap();
         }
+        drop(claim);
         let (status, keys) = paid_ranking(&h, id).await;
         assert!(!keys.contains(&key(201)), "{keys:?}");
         assert!(rename || keys.is_empty());

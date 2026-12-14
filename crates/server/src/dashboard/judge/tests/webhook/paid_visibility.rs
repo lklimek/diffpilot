@@ -6,7 +6,6 @@ async fn reader_scoped_repair_requires_current_access() {
         ChangeKind, Dispatcher, Instant, JobFailureKind, JobOutcome, Usage, WINDOW, enqueue, flush,
         issue, neutral, now, read, repo, signal, snapshot, succeeded,
     };
-    use std::time::Duration;
 
     for (webhook, elapsed, live_response, repairs, public_catalogue) in [
         (true, 601, "omitted", 0, false),
@@ -37,9 +36,7 @@ async fn reader_scoped_repair_requires_current_access() {
         let (first, input) = h.claim_input("u1").await;
         assert_eq!(input.items[0].key, key(201));
         let charged = h.sent_since(now()).await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(elapsed)).await;
-        tokio::time::resume();
+        h.state.dashboard.advance_seconds(elapsed);
         if webhook {
             let at = Instant::now();
             let mut dispatcher = Dispatcher::default();
