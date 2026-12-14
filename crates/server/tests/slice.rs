@@ -2291,6 +2291,180 @@ async fn symbol_reads_exact_callee_and_rejects_bad_positions() {
 }
 
 #[tokio::test]
+async fn symbol_route_uses_the_qualified_impl_owner_across_files_at_each_revision() {
+    let h = harness().await;
+    let (base, head) = h.remote_repo("owners", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let root = r#"mod user; pub struct Wallet; mod other {pub struct Wallet;}
+impl other::Wallet { /// Unrelated.
+ pub fn open(){} }
+mod implementation { use crate::Wallet as Selected; impl Selected { /// Base owner.
+ pub fn open(){} } }"#;
+        let user = r#"use crate::Wallet;
+pub fn run(){ Wallet::open(); }
+#[cfg(feature="a")] fn pick(){}
+#[cfg(not(feature="a"))] fn pick(){}
+#[cfg(any())] fn pick(){}
+fn call(){pick();}"#;
+        let base = commit(
+            repo,
+            &[("src/lib.rs", root), ("src/user.rs", user)],
+            "baseline",
+        );
+        let head = commit(
+            repo,
+            &[
+                ("src/lib.rs", &root.replace("Base owner.", "Head owner.")),
+                ("src/user.rs", &user.replace("run()", "try_open()")),
+            ],
+            "change both files",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("owners", &base, &head).await;
+    for (side, commit, col, doc) in [
+        ("base", base, 22, "Base owner."),
+        ("head", head, 27, "Head owner."),
+    ] {
+        let (status, body) = h
+            .get(&format!(
+                "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line=2&column={col}"
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["commit"], commit);
+        assert_eq!(body["precise"], true, "{body}");
+        assert_eq!(body["candidates"][0]["path"], "src/lib.rs");
+        assert_eq!(body["candidates"][0]["line"], 5);
+        assert_eq!(body["candidates"][0]["label"], "Wallet::open");
+        assert_eq!(body["candidates"][0]["documentation"], doc);
+        let (status, variants) = h
+            .get(&format!(
+                "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line=6&column=10"
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{variants}");
+        assert_eq!(variants["commit"], commit);
+        assert_eq!(variants["precise"], false);
+        let lines: Vec<_> = variants["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, [3, 4]);
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_distinguishes_dot_and_associated_calls_on_generic_receivers() {
+    let h = harness().await;
+    let (base, head) = h.remote_repo("receivers", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let root = "mod user; pub struct Wallet<T>(T);";
+        let user = r#"use crate::Wallet;
+impl<T> Wallet<T> {
+    fn open(&self) {}
+    fn to_string() -> String { String::new() }
+    fn again() -> String { Self::to_string() }
+}
+impl<T> std::fmt::Display for Wallet<T> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { out.write_str("wallet") }
+}
+fn run(w: &Wallet<u8>) {
+    w.open();
+    w.to_string();
+}"#;
+        let base = commit(
+            repo,
+            &[("src/lib.rs", root), ("src/user.rs", user)],
+            "baseline",
+        );
+        let head = commit(
+            repo,
+            &[("src/user.rs", &user.replace("wallet", "updated"))],
+            "change display text",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("receivers", &base, &head).await;
+    for (side, commit) in [("base", base), ("head", head)] {
+        for (line, column, expected) in [(11, 7, Some(3)), (12, 7, None), (5, 34, Some(4))] {
+            let (status, found) = h
+                .get(&format!(
+                    "/api/v1/analyses/{id}/symbol?path=src/user.rs&side={side}&line={line}&column={column}"
+                ))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            assert_eq!(found["precise"], expected.is_some(), "{found}");
+            let candidates = found["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), usize::from(expected.is_some()), "{found}");
+            if let Some(line) = expected {
+                assert_eq!(candidates[0]["path"], "src/user.rs");
+                assert_eq!(candidates[0]["line"], line);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn symbol_route_withholds_unproven_dot_targets_on_both_revisions() {
+    let h = harness().await;
+    let (base, head) = h.remote_repo("adjustments", |repo| {
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let source = r#"struct Wallet;
+struct Token;
+struct Envelope(Wallet);
+impl Wallet { fn into(&self)->u8 {0} fn open(self) {} }
+impl Envelope { fn open(self) {} }
+impl From<Wallet> for Token {fn from(_: Wallet)->Token{Token}}
+fn converted(w: Wallet)->Token {w.into()}
+fn inspect(Envelope(w): Envelope) {w.open()}
+fn direct(w: &Wallet)->u8 {w.into()}
+fn configured(w: Wallet) {
+    #[cfg(any())] let w: Envelope = Envelope(Wallet);
+    w.open();
+}"#;
+        let base = commit(repo, &[("src/lib.rs", source)], "baseline");
+        let head = commit(
+            repo,
+            &[(
+                "src/lib.rs",
+                &source.replace("#[cfg(any())]", "#[cfg(feature=\"alternate\")]"),
+            )],
+            "make the local shadow conditional",
+        );
+        (base, head)
+    });
+    let id = h.seed_unprepared("adjustments", &base, &head).await;
+    for (side, commit) in [("base", base), ("head", head)] {
+        for (line, column, precise, labels) in [
+            (7, 34, false, vec!["Wallet::into"]),
+            (8, 38, false, vec!["Wallet::open", "Envelope::open"]),
+            (9, 30, true, vec!["Wallet::into"]),
+            if side == "base" {
+                (12, 6, true, vec!["Wallet::open"])
+            } else {
+                (12, 6, false, vec!["Wallet::open", "Envelope::open"])
+            },
+        ] {
+            let (status, found) = h.get(&format!("/api/v1/analyses/{id}/symbol?path=src/lib.rs&side={side}&line={line}&column={column}")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["commit"], commit);
+            assert_eq!(found["precise"], precise, "{found}");
+            let candidates: Vec<_> = found["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["label"].as_str().unwrap())
+                .collect();
+            assert_eq!(candidates, labels, "{found}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn five_analysis_views_evict_the_least_recently_read_revision() {
     let h = harness().await;
     let (count, _capture) = diff_count::DiffReads::capture();

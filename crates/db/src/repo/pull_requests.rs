@@ -585,7 +585,7 @@ mod tests {
                 .head_source(DEFAULT_TENANT, second, &pr("a").head_sha)
                 .await
                 .unwrap(),
-            Some(fork)
+            Some(fork.clone())
         );
         requests
             .record_head_source(DEFAULT_TENANT, first, &pr("a").head_sha, None, now)
@@ -598,6 +598,83 @@ mod tests {
                 .unwrap(),
             None
         );
+        let history: (String, String) = sqlx::query_as(
+            "SELECT owner, name FROM pr_head_sources WHERE tenant_id=? AND pull_request_id=? AND head_sha=?",
+        )
+        .bind(DEFAULT_TENANT).bind(first).bind(&pr("a").head_sha.0)
+        .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(history, (fork.owner.clone(), fork.name.clone()));
+        requests
+            .record_head_source(
+                DEFAULT_TENANT,
+                first,
+                &pr("a").head_sha,
+                Some(&fork),
+                now + jiff::SignedDuration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            requests
+                .head_source(DEFAULT_TENANT, first, &pr("a").head_sha)
+                .await
+                .unwrap(),
+            Some(fork)
+        );
+    }
+
+    #[tokio::test]
+    async fn head_source_observations_follow_read_start_across_heads() {
+        let db = Db::in_memory().await.unwrap();
+        let a = pr("a");
+        let b = pr("b");
+        let fork = RepoRef {
+            owner: "ana".into(),
+            name: "fork".into(),
+        };
+        let start = Timestamp::UNIX_EPOCH;
+        let at = |n| start + jiff::SignedDuration::from_nanos(n);
+        let repo = db
+            .repos()
+            .upsert(DEFAULT_TENANT, &a.repo, None)
+            .await
+            .unwrap();
+        let requests = db.pull_requests();
+        let id = requests
+            .upsert(DEFAULT_TENANT, repo.id, &a, start)
+            .await
+            .unwrap();
+        for (sha, source, time, expected) in [
+            (&a.head_sha, None, 2, None),
+            (&a.head_sha, Some(&fork), 1, None),
+            (&a.head_sha, Some(&fork), 3, Some(&fork)),
+            (&b.head_sha, Some(&fork), 4, Some(&fork)),
+            (&b.head_sha, None, 6, None),
+            (&b.head_sha, Some(&fork), 5, None),
+        ] {
+            requests
+                .record_head_source(DEFAULT_TENANT, id, sha, source, at(time))
+                .await
+                .unwrap();
+            assert_eq!(
+                requests
+                    .head_source(DEFAULT_TENANT, id, sha)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                expected,
+                "observation {time}"
+            );
+            assert_eq!(
+                requests
+                    .head_source(DEFAULT_TENANT, id, &a.head_sha)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                expected,
+                "historical head at {time}"
+            );
+        }
     }
 
     #[tokio::test]

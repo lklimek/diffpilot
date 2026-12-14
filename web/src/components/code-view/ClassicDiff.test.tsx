@@ -181,3 +181,25 @@ it("inspects removed and added symbols at their exact side and byte column", asy
     ["head", 97, 10, false],
   ]);
 });
+
+it("tracks multiline ordinary and raw literals separately on the two hunk sides", () => {
+  const change: DiffResponse = {
+    ...diff,
+    hunks: [
+      {
+        header: "@@",
+        lines: [
+          { kind: "removed", old_line: 10, new_line: null, text: 'let s = r##"first', eol: null },
+          { kind: "added", old_line: null, new_line: 17, text: 'let s = "first', eol: null },
+          { kind: "context", old_line: 11, new_line: 18, text: "hidden()", eol: null },
+          { kind: "removed", old_line: 12, new_line: null, text: '"##; before();', eol: null },
+          { kind: "added", old_line: null, new_line: 19, text: '"; after();', eol: null },
+        ],
+      },
+    ],
+  };
+  render(<ClassicDiff diff={change} symbolLookup={async () => ({ precise: false, candidates: [] })} />);
+  expect(screen.queryByRole("button", { name: "Inspect hidden" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Inspect before" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Inspect after" })).toBeVisible();
+});

@@ -155,6 +155,52 @@ fn block_local_callable_items_shadow_the_module_function() {
 }
 
 #[test]
+fn configured_bindings_shadow_unqualified_calls_only_when_in_scope() {
+    let path = "src/lib.rs";
+    for (gate, inactive) in [
+        ("#[cfg(any())]", true),
+        ("#[cfg_attr(all(), cfg(any()))]", true),
+        ("#[cfg_attr(any(), cfg(any()))]", false),
+        ("#[cfg_attr(feature=\"maybe\", cfg(any()))]", false),
+        ("#[cfg(unix)]", false),
+        ("#[cfg(all())]", false),
+    ] {
+        for (caller, resolves) in [
+            (
+                "fn f() { GATE /* let */ let (run,) = (|| {},); run(); }",
+                inactive,
+            ),
+            ("fn f() { run(); GATE let run = || {}; }", true),
+            ("fn f() { run(); GATE fn run() {} }", inactive),
+            ("fn f() { GATE const run: fn() = || {}; run(); }", inactive),
+            ("fn f() { run(); GATE static run: fn() = || {}; }", inactive),
+            ("fn f(GATE run: fn()) { run(); }", inactive),
+            (
+                "fn f() { GATE let run = || {}; if let Some(run) = Some(|| {}) { run(); } }",
+                false,
+            ),
+        ] {
+            let source = format!("fn run() {{}}\n{}", caller.replace("GATE", gate));
+            let query = lookup(path, &source, "run();");
+            if resolves {
+                let (found, complete) = query.unwrap_or_else(|| panic!("{source}")).resolve([]);
+                assert!(complete, "{source}");
+                let [target] = found.as_slice() else {
+                    panic!("{source}: {found:?}")
+                };
+                assert_eq!(
+                    (target.path.as_str(), target.line, target.label.as_str()),
+                    (path, 1, "run"),
+                    "{source}"
+                );
+            } else {
+                assert!(query.is_none(), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_receivers_type_uses_imports_at_its_declaration() {
     let source = r#"
 mod a { pub struct Wallet; impl Wallet { /// From a.
@@ -430,6 +476,170 @@ fn run(){make();}
 }
 
 #[test]
+fn receiverless_associated_function_is_never_a_dot_method() {
+    let source = r#"
+struct Wallet;
+impl Wallet { fn to_string() -> String { "associated function".into() } }
+impl std::fmt::Display for Wallet {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { out.write_str("ToString trait") }
+}
+fn run(w: Wallet) { let _ = w.to_string(); let _ = Wallet::to_string(); }
+"#;
+    let (dot, _) = lookup("src/lib.rs", source, "to_string(); let")
+        .unwrap()
+        .resolve([]);
+    assert!(dot.is_empty(), "{dot:?}");
+    let (associated, complete) = lookup("src/lib.rs", source, "to_string(); }")
+        .unwrap()
+        .resolve([]);
+    assert!(complete);
+    assert_eq!(associated.len(), 1);
+    assert_eq!(associated[0].line, 3);
+    assert_eq!(associated[0].label, "Wallet::to_string");
+}
+
+#[test]
+fn dot_call_eligibility_recognizes_the_first_parameter_as_self() {
+    for (receiver, expression_type) in [
+        ("self", "Wallet"),
+        ("mut self", "Wallet"),
+        ("&self", "&Wallet"),
+        ("&mut self", "&mut Wallet"),
+        ("&'a self", "&Wallet"),
+        ("self: Self", "Wallet"),
+        ("self: &Self", "&Wallet"),
+        ("mut self: Self", "Wallet"),
+        ("/* source */ self: &Self", "&Wallet"),
+        ("#[allow(unused)] self: &Self", "&Wallet"),
+    ] {
+        let source = format!(
+            "struct Wallet; impl Wallet {{fn run<'a>({receiver}) {{}}}} fn use_it(w: {expression_type}) {{ w.run(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "run();").unwrap().resolve([]);
+        assert!(complete, "{receiver}");
+        assert_eq!(found.len(), 1, "{receiver}");
+    }
+    let source =
+        "struct Wallet; impl Wallet {fn run(value: Self) {}} fn use_it(w: Wallet) { w.run(); }";
+    assert!(
+        lookup("src/lib.rs", source, "run();")
+            .unwrap()
+            .resolve([])
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unconstrained_inherent_impl_is_precise_for_a_generic_receiver_and_self() {
+    let source = "struct Wallet<T>(T); impl<T> Wallet<T> { fn open(&self) {} fn again(&self) { Self::open(self); } } fn run(w: &Wallet<u8>) { w.open(); }";
+    for marker in ["open(self);", "open();"] {
+        let (found, complete) = lookup("src/lib.rs", source, marker).unwrap().resolve([]);
+        assert!(complete, "{marker}: {found:?}");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "Wallet::open");
+    }
+}
+
+#[test]
+fn concrete_and_defaulted_impls_stay_possible_for_a_generic_receiver() {
+    for source in [
+        "struct Wallet<T>(T); impl Wallet<u8> { fn open(&self){} } impl Wallet<u16> { fn open(&self){} } fn run(w: &Wallet<u8>) {w.open();}",
+        "struct Wallet<T=bool>(T); impl<T> Wallet<T> { fn open(&self){} } fn run(w:&Wallet<u8>){w.open();}",
+        "struct Wallet<T,U=bool>(T,U); impl<T> Wallet<T> {fn open(&self){}} fn run(w:&Wallet<u8,u8>){w.open();}",
+        "struct Wallet<T>(T); impl<T> Wallet<T> where T: Copy { fn open(&self){} } fn run(w:&Wallet<u8>){w.open();}",
+        "struct Wallet<T>(T); impl<T> Wallet<T> { fn open(&self) where T: Copy {} } fn run(w:&Wallet<u8>){w.open();}",
+        "struct Wallet<T,U>(T,U); impl<T> Wallet<T,T> {fn open(&self){}} fn run(w:&Wallet<u8,u16>){w.open();}",
+    ] {
+        let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+        assert!(!complete && !found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn a_wrapped_or_gated_receiver_needs_further_proof() {
+    for (receiver, expected) in [
+        ("self: Box<Self>", 1),
+        ("#[cfg(feature=\"fast\")] &self", 1),
+        ("#[cfg(any())] &self", 0),
+    ] {
+        let s = format!(
+            "struct Wallet; impl Wallet {{fn run({receiver}) {{}}}} fn use_it(w: Wallet) {{ w.run(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &s, "run();").unwrap().resolve([]);
+        assert_eq!(found.len(), expected, "{receiver}");
+        assert!(!(complete && found.len() == 1), "{receiver}");
+    }
+}
+
+#[test]
+fn destructured_parameters_do_not_inherit_the_outer_type() {
+    for (param, outer) in [
+        (
+            "Envelope { wallet: w }: Envelope",
+            "struct Envelope { wallet: Wallet }",
+        ),
+        ("Envelope(w): Envelope", "struct Envelope(Wallet)"),
+    ] {
+        let s = format!(
+            "struct Wallet; {outer} impl Wallet {{ /// Field.\n fn open(self) {{}} }} impl Envelope {{ /// Envelope.\n fn open(self) {{}} }} fn inspect({param}) {{ w.open(); }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &s, "open();").unwrap().resolve([]);
+        assert!(!complete, "{param}: {found:?}");
+        assert!(found.iter().any(|d| d.documentation == "Field."));
+        let plain = s.replace(param, "w: Wallet");
+        let (found, complete) = lookup("src/lib.rs", &plain, "open();").unwrap().resolve([]);
+        assert!(complete);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].documentation, "Field.");
+    }
+}
+
+#[test]
+fn external_blanket_methods_can_precede_an_autoborrowed_inherent_receiver() {
+    let source = r#"struct Wallet; struct Token;
+impl Wallet { fn into(&self)->u8 {0} fn to_string(&mut self)->String {String::new()} }
+impl From<Wallet> for Token {fn from(_:Wallet)->Token{Token}}
+impl std::fmt::Display for Wallet {fn fmt(&self, out:&mut std::fmt::Formatter<'_>)->std::fmt::Result{out.write_str("wallet")}}
+fn convert(w:Wallet)->Token {w.into()}
+fn display(w:Wallet)->String {w.to_string()}
+fn borrowed(w:&Wallet)->u8 {w.into()}
+fn mutable(w:&mut Wallet)->String {w.to_string()}
+fn associated(w:&Wallet)->u8 {Wallet::into(w)}"#;
+    for (call, precise, label) in [
+        ("into()}\nfn display", false, "Wallet::into"),
+        ("to_string()}\nfn borrowed", false, "Wallet::to_string"),
+        ("into()}\nfn mutable", true, "Wallet::into"),
+        ("to_string()}\nfn associated", true, "Wallet::to_string"),
+        ("into(w)}", true, "Wallet::into"),
+    ] {
+        let (found, complete) = lookup("src/lib.rs", source, call).unwrap().resolve([]);
+        assert_eq!(complete, precise, "{call}: {found:?}");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, label);
+    }
+}
+
+#[test]
+fn direct_inherent_receiver_precedes_even_an_in_scope_trait() {
+    let s = "struct Wallet; trait Open { fn open(&self) {} } impl Open for Wallet {} impl Wallet {fn open(&self) {} fn again(&self) { self.open(); }} fn run(w:&Wallet) {w.open();}";
+    for source in [
+        s.to_owned(),
+        s.replace(
+            "impl Open for Wallet {}",
+            "impl Open for Wallet {fn open(&self) {}}",
+        ),
+    ] {
+        for call in ["open(); }", "open();}"] {
+            let (found, complete) = lookup("src/lib.rs", &source, call).unwrap().resolve([]);
+            assert!(complete, "{call}: {found:?}");
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].label, "Wallet::open");
+        }
+    }
+}
+
+#[test]
 fn a_destructured_shorthand_local_shadows_a_typed_parameter() {
     let source = "struct Outer; struct Wallet; struct Envelope {w: Wallet} impl Outer {fn open(self){}} impl Wallet {fn open(self){}} fn run(w: Outer, e: Envelope){let Envelope{w} = e; w.open();}";
     let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
@@ -488,4 +698,171 @@ fn inactive_parameter_and_inner_binding_fall_back_to_the_active_binding() {
     assert!(complete);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].label, "B::open");
+}
+
+#[test]
+fn rust_identifier_spellings_share_bindings_and_preserve_definition_spelling() {
+    for (decl, call) in [("r#run", "run"), ("cafe\u{301}", "café")] {
+        let source = format!("fn {call}() {{}} fn inspect() {{let {decl} = || 2; {call}();}}");
+        assert!(lookup("src/lib.rs", &source, &format!("{call}();")).is_none());
+    }
+    let source = "mod r#api { pub fn cafe\u{301}() {} } fn café() {} fn inspect(){use crate::api::café as r#café; café();}";
+    let (hits, complete) = lookup("src/lib.rs", source, "café();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(hits[0].label, "r#api::cafe\u{301}");
+    let source = "struct T; impl T {fn make(){}} trait Make {fn make();} fn inspect<r#T: Make>() { T::make(); }";
+    assert!(lookup("src/lib.rs", source, "make();").is_none());
+}
+
+#[test]
+fn pattern_bindings_start_after_the_initializer_and_end_before_else() {
+    let functions =
+        "fn run() -> Option<fn() -> bool> { None } fn inspect(value: Option<fn() -> bool>)";
+    for body in [
+        "if let Some(run) = run() {}",
+        "if let Some(run) = value {} else { run(); }",
+        "for run in run() {}",
+        "while let Some(run) = run() {}",
+        "if run().is_some() && let Some(run) = value {}",
+    ] {
+        let source = format!("{functions} {{ {body} }}");
+        let (found, complete) = lookup("src/lib.rs", &source, "run()").unwrap().resolve([]);
+        assert!(complete);
+        assert_eq!(found[0].label, "run");
+    }
+    for body in [
+        "if let Some(run) = value && run() {}",
+        "for run in value {run();}",
+    ] {
+        let source = format!("{functions} {{ {body} }}");
+        assert!(lookup("src/lib.rs", &source, "run()").is_none());
+    }
+    for body in [
+        "for w in w.items() {}",
+        "if let Some(w) = value {} else { w.items(); }",
+    ] {
+        let source = format!(
+            "struct W; impl W {{fn items(self) -> Option<W> {{None}}}} fn inspect(w: W, value: Option<W>) {{ {body} }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "items()")
+            .unwrap()
+            .resolve([]);
+        assert!(complete);
+        assert_eq!(found[0].label, "W::items");
+    }
+}
+
+#[test]
+fn retained_definition_labels_fit_the_qualified_name_budget() {
+    for (outer, inner) in [(1500, 1), (600, 419), (600, 417)] {
+        let source = format!(
+            "mod {} {{mod {} {{fn run() {{}} fn inspect() {{ run(); }} }} }}",
+            "a".repeat(outer),
+            "b".repeat(inner)
+        );
+        for marker in ["run() {}", "run();"] {
+            let (hits, complete) = lookup("src/lib.rs", &source, marker)
+                .map(|q| q.resolve([]))
+                .unwrap_or_default();
+            if outer + inner + 7 <= 1024 {
+                assert!(complete);
+                assert_eq!(hits[0].label.len(), 1024);
+            } else {
+                assert!(!complete);
+                assert!(hits.is_empty());
+            }
+        }
+    }
+    let long_trait = "T".repeat(1024);
+    let source = format!(
+        "struct W; trait {long_trait} {{fn run(self);}} impl {long_trait} for W {{fn run(self){{}}}} impl W {{fn run(self){{}}}} fn inspect(w: W){{w.run();}}"
+    );
+    let (hits, complete) = lookup("src/lib.rs", &source, "run();").unwrap().resolve([]);
+    assert!(!complete);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].label, "W::run");
+}
+
+#[test]
+fn match_guard_calls_use_only_visible_pattern_bindings() {
+    let source = r#"fn check() -> bool { true }
+enum E { Case(fn()) }
+fn f(v: E) {
+    match v {
+        E::Case(_) if check() => { check(); },
+        E::Case(_) if let Some(check) = Some(if check() { || true } else { || false })
+            && check() => { check(); },
+        E::Case(check) => { let _ = check(); },
+    }
+}"#;
+    let query = |line: u32, last: bool| {
+        let row = source.lines().nth(line as usize - 1).unwrap();
+        let column = if last {
+            row.rfind("check()")
+        } else {
+            row.find("check()")
+        }
+        .unwrap();
+        plugin_for("src/lib.rs").symbol_lookup("src/lib.rs", source, line, column as u32)
+    };
+    for (line, last) in [(5, false), (5, true), (6, true)] {
+        assert_eq!(query(line, last).unwrap().local[0].line, 1);
+    }
+    for (line, last) in [(7, false), (7, true), (8, true)] {
+        assert!(query(line, last).is_none());
+    }
+}
+
+#[test]
+fn local_tuple_constructor_shadows_for_the_whole_block_when_present() {
+    for (attribute, shadows) in [
+        ("", true),
+        ("#[cfg(feature = \"maybe\")]", true),
+        ("#[cfg(any())]", false),
+    ] {
+        let source = format!(
+            "fn Wrap(_: u8) {{}} fn f() {{ Wrap(1); {attribute} struct Wrap(u8); Wrap(2); fn inner() {{ Wrap(3); }} }}"
+        );
+        for call in ["Wrap(1)", "Wrap(2)", "Wrap(3)"] {
+            assert_eq!(lookup("src/lib.rs", &source, call).is_none(), shadows);
+        }
+    }
+}
+
+#[test]
+fn block_items_shadow_outer_typed_receivers_throughout_the_block() {
+    for item in [
+        "const v: B = B;",
+        "static v: B = B;",
+        "use crate::values::{DEFAULT as v};",
+        "use crate::values::*;",
+        "struct v; GATE impl v {fn open(self){}}",
+    ] {
+        for (gate, permits_outer) in [
+            ("", false),
+            ("#[cfg(unix)]", false),
+            ("#[cfg(any())]", true),
+        ] {
+            let item = item.replace("GATE", gate);
+            let source = format!(
+                "#[derive(Copy, Clone)] struct B; struct A; impl A {{fn open(self){{}}}} impl B {{fn open(self){{}}}} mod values {{pub const DEFAULT: super::B = super::B; pub const v: super::B = super::B;}} fn run(v: A) {{{{ v.open(); {gate} {item} }}}}"
+            );
+            let (hits, complete) = lookup("src/lib.rs", &source, "open();")
+                .unwrap()
+                .resolve([]);
+            let precise_outer = complete && hits.len() == 1 && hits[0].label == "A::open";
+            assert_eq!(precise_outer, permits_outer, "{gate} {item}");
+        }
+    }
+}
+
+#[test]
+fn an_inner_let_receiver_precedes_block_items_and_outer_lets() {
+    let source = "struct A; struct B; impl A {fn open(self){}} impl B {fn open(self){}} fn run(){let v: B=B; {fn v(){} let v: A=A; v.open();}}";
+    let (hits, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(
+        hits.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(),
+        ["A::open"]
+    );
 }

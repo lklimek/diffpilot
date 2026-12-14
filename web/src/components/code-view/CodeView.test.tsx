@@ -1142,3 +1142,68 @@ it("moves between Rust symbols without adding tab stops or fetching until activa
   expect(lookup).toHaveBeenCalledOnce();
   expect(lookup).toHaveBeenCalledWith("head", 17, 9, false);
 });
+
+it.each([
+  ['let s = "; hidden()"; run();'],
+  ['let s = "hello', "hidden()", 'world" == run();'],
+  ['let s = r##"hello', 'fake"# hidden()', 'world"## == run();'],
+  ["hidden()", 'world" == run();'],
+  ['let s = r#"a " hidden()"#; run();'],
+  ['world" == run();'],
+  ['world"# == run();'],
+])("keeps literal text plain and exposes the call in the Rust source slice %s", (...texts) => {
+  const { container } = render(
+    <CodeView
+      lines={plain(17, texts)}
+      symbolLookup={vi.fn(async () => ({ precise: false, candidates: [] }))}
+    />,
+  );
+  expect(screen.getAllByRole("button", { name: /^Inspect / }).map((el) => el.textContent)).toEqual(["run"]);
+  expect([...container.querySelectorAll("code")].map((el) => el.textContent)).toEqual(texts);
+});
+
+it("carries a literal across adjacent context and resets it at a gap or change of diff side", () => {
+  const { container } = render(
+    <CodeView
+      before={[{ kind: "leading", lines: plain(16, ['let s = r##"']) }]}
+      lines={plain(17, ["hidden()"], {
+        deleted: [{ after_line: 17, base_start: 17, lines: ["base_call()"], total_lines: 1 }],
+      })}
+      after={[{ kind: "expanded", lines: plain(19, ["head_call()"]) }]}
+      symbolLookup={vi.fn(async () => ({ precise: false, candidates: [] }))}
+    />,
+  );
+  expect([...container.querySelectorAll("[data-rust-symbol]")].map((el) => el.textContent).sort()).toEqual([
+    "base_call",
+    "head_call",
+  ]);
+});
+
+it.each(['"; run();', '"##; run();'])(
+  "preserves calls in a slice starting at a closing delimiter %s",
+  (end) => {
+    render(
+      <CodeView
+        lines={plain(17, [end, "next();"])}
+        symbolLookup={async () => ({ precise: false, candidates: [] })}
+        annotations={[]}
+        band={null}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Inspect run" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Inspect next" })).toBeVisible();
+  },
+);
+
+it("keeps a standalone opening quote after an assignment in the same range", () => {
+  render(
+    <CodeView
+      lines={plain(17, ["let s =", '"', "hidden()", '"; run();'])}
+      symbolLookup={async () => ({ precise: false, candidates: [] })}
+      annotations={[]}
+      band={null}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Inspect hidden" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Inspect run" })).toBeVisible();
+});
