@@ -22,6 +22,10 @@ use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, SqliteExecutor, SqlitePool, Transaction};
 
+mod shared;
+pub(super) use shared::PendingDenials;
+pub use shared::{PrivateImport, PrivateProof, PrivateSource, Publication, SharedPrAssessment};
+
 use super::jobs::{parse_ts, parse_wire, ts, wire_name};
 use super::{Db, write_tx};
 use crate::error::DbError;
@@ -128,6 +132,7 @@ pub struct Snooze {
 #[derive(Debug)]
 pub struct Dashboard<'a> {
     pool: &'a SqlitePool,
+    pending: &'a PendingDenials,
     job_changes: &'a super::jobs::JobChanges,
 }
 
@@ -136,6 +141,7 @@ impl Db {
     pub fn dashboard(&self) -> Dashboard<'_> {
         Dashboard {
             pool: &self.pool,
+            pending: &self.pending_denials,
             job_changes: &self.job_changes,
         }
     }
@@ -361,6 +367,8 @@ pub struct RankingWrite<'a> {
     pub counts: JudgeCounts,
     /// Judgements to store (replacing the user's previous judgement of each item).
     pub judgements: &'a [StoredJudgement],
+    /// Validated reusable PR answers published under the same attempt and source evidence fences.
+    pub shared: &'a [SharedPrAssessment],
     /// New progress and log of the refresh (the log keeps its newest [`LOG_LINES_KEPT`] lines).
     pub progress: Option<(&'a RefreshProgress, &'a [String])>,
 }
@@ -391,8 +399,69 @@ pub struct StoredJudgement {
     /// When the user requested a replacement, until a new judgement is saved.
     pub rejudge_requested_at: Option<Timestamp>,
 }
+/// Reader-local evidence for sending the stored target, independent of shared-answer eligibility.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TargetProof {
+    /// Immutable GitHub repository and digest of the target input in this reader's snapshot.
+    pub repository_id: i64,
+    /// Digest of the facts included in the reader’s target input.
+    pub facts: String,
+    /// Latest denial known before the authenticated read and expiry of that read.
+    pub generation: i64,
+    /// Exclusive deadline of the authenticated observation.
+    pub expires_at: Timestamp,
+    /// A local replacement cannot publish a shared judgement.
+    pub local: bool,
+}
+impl StoredJudgement {
+    /// Pending request evidence; legacy records must establish access from the current snapshot.
+    pub fn private_request(&self) -> Option<TargetProof> {
+        self.rejudge_requested_at?;
+        serde_json::from_value(self.body["reader_only_rejudge"].clone()).ok()
+    }
+}
 
 impl Dashboard<'_> {
+    /// Item alarms the reader has suppressed until explicitly restored.
+    pub async fn p0_suppressions(
+        &self,
+        tenant: &str,
+        user: &str,
+    ) -> Result<std::collections::BTreeSet<ItemKey>, DbError> {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT item_key FROM dashboard_p0_suppressions WHERE tenant_id = ? AND user_id = ?",
+        )
+        .bind(tenant)
+        .bind(user)
+        .fetch_all(self.pool)
+        .await?;
+        keys.iter()
+            .map(|k| ItemKey::parse(k).map_err(|_| DbError::Corrupt { column: "item_key" }))
+            .collect()
+    }
+
+    /// Sets the reader's P0 suppression. Repeated remove or restore operations are idempotent.
+    pub async fn set_p0_suppressed(
+        &self,
+        tenant: &str,
+        user: &str,
+        key: &ItemKey,
+        suppressed: bool,
+    ) -> Result<(), DbError> {
+        let sql = if suppressed {
+            "INSERT INTO dashboard_p0_suppressions (tenant_id,user_id,item_key) VALUES (?,?,?) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM dashboard_p0_suppressions WHERE tenant_id = ? AND user_id = ? AND item_key = ?"
+        };
+        sqlx::query(sql)
+            .bind(tenant)
+            .bind(user)
+            .bind(key.as_str())
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Identities hidden by this user, across snapshots and devices.
     pub async fn hidden_mentions(
         &self,
@@ -1433,6 +1502,7 @@ impl Dashboard<'_> {
         id: RefreshId,
         attempt: u32,
         write: &RankingWrite<'_>,
+        now: impl Fn() -> Timestamp,
     ) -> Result<RankingUpdate, DbError> {
         let mut tx = write_tx(self.pool).await?;
         if ends(write.state) {
@@ -1468,6 +1538,7 @@ impl Dashboard<'_> {
         let update =
             ranking_update(&mut tx, tenant_id, user_id, id, attempt, write.counts, rows).await?;
         if update == RankingUpdate::Applied {
+            shared::save(self.pending, &mut tx, tenant_id, user_id, write.shared, now).await?;
             for judgement in write.judgements {
                 upsert_judgement(&mut tx, tenant_id, user_id, judgement).await?;
             }
@@ -1493,6 +1564,37 @@ impl Dashboard<'_> {
             .fetch_all(self.pool)
             .await?;
         rows.iter().map(judgement_of).collect()
+    }
+
+    /// Immutable target identities attached to pending reader requests in a replaced snapshot.
+    pub async fn pending_target_bindings(
+        &self,
+        tenant: &str,
+        user: &str,
+        keys: &[ItemKey],
+    ) -> Result<Vec<(ItemKey, i64)>, DbError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT item_key, json_extract(body, '$.reader_only_rejudge') FROM dashboard_judgements
+             WHERE tenant_id = ?1 AND user_id = ?2 AND item_key IN (SELECT value FROM json_each(?3))
+             AND rejudge_requested_at IS NOT NULL AND json_type(body, '$.reader_only_rejudge') = 'object'",
+        )
+        .bind(tenant)
+        .bind(user)
+        .bind(serde_json::to_string(keys)?)
+        .fetch_all(self.pool)
+        .await?;
+        let mut bindings = Vec::new();
+        for (key, stored) in rows {
+            if let Ok(proof) = serde_json::from_str::<TargetProof>(&stored) {
+                let key =
+                    ItemKey::parse(&key).map_err(|_| DbError::Corrupt { column: "item_key" })?;
+                bindings.push((key, proof.repository_id));
+            }
+        }
+        Ok(bindings)
     }
 
     /// Stores judgements, replacing the user's previous judgement of each item.
@@ -1580,6 +1682,10 @@ impl Dashboard<'_> {
 
     /// Server-internal (retention): deletes judgements of every tenant not seen since `before`.
     pub async fn delete_unseen_judgements(&self, before: Timestamp) -> Result<u64, DbError> {
+        sqlx::query("DELETE FROM dashboard_shared_pr_assessments WHERE judged_at < ?")
+            .bind(ts(before))
+            .execute(self.pool)
+            .await?;
         Ok(sqlx::query(DELETE_UNSEEN_SQL)
             .bind(ts(before))
             .execute(self.pool)
@@ -2189,6 +2295,49 @@ mod tests {
         assert!(dash.snoozes("other", "u1").await.unwrap().is_empty());
         let backwards = dash.snooze(T, "u1", &pr, at(50), at(50)).await;
         assert!(backwards.is_err(), "a snooze ends after it starts");
+    }
+
+    #[tokio::test]
+    async fn p0_suppression_is_scoped_to_membership_and_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_backed(dir.path()).await.unwrap();
+        seed_users(&db).await;
+        sqlx::query("INSERT INTO memberships (tenant_id, user_id, created_at) VALUES (?, 'u1', 't'), ('other', 'u1', 't'), (?, 'u2', 't')")
+            .bind(T).bind(T).execute(&db.pool).await.unwrap();
+        let dash = db.dashboard();
+        let first = key(1);
+        let second = key(2);
+        dash.set_p0_suppressed(T, "u1", &first, true).await.unwrap();
+        assert!(
+            dash.p0_suppressions("other", "u1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(dash.p0_suppressions(T, "u2").await.unwrap().is_empty());
+        dash.set_p0_suppressed("other", "u1", &first, true)
+            .await
+            .unwrap();
+        dash.set_p0_suppressed(T, "u1", &first, false)
+            .await
+            .unwrap();
+        dash.set_p0_suppressed(T, "u1", &second, true)
+            .await
+            .unwrap();
+        db.pool.close().await;
+        let reopened = file_backed(dir.path()).await.unwrap();
+        assert_eq!(
+            reopened
+                .dashboard()
+                .p0_suppressions("other", "u1")
+                .await
+                .unwrap(),
+            [first].into()
+        );
+        assert_eq!(
+            reopened.dashboard().p0_suppressions(T, "u1").await.unwrap(),
+            [second].into()
+        );
     }
 
     async fn seed_users(db: &Db) {
@@ -3912,6 +4061,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_writes_require_current_publication_evidence_after_sqlite_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_backed(dir.path()).await.unwrap();
+        seed_users(&db).await;
+        sqlx::query("INSERT INTO memberships (tenant_id,user_id,created_at) VALUES (?1, 'u1','t'), (?1, 'u2','t'), (?1, 'u3','t')")
+            .bind(T)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let dash = db.dashboard();
+        let refresh = ranking(&db, "u1", 0).await;
+        let mut row = judgement(1, "private-v1-42-synthetic", at(0));
+        row.job_id = None;
+        let key = |n: u32| ItemKey::parse(&format!("acme~pr~pr~{n}")).unwrap();
+        row.item_key = key(1);
+        let proof = PrivateProof {
+            generation: 0,
+            expires_at: at(10),
+        };
+        let source = SharedPrAssessment {
+            version: Publication {
+                id: 0,
+                proof: Some(proof),
+            },
+            item_key: row.item_key.clone(),
+            family: row.input_fingerprint.clone(),
+            variant: "variant".into(),
+            body: json!({"sources":{(key(1).as_str()):"private-v1-42-a",(key(2).as_str()):"private-v1-42-b"},"answer":row.body}),
+            model: row.model.clone(),
+            judged_at: row.judged_at,
+        };
+        let sources = std::slice::from_ref(&source);
+        let write = RankingWrite {
+            state: RankingState::Running,
+            counts: COUNTS,
+            judgements: std::slice::from_ref(&row),
+            shared: sources,
+            progress: None,
+        };
+        let publish = async |db: &Db| {
+            let mut tx = write_tx(&db.pool).await.unwrap();
+            shared::save(&db.pending_denials, &mut tx, T, "u1", sources, || at(0))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        publish(&db).await;
+        publish(&db).await;
+        let current = dash.assessment_watermark().await.unwrap();
+        let version = Publication {
+            id: current,
+            proof: Some(proof),
+        };
+        let rows = [(version, row.clone())];
+        let time = std::cell::Cell::new(at(9));
+        let held = write_tx(&db.pool).await.unwrap();
+        let pending = async {
+            tokio::join!(
+                dash.import_assessments(T, "u2", None, &rows, || time.get()),
+                dash.write_ranking(T, "u1", refresh, 0, &write, || time.get())
+            )
+        };
+        tokio::pin!(pending);
+        tokio::select! { biased; _ = &mut pending => panic!("SQLite writer held"), () = tokio::task::yield_now() => {} }
+        time.set(at(10));
+        held.commit().await.unwrap();
+        let (import, update) = pending.await;
+        assert!(import.unwrap().is_empty());
+        assert_eq!(update.unwrap(), RankingUpdate::Applied);
+        assert_eq!(dash.assessment_watermark().await.unwrap(), current);
+        assert_eq!(record(&db, "u1", refresh).await.counts, COUNTS);
+        assert_eq!(
+            dash.judgements(T, "u1", &[key(1)]).await.unwrap(),
+            [row.clone()]
+        );
+
+        db.queue_source_denials(T, "u2", [PrivateSource::Pull(42, 2).marker()].into())
+            .await
+            .unwrap()
+            .unwrap();
+        db.queue_source_denials(
+            T,
+            "u3",
+            [
+                PrivateSource::Repository(99).marker(),
+                PrivateSource::Pull(42, 999).marker(),
+            ]
+            .into(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // A cancelled reader can lose its flush task while SQLite still holds the writer. Its
+        // synchronously registered observation must already block both admission paths.
+        let held = write_tx(&db.pool).await.unwrap();
+        let writer =
+            db.queue_source_denials(T, "u1", [PrivateSource::Repository(42).marker()].into());
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        held.commit().await.unwrap();
+        assert!(
+            dash.import_assessments(T, "u1", None, &rows, || at(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        publish(&db).await;
+        assert_eq!(dash.assessment_watermark().await.unwrap(), current);
+        assert!(dash.reader_generation(T, "u1").await.unwrap() > 0);
+        db.pool.close().await;
+        let db = file_backed(dir.path()).await.unwrap();
+        let dash = db.dashboard();
+        let import = async |tenant: &str, user: &str, id, generation| {
+            let version = Publication {
+                id,
+                proof: Some(PrivateProof {
+                    generation,
+                    ..proof
+                }),
+            };
+            !dash
+                .import_assessments(tenant, user, None, &[(version, row.clone())], || at(1))
+                .await
+                .unwrap()
+                .is_empty()
+        };
+        assert!(
+            !import(T, "u2", current, 0).await,
+            "denied sibling survives restart"
+        );
+        assert!(
+            import(T, "u3", current, 0).await,
+            "other repositories and numbered PRs remain independent"
+        );
+        assert!(
+            !import(T, "u1", current, 0).await,
+            "immutable repository marker survives restart and ignores the spelling in the manifest"
+        );
+
+        assert!(!import("other", "u2", current, 0).await);
+        assert!(!import(T, "u2", current - 1, 0).await, "a replaced version");
+        let later = dash.denial_generation().await.unwrap();
+        assert!(
+            import(T, "u2", current, later).await,
+            "fresh proof after denial"
+        );
+        sqlx::query("DELETE FROM dashboard_shared_pr_assessments")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        publish(&db).await;
+        assert_eq!(
+            dash.assessment_watermark().await.unwrap(),
+            0,
+            "publisher remains fenced after restart"
+        );
+        let mut fresh = sources[0].clone();
+        fresh.version.proof = Some(PrivateProof {
+            generation: later,
+            ..proof
+        });
+        let mut tx = write_tx(&db.pool).await.unwrap();
+        shared::save(&db.pending_denials, &mut tx, T, "u1", &[fresh], || at(0))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(dash.assessment_watermark().await.unwrap() > current);
+        assert!(
+            !import(T, "u3", current, later).await,
+            "retention does not recycle the version"
+        );
+    }
+
+    #[tokio::test]
     async fn judgements_are_stored_per_user_and_replaced() {
         let db = db().await;
         let dash = db.dashboard();
@@ -4164,6 +4487,7 @@ mod tests {
                 "dashboard_sends_by_job",
                 "dashboard_sends_by_refresh",
                 "dashboard_sends_by_time",
+                "dashboard_shared_pr_retention",
                 "dashboard_snoozes_not_ended",
             ]
         );
@@ -4785,10 +5109,11 @@ mod tests {
             state: RankingState::Running,
             counts: COUNTS,
             judgements: &[judgement(1, "f1", at(2))],
+            shared: &[],
             progress: Some((&progress, &log)),
         };
         assert_eq!(
-            dash.write_ranking(T, "u1", id, 0, &write)
+            dash.write_ranking(T, "u1", id, 0, &write, Timestamp::now)
                 .await
                 .expect("write"),
             RankingUpdate::Applied
@@ -4813,7 +5138,7 @@ mod tests {
             ..write
         };
         assert_eq!(
-            dash.write_ranking(T, "u1", id, 0, &late)
+            dash.write_ranking(T, "u1", id, 0, &late, Timestamp::now)
                 .await
                 .expect("write"),
             RankingUpdate::Stale
@@ -4834,7 +5159,8 @@ mod tests {
             ..write
         };
         assert!(matches!(
-            dash.write_ranking(T, "u1", id, 0, &ending).await,
+            dash.write_ranking(T, "u1", id, 0, &ending, Timestamp::now)
+                .await,
             Err(DbError::Conflict)
         ));
     }

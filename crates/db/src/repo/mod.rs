@@ -166,7 +166,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The schema migrations in order, as `(version, description, SQL)`: the initial schema, then additive
 /// changes that upgrade an existing database in place.
-const MIGRATIONS: [(i64, &str, &str); 46] = [
+const MIGRATIONS: [(i64, &str, &str); 48] = [
     (1, "init", include_str!("../../migrations/0001_init.sql")),
     (
         2,
@@ -393,6 +393,16 @@ const MIGRATIONS: [(i64, &str, &str); 46] = [
         "private_translation_payloads",
         include_str!("../../migrations/0050_private_translation_payloads.sql"),
     ),
+    (
+        51,
+        "shared_pr_assessments",
+        include_str!("../../migrations/0051_shared_pr_assessments.sql"),
+    ),
+    (
+        52,
+        "dashboard_p0_suppressions",
+        include_str!("../../migrations/0052_dashboard_p0_suppressions.sql"),
+    ),
 ];
 
 /// Starts a transaction that may write: `BEGIN IMMEDIATE` takes the write lock at once and waits on the busy
@@ -449,6 +459,7 @@ pub const DEFAULT_TENANT: &str = "default";
 pub struct Db {
     pool: SqlitePool,
     job_changes: Arc<jobs::JobChanges>,
+    pending_denials: Arc<dashboard::PendingDenials>,
 }
 
 impl fmt::Debug for Db {
@@ -501,6 +512,7 @@ impl Db {
         Self {
             pool,
             job_changes: Arc::default(),
+            pending_denials: Arc::default(),
         }
     }
 
