@@ -1115,6 +1115,80 @@ async fn releases_and_milestones_answer_q7_and_q8() {
 }
 
 #[tokio::test]
+async fn graphql_catalogue_filters_and_orders_before_paginating() {
+    let fake = spawn().await;
+    let answer = fake
+        .graphql(
+            r#"{
+                open: repository(owner: "acme", name: "platform") {
+                    milestones(states: [OPEN], first: 1, orderBy: {field: DUE_DATE, direction: ASC}) {
+                        totalCount pageInfo { hasNextPage } nodes { title }
+                    }
+                }
+                closed: repository(owner: "acme", name: "platform") {
+                    milestones(states: [CLOSED], first: 1) {
+                        totalCount pageInfo { hasNextPage } nodes { title }
+                    }
+                }
+                oldest: repository(owner: "acme", name: "platform") {
+                    releases(first: 1, orderBy: {field: CREATED_AT, direction: ASC}) {
+                        nodes { tagName }
+                    }
+                }
+                newest: repository(owner: "acme", name: "platform") {
+                    releases(first: 1, orderBy: {field: CREATED_AT, direction: DESC}) {
+                        nodes { tagName }
+                    }
+                }
+            }"#,
+        )
+        .await;
+    assert_eq!(answer["data"]["open"]["milestones"]["totalCount"], 2);
+    assert_eq!(
+        answer["data"]["open"]["milestones"]["pageInfo"]["hasNextPage"],
+        true
+    );
+    assert_eq!(
+        answer["data"]["open"]["milestones"]["nodes"][0]["title"],
+        "v2.4"
+    );
+    assert_eq!(answer["data"]["closed"]["milestones"]["totalCount"], 1);
+    assert_eq!(
+        answer["data"]["closed"]["milestones"]["pageInfo"]["hasNextPage"],
+        false
+    );
+    assert_eq!(
+        answer["data"]["closed"]["milestones"]["nodes"][0]["title"],
+        "v2.3"
+    );
+    assert_eq!(
+        answer["data"]["oldest"]["releases"]["nodes"][0]["tagName"],
+        "v2.4.0-rc.1"
+    );
+    assert_eq!(
+        answer["data"]["newest"]["releases"]["nodes"][0]["tagName"],
+        "v2.3.0"
+    );
+
+    let unsupported = fake
+        .graphql(
+            r#"{
+                repository(owner: "acme", name: "platform") {
+                    releases(first: 1, orderBy: {field: NAME, direction: ASC}) {
+                        nodes { tagName }
+                    }
+                }
+            }"#,
+        )
+        .await;
+    assert!(unsupported["data"].is_null());
+    assert_eq!(
+        unsupported["errors"][0]["extensions"]["code"],
+        "argumentLiteralsIncompatible"
+    );
+}
+
+#[tokio::test]
 async fn contents_answer_raw_or_base64_json_for_q3() {
     let fake = spawn().await;
     let path = "/repos/acme/review-policies/contents/policies/platform.json";

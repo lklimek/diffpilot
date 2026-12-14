@@ -322,6 +322,78 @@ impl Executor<'_> {
                     )
                 })
             }
+            ("Repository", "releases") => {
+                let key = name_with_owner(parent).to_ascii_lowercase();
+                let mut releases: Vec<_> = world
+                    .rest
+                    .releases
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if let Some(order) = arg("orderBy") {
+                    releases.sort_by(|a, b| {
+                        a["created_at"]
+                            .as_str()
+                            .cmp(&b["created_at"].as_str())
+                    });
+                    if order["direction"] == "DESC" {
+                        releases.reverse();
+                    }
+                }
+                let rows = releases
+                    .into_iter()
+                    .map(|release| {
+                        json!({
+                            "__typename":"Release",
+                            "tagName":release["tag_name"],
+                            "isDraft":release["draft"],
+                            "isPrerelease":release["prerelease"]
+                        })
+                    })
+                    .collect();
+                connection(rows, field)
+            }
+            ("Repository", "milestones") => {
+                let key = name_with_owner(parent).to_ascii_lowercase();
+                let mut milestones: Vec<_> = world
+                    .rest
+                    .milestones
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|milestone| {
+                        let state = milestone["state"]
+                            .as_str()
+                            .map(|state| Value::String(state.to_ascii_uppercase()));
+                        state
+                            .as_ref()
+                            .is_some_and(|state| allows(arg("states"), state))
+                    })
+                    .collect();
+                if let Some(order) = arg("orderBy") {
+                    // Dated milestones precede undated ones in ascending due-date order.
+                    milestones.sort_by(|a, b| match (
+                        a["due_on"].as_str(),
+                        b["due_on"].as_str(),
+                    ) {
+                        (Some(a), Some(b)) => a.cmp(b),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    });
+                    if order["direction"] == "DESC" {
+                        milestones.reverse();
+                    }
+                }
+                let rows = milestones
+                    .into_iter()
+                    .map(|milestone| {
+                        json!({"__typename":"Milestone", "title":milestone["title"]})
+                    })
+                    .collect();
+                connection(rows, field)
+            }
             ("Repository", "pullRequests" | "issues") => {
                 let repository = name_with_owner(parent);
                 let nodes = if field.name == "issues" { &world.issues } else { &world.pull_requests };
