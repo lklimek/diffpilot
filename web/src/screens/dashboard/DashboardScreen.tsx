@@ -238,6 +238,16 @@ export function DashboardScreen() {
           </Tooltip>
         </StatusMessage>
       )}
+      {page.p0Suppression.failure && (
+        <StatusMessage kind="error">
+          Could not update this P0 alarm. {errorText(page.p0Suppression.failure.error)}{" "}
+          <Tooltip tip="Dismiss this P0 alarm error message">
+            <button type="button" className="underline" onClick={page.p0Suppression.dismissError}>
+              Dismiss
+            </button>
+          </Tooltip>
+        </StatusMessage>
+      )}
       {page.snooze.isError && (
         <StatusMessage kind="error">
           {snoozeErrorText(page.snooze.error)}{" "}
@@ -339,6 +349,8 @@ export function DashboardScreen() {
               />
             )
           }
+          onSetP0Suppressed={(key, suppressed) => page.p0Suppression.mutate({ key, suppressed })}
+          p0PendingKeys={page.p0Suppression.pendingKeys}
           onSnooze={(item, days) => page.snooze.mutate({ key: item.key, days })}
           snoozingKeys={page.snooze.pendingKeys}
           now={now}

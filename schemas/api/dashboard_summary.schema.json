@@ -1504,6 +1504,10 @@
             "null"
           ]
         },
+        "p0_suppressed": {
+          "description": "The reader suppressed this snoozed item's P0 alarm.",
+          "type": "boolean"
+        },
         "snoozed_until": {
           "description": "When the snooze ends (`snoozed` only).",
           "type": [

@@ -34,13 +34,25 @@ const READ: RouteAuth = RouteAuth::SessionOrToken(TokenScope::Read);
 fn dashboard_routes_follow_the_plan() {
     use HttpMethod::{Delete, Get, Post, Put};
     use RouteAuth::{Session, SessionCsrf};
-    let expected: [(Route, HttpMethod, &str, RouteAuth); 16] = [
+    let expected: [(Route, HttpMethod, &str, RouteAuth); 18] = [
         (routes::GET_DASHBOARD, Get, "/api/v1/dashboard", READ),
         (
             routes::LIST_DASHBOARD_ITEMS,
             Get,
             "/api/v1/dashboard/items",
             READ,
+        ),
+        (
+            routes::SUPPRESS_DASHBOARD_P0,
+            Put,
+            "/api/v1/dashboard/items/{key}/p0-suppression",
+            SessionCsrf,
+        ),
+        (
+            routes::RESTORE_DASHBOARD_P0,
+            Delete,
+            "/api/v1/dashboard/items/{key}/p0-suppression",
+            SessionCsrf,
         ),
         (
             routes::SNOOZE_DASHBOARD_ITEM,

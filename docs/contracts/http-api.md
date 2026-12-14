@@ -766,8 +766,10 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   `ExclusionReason` (`excluded_author`, `outside_owned_areas`, `draft`, `judged_not_eligible`,
   `merged_into_another`, `snoozed`; clients treat an unknown value as "another rule"). `?excluded=true` adds `items`: at most
   200 (`EXCLUDED_ITEMS_LIMIT`) `ExcludedItem`s by reason, then display id (key, kind, display id, repository,
-  number, URL, plain title, author, reason, `merged_into`, `snoozed_until` for `snoozed`); no LLM text, but `judged_not_eligible` and
-  `merged_into_another` are LLM decisions (the web says "by the LLM"), the other reasons deterministic rules. Without the flag the summary carries the
+  number, URL, plain title, author, reason, `merged_into`, `snoozed_until` for `snoozed`). When the list exceeds the limit,
+  the server reserves places for snoozed items with a suppressed P0 so the reader can restore the alarm.
+  The list omits LLM text. The reasons `judged_not_eligible` and `merged_into_another` are LLM decisions
+  (the web says "by the LLM"). The other reasons come from deterministic rules. Without the flag the summary carries the
   counts only (a few hundred bytes; the list can reach tens of KB). Same scope as the rest of the summary.
 - **Item keys** (normative; `ItemKey` in `api/dashboard.rs` is the only constructor and parser, and rejects any
   other form on deserialisation): `<owner>~<repo>~pr~<number>`, `<owner>~<repo>~issue~<number>` (GitHub owner
@@ -1067,6 +1069,8 @@ Cards show only the frozen primary; secondary results are comparison-only.
 |---|---|---|---|---|
 | POST | `/webhooks/github` | github_signature | GitHub delivery | 202 when accepted, including deliveries dropped for untracked repositories, and 200 for ping or a duplicate |
 | POST | `/api/v1/dashboard/items/{key}/rejudge` | session_csrf | `RejudgeQuery` | 202 for an accepted click, an exact language hit or an item already judging, 404 outside the current snapshot, 409 `conflict` for a current item or an exhausted daily allowance |
+| PUT | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204 when suppressed, 404 outside the reader's snapshot, 409 if the current item has no active alarm |
+| DELETE | `/api/v1/dashboard/items/{key}/p0-suppression` | session_csrf | – | 204, including an already restored item, 404 outside the reader's snapshot |
 | GET | `/api/v1/settings/repository-installations` | read | – | `RepositoryInstallations` |
 | GET | `/api/v1/settings/github-webhook` | read | – | `GithubWebhook` |
 | GET | `/api/v1/llm/activity` | read | – | `LlmActivity` |
@@ -1103,6 +1107,11 @@ Cards show only the frozen primary; secondary results are comparison-only.
   Requesting its missing language changes its state to `localizing` during ranking. In both states it contributes provisional
   component points and counts under not judged. Generated text, bases, alarm and eligibility are omitted. Requesting this one item with `?localize=true` accepts a concurrent exact-language hit before reserving any
   allowance. Automatic ranking and bulk rejudgement do not request localization.
+- `WorkItem.p0_suppressed` is true while this reader's alarm override is active. The item uses its usual
+  full-precision points, tier, ordering and eligibility. Restore exposes the alarm only if the current judgement
+  raises one. A snoozed exclusion reports the same optional `p0_suppressed` flag. Restoring the alarm
+  keeps the original snooze, which applies again when the alarm clears. Both operations preserve the stored
+  judgement and consume no ranking sends.
 - `WorkItem.live` and the summary's repository counts and `last_event_at` describe live webhook coverage.
   The counts deduplicate repositories of visible ranked items. `SnapshotMeta` omits `facts_checked_at`.
   Repository installations come from the database and cover repositories

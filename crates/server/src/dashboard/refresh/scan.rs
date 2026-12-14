@@ -411,6 +411,7 @@ pub(super) async fn scan<T: TokenSource>(
             .unwrap_or_default(),
         todos_hidden: false,
         snoozes: Vec::new(),
+        p0_suppressions: Default::default(),
     })
 }
 

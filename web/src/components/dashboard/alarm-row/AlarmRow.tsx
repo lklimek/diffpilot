@@ -1,5 +1,6 @@
 import type { Ref } from "react";
 import type { WorkItem } from "../../../api/generated/types";
+import { buttonClass, busyTip } from "../../button/button";
 import { Tooltip } from "../../tooltip/Tooltip";
 import { LlmLine } from "../common/LlmLine";
 import { OpenExternal, rowOpenLabel } from "../common/OpenExternal";
@@ -15,7 +16,10 @@ import { WorkFacts, WorkTitle } from "../work-item/WorkFacts";
 import { WorkJudgement, judgementDate, type WorkJudgementProps } from "../work-item/WorkJudgement";
 import type { OnFilter } from "../filter-chips/FilterChips";
 
-interface AlarmRowProps extends Pick<RowActions, "onWatch" | "watched" | "watching">, WorkJudgementProps {
+interface AlarmRowProps
+  extends
+    Pick<RowActions, "onWatch" | "watched" | "watching" | "onSetP0Suppressed" | "changingP0">,
+    WorkJudgementProps {
   /** A P0 item. */
   item: WorkItem;
   onFilter?: OnFilter;
@@ -46,6 +50,8 @@ export function AlarmRow({
   onWatch,
   watched,
   watching,
+  onSetP0Suppressed,
+  changingP0 = false,
   onFilter,
   snapshotAt,
   onRejudge,
@@ -123,6 +129,18 @@ export function AlarmRow({
       <div className="flex flex-wrap items-center justify-end gap-2">
         <ScoreButton item={item} expanded={expanded} onToggle={onToggle} controls={detailId} />
         <ItemAction item={item} reviewHref={reviewHref} commentsHref={commentsHref} onNavigate={onNavigate} />
+        {onSetP0Suppressed && (
+          <Tooltip tip={busyTip("Remove P0 for you and rank this item by its score", changingP0)}>
+            <button
+              type="button"
+              className={buttonClass("plain", true)}
+              aria-disabled={changingP0 || undefined}
+              onClick={() => !changingP0 && onSetP0Suppressed(true)}
+            >
+              Remove P0
+            </button>
+          </Tooltip>
+        )}
         <RowMenu item={item} onWatch={onWatch} watched={watched} watching={watching} />
       </div>
       <div

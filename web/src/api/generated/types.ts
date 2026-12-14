@@ -3526,6 +3526,10 @@ reason: ExclusionReason,
  */
 merged_into: string | null,
 /**
+ * The reader suppressed this snoozed item's P0 alarm.
+ */
+p0_suppressed?: boolean,
+/**
  * When the snooze ends (`snoozed` only).
  */
 snoozed_until?: string, };
@@ -9170,6 +9174,10 @@ at: string, };
  * One ranked item.
  */
 export type WorkItem = {
+/**
+ * This reader has removed the P0 alarm for this item. Restore clears the preference.
+ */
+p0_suppressed?: boolean,
 /**
  * Judgement state when this item can be judged.
  */

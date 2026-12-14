@@ -68,6 +68,91 @@ test.describe("My work (msw)", () => {
   };
   const strip = (page: Page) => main(page).getByRole("region", { name: "Refreshing from GitHub and MemCan" });
 
+  test("Remove P0 moves an alarm into the ordinary tier and Restore P0 brings it back", async ({ page }) => {
+    await open(page, "v14");
+    const alarm = main(page).getByRole("group", { name: "P0 alarm PLAT-1187" });
+    const removed = main(page).locator('[data-item="acme~platform~issue~1187"]');
+    await alarm.getByRole("button", { name: "Remove P0" }).click();
+    await expect(alarm).toHaveCount(0);
+    await expect(removed).toBeVisible();
+    await removed.getByRole("button", { name: "More actions for PLAT-1187" }).click();
+    await page.getByRole("menuitem", { name: "Restore P0" }).click();
+    await expect(alarm).toBeVisible();
+    await expect(removed).toHaveCount(0);
+  });
+
+  test("P0 preferences distinguish excluded snapshot rows from unknown rows", async ({ page }) => {
+    await open(page, "v14");
+    const statuses = await page.evaluate(async () => {
+      const request = (key: string, method: "PUT" | "DELETE") =>
+        fetch(`/api/v1/dashboard/items/${key}/p0-suppression`, {
+          method,
+          headers: { "X-CSRF-Token": "fixture-csrf-token-482" },
+        }).then((response) => response.status);
+      return Promise.all([
+        request("acme~wallet-ui~pr~330", "PUT"),
+        request("acme~wallet-ui~pr~330", "DELETE"),
+        request("outside~snapshot~issue~1", "PUT"),
+        request("outside~snapshot~issue~1", "DELETE"),
+      ]);
+    });
+    expect(statuses).toEqual([409, 204, 404, 404]);
+  });
+
+  test("restoring a snoozed P0 by keyboard preserves its original wake time", async ({ page }) => {
+    await open(page, "v14");
+    const alarm = main(page).getByRole("group", { name: "P0 alarm PLAT-1187" });
+    await alarm.getByRole("button", { name: "Remove P0" }).click();
+    await main(page).getByRole("button", { name: "More actions for PLAT-1187" }).click();
+    await page.getByRole("menuitem", { name: "Snooze…" }).click();
+    await page.getByRole("button", { name: "3 days" }).click();
+    await expect(main(page).getByRole("button", { name: "More actions for PLAT-1187" })).toHaveCount(0);
+    await chooseStatus(page, /^Excluded and snoozed/);
+    const snoozed = main(page).getByRole("group", { name: "Snoozed: 1" });
+    const wakeTime = snoozed.getByText(/^Snoozed until /);
+    const original = await wakeTime.innerText();
+    await snoozed.getByRole("button", { name: "Wake now PLAT-1187" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(snoozed.getByRole("button", { name: "Restore P0 PLAT-1187" })).toBeFocused();
+    await page.evaluate(() => {
+      const originalFetch = window.fetch;
+      window.fetch = async (input, init) => {
+        if (init?.method !== "DELETE" || !String(input).endsWith("/p0-suppression")) {
+          return originalFetch(input, init);
+        }
+        window.fetch = originalFetch;
+        return new Response(null, { status: 503 });
+      };
+    });
+    await page.keyboard.press("Enter");
+    await expect(main(page).getByRole("alert")).toContainText("Could not update this P0 alarm.");
+    await expect(wakeTime).toHaveText(original);
+    await page.keyboard.press("Enter");
+    await expect(alarm).toBeVisible();
+    await expect(snoozed).toHaveCount(0);
+    const beforeRemove = await page.evaluate(async () =>
+      fetch("/api/v1/dashboard").then((response) => response.json()),
+    );
+    await alarm.getByRole("button", { name: "Remove P0" }).click();
+    await expect(wakeTime).toHaveText(original);
+    const snapshot = await page.evaluate(async () =>
+      fetch("/api/v1/dashboard").then((response) => response.json()),
+    );
+    expect(snapshot.snapshot.item_counts).toMatchObject({
+      total: beforeRemove.snapshot.item_counts.total - 1,
+      p0: beforeRemove.snapshot.item_counts.p0 - 1,
+      p2: beforeRemove.snapshot.item_counts.p2,
+    });
+    expect(snapshot.snapshot.excluded).toBe(beforeRemove.snapshot.excluded + 1);
+    const repeated = await page.evaluate(async () =>
+      fetch("/api/v1/dashboard/items/acme~platform~issue~1187/p0-suppression?target=fixture-issue-A", {
+        method: "PUT",
+        headers: { "X-CSRF-Token": "fixture-csrf-token-482" },
+      }).then((response) => response.status),
+    );
+    expect(repeated).toBe(204);
+  });
+
   test("normal: shell, ranked list with every kind on, side panel, keyboard tooltips", async ({ page }) => {
     await open(page);
     await expect(

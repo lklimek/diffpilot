@@ -73,6 +73,8 @@ export function WorkItemRow({
   rejudging,
   usageHref,
   onSnooze,
+  onSetP0Suppressed,
+  changingP0,
   snoozing = false,
   now,
 }: WorkItemRowProps) {
@@ -166,6 +168,8 @@ export function WorkItemRow({
             onWatch={onWatch}
             watched={watched}
             watching={watching}
+            onSetP0Suppressed={onSetP0Suppressed}
+            changingP0={changingP0}
             onSnooze={onSnooze}
             snoozing={snoozing}
           />

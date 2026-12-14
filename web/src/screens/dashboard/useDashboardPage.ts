@@ -11,6 +11,7 @@ import {
   useCancelRefresh,
   useHideMention,
   useSnoozeItem,
+  useP0Suppression,
   useWakeItem,
   useWatchItem,
   useDashboardItems,
@@ -137,6 +138,7 @@ function actionError(error: unknown, action: "refresh" | "cancel" | "rank"): str
 export function useDashboardPage() {
   const hideMention = useHideMention();
   const snooze = useSnoozeItem();
+  const p0Suppression = useP0Suppression();
   const wake = useWakeItem();
   const watch = useWatchItem();
   const [withBots, setWithBots] = useMentionBots();
@@ -185,6 +187,7 @@ export function useDashboardPage() {
   return {
     hideMention,
     snooze,
+    p0Suppression,
     wake,
     watch,
     rejudge,

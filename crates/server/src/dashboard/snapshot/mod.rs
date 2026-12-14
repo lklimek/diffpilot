@@ -84,6 +84,9 @@ pub struct Snapshot {
     /// The user's snoozes that have not ended (read time only, never stored; owner SN1).
     #[serde(skip)]
     pub snoozes: Vec<Snooze>,
+    /// Reader-only alarm preferences, overlaid on every read and never persisted in the scan document.
+    #[serde(skip)]
+    pub p0_suppressions: std::collections::BTreeSet<ItemKey>,
 }
 
 /// A pull request of the snapshot.
@@ -217,6 +220,11 @@ pub async fn load(
         .into_iter()
         .filter(|s| super::snooze::ended(s, &snapshot, &[], now).is_none())
         .collect();
+    snapshot.p0_suppressions = state
+        .db
+        .dashboard()
+        .p0_suppressions(tenant_id, user_id)
+        .await?;
     Ok(Some((record, snapshot)))
 }
 
