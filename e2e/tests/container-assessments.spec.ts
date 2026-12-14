@@ -27,10 +27,12 @@ test("the fake container runtime returns accepted results for both frozen assess
   await expect(assess).toBeEnabled();
   expect(sql(stack, "SELECT COUNT(*) FROM assessment_method_runs")).toEqual(["0"]);
   await assess.click();
+  // A continuation can already be running when we poll. Check both methods on the first pass.
+  const first = "(SELECT id FROM assessment_passes ORDER BY rowid LIMIT 1)";
   await expect
     .poll(
       () =>
-        sql(stack, "SELECT COUNT(DISTINCT method) FROM assessment_method_runs WHERE status = 'succeeded'"),
+        sql(stack, `SELECT COUNT(DISTINCT method) FROM assessment_method_runs WHERE pass_id = ${first} AND status = 'succeeded'`),
       { timeout: 60_000 },
     )
     .toEqual(["2"]);
@@ -38,7 +40,7 @@ test("the fake container runtime returns accepted results for both frozen assess
     sql(
       stack,
       `SELECT COUNT(*) FROM assessment_method_runs r JOIN jobs j ON j.id = r.job_id
-    WHERE r.status = 'succeeded'`,
+    WHERE r.pass_id = ${first} AND r.status = 'succeeded'`,
     ),
   ).toEqual(["2"]);
   expect(
@@ -52,7 +54,7 @@ test("the fake container runtime returns accepted results for both frozen assess
     sql(
       stack,
       `SELECT COUNT(DISTINCT json_extract(source, '$.source_kind'))
-    FROM assessment_comparison_items WHERE method = 'claudius_host'
+    FROM assessment_comparison_items WHERE pass_id = ${first} AND method = 'claudius_host'
     AND json_extract(source, '$.source_kind') IN ('review_body', 'pr_comment')
     AND length(json_extract(source, '$.quote')) >= 12`,
     ),
@@ -63,7 +65,7 @@ test("the fake container runtime returns accepted results for both frozen assess
       `SELECT COUNT(*) FROM assessment_comparison_items d
     JOIN assessment_comparison_items c ON c.pass_id = d.pass_id AND c.method = d.method
       AND c.comparison_key = d.duplicate_of
-    WHERE d.method = 'claudius_host' AND d.status = 'duplicate'
+    WHERE d.pass_id = ${first} AND d.method = 'claudius_host' AND d.status = 'duplicate'
       AND json_extract(d.source, '$.source_kind') = 'pr_comment'
       AND json_extract(c.source, '$.source_kind') = 'review_body'`,
     ),

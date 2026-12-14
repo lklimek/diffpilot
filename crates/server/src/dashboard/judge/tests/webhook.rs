@@ -157,23 +157,35 @@ async fn setup(reviewer: &'static str, cost: u32, remaining: u32) -> (Harness, G
         .await
         .unwrap();
     for user in ["u1", "u2"] {
-        let lock = lock_user(user).await;
-        store_sign_in_tokens(
-            &h.state,
-            &lock,
-            DEFAULT_TENANT,
-            &TokenGrant {
-                access_token: format!("fake-{user}").into(),
-                expires_in: 3600,
-                refresh_token: format!("fake-refresh-{user}").into(),
-                refresh_token_expires_in: 86400,
-            },
-            Timestamp::now(),
-        )
-        .await
-        .unwrap();
+        sign_in(&h, user).await;
     }
     (h, github)
+}
+
+async fn sign_in(h: &Harness, user: &str) {
+    let lock = lock_user(user).await;
+    store_sign_in_tokens(
+        &h.state,
+        &lock,
+        DEFAULT_TENANT,
+        &TokenGrant {
+            access_token: format!("fake-{user}").into(),
+            expires_in: 3600,
+            refresh_token: format!("fake-refresh-{user}").into(),
+            refresh_token_expires_in: 86400,
+        },
+        Timestamp::now(),
+    )
+    .await
+    .unwrap();
+}
+
+// The Watch rate limit is process-wide per user and can outlive the fixture's database.
+async fn rate_limited_watcher(h: &Harness) -> String {
+    let user = Uuid::new_v4().to_string();
+    add_user(h.db(), &user, "watcher", 33).await;
+    sign_in(h, &user).await;
+    user
 }
 
 async fn seed(h: &Harness, user: &str, snapshot: &Snapshot) -> RefreshId {
@@ -475,7 +487,7 @@ async fn event_reads_stop_at_hourly_budget() {
         let (h, github) = setup("alice", cost, remaining).await;
         seed(&h, "u1", &snapshot(prs(1), vec![], vec![])).await;
         seed(&h, "u2", &snapshot(vec![pr(2, "Old")], vec![], vec![])).await;
-        let (logs, _guard) = crate::test_support::logs::LogCapture::start_scoped();
+        let logs = crate::test_support::logs::LogCapture::start();
         let mut d = Dispatcher::default();
         let start = Instant::now();
         for (offset, number) in [1, 1, 2, 1].into_iter().enumerate() {
@@ -1071,10 +1083,11 @@ async fn new_item_allowance_resets_at_local_midnight() {
 #[tokio::test]
 async fn watch_windows_survive_rate_limit_until_reset() {
     let (h, github) = setup("alice", 1, 4000).await;
+    let watcher = rate_limited_watcher(&h).await;
     let wall = Timestamp::now();
     *github.throttle_once.lock().unwrap() = Some(wall + SignedDuration::from_secs(90));
-    watch_pr(&h, 1, &["u1"], wall).await;
-    watch_pr(&h, 2, &["u1"], wall).await;
+    watch_pr(&h, 1, &[&watcher], wall).await;
+    watch_pr(&h, 2, &[&watcher], wall).await;
     let mut d = Dispatcher::default();
     let at = Instant::now();
     for (number, offset) in [(1, 0), (2, 20)] {
@@ -1215,9 +1228,10 @@ async fn watch_probe_charges_shared_budget_and_gates_the_full_read() {
 #[tokio::test]
 async fn deferred_watch_burst_does_not_block_other_deliveries() {
     let (h, github) = setup("alice", 1, 4000).await;
+    let watcher = rate_limited_watcher(&h).await;
     let wall = Timestamp::now();
     let start = Instant::now();
-    watch_pr(&h, 2, &["u1"], wall).await;
+    watch_pr(&h, 2, &[&watcher], wall).await;
     seed(&h, "u2", &snapshot(vec![pr(3, "Before")], vec![], vec![])).await;
     *github.throttle_once.lock().unwrap() = Some(wall + SignedDuration::from_hours(1));
 
@@ -1274,9 +1288,10 @@ async fn deferred_watch_burst_does_not_block_other_deliveries() {
 #[tokio::test]
 async fn deferred_flood_for_one_pr_keeps_one_pending_row() {
     let (h, github) = setup("alice", 1, 4000).await;
+    let watcher = rate_limited_watcher(&h).await;
     let wall = Timestamp::now();
     let start = Instant::now();
-    watch_pr(&h, 2, &["u1"], wall).await;
+    watch_pr(&h, 2, &[&watcher], wall).await;
     *github.throttle_once.lock().unwrap() = Some(wall + SignedDuration::from_mins(20));
     let pull = signal(ChangeKind::PullRequest, repo("wallet-ui"), Some(2));
     let review = signal(ChangeKind::PullRequestReview, repo("wallet-ui"), Some(2));

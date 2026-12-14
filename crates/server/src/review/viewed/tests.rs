@@ -301,35 +301,51 @@ async fn a_renamed_file_is_marked_by_its_new_path() {
     assert!(matches!(old, Err(ViewedError::UnknownFile)), "{old:?}");
 }
 
-/// At most one Viewed write of a user runs per analysis; a second one meanwhile is refused before any GitHub call.
+/// At most one Viewed write per user and pull request runs at a time; a competing write makes no GitHub call.
 #[tokio::test]
 async fn a_second_write_while_one_runs_is_refused() {
-    let f = fixture().await;
-    let head = json!({"data": {"repository": {"pullRequest": {"id": "PR_fixture482", "headRefOid": HEAD}}}});
+    let mut f = fixture().await;
+    // A second fixture PR with the same commits keeps other tests out of this process-wide guard.
+    f.summary.pr.number = 483;
+    let node = "PR_fixture483";
     f.mock(
-        json!({"query": crate::github::review::PULL_REQUEST_HEAD}),
-        ResponseTemplate::new(200)
-            .set_body_json(head)
-            .set_delay(std::time::Duration::from_millis(300)),
+        json!({"query": crate::github::review::PULL_REQUEST_HEAD, "variables": {"pr": 483}}),
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"repository": {
+            "pullRequest": {"id": node, "headRefOid": HEAD}
+        }}})),
         2,
     )
     .await;
     f.mock(
-        json!({"query": MARK_VIEWED}),
+        json!({"query": MARK_VIEWED, "variables": {"in": {"pullRequestId": node, "path": CLIENT}}}),
         ResponseTemplate::new(200)
             .set_body_json(json!({"data": {"markFileAsViewed": {"clientMutationId": null}}})),
         2,
     )
     .await;
-    let (first, second) = tokio::join!(set(&f.state, "u1", &f.summary, CLIENT, true), async {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        set(&f.state, "u1", &f.summary, CLIENT, true).await
-    });
-    first.expect("first");
-    assert!(matches!(second, Err(ViewedError::Busy)), "{second:?}");
+    let (_, files) = pr_diff(&f.state, &f.summary).await.expect("fixture diff");
+    let write = |viewed| set_for_pr(&f.state, "u1", &f.summary.pr, &files, CLIENT, viewed);
+    // The fixture uses one database connection. Keep the token read pending after the guard is taken.
+    let connection = db::repo::testing::hold_write_lock(&f.state.db)
+        .await
+        .unwrap();
+    let mut first = Box::pin(write(true));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(matches!(
+        futures::poll!(Box::pin(write(false))),
+        std::task::Poll::Ready(Err(ViewedError::Busy))
+    ));
+    assert!(f.graphql_bodies().await.is_empty());
+    drop(connection);
+    first.await.expect("first mark");
     set(&f.state, "u1", &f.summary, CLIENT, true)
         .await
         .expect("after the first ended");
+    assert_eq!(
+        f.graphql_bodies().await.len(),
+        4,
+        "two head reads and two marks"
+    );
 }
 
 /// A GitHub refusal of the read is visible to operators (warn, once per request, no token); the list still shows

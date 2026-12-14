@@ -201,6 +201,20 @@ test.describe("My work (msw)", () => {
     await expect(status(page)).toHaveAccessibleName("Status: All");
   });
 
+  test("rapid filter clicks compose before the next browser paint", async ({ page }) => {
+    await open(page, "v14");
+    const row = main(page).locator('[data-item="acme~node-client~pr~482"]');
+    await expect(row.getByRole("button", { name: "Filter by size medium" })).toBeVisible();
+    await row.evaluate((element) => {
+      for (const name of ["size medium", "label CI failing", "repo acme/node-client"]) {
+        element.querySelector<HTMLButtonElement>(`[aria-label="Filter by ${name}"]`)!.click();
+      }
+    });
+    await expect(page).toHaveURL(
+      (url) => url.searchParams.get("f") === "size:medium,label:ci_failing,repo:acme/node-client",
+    );
+  });
+
   test("filters combine in the URL, survive reload and clear from the chip row with Escape", async ({
     page,
   }) => {
@@ -209,9 +223,10 @@ test.describe("My work (msw)", () => {
     const nc = row("acme~node-client~pr~482");
     const platform = row("acme~platform~pr~1203");
     const size = nc.getByRole("button", { name: "Filter by size medium" });
-    await size.focus();
-    await page.keyboard.press("Enter");
+    await size.press("Enter");
+    await expect(page).toHaveURL((url) => url.searchParams.get("f") === "size:medium");
     await nc.getByRole("button", { name: "Filter by label CI failing" }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get("f") === "size:medium,label:ci_failing");
     await nc.getByRole("button", { name: "Filter by repo acme/node-client" }).click();
     await expect(nc).toBeVisible();
     await expect(platform).toHaveCount(0);

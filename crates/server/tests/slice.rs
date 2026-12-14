@@ -405,6 +405,10 @@ async fn harness() -> Harness {
 
 /// The harness; with `app`, the GitHub App is installed on the fixture repository (key and installation lookup).
 async fn harness_with_app(app: bool) -> Harness {
+    harness_with_storage(app, false).await
+}
+
+async fn harness_with_storage(app: bool, file_backed: bool) -> Harness {
     // Server warnings and errors go to the test's captured output: a failed test shows why the server failed.
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
@@ -459,7 +463,12 @@ async fn harness_with_app(app: bool) -> Harness {
         .mount(&github)
         .await;
 
-    let db = Db::in_memory().await.expect("db");
+    let db = if file_backed {
+        Db::open(&dir.path().join("slice.sqlite")).await
+    } else {
+        Db::in_memory().await
+    }
+    .expect("db");
     let executor = Arc::new(ScriptedExecutor::default());
     let app_key = app.then(|| {
         let key = dir.path().join("app.pem");
@@ -3813,7 +3822,8 @@ async fn flow_too_large_for_a_prompt_stays_failed_with_its_reason() {
 /// applied.
 #[tokio::test]
 async fn late_usage_limit_of_an_old_round_pauses_the_new_round_with_its_time() {
-    let h = harness().await.with_queue();
+    // The resumed job and the API poll need independent connections during cancellation.
+    let h = harness_with_storage(false, true).await.with_queue();
     let analysis = h.seed_analysis().await;
     let id = analysis.to_string();
     let mut spec = db::repo::analyses::testing::job_spec(analysis, JobKind::Plan);

@@ -35,6 +35,7 @@ test("GitHub's rate limit: the refresh fails with the retry time; Refresh waits 
   test.skip(!stack.github, "needs fake GitHub's test controls (a local stack)");
   test.setTimeout(300_000); // waits for the reset, up to two minutes ahead
   await signIn(page);
+  await expect(workList(page).locator("li[data-item]").first()).toBeVisible();
   const before = await rowIds(page);
   const shown = await latestRefresh(page);
   // A whole minute ahead, so the shown HH:MM is the reset's own minute whatever the second.

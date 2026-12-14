@@ -240,7 +240,7 @@ async fn slow_body_times_out() {
 #[tokio::test]
 async fn absent_secret_server_starts_route_503_logged_once() {
     let hooks = fixture(None).await;
-    let (capture, _subscriber) = LogCapture::start_scoped();
+    let capture = LogCapture::start();
     let (_stop, stopped) = watch::channel(false);
     assert!(hooks.spawn(worker_state(&hooks), stopped).is_none());
     for _ in 0..2 {
@@ -266,7 +266,7 @@ async fn absent_secret_server_starts_route_503_logged_once() {
 #[tokio::test]
 async fn previous_secret_accepted_during_rotation() {
     let hooks = fixture(Some(SECRET)).await;
-    let (capture, _subscriber) = LogCapture::start_scoped();
+    let capture = LogCapture::start();
     for (secret, padding) in [(PREVIOUS, " "), (SECRET, "")] {
         assert_eq!(
             send(
@@ -286,7 +286,7 @@ async fn previous_secret_accepted_during_rotation() {
 #[tokio::test]
 async fn ping_ok() {
     let hooks = fixture(Some(SECRET)).await;
-    let (capture, _subscriber) = LogCapture::start_scoped();
+    let capture = LogCapture::start();
     let id = Uuid::new_v4();
     assert_eq!(
         send(&hooks, request(&hooks, "ping", id, &ping(), SECRET))
@@ -372,7 +372,7 @@ async fn same_body_new_guid_is_duplicate() {
 #[tokio::test]
 async fn delivery_for_untracked_repo_dropped_and_counted() {
     let hooks = fixture(Some(SECRET)).await;
-    let (capture, _subscriber) = LogCapture::start_scoped();
+    let capture = LogCapture::start();
     for id in [1, 2] {
         assert_eq!(
             send(
@@ -502,7 +502,7 @@ async fn check_run_success_ignored_at_receipt() {
 #[tokio::test]
 async fn logs_never_contain_body_or_signature() {
     let hooks = fixture(Some(SECRET)).await;
-    let (capture, _subscriber) = LogCapture::start_scoped();
+    let capture = LogCapture::start();
     let body = ping();
     let accepted = request(&hooks, "ping", Uuid::new_v4(), &body, SECRET);
     let signature = accepted.headers()["x-hub-signature-256"]
@@ -531,7 +531,7 @@ async fn logs_never_contain_body_or_signature() {
 #[tokio::test]
 async fn cf_connecting_ip_never_becomes_client_address() {
     let hooks = fixture(Some(SECRET)).await;
-    let (capture, _subscriber) = LogCapture::start_scoped();
+    let capture = LogCapture::start();
     let mut invalid = request(&hooks, "ping", Uuid::new_v4(), &ping(), "wrong");
     invalid
         .headers_mut()
@@ -935,7 +935,7 @@ async fn webhook_rejects_missing_event_and_invalid_delivery_before_signature() {
 #[tokio::test]
 async fn verified_webhook_payload_errors_are_audited_and_warn_rate_limited() {
     let hooks = fixture(Some(SECRET)).await;
-    let (logs, _subscriber) = LogCapture::start_scoped();
+    let logs = LogCapture::start();
     for body in [
         "raw-payload-must-stay-private",
         "false-payload-must-stay-private",
@@ -981,7 +981,7 @@ async fn webhook_connection_limit_refuses_excess_tcp_connections() {
     let state = crate::state::AppState::with_queue(config, db);
     let cookie = crate::test_support::session_cookie(&state, DEFAULT_TENANT).await;
     let hooks = Webhooks::from_app(&state);
-    let (logs, _subscriber) = LogCapture::start_scoped();
+    let logs = LogCapture::start();
     let (addr, _stop, _server) =
         listen_with_metrics(webhook_router(hooks), state.webhook_metrics.clone()).await;
     let mut occupied = Vec::new();
@@ -1024,7 +1024,7 @@ async fn webhook_connection_limit_refuses_excess_tcp_connections() {
 #[tokio::test]
 async fn verified_wrong_hook_target_warns_once_and_remains_401() {
     let hooks = fixture(Some(SECRET)).await;
-    let (logs, _subscriber) = LogCapture::start_scoped();
+    let logs = LogCapture::start();
     for _ in 0..2 {
         let mut req = request(&hooks, "ping", Uuid::new_v4(), &ping(), SECRET);
         req.headers_mut().insert(
@@ -1054,7 +1054,7 @@ async fn verified_wrong_hook_target_warns_once_and_remains_401() {
 #[tokio::test]
 async fn webhook_duplicate_is_logged_at_info() {
     let hooks = fixture(Some(SECRET)).await;
-    let (logs, _subscriber) = LogCapture::start_scoped();
+    let logs = LogCapture::start();
     let delivery = Uuid::new_v4();
     for _ in 0..2 {
         assert_eq!(
@@ -1075,7 +1075,7 @@ async fn webhook_duplicate_is_logged_at_info() {
 async fn webhook_installation_cap_warns_once() {
     let hooks = fixture(Some(SECRET)).await;
     track(&hooks, "acme").await;
-    let (logs, _subscriber) = LogCapture::start_scoped();
+    let logs = LogCapture::start();
     let repositories: Vec<_> = (1..=501)
         .map(|id| json!({"id":id, "full_name":format!("acme/repo-{id}")}))
         .collect();
@@ -1115,7 +1115,7 @@ async fn webhook_worker_dispatch_failure_uses_backoff_and_warns_once() {
     let id = Uuid::new_v4();
     let req = request(&hooks, "pull_request", id, &signal("acme", 7), SECRET);
     assert_eq!(send(&hooks, req).await.status(), 202);
-    let (logs, _subscriber) = LogCapture::start_scoped();
+    let logs = LogCapture::start();
     let mut now =
         Timestamp::from(jiff::Timestamp::from_second(Timestamp::now().as_second() + 1).unwrap());
     let github = hooks.db.github();

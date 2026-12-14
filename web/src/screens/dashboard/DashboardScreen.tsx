@@ -71,7 +71,8 @@ export function DashboardScreen() {
     const next = new URLSearchParams(params);
     if (filters.length) next.set("f", encodeFilters(filters));
     else next.delete("f");
-    void setParams(next, { preventScrollReset: true });
+    // Commit the new filters before another click can read the previous render.
+    void setParams(next, { preventScrollReset: true, flushSync: true });
   };
   const go = (href: string) => void navigate(href);
   const [helpOpen, setHelpOpen] = useState(false);

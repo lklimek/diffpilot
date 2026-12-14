@@ -39,6 +39,7 @@ test("the group and bulk confirmation use the visible GitHub proposals", async (
   // Hold the queue button while the next question appears, then release to open the proposals.
   const rest = page.getByRole("button", { name: /^Decide the rest \(/ });
   await rest.hover();
+  await rest.focus();
   await page.mouse.down();
   await expect(page.getByRole("heading", { name: /^C21 · Retry cap/ })).toBeVisible();
   await expect(rest).toBeFocused();

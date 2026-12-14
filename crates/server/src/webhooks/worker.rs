@@ -138,7 +138,7 @@ mod tests {
     async fn webhook_resume_retries_and_warns_only_once() {
         use crate::test_support::logs::LogCapture;
 
-        let (logs, _subscriber) = LogCapture::start_scoped();
+        let logs = LogCapture::start();
         let start = tokio::time::Instant::now();
         let mut attempts = 0;
         resume_with_retry(|| {

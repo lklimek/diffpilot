@@ -36,7 +36,14 @@ test("the tab title follows a requested flow analysis and an Ask answer", async 
     .getByRole("dialog", { name: "Ask" })
     .getByRole("textbox", { name: "Your question" })
     .fill("Why retry here?");
+  const submitted = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      response.url().endsWith("/questions") &&
+      response.status() === 202,
+  );
   await page.keyboard.press("Enter");
+  await submitted;
   await page.clock.fastForward(1_000);
   await expect(page.getByRole("dialog", { name: "Ask" }).getByText("Why retry here?")).toBeVisible();
   await page.clock.fastForward(11_000);

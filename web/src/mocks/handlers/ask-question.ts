@@ -37,6 +37,8 @@ export function answerLater({ anchor, text, context, options, parent_id }: Ancho
     });
   save(question);
   setTimeout(() => {
+    // A previous test's timer must not insert its answer into a fresh store.
+    if (!readStore("questions").some((q) => q.id === question.id && q.state === "pending")) return;
     const answered: AskQuestion = {
       ...question,
       state: "answered",
