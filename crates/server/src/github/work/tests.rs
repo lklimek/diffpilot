@@ -1284,6 +1284,10 @@ async fn q2_observations_survive_a_sibling_retry_failing() {
     closed["url"] = json!("https://github.com/acme/wallet-ui/pull/1");
     closed["isDraft"] = json!(false);
     closed["isCrossRepository"] = json!(false);
+    closed["baseRepository"] = json!({
+        "nameWithOwner": "acme/wallet-ui", "fullDatabaseId": 42, "isPrivate": true,
+        "visibility": "PRIVATE", "defaultBranchRef": {"name": "main"}
+    });
     for field in ["assignees", "reviews", "comments", "reviewThreads"] {
         closed[field] = json!({"nodes":[]});
     }

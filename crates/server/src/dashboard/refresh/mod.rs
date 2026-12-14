@@ -609,6 +609,12 @@ async fn scan_and_store(
     };
     let mut client = WorkClient::new(state.config.github.api_url.clone(), tokens)
         .map_err(|error| failure_of(&RunError::Github(error), state, Some(&zone)))?;
+    client = client.with_access(reread::reader_access(
+        state,
+        scope,
+        previous.as_ref(),
+        std::iter::empty(),
+    ));
     client.search_interval = state.dashboard.search_interval();
     let input = ScanInput {
         rules: &rules,
@@ -682,7 +688,12 @@ fn failure_of(error: &RunError, state: &AppState, zone: Option<&TimeZone>) -> Re
         RunError::Github(WorkError::Token(UserTokenError::Github(_))) => {
             (RefreshFailureCode::GithubUnavailable, None)
         }
-        RunError::Github(WorkError::Token(_) | WorkError::Interrupted | WorkError::Client(_))
+        RunError::Github(
+            WorkError::Token(_)
+            | WorkError::Interrupted
+            | WorkError::Observation(_)
+            | WorkError::Client(_),
+        )
         | RunError::Db(_)
         | RunError::Ended(_) => (RefreshFailureCode::Internal, None),
         RunError::Github(WorkError::PrimaryRateLimit { reset }) => {

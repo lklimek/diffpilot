@@ -1412,6 +1412,7 @@ mod ranked {
                 refresh.id,
                 0,
                 db::repo::dashboard::JudgeSend {
+                    private_sources: None,
                     job_id: contracts::ids::JobId::new_random(),
                     items: DAILY_CAP,
                     sent_at: utc(2026, 11, 18, 4, 1),

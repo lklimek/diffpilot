@@ -3415,6 +3415,7 @@ mod tests {
                 refresh,
                 0,
                 JudgeSend {
+                    private_sources: None,
                     job_id: job,
                     items: 1,
                     sent_at: at(0),

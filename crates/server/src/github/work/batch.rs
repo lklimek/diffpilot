@@ -5,7 +5,8 @@
 use futures::future::try_join_all;
 use serde_json::Value;
 
-use super::client::{TokenSource, WorkClient, WorkError};
+use super::access::{Evidence, Field};
+use super::client::{QueryData, TokenSource, WorkClient, WorkError};
 
 /// Pull requests per detail batch (S11-2: ≈1.1 points each, 5–8 s and ~0.6 MB per batch of 10).
 pub const PR_BATCH: usize = 10;
@@ -19,27 +20,48 @@ pub(crate) fn literal(text: &str) -> String {
 }
 
 /// The query of `lookups`, each a top-level field without alias (`repository(…) { … }`), aliased `a<i>`.
-pub(crate) fn query(fragments: &str, lookups: &[String]) -> String {
+pub(crate) fn query(fragments: &str, lookups: &[impl AsRef<str>]) -> String {
     let mut document = String::from("query {");
     for (index, lookup) in lookups.iter().enumerate() {
-        document.push_str(&format!(" a{index}: {lookup}"));
+        document.push_str(&format!(" a{index}: {}", lookup.as_ref()));
     }
     document.push_str(" rateLimit { cost remaining resetAt } }");
     document.push_str(fragments);
     document
 }
 
-/// What a batched lookup answered: each key with its lookup's value (`null` when GitHub did not resolve it), and
-/// the keys whose batch and half both failed.
-pub(crate) struct Answers<K> {
-    pub(crate) resolved: Vec<(K, Value)>,
+/// Projected alias results in request order and the keys whose batch and half both failed.
+pub(crate) struct Answers<K, V = (K, Value)> {
+    pub(crate) resolved: Vec<V>,
     pub(crate) failed: Vec<K>,
 }
 
 /// A physical lookup can establish absence, return a complete value, or return partial data.
-pub(super) enum Lookup<'a> {
-    Absent,
-    Value { value: &'a Value, complete: bool },
+pub(super) enum Lookup {
+    Absent(Value),
+    Value { value: Value, complete: bool },
+}
+
+impl QueryData {
+    pub(super) fn scoped_to(&self, aliases: &[impl AsRef<str>]) -> bool {
+        self.errors.iter().all(|error| {
+            error.field() == "rateLimit" || aliases.iter().any(|a| a.as_ref() == error.field())
+        })
+    }
+
+    /// Only a returned null repository or PR can prove absence. A child error may bubble up to either.
+    pub(super) fn take_lookup(&mut self, alias: &str, scoped: bool) -> Lookup {
+        let value = self.fields.remove(alias);
+        let evidence = self.evidence(alias, value.as_ref(), true, scoped);
+        let value = value.unwrap_or(Value::Null);
+        match evidence {
+            Evidence::Denied(_) => Lookup::Absent(value),
+            _ => Lookup::Value {
+                value,
+                complete: evidence == Evidence::Complete,
+            },
+        }
+    }
 }
 
 impl<T: TokenSource> WorkClient<T> {
@@ -50,21 +72,24 @@ impl<T: TokenSource> WorkClient<T> {
         keys: &[K],
         size: usize,
         fragments: &str,
-        lookup: impl Fn(&K) -> String,
+        lookup: impl Fn(&K) -> Field,
     ) -> Result<Answers<K>, WorkError> {
-        self.batched_observing(keys, size, fragments, lookup, |_, _| {})
-            .await
+        self.batched_observing(keys, size, fragments, lookup, |key, result| {
+            let (Lookup::Value { value, .. } | Lookup::Absent(value)) = result;
+            (key.clone(), value)
+        })
+        .await
     }
 
-    /// Observes each physical response before another batch or page can fail.
-    pub(super) async fn batched_observing<K: Clone>(
+    /// Consumes each raw alias at receipt. The batch collects the observer's return value.
+    pub(super) async fn batched_observing<K: Clone, V>(
         &self,
         keys: &[K],
         size: usize,
         fragments: &str,
-        lookup: impl Fn(&K) -> String,
-        observe: impl Fn(&K, Lookup<'_>),
-    ) -> Result<Answers<K>, WorkError> {
+        lookup: impl Fn(&K) -> Field,
+        observe: impl Fn(&K, Lookup) -> V,
+    ) -> Result<Answers<K, V>, WorkError> {
         let lookup = &lookup;
         let parts = try_join_all(
             keys.chunks(size.max(1))
@@ -82,13 +107,13 @@ impl<T: TokenSource> WorkClient<T> {
         Ok(answers)
     }
 
-    async fn batch<K: Clone>(
+    async fn batch<K: Clone, V>(
         &self,
         chunk: &[K],
         fragments: &str,
-        lookup: &impl Fn(&K) -> String,
-        observe: &impl Fn(&K, Lookup<'_>),
-    ) -> Result<Answers<K>, WorkError> {
+        lookup: &impl Fn(&K) -> Field,
+        observe: &impl Fn(&K, Lookup) -> V,
+    ) -> Result<Answers<K, V>, WorkError> {
         match self.once(chunk, fragments, lookup, observe).await {
             Ok(answers) => Ok(answers),
             Err(error) if error.ends_refresh() => Err(error),
@@ -135,58 +160,31 @@ impl<T: TokenSource> WorkClient<T> {
         }
     }
 
-    async fn once<K: Clone>(
+    async fn once<K: Clone, V>(
         &self,
         chunk: &[K],
         fragments: &str,
-        lookup: &impl Fn(&K) -> String,
-        observe: &impl Fn(&K, Lookup<'_>),
-    ) -> Result<Answers<K>, WorkError> {
-        let lookups: Vec<String> = chunk.iter().map(lookup).collect();
+        lookup: &impl Fn(&K) -> Field,
+        observe: &impl Fn(&K, Lookup) -> V,
+    ) -> Result<Answers<K, V>, WorkError> {
+        let lookups: Vec<Field> = chunk.iter().map(lookup).collect();
         // Q2 expands fewer than 200 connections per PR (threads, linked issues and the other top-level
         // connections). Allow two points per PR before sending, then account for GitHub's reported cost.
         let details = fragments == super::details::PULL_FRAGMENT;
         let estimate = if details { 2 * chunk.len() as u64 } else { 1 };
-        let mut data = self
-            .graphql_costed(&query(fragments, &lookups), estimate)
-            .await?;
-        let aliases: Vec<_> = (0..chunk.len()).map(|i| format!("a{i}")).collect();
-        let scoped = data.errors.iter().all(|error| {
-            error.field() == "rateLimit" || aliases.iter().any(|a| a == error.field())
-        });
-        let resolved = chunk
-            .iter()
-            .zip(aliases)
-            .map(|(key, alias)| {
-                let value = data.fields.remove(&alias);
-                let missing = details
-                    && value
-                        .as_ref()
-                        .is_some_and(|v| v.is_null() || v.get("pullRequest") == Some(&Value::Null));
-                let complete = scoped
-                    && value.is_some()
-                    && !data
-                        .errors
-                        .iter()
-                        .any(|error| error.field() == alias && !(missing && error.denies_pull()));
-                let value = value.unwrap_or(Value::Null);
-                observe(
-                    key,
-                    if complete && missing {
-                        Lookup::Absent
-                    } else {
-                        Lookup::Value {
-                            value: &value,
-                            complete,
-                        }
-                    },
-                );
-                (key.clone(), value)
-            })
-            .collect();
-        Ok(Answers {
-            resolved,
-            failed: Vec::new(),
+        self.project(fragments, &lookups, estimate, |mut data| {
+            let aliases: Vec<_> = (0..chunk.len()).map(|i| format!("a{i}")).collect();
+            let scoped = data.scoped_to(&aliases);
+            let resolved = chunk
+                .iter()
+                .zip(aliases)
+                .map(|(key, alias)| observe(key, data.take_lookup(&alias, scoped)))
+                .collect();
+            Answers {
+                resolved,
+                failed: Vec::new(),
+            }
         })
+        .await
     }
 }

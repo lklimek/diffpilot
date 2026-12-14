@@ -135,6 +135,11 @@ fn serve_with(
 /// The fixture world ranked by the judge ranker, with the runner's credential.
 async fn judged_world() -> World {
     let w = world_with(Arc::new(JudgeRanker), Duration::from_secs(24 * 3600)).await;
+    link_judge_payer(&w).await;
+    w
+}
+
+async fn link_judge_payer(w: &World) {
     w.state
         .db
         .llm_credentials()
@@ -146,7 +151,6 @@ async fn judged_world() -> World {
         )
         .await
         .expect("credential");
-    w
 }
 
 /// One refresh of the fixture world judged with `answer`: its status and the ranked page.
@@ -284,6 +288,128 @@ async fn invalid_output_leaves_the_provisional_order() {
             ("TODO-91bd0a44", Tier::P3, -10),
         ]
     );
+}
+
+#[tokio::test]
+async fn full_scan_charges_only_for_prs_still_authorized_after_reach() {
+    const REACH: &str = "id isPrivate";
+    const HISTORY: &str = "orderBy: {field: UPDATED_AT";
+    const STATUS: &str = "state createdAt closedAt mergedAt author";
+    for (partial, followup) in [
+        (None, None),
+        (None, Some((REACH, "denied"))),
+        (Some("review"), None),
+        (Some("review"), Some((REACH, "denied"))),
+        (Some("review"), Some((STATUS, "replacement"))),
+        (Some("identity"), None),
+        (Some("identity"), Some((REACH, "denied"))),
+        (Some("identity"), Some((REACH, "other"))),
+        (Some("identity"), Some((REACH, "ambiguous"))),
+        (Some("identity"), Some((HISTORY, "OPEN"))),
+        (Some("identity"), Some((HISTORY, "MERGED"))),
+        (Some("identity"), Some((HISTORY, "CLOSED"))),
+        (None, Some((HISTORY, "PUBLIC CLOSED"))),
+        (None, Some((HISTORY, "PUBLIC MERGED"))),
+    ] {
+        let history = matches!(followup, Some((HISTORY, _)));
+        let deny = matches!(
+            followup,
+            Some((
+                _,
+                "denied" | "replacement" | "MERGED" | "CLOSED" | "PUBLIC CLOSED" | "PUBLIC MERGED"
+            ))
+        );
+        // Every platform Q2, including the live recheck, lacks an immutable ID in this case.
+        let has_identity = partial != Some("identity");
+        let target_paid = has_identity && !deny;
+        let replacement = matches!(followup, Some((_, "replacement")));
+        let public = matches!(followup, Some((HISTORY, s)) if s.starts_with("PUBLIC "));
+        let mut w = if public {
+            world().await
+        } else {
+            private_world().await
+        };
+        if partial == Some("review") && !replacement {
+            assert_eq!(w.refreshed().await.judged, 0);
+        }
+        *w.gate.partial_q2.lock().unwrap() = partial;
+        w.state.dashboard = DashboardHub::testing(
+            Clock::starting_at(w.state.dashboard.now() + SignedDuration::from_secs(1)),
+            Duration::from_secs(120),
+            Arc::new(JudgeRanker),
+            Duration::ZERO,
+        );
+        link_judge_payer(&w).await;
+        *w.gate.followup.lock().unwrap() = followup;
+        let judged = Arc::new(Mutex::new(Vec::new()));
+        let runner = serve(w.state.clone(), judged.clone());
+        let done = w.refreshed().await;
+        runner.abort();
+        assert_eq!(done.ranking.unwrap().state, RankingState::Finished);
+        let (_, snap) = plugin::stored(&w).await;
+        let retained = snap
+            .pull_requests
+            .iter()
+            .find(|p| p.facts.repo.name == "platform" && p.facts.number == 1203)
+            .unwrap();
+        assert_eq!(retained.repository_id.is_none(), partial.is_some() || deny);
+        assert!(!retained.facts.body.is_empty());
+        if history {
+            assert!(w.gate.followup.lock().unwrap().is_none());
+            assert_eq!(retained.facts.author.as_deref(), Some("mira-k"));
+            assert!(retained.facts.review_requested_at.is_some());
+            assert!(
+                !snap
+                    .history
+                    .iter()
+                    .any(|e| e.item_id == "acme/platform#1203")
+            );
+        }
+        if partial == Some("identity") || replacement {
+            let markers = w.reader_denials().await;
+            assert_eq!(markers.contains("github:43"), replacement);
+            assert!(!markers.contains("acme~platform~pr~1203"));
+            assert_eq!(markers.contains("github:43#1203"), history && deny);
+        }
+        let paid = w
+            .state
+            .db
+            .dashboard()
+            .sent_today(DEFAULT_TENANT, "u1", now() - SignedDuration::from_hours(1))
+            .await
+            .unwrap();
+        let jobs = judged.lock().unwrap();
+        let contains = |repo: &str| {
+            jobs.iter().any(|i| matches!(i.key.target(), contracts::api::dashboard::ItemTarget::PullRequest {repo:r,..} if r.name==repo))
+        };
+        assert_eq!(
+            jobs.iter()
+                .any(|i| i.key.as_str() == "acme~platform~pr~1203"),
+            target_paid,
+            "partial={partial:?} followup={followup:?}"
+        );
+        assert_eq!(retained.auto_judge_blocked, deny);
+        if history {
+            let excerpt = retained.facts.body.lines().next().unwrap();
+            assert_eq!(
+                jobs.iter().any(|i| i.facts.text.contains(excerpt)),
+                target_paid
+            );
+            assert_eq!(
+                jobs.iter().any(|i| i.facts.title == retained.facts.title),
+                target_paid
+            );
+            assert_eq!(
+                jobs.iter()
+                    .any(|i| i.key.as_str() == "acme~platform~pr~1199"),
+                has_identity
+            );
+        }
+        assert_eq!(contains("platform"), has_identity && (!deny || history));
+        assert!(contains("wallet-ui"));
+        assert_eq!(usize::try_from(paid).unwrap(), jobs.len());
+        assert_eq!(usize::try_from(done.judged).unwrap(), jobs.len());
+    }
 }
 
 #[tokio::test]

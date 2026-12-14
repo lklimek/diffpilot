@@ -5,7 +5,6 @@ use contracts::common::RepoRef;
 use contracts::time::Timestamp;
 use serde::Deserialize;
 
-use super::batch::{literal, query};
 use super::client::{TokenSource, WorkClient, WorkError};
 use super::{HasNextPage, ItemRef, PullRepository, valid_login};
 use crate::github::rest::is_valid_repo;
@@ -212,14 +211,11 @@ impl<T: TokenSource> WorkClient<T> {
         repo: &RepoRef,
         id: i64,
     ) -> Result<Option<(Vec<String>, Vec<String>)>, WorkError> {
-        let lookup = format!(
-            "repository(owner: {}, name: {}) {{ nameWithOwner fullDatabaseId isPrivate visibility \
-             releases(first: 100, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ pageInfo {{hasNextPage}} nodes {{tagName isDraft isPrerelease}} }} \
-             milestones(first: 100, states: [OPEN, CLOSED], orderBy: {{field: DUE_DATE, direction: ASC}}) {{ pageInfo {{hasNextPage}} nodes {{title}} }} }}",
-            literal(&repo.owner),
-            literal(&repo.name)
-        );
-        let mut data = self.graphql(&query("", &[lookup])).await?;
+        let lookup = "nameWithOwner fullDatabaseId isPrivate visibility releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { pageInfo {hasNextPage} nodes {tagName isDraft isPrerelease} } milestones(first: 100, states: [OPEN, CLOSED], orderBy: {field: DUE_DATE, direction: ASC}) { pageInfo {hasNextPage} nodes {title} }";
+        let mut data = self
+            .fields("", &[super::access::Field::repository(repo, lookup)], 1)
+            .await?
+            .fields;
         Ok(data
             .remove("a0")
             .and_then(|row| serde_json::from_value::<Catalogue>(row).ok())

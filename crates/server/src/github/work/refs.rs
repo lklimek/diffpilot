@@ -107,13 +107,11 @@ impl<T: TokenSource> WorkClient<T> {
                         .as_deref()
                         .map(|cursor| format!(", after: {}", literal(cursor)))
                         .unwrap_or_default();
-                    format!(
-                        "repository(owner: {}, name: {}) {{ pullRequests(states: OPEN, first: 100{after}) {{ \
+                    super::access::Field::repository(repo,format!(
+                        "pullRequests(states: OPEN, first: 100{after}) {{ \
                          pageInfo {{ hasNextPage endCursor }} nodes {{ number baseRefName headRefName isDraft \
-                         isCrossRepository }} }} }}",
-                        literal(&repo.owner),
-                        literal(&repo.name)
-                    )
+                         isCrossRepository }} }}"
+                    ))
                 })
                 .await?;
             failed.extend(answers.failed.into_iter().map(|(repo, _)| repo));

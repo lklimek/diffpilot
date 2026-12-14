@@ -113,9 +113,21 @@ pub struct StoredPr {
     /// Stable identity from the PR detail read, when GitHub returned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_id: Option<i64>,
+    /// Q2 identity of the reader's catalogue when a later denial cleared the assessment binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_catalogue_repository_id: Option<i64>,
+    /// Authenticated repository binding for denial checks on incomplete details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_repository_id: Option<i64>,
+    /// Last visibility verified for the denial-only identity. Older bindings have no class evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_repository_class: Option<String>,
     /// An INTERNAL repository identity preserves the reader's catalogue across Q2 rereads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_repository_id: Option<i64>,
+    /// A later same-scan observation invalidated these retained PR facts for automatic assessment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_judge_blocked: bool,
     /// Last committed assessment before this scan started Q2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_watermark: Option<i64>,
@@ -138,6 +150,45 @@ pub struct StoredPr {
     /// Issues it closes (`closingIssuesReferences`, first 5); empty in a snapshot stored before they were kept.
     #[serde(default)]
     pub linked_issues: Vec<StoredLinkedIssue>,
+}
+
+impl StoredPr {
+    pub(super) fn bound_public(&self) -> bool {
+        self.confirmed_public
+            && !self.private
+            && !self.auto_judge_blocked
+            && self.repository_id.is_some_and(|id| id > 0)
+    }
+
+    pub(super) fn binding_class(&self) -> Option<&'static str> {
+        match (
+            self.repository_id,
+            self.internal_repository_id,
+            self.denial_repository_id,
+        ) {
+            (Some(_), _, _) if self.confirmed_public && !self.private => Some("PUBLIC"),
+            (Some(_), _, _) if self.private && !self.confirmed_public => Some("PRIVATE"),
+            (None, Some(_), _) => Some("INTERNAL"),
+            (_, _, Some(id)) if self.binding() == Some(id) => ["PRIVATE", "PUBLIC", "INTERNAL"]
+                .into_iter()
+                .find(|class| self.denial_repository_class.as_deref() == Some(*class)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn item_ref(&self) -> crate::github::work::ItemRef {
+        crate::github::work::ItemRef {
+            repo: self.facts.repo.clone(),
+            number: self.facts.number,
+        }
+    }
+
+    pub(super) fn binding(&self) -> Option<i64> {
+        self.repository_id
+            .or(self.internal_repository_id)
+            .or(self.denial_repository_id)
+            .filter(|id| *id > 0)
+    }
 }
 
 /// An issue a pull request closes. The scan reads no repository for it: it is shown under the pull request's.
@@ -200,6 +251,7 @@ pub async fn load(
     let Some(mut snapshot) = readable(document) else {
         return Ok(None);
     };
+    restore_bindings(state, tenant_id, user_id, &mut snapshot).await?;
     if !settings::effective(&state.db, tenant_id, user_id)
         .await?
         .include_todos
@@ -226,6 +278,36 @@ pub async fn load(
         .p0_suppressions(tenant_id, user_id)
         .await?;
     Ok(Some((record, snapshot)))
+}
+
+pub(super) async fn restore_bindings(
+    state: &AppState,
+    tenant_id: &str,
+    user_id: &str,
+    snapshot: &mut Snapshot,
+) -> Result<(), DbError> {
+    let mut unbound: std::collections::HashMap<_, _> = snapshot
+        .pull_requests
+        .iter_mut()
+        .filter(|pr| pr.binding_class().is_none())
+        .filter_map(|pr| Some((pr.item_ref().pr_key()?, pr)))
+        .collect();
+    let keys: Vec<_> = unbound.keys().cloned().collect();
+    for (key, proof) in state
+        .db
+        .dashboard()
+        .pending_target_bindings(tenant_id, user_id, &keys)
+        .await?
+    {
+        if let Some(pr) = unbound.get_mut(&key)
+            && proof.repository_id > 0
+            && pr.binding().is_none_or(|id| id == proof.repository_id)
+        {
+            pr.denial_repository_id = Some(proof.repository_id);
+            pr.denial_repository_class = proof.visibility;
+        }
+    }
+    Ok(())
 }
 
 /// Drops the TODO rows, as a scan with TODOs off stores them.

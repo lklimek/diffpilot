@@ -175,8 +175,22 @@ pub(super) async fn scan<T: TokenSource>(
     let details = async {
         let mut all = Fetched::default();
         let mut done = 0;
+        let previous = input.previous.map(super::reread::PriorSources::new);
         for chunk in pulls.chunks(DETAIL_CHUNK) {
-            let fetched = client.pull_requests(chunk).await?;
+            let fetched = match &previous {
+                Some(previous) => super::reread::read_changes(
+                    progress.state(),
+                    progress.scope(),
+                    previous,
+                    &BTreeMap::new(),
+                    client,
+                    chunk,
+                    true,
+                )
+                .await?
+                .into_result()?,
+                None => client.pull_requests(chunk).await?,
+            };
             all.found.extend(fetched.found);
             all.notes.extend(fetched.notes);
             done += count(chunk.len());
@@ -355,14 +369,59 @@ pub(super) async fn scan<T: TokenSource>(
             Some(pr)
         })
         .collect();
-    recheck_merge_states(
-        client,
-        input.rules,
-        &mut pull_requests,
-        details_read,
-        progress,
-    )
-    .await?;
+    recheck_merge_states(client, input, &mut pull_requests, details_read, progress).await?;
+    // Advance the shared floor only after suppressing every source whose own Q2 began before a denial.
+    // The single SQL read includes concurrent targeted requests. Later denials still fence admission.
+    let versions = progress
+        .state()
+        .db
+        .dashboard()
+        .denial_versions(
+            &progress.scope().tenant_id,
+            &progress.scope().user_id,
+            private_generation,
+        )
+        .await?;
+    let latest = versions
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(private_generation);
+    for pr in &mut pull_requests {
+        let item = ItemRef {
+            repo: pr.facts.repo.clone(),
+            number: pr.facts.number,
+        };
+        let Some(key) = item.pr_key() else { continue };
+        let (binding, denied_by_name) = client.scan_evidence(&item, &key);
+        let floor = binding
+            .and_then(|b| b.q2_generation)
+            .unwrap_or(private_generation);
+        let denied = |marker: &str| versions.get(marker).is_some_and(|v| *v > floor);
+        let id = pr
+            .repository_id
+            .or_else(|| binding.map(|b| b.repository_id));
+        pr.denial_repository_id = id.filter(|_| pr.repository_id.is_none());
+        if denied_by_name
+            || denied(key.as_str())
+            || id.is_some_and(|id| {
+                use db::repo::dashboard::PrivateSource;
+                denied(&PrivateSource::Pull(id, item.number).marker())
+                    || denied(&PrivateSource::Repository(id).marker())
+            })
+        {
+            pr.auto_judge_blocked = true;
+            pr.private_observed_at = None;
+            pr.private_watermark = None;
+            pr.denial_repository_id = id;
+            pr.withheld_catalogue_repository_id = pr.repository_id.take();
+            pr.confirmed_public = false;
+        }
+        pr.denial_repository_class = binding
+            .filter(|b| Some(b.repository_id) == pr.denial_repository_id)
+            .and_then(|b| b.visibility)
+            .map(str::to_owned);
+    }
     let issues: Vec<_> = candidates
         .issues
         .iter()
@@ -390,7 +449,7 @@ pub(super) async fn scan<T: TokenSource>(
         version: SNAPSHOT_VERSION,
         own_login: input.own_login.to_owned(),
         settings: settings.clone(),
-        private_generation: Some(private_generation),
+        private_generation: Some(latest),
         scanned_at: progress.now(),
         pull_requests,
         issues,
@@ -420,11 +479,12 @@ pub(super) async fn scan<T: TokenSource>(
 /// read at the earliest. What stays unknown is counted where Ready to merge is shown.
 async fn recheck_merge_states<T: TokenSource>(
     client: &WorkClient<T>,
-    rules: &ScoreRules,
+    input: &ScanInput<'_>,
     pulls: &mut [StoredPr],
     details_read: Instant,
     progress: &mut Progress,
 ) -> Result<(), RunError> {
+    let rules = input.rules;
     let item = |pr: &StoredPr| ItemRef {
         repo: pr.facts.repo.clone(),
         number: pr.facts.number,
@@ -439,7 +499,8 @@ async fn recheck_merge_states<T: TokenSource>(
         return Ok(());
     }
     sleep_until(details_read + client.search_interval).await;
-    let states = client.merge_states(&pending).await?;
+    let read = client.merge_states(&pending).await;
+    let states = read.into_result()?.found;
     for pr in pulls.iter_mut() {
         if let Some(state) = states.get(&item(pr)) {
             pr.facts.merge_state = facts::merge_state(state);

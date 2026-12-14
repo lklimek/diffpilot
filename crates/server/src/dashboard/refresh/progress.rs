@@ -145,6 +145,11 @@ impl Progress {
         &self.state
     }
 
+    /// The tenant and user whose credentials the scan is using.
+    pub(super) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
     /// The current time.
     pub(super) fn now(&self) -> Timestamp {
         self.state.dashboard.now()

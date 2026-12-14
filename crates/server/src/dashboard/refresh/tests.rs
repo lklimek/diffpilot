@@ -122,8 +122,10 @@ fn settings() -> DashboardSettings {
 /// Holds the fake GitHub's dashboard requests while closed, and counts them.
 #[derive(Default)]
 struct Gate {
+    followup: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     missing: std::sync::Mutex<Option<(bool, usize)>>,
     pull_updates: std::sync::Mutex<HashMap<u64, Value>>,
+    partial_q2: std::sync::Mutex<Option<&'static str>>,
     history_updates: std::sync::Mutex<HashMap<String, Value>>,
     closed: AtomicBool,
     requests: AtomicUsize,
@@ -168,6 +170,79 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
             opened.await;
         }
     }
+    let followup = *gate.followup.lock().unwrap();
+    let request = if let Some((kind, result)) = followup
+        && path == "/graphql"
+    {
+        let (parts, body) = request.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let doc = body["query"].as_str().unwrap();
+        let target = if kind == "orderBy: {field: UPDATED_AT" {
+            "repository(owner: \"acme\", name: \"platform\") { nameWithOwner fullDatabaseId isPrivate visibility pullRequests"
+        } else if result == "other" {
+            "repository(owner: \"acme\", name: \"docs-site\") { id isPrivate"
+        } else if kind == "id isPrivate" {
+            "repository(owner: \"acme\", name: \"platform\") { id isPrivate"
+        } else {
+            "pullRequest(number: 1176)"
+        };
+        if doc.contains(kind)
+            && let Some((before, _)) = doc.split_once(target)
+        {
+            let prefix = if target.starts_with("repository(") {
+                before.trim_end_matches(": ")
+            } else {
+                before.rsplit_once(": repository").unwrap().0
+            };
+            let alias = prefix.split_whitespace().next_back().unwrap();
+            gate.followup.lock().unwrap().take();
+            if result == "hold" {
+                gate.arrived.notify_one();
+                gate.opened.notified().await;
+            }
+            let response = match result {
+                "OPEN" | "MERGED" | "CLOSED" | "PUBLIC CLOSED" | "PUBLIC MERGED" => {
+                    let public = result.starts_with("PUBLIC ");
+                    let result = result.strip_prefix("PUBLIC ").unwrap_or(result);
+                    json!({"data":{alias:{
+                    "nameWithOwner":"acme/platform","fullDatabaseId":43,
+                    "visibility":if public {"PUBLIC"} else {"PRIVATE"},"isPrivate":!public,
+                    "pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{
+                        "number":1203,"state":result,"createdAt":"2026-11-16T11:20:00Z","updatedAt":now(),
+                        "closedAt":(result != "OPEN").then(now),"mergedAt":(result == "MERGED").then(now),
+                        "author":{"login":"mira-k"}}]}}}})
+                }
+                "replacement" => {
+                    json!({"data":{alias:{"nameWithOwner":"acme/platform","fullDatabaseId":72,"isPrivate":true,"visibility":"PRIVATE",
+                        "pullRequest":{"number":1176,"state":"OPEN","createdAt":now(),"r0":null}}},
+                        "errors":[{"type":"FORBIDDEN","path":[alias,"pullRequest","r0"]}]})
+                }
+                "ambiguous" => {
+                    json!({"data":{alias:null},"errors":[{"type":"FORBIDDEN","path":["unknown"]}]})
+                }
+                "denied" | "other" if kind == "id isPrivate" => {
+                    json!({"data":{alias:null},"errors":[{"type":"FORBIDDEN","path":[alias]}]})
+                }
+                "denied" => {
+                    json!({"data":{alias:{"pullRequest":null}},"errors":[{"type":"NOT_FOUND","path":[alias,"pullRequest"]}]})
+                }
+                "child" => {
+                    json!({"data":{alias:{"pullRequest":null}},"errors":[{"type":"FORBIDDEN","path":[alias,"pullRequest",if kind.starts_with("entries") {"stackEntry"} else {"mergeStateStatus"}]}]})
+                }
+                "omitted" | "hold" => json!({"data":{}}),
+                "missing field" => json!({"data":{alias:{"pullRequest":{}}}}),
+                "throttled" => {
+                    json!({"data":{alias:null},"errors":[{"type":"RATE_LIMITED","path":[alias]}]})
+                }
+                _ => unreachable!(),
+            };
+            return axum::Json(response).into_response();
+        }
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        request
+    };
     let response = next.run(request).await;
     let missing = *gate.missing.lock().expect("missing responses");
     let updates = gate.pull_updates.lock().expect("pull updates").clone();
@@ -176,7 +251,8 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
         .lock()
         .expect("history updates")
         .clone();
-    if missing.is_none() && updates.is_empty() && history.is_empty() {
+    let partial = *gate.partial_q2.lock().unwrap();
+    if missing.is_none() && updates.is_empty() && history.is_empty() && partial.is_none() {
         return response;
     }
     let (parts, body) = response.into_parts();
@@ -184,14 +260,31 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
     let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
         return Response::from_parts(parts, axum::body::Body::from(bytes));
     };
+    let mut field_errors = Vec::new();
     if let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) {
-        for pull in data
-            .values_mut()
-            .filter_map(|entry| entry.get_mut("pullRequest"))
-        {
-            let update = match pull["number"].as_u64() {
-                Some(number) => updates.get(&number),
-                None => pull["createdAt"].as_str().and_then(|at| history.get(at)),
+        for (alias, entry) in data {
+            let Some(pull) = entry.get_mut("pullRequest") else {
+                continue;
+            };
+            if pull.get("title").is_some()
+                && partial == Some("identity")
+                && pull["baseRepository"]["nameWithOwner"] == "acme/platform"
+            {
+                pull["baseRepository"]["fullDatabaseId"] = Value::Null;
+                field_errors.push(json!({"type":"FORBIDDEN","path":[alias,"pullRequest","baseRepository","fullDatabaseId"]}));
+            } else if partial == Some("review")
+                && pull.get("title").is_some()
+                && pull["number"] == 1203
+            {
+                pull["reviewDecision"] = Value::Null;
+                field_errors.push(
+                    json!({"type":"FORBIDDEN","path":[alias,"pullRequest","reviewDecision"]}),
+                );
+            }
+            let update = if pull.get("title").is_some() {
+                pull["number"].as_u64().and_then(|n| updates.get(&n))
+            } else {
+                pull["createdAt"].as_str().and_then(|at| history.get(at))
             };
             match update {
                 Some(Value::Null) => *pull = Value::Null,
@@ -203,6 +296,9 @@ async fn github_gate(State(gate): State<Arc<Gate>>, request: Request, next: Next
                 _ => {}
             }
         }
+    }
+    if !field_errors.is_empty() {
+        value["errors"] = json!(field_errors);
     }
     if let (Some(data), Some((details, count))) = (
         value.get_mut("data").and_then(Value::as_object_mut),
@@ -561,6 +657,21 @@ async fn world() -> World {
     world_with(Arc::new(NoopRanker), Duration::from_secs(24 * 3600)).await
 }
 
+async fn private_world() -> World {
+    world_with_fixture("repositories.json", |repos| {
+        for r in repos.iter_mut().filter(|r| {
+            matches!(
+                r["nameWithOwner"].as_str(),
+                Some("acme/platform" | "acme/wallet-ui")
+            )
+        }) {
+            r["visibility"] = json!("PRIVATE");
+            r["isPrivate"] = json!(true);
+        }
+    })
+    .await
+}
+
 async fn world_with_pr_details(edit: impl FnOnce(&mut [Value])) -> World {
     world_with_fixture("pull-requests.json", edit).await
 }
@@ -590,6 +701,15 @@ struct Answer {
 }
 
 impl World {
+    async fn reader_denials(&self) -> std::collections::HashSet<String> {
+        self.state
+            .db
+            .dashboard()
+            .denied_since(DEFAULT_TENANT, "u1", 0)
+            .await
+            .unwrap()
+    }
+
     async fn send(&self, method: &str, uri: &str, cookie: &str, extra: &[(&str, &str)]) -> Answer {
         let mut request = Request::builder()
             .method(method)
@@ -812,6 +932,106 @@ async fn authenticated_private_observation_requires_an_immutable_id_and_explicit
             .filter(|pr| pr.facts.repo.name == "consensus")
             .all(|pr| !pr.confirmed_public && pr.private_observed_at.is_none())
     );
+}
+
+#[tokio::test]
+async fn cancelled_full_scan_preserves_completed_private_source_changes() {
+    for (update, definitive) in [
+        (json!({"state":"CLOSED"}), true),
+        (json!({"title":"Fresh material input"}), true),
+        (json!({"title":"Indeterminate detail","labels":{}}), false),
+    ] {
+        let w = private_world().await;
+        let old = w.refreshed().await.id;
+        let dash = w.state.db.dashboard();
+        let floor = dash.reader_generation(DEFAULT_TENANT, "u1").await.unwrap();
+        w.gate
+            .pull_updates
+            .lock()
+            .unwrap()
+            .insert(1176, update.clone());
+        *w.gate.followup.lock().unwrap() = Some(("id isPrivate", "hold"));
+        let scan = w.start().await;
+        w.gate.held().await;
+        let changes = dash
+            .denied_since(DEFAULT_TENANT, "u1", floor)
+            .await
+            .unwrap();
+        w.send("POST", &path(scan.id, "/cancel"), ALICE, &[]).await;
+        w.gate.open();
+        assert_eq!(w.settle(scan.id).await.state, RefreshState::Cancelled);
+        assert_eq!(plugin::stored(&w).await.0, old);
+        assert_eq!(
+            changes.contains("github:43#1176"),
+            definitive,
+            "{update} {changes:?}"
+        );
+        assert!(!changes.contains("github:43") && !changes.contains("github:43#1203"));
+        assert!(!changes.contains("github:42"));
+        if definitive && update.get("title").is_some() {
+            w.refreshed().await;
+            w.refreshed().await;
+            let (_, mut latest) = plugin::stored(&w).await;
+            let pr = plugin::pr_mut(&mut latest, "acme/platform", 1176);
+            assert_eq!(pr.facts.title, "Fresh material input");
+            assert!(
+                pr.private_observed_at.is_some(),
+                "a fresh scan proves the changed source"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_scan_fences_path_qualified_repository_and_pr_denials() {
+    for kind in [
+        "id isPrivate",
+        "state createdAt closedAt mergedAt author",
+        "entries(first: 100, after:",
+        "{ mergeStateStatus }",
+    ] {
+        for result in ["denied", "child", "omitted", "missing field", "throttled"] {
+            let denied = result == "denied";
+            let w = private_world().await;
+            let fields = if kind.starts_with("entries") {
+                json!({"stackEntry":{"position":1,"stack":{"id":"stack","size":2,"baseRefName":"main","entries":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"cursor"}}}}})
+            } else {
+                json!({"mergeStateStatus":"UNKNOWN"})
+            };
+            w.gate.pull_updates.lock().unwrap().insert(1176, fields);
+            *w.gate.followup.lock().unwrap() = Some((kind, result));
+            let finished = w.refreshed().await;
+            assert_eq!(finished.state, RefreshState::Finished);
+            assert!(
+                w.gate.followup.lock().unwrap().is_none(),
+                "follow-up actually read: {kind}"
+            );
+            let denied_keys = w.reader_denials().await;
+            assert_eq!(
+                denied_keys.contains("acme~platform~pr~1176"),
+                denied,
+                "{kind}"
+            );
+            let (_, snap) = plugin::stored(&w).await;
+            for (number, blocked) in [
+                (1176, denied),
+                (1203, denied && kind == "id isPrivate"),
+                (320, false),
+            ] {
+                let pr = snap.pull_requests.iter().find(|p| p.facts.number == number);
+                assert_eq!(
+                    pr.is_none_or(|p| p.auto_judge_blocked),
+                    blocked,
+                    "{kind} {number}"
+                );
+                assert_eq!(
+                    pr.is_some_and(|p| p.private_observed_at.is_some()),
+                    !blocked,
+                    "{kind} {number}"
+                );
+            }
+        }
+    }
 }
 
 /// The dashboard world as the scan sees it on 2026-11-18 (`fixtures/dashboard/github/README.md`). The ownership

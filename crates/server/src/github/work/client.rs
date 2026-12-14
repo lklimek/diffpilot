@@ -42,6 +42,9 @@ pub(crate) const SEARCH_CAP: usize = 1000;
 /// A GitHub read of the scan failed. No variant carries the token or GitHub's message text.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkError {
+    /// Persisting authenticated source evidence failed.
+    #[error("the reader access observation could not be recorded")]
+    Observation(#[from] db::error::DbError),
     /// The HTTP client could not be built.
     #[error("the HTTP client for GitHub could not be created")]
     Client(#[source] reqwest::Error),
@@ -96,7 +99,10 @@ pub enum WorkError {
     /// This read would exceed the allowance for webhook-driven GitHub reads.
     #[error("GitHub webhook read budget reached")]
     EventBudget,
-    /// A closed call limiter or the caller's deadline interrupted the read.
+    /// The caller's shared deadline expired before this physical GraphQL response.
+    #[error("the GitHub read deadline expired")]
+    Deadline,
+    /// The scan's call limiter was closed.
     #[error("the GitHub scan was interrupted")]
     Interrupted,
 }
@@ -107,11 +113,13 @@ impl WorkError {
         matches!(
             self,
             Self::Token(_)
+                | Self::Observation(_)
                 | Self::Unauthorized
                 | Self::PrimaryRateLimit { .. }
                 | Self::SecondaryRateLimit { .. }
                 | Self::EventBudget
                 | Self::Interrupted
+                | Self::Deadline
         )
     }
 
@@ -167,7 +175,9 @@ pub struct WorkClient<T> {
     /// Start of the last search attempt; held for a whole search, so searches run one at a time.
     last_search: Mutex<Option<Instant>>,
     calls: Semaphore,
+    pub(super) access: Option<super::ReaderAccess>,
     event_budget: Option<(EventBudget, Instant)>,
+    deadline: Option<Instant>,
     pub(crate) page_size: u32,
     /// Page cap per repository of Q16 ([`super::AUTHORED_PAGES`]).
     pub(crate) authored_pages: usize,
@@ -250,7 +260,7 @@ pub(super) struct ErrorEntry {
 }
 
 impl ErrorEntry {
-    fn path(&self) -> &[Value] {
+    pub(super) fn path(&self) -> &[Value] {
         self.path
             .as_ref()
             .and_then(Value::as_array)
@@ -308,6 +318,8 @@ impl<T: TokenSource> WorkClient<T> {
             last_search: Mutex::new(None),
             calls: Semaphore::new(MAX_CONCURRENT_CALLS),
             event_budget: None,
+            deadline: None,
+            access: None,
             page_size: PAGE_SIZE,
             authored_pages: super::AUTHORED_PAGES,
             search_interval: SEARCH_INTERVAL,
@@ -553,17 +565,90 @@ impl<T: TokenSource> WorkClient<T> {
         }
     }
 
+    /// A single deadline across the private recheck's physical requests, including split retries.
+    pub(crate) fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub(crate) fn with_access(mut self, access: super::ReaderAccess) -> Self {
+        self.access = Some(access);
+        self
+    }
+
+    pub(crate) fn scan_evidence(
+        &self,
+        item: &super::ItemRef,
+        key: &contracts::api::dashboard::ItemKey,
+    ) -> (Option<super::access::PullBinding>, bool) {
+        self.access
+            .as_ref()
+            .map(|a| a.scan_evidence(item, key))
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn fields(
+        &self,
+        fragments: &str,
+        fields: &[super::access::Field],
+        estimate: u64,
+    ) -> Result<QueryData, WorkError> {
+        self.project(fragments, fields, estimate, std::convert::identity)
+            .await
+    }
+
+    /// Register all evidence in a physical reply before waiting on its SQLite writes or another query.
+    pub(super) async fn project<V>(
+        &self,
+        fragments: &str,
+        fields: &[super::access::Field],
+        estimate: u64,
+        project: impl FnOnce(QueryData) -> V,
+    ) -> Result<V, WorkError> {
+        let start = if let Some(access) = &self.access {
+            let floor = if fragments == super::details::PULL_FRAGMENT {
+                Some(access.generation().await?)
+            } else {
+                None
+            };
+            Some((access.tick(), floor))
+        } else {
+            None
+        };
+        let document = super::batch::query(
+            fragments,
+            &fields
+                .iter()
+                .map(|f| f.document.as_str())
+                .collect::<Vec<_>>(),
+        );
+        let request = self.graphql_costed(&document, estimate);
+        let data = match self.deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, request)
+                .await
+                .map_err(|_| WorkError::Deadline)??,
+            None => request.await?,
+        };
+        let pending = self
+            .access
+            .as_ref()
+            .zip(start)
+            .and_then(|(access, (seq, floor))| access.received(seq, floor, fields, &data));
+        let result = project(data);
+        if let Some(write) = pending {
+            write.await.map_err(|_| WorkError::Interrupted)??;
+        }
+        Ok(result)
+    }
+
     /// Runs a GraphQL query; returns `data` (an unresolved lookup is `null`). Errors next to data are dropped
     /// (their lookups are `null`); errors without data fail, `RATE_LIMITED` as the primary limit.
+    #[cfg(test)]
     pub(crate) async fn graphql(&self, document: &str) -> Result<Map<String, Value>, WorkError> {
         Ok(self.graphql_costed(document, 1).await?.fields)
     }
 
-    pub(super) async fn graphql_costed(
-        &self,
-        document: &str,
-        estimate: u64,
-    ) -> Result<QueryData, WorkError> {
+    async fn graphql_costed(&self, document: &str, estimate: u64) -> Result<QueryData, WorkError> {
         if !document.trim_start().starts_with("query") {
             return Err(WorkError::NotAQuery);
         }

@@ -117,6 +117,7 @@ struct DedicatedRejudges {
 /// Serializes snapshot reads that write facts and ranking transitions, and remembers GitHub rate limits.
 #[derive(Debug, Default)]
 pub(crate) struct Readers {
+    pub(crate) sources: crate::github::work::SourceObservers,
     state: Mutex<ReaderState>,
 }
 

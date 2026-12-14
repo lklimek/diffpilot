@@ -1093,14 +1093,43 @@ Cards show only the frozen primary; secondary results are comparison-only.
   For a newer result, the server verifies the original PRs again with the reader's GitHub credentials before
   importing that exact committed version. A localization click requires this live check for a private hit.
   A denied source invalidates every dependent private answer for this reader until an authenticated
-  observation starts after the denial. This also applies to scans already in progress when a plug-in or
-  webhook reread finds a tracked private PR inaccessible, closed, or changed in identity or assessed facts.
+  observation starts after the denial. Full scans compare complete PR details against the previous snapshot.
+  Full scans, plug-in rereads and webhook rereads invalidate existing proofs when a tracked private PR becomes
+  inaccessible, closes, or changes identity or assessed facts.
+  A confirmed closure or merge in PR details, numbered history or repository history invalidates the source when
+  that page arrives. An error in a separate review list or author field leaves complete lifecycle evidence valid.
+  A PR retained for display is excluded from automatic model requests if the same scan later observes a
+  denial for that repository or PR, or sees the PR close or merge. This also applies when the earlier
+  details lacked a repository ID and the author is outside the reader's history filter. Evidence linked
+  to earlier details by name alone stays scoped to that scan. A complete repository identity still
+  establishes a repository transition when an independent PR field fails or its numbered PR is absent.
+  An imported private judgement retains its original batch. Subsequent ranking and
+  localization check its siblings, including denials received after import. A copy with unknown provenance
+  needs fresh admission. The payer keeps its own judgement.
   A signed lifecycle event identifies a renamed private source by repository ID and PR number. Complete
-  source observations still apply if a sibling or later page fails and the displayed snapshot stays in place.
-  A missing alias, a child-field error or a transport failure alone supplies no new denial. Imports and publication verify all sources and the ten-minute
+  source observations are registered as each GitHub response arrives, including when a sibling lookup fails or is cancelled.
+  A missing selected assessment field prevents private reuse for that lookup. Explicit empty descriptions and nullable
+  review decisions remain valid GitHub observations. The dashboard can still display partial facts.
+  Every authenticated repository and numbered-PR lookup in the scan participates, including later
+  pages, discussions, history, issue lookups, references, catalogue, reach and merge-state reads.
+  A direct repository denial, or a verified change in its identity, name or visibility, fences all sources
+  bound to the old repository identity, including unqueried PRs and older names. The same check applies when
+  owner enumeration discovers a repository under its new name. A direct numbered-PR
+  denial fences that PR alone. An omitted alias, list omission,
+  child-field failure, transport error, rate limit or expired proof supplies no new denial. An inconclusive
+  live check rejects versions requiring that check. Earlier independently verified versions and paid work
+  retain their original evidence. Imports and publication check all original sources and the ten-minute
   deadline when the database admits the write.
-  Independently verified PRs in the same GitHub request remain eligible. After a denied localization click,
-  its requested target follows the user's ordinary assessment under their own allowance. Passive reads,
+  A definitive denial of the target prevents both automatic and explicitly requested paid assessment.
+  When only a sibling is denied or the live check is inconclusive, a reader-local assessment can use
+  the target's independently verified access until its ten-minute deadline. Paid admission checks the
+  persisted target identity, input fingerprint, observation generation and expiry before reserving quota.
+  A successful authenticated PR read can renew the reader's access to local milestone or release context.
+  A repository binding on partial details can enforce a denial. Unknown visibility or a missing repository
+  binding requires a successful live target check. Queued nonpublic inputs keep their original source
+  markers. A refresh that removes, renames or changes the target invalidates the queued payload.
+  Verified internal and reader-only repository bindings participate in subsequent denials, including
+  after a restart. Public language requests remain eligible in a mixed ranking batch. Independently verified PRs remain eligible. Passive reads,
   events and retries do not import new private prose. Eligible concurrent scans share in-flight work.
   A waiting cache hit leaves the ranking allowance available for the next eligible item.
 - A PR with a compatible assessment in another language has judgement state `needs_assessment`.
