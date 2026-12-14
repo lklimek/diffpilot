@@ -290,11 +290,13 @@ export function createApiClient(baseUrl = "") {
   let csrfToken: string | null | undefined;
   // Private forms and cache keys use this local identifier instead of the session token.
   let sessionScope = 0;
+  let lastSignedInScope: number | undefined;
   let streamReader: string | null = null;
   let sessionRead = 0;
   let lastSessionRead = 0;
   const sessionListeners = new Set<() => void>();
   const changeSession = (token: string | null | undefined) => {
+    if (csrfToken) lastSignedInScope = sessionScope;
     csrfToken = token;
     sessionScope++;
     for (const listener of sessionListeners) listener();
@@ -449,6 +451,8 @@ export function createApiClient(baseUrl = "") {
     getMe,
     getBrowserSession,
     currentSessionScope: () => sessionScope,
+    /** The confirmed signed-out browser immediately followed this signed-in session. */
+    sessionEndedFrom: (scope: number) => csrfToken === null && lastSignedInScope === scope,
     requireSessionScope,
     subscribeSession(listener: () => void) {
       sessionListeners.add(listener);
@@ -458,11 +462,15 @@ export function createApiClient(baseUrl = "") {
     },
     listMyPrs: (query: PrHistoryQuery, sessionScope: number, signal?: AbortSignal) =>
       optional<PrHistory>("listMyPrs", { query: definedParams(query), signal, sessionScope }),
-    /** Ends the session (`POST /auth/logout`); the CSRF token of the old session is dropped. */
-    logout: async (body: LogoutRequest, sessionScope: number) => {
+    /** Retires this reader on confirmed logout, before checking who is signed in next. */
+    logout: async (body: LogoutRequest, sessionScope: number, onRevoked: () => void) => {
       await call<void>("authLogout", { body, sessionScope });
+      requireSessionScope(sessionScope);
+      onRevoked();
       lastSessionRead = ++sessionRead;
       changeSession(undefined);
+      // The POST already succeeded. Leave the reader unknown if the separate profile check fails.
+      await getBrowserSession().catch(() => undefined);
     },
     resolvePr: (body: ResolvePrRequest, sessionScope: number) =>
       call<ResolvePrResponse>("resolvePr", { body, sessionScope }),

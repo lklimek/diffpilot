@@ -1263,6 +1263,85 @@ async fn renewed_manual_admission_joins_an_inflight_diff_after_ttl() {
 }
 
 #[tokio::test]
+async fn manual_review_reads_accept_current_and_headerless_sessions_and_read_tokens() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let remote = MockServer::start().await;
+    let mut h = Harness::new().await;
+    std::sync::Arc::get_mut(&mut h.state.config)
+        .unwrap()
+        .github
+        .api_url = format!("{}/api", remote.uri()).parse().unwrap();
+    h.github_tokens(ALICE.1).await;
+    let pull = read_json(&fixtures().join("github/rest/pull.json"));
+    Mock::given(method("GET"))
+        .and(path("/api/repos/acme/node-client/pulls/482"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pull["response"]))
+        .mount(&remote)
+        .await;
+    let empty = json!({"pageInfo": {"hasNextPage": false}, "nodes": []});
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_partial_json(json!({"query": server::github::review::PENDING_REVIEW})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"repository": {
+            "pullRequest": {"id": "PR_482", "headRefOid": h.pr.head_sha, "reviews": empty, "reviewThreads": empty}
+        }}})))
+        .mount(&remote)
+        .await;
+
+    let (status, token) = h
+        .send(
+            "POST",
+            contracts::routes::CREATE_ACCESS_TOKEN.path,
+            Some(ALICE),
+            true,
+            Some(json!({"name": "manual-review", "scopes": ["read"], "expires_in_days": 30})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cookie = format!("sr_session={}", cookie_token(ALICE.0, ALICE.1));
+    let bearer = format!("Bearer {}", token["token"].as_str().unwrap());
+    let pr = "/api/v1/prs/acme/node-client/482";
+    let revision = format!("base_sha={}&head_sha={}", h.pr.base_sha.0, h.pr.head_sha.0);
+    let file = format!("{revision}&path=src/rpc/client.rs&side=head");
+    let app = api::router(h.state.clone());
+    for uri in [
+        format!("{pr}/files"),
+        format!("{pr}/files/lines?{file}&from=96&to=103"),
+        format!("{pr}/files/diff?{file}&from=96&to=103"),
+        format!("{pr}/files/symbol?{file}&line=95&column=28"),
+        format!("{pr}/files/annotations?{revision}"),
+        format!("{pr}/files/pending-review"),
+        format!("{pr}/analysis-work"),
+    ] {
+        for (header, value, csrf) in [
+            ("cookie", &cookie, None),
+            ("cookie", &cookie, Some(CSRF)),
+            ("authorization", &bearer, None),
+            ("authorization", &bearer, Some("unrelated-browser-session")),
+        ] {
+            let mut request = Request::get(&uri).header(header, value);
+            if let Some(csrf) = csrf {
+                request = request.header(server::auth::CSRF_HEADER, csrf);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let (status, body) = json_of(response).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{header}, csrf present={}, {uri}: {body}",
+                csrf.is_some()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn manual_files_reads_the_diff_without_queuing_llm_work() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

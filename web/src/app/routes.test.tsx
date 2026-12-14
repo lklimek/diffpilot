@@ -1,7 +1,8 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeEventSource } from "../__tests__/fake-event-source";
 import type { AnalysisSummary } from "../api/generated/types";
 import { ITEMS } from "../components/dashboard/test-fixtures";
 import { renderRoute, startMockServer } from "../__tests__/screen";
@@ -100,23 +101,31 @@ describe("routes after the switch (plan §F.1)", () => {
 });
 
 describe("PR-scoped analysis links", () => {
+  beforeEach(() => {
+    FakeEventSource.reset();
+    vi.stubGlobal("EventSource", FakeEventSource);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
   const id = "6d3a2f1e-0482-4c5e-9a7b-000000000482";
   const base = `/pr/acme/node-client/482/analyses/${id}`;
 
-  it.each(["", "/files", "/deps"])(
-    "redirects an old bookmark for %s with its query and fragment",
-    async (suffix) => {
-      const router = renderRoute(`/analyses/${id}${suffix}?scenario=example#pr_context`);
-      await waitFor(() =>
-        expect(router.state.location).toMatchObject({
-          pathname: base + suffix,
-          search: "?scenario=example",
-          hash: "#pr_context",
-        }),
-      );
-      expect(router.state.historyAction).toBe("REPLACE");
-    },
-  );
+  it.each([
+    ["", "navigation", "Flows and steps"],
+    ["/files", "navigation", "Files"],
+    ["/deps", "heading", "Dependencies"],
+  ] as const)("redirects an old bookmark for %s with its query and fragment", async (suffix, role, name) => {
+    const router = renderRoute(`/analyses/${id}${suffix}?scenario=example#pr_context`);
+    await waitFor(() =>
+      expect(router.state.location).toMatchObject({
+        pathname: base + suffix,
+        search: "?scenario=example",
+        hash: "#pr_context",
+      }),
+    );
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect(await screen.findByRole(role, { name })).toBeVisible();
+  });
 
   it.each(["", "/files", "/deps", "/progress"])(
     "denies a mismatched PR for %s before loading the view",

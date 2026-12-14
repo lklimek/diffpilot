@@ -17,6 +17,7 @@ export const NOTIFY_KEY = "diffpilot.notify-when-done";
 const SEEN_KEY = "diffpilot.notified";
 /** A tab not watched waits this long, so a tab watching the same work can claim the event first. */
 export const NOTIFY_HANDOVER_MS = 1_500;
+const PROFILE_TIMEOUT_MS = 5_000;
 /** How long a tab's claim of an event holds: longer than the skew between tabs, shorter than any re-run. */
 const SEEN_TTL_MS = 90_000;
 
@@ -133,8 +134,27 @@ function claim(key: string): boolean {
 }
 
 /** Runs `run` while holding the cross-tab lock, where the browser has one. */
-const exclusively = (run: () => void): Promise<void> =>
-  navigator.locks ? navigator.locks.request("diffpilot.notify", run).then(() => {}) : Promise.resolve(run());
+const exclusively = (run: () => Promise<void>): Promise<void> =>
+  navigator.locks ? navigator.locks.request("diffpilot.notify", run) : run();
+
+/** Release the shared lock on timeout, even if the request is sleeping between retries. */
+async function notificationSession() {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, PROFILE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([api.getBrowserSession(controller.signal), deadline]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Shows `event` when the opt-in is on and this tab is hidden or unfocused, once across tabs: a watching tab claims
@@ -148,21 +168,37 @@ export async function notifyWorkDone(
   if (!notificationsOn()) return;
   const watched = () => document.visibilityState === "visible" && document.hasFocus();
   if (!watched()) await new Promise((resolve) => setTimeout(resolve, NOTIFY_HANDOVER_MS));
-  await exclusively(() => {
-    if (scope !== api.currentSessionScope() || !claim(event.key) || watched()) return;
-    try {
-      const shown = new window.Notification(event.title, { body: event.body, tag: `diffpilot:${event.key}` });
-      shown.onclick = () => {
-        if (scope === api.currentSessionScope()) {
-          window.focus();
-          open(event.path);
-        }
-        shown.close();
-      };
-    } catch {
-      // Mobile browsers allow notifications from a service worker only.
-    }
-  });
+  // Another tab can replace the cookie without changing this tab's in-memory scope.
+  const withOrigin = async (act: (login: string) => void) => {
+    if (scope !== api.currentSessionScope() || !notificationsOn()) return;
+    const session = await notificationSession();
+    if (
+      session?.user &&
+      session.sessionScope === scope &&
+      api.currentSessionScope() === scope &&
+      notificationsOn()
+    )
+      act(session.user.login);
+  };
+  await exclusively(() =>
+    withOrigin((login) => {
+      const key = JSON.stringify([login, event.key]);
+      if (!claim(key) || watched()) return;
+      try {
+        const shown = new window.Notification(event.title, { body: event.body, tag: `diffpilot:${key}` });
+        shown.onclick = (click) => {
+          click.preventDefault();
+          shown.close();
+          return withOrigin(() => {
+            window.focus();
+            open(event.path);
+          });
+        };
+      } catch {
+        // Mobile browsers allow notifications from a service worker only.
+      }
+    }),
+  );
 }
 
 const reviewPath = (pr: PrRef, id: AnalysisId, fragment?: string) =>

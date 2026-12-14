@@ -48,18 +48,6 @@ const PAGES = {
 export function SettingsScreen({ page }: { page: SettingsPage }) {
   const { me, reader } = useReviewSession();
   const { signOut } = useShellSlots();
-  const [dirty, setDirty] = useState(false);
-  const blocker = useBlocker(
-    ({ currentLocation, nextLocation }) =>
-      dirty && !signOut.leaving.current && currentLocation.pathname !== nextLocation.pathname,
-  );
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
-  const Page = PAGES[page];
   const { search, hash } = useLocation();
   const current = SETTINGS_PAGES.find(({ id }) => id === page)!;
   const origin = current.href + search + hash;
@@ -71,9 +59,6 @@ export function SettingsScreen({ page }: { page: SettingsPage }) {
           Settings help
         </Link>
       </div>
-      {blocker.state === "blocked" && (
-        <UnsavedChangesPrompt onStay={blocker.reset} onLeave={blocker.proceed} />
-      )}
       {me.isPending && <StatusMessage kind="loading">Loading…</StatusMessage>}
       {me.isError && <StatusMessage kind="error">{errorText(me.error)}</StatusMessage>}
       {me.isSuccess && !me.data.user && (
@@ -84,9 +69,33 @@ export function SettingsScreen({ page }: { page: SettingsPage }) {
       )}
       {reader && (
         <SettingsHelpOrigin value={origin}>
-          <Page key={reader.sessionScope} scope={reader.sessionScope} onDirtyChange={setDirty} />
+          <EditableSettings key={reader.sessionScope} page={page} scope={reader.sessionScope} />
         </SettingsHelpOrigin>
       )}
     </div>
+  );
+}
+
+function EditableSettings({ page, scope }: { page: SettingsPage; scope: number }) {
+  const { signOut } = useShellSlots();
+  const [dirty, setDirty] = useState(false);
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      dirty && !signOut.leaving() && currentLocation.pathname !== nextLocation.pathname,
+  );
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+  const Page = PAGES[page];
+  return (
+    <>
+      {blocker.state === "blocked" && (
+        <UnsavedChangesPrompt onStay={blocker.reset} onLeave={blocker.proceed} />
+      )}
+      <Page scope={scope} onDirtyChange={setDirty} />
+    </>
   );
 }

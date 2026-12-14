@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { rankingUsageQuery } from "../../api/queries";
+import { rankingUsageQuery, useReviewSession } from "../../api/queries";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { useDashboardTabStatus } from "../../app/tabStatus";
@@ -63,7 +63,12 @@ const repoKey = ({ owner, name }: RepoRef) => `${owner}/${name}`.toLowerCase();
 
 /** My work (plan §F, ADR-016): refresh state, headline and charts, the ranked list and the side panel. */
 export function DashboardScreen() {
-  const page = useDashboardPage();
+  const session = useReviewSession();
+  return <ReaderDashboard key={session.reader?.sessionScope} session={session} />;
+}
+
+function ReaderDashboard({ session }: { session: ReturnType<typeof useReviewSession> }) {
+  const page = useDashboardPage(session);
   const navigate = useNavigate();
   const { pathname, search, hash } = useLocation();
   const [params, setParams] = useSearchParams();
@@ -88,7 +93,8 @@ export function DashboardScreen() {
   // The shell (layout route) shows My work's count, this page's help and its refresh control.
   const { setCount, setHelp } = useShellSlots();
   const count = snapshot ? (summary?.mentions ?? []).filter((m) => !m.is_bot).length : null;
-  useEffect(() => setCount(count), [count, setCount]);
+  const scope = session.reader?.sessionScope;
+  useEffect(() => setCount(count, scope), [count, scope, setCount]);
   const signedIn = user !== null;
   useEffect(() => {
     setHelp(signedIn ? () => setHelpOpen(true) : null);

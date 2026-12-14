@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -111,10 +111,6 @@ describe("Dependencies view (brief 2026-11-20, plan U1–U3)", () => {
     const list = await repositories();
     await userEvent.click(within(list).getByRole("button", { name: /^acme\/node-sdk/ }));
     await userEvent.click(within(list).getByRole("button", { name: /^acme\/node-client/ }));
-    expect(JSON.parse(localStorage.getItem(`diffpilot.deps.open.${ID}`)!)).toEqual({
-      "github:acme/node-sdk": true,
-      this: false,
-    });
     document.body.innerHTML = "";
     renderRoute(`/pr/acme/node-client/482/analyses/${ID}/deps`);
     const again = await repositories();
@@ -123,6 +119,23 @@ describe("Dependencies view (brief 2026-11-20, plan U1–U3)", () => {
       "true",
     );
     expect(within(again).getByRole("button", { name: /^acme\/node-client/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
+  it("opens another reader's dependency tree at its own default levels", async () => {
+    setScenario("deps-multi");
+    const route = `/pr/acme/node-client/482/analyses/${ID}/deps`;
+    renderRoute(route);
+    const list = await repositories();
+    await userEvent.click(within(list).getByRole("button", { name: /^acme\/node-sdk/ }));
+    cleanup();
+    server.use(
+      http.get("/api/v1/me", () => HttpResponse.json({ user: { login: "bob" }, csrf_token: "bob" })),
+    );
+    renderRoute(route);
+    expect(within(await repositories()).getByRole("button", { name: /^acme\/node-sdk/ })).toHaveAttribute(
       "aria-expanded",
       "false",
     );

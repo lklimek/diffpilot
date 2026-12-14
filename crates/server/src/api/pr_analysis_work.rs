@@ -26,7 +26,7 @@ use db::repo::review_loop::PassState;
 
 use crate::api::analyses::{AnalysisApiError, ApiResult, failure};
 use crate::api::{manual_files, review_loop as review_api};
-use crate::auth::{Session, SessionCsrf};
+use crate::auth::{ScopedReadSession, Session, SessionCsrf};
 use crate::pipeline::{self, control, ingest};
 use crate::review_loop::{self, assess::PassReason};
 use crate::state::AppState;
@@ -49,7 +49,7 @@ fn subject(path: PrPath) -> ApiResult<PrRef> {
 
 async fn read(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ApiResult<Json<PrAnalysisWork>> {
     let pr = subject(path)?;

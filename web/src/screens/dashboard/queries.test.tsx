@@ -514,11 +514,11 @@ it("treats an already gone mention as a successful hide and refreshes the summar
       HttpResponse.json({ code: "not_found", message: "Gone" }, { status: 404 }),
     ),
   );
-  const hook = renderHook(useHideMention, { wrapper: w });
+  const hook = renderHook(() => useHideMention(scope), { wrapper: w });
   act(() => hook.result.current.mutate({ id: "gone", scope }));
   await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
   expect(hook.result.current.error).toBeNull();
-  expect(invalidate).toHaveBeenCalledWith({ queryKey: SUMMARY_KEY });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: summaryKey(scope) });
 });
 
 it("keeps real hide failures and clears them after another hide succeeds", async () => {
@@ -528,7 +528,7 @@ it("keeps real hide failures and clears them after another hide succeeds", async
       HttpResponse.json({ code: "internal_error", message: "Failed" }, { status: 500 }),
     ),
   );
-  const hook = renderHook(useHideMention, { wrapper: w });
+  const hook = renderHook(() => useHideMention(scope), { wrapper: w });
   act(() => hook.result.current.mutate({ id: "one", scope }));
   await waitFor(() => expect(hook.result.current.error).not.toBeNull());
   server.use(http.post("/api/v1/dashboard/mentions/:id/hide", () => new HttpResponse(null, { status: 204 })));
@@ -546,7 +546,7 @@ it("keeps a P0 failure when a later update of another row succeeds first", async
       ({ params }) => new Promise<Response>((resolve) => replies.set(String(params.key), resolve)),
     ),
   );
-  const hook = renderHook(useP0Suppression, { wrapper: w });
+  const hook = renderHook(() => useP0Suppression(scope), { wrapper: w });
   const first = hook.result.current.mutateAsync({ key: "first", suppressed: true, scope });
   await waitFor(() => expect(replies.has("first")).toBe(true));
   const second = hook.result.current.mutateAsync({ key: "second", suppressed: true, scope });

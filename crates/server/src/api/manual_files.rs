@@ -168,7 +168,7 @@ pub(super) async fn annotation_revision<'a>(
 
 async fn read_annotations(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
     query: Result<Query<LineAnnotationsQuery>, QueryRejection>,
 ) -> ResultApi<Json<LineAnnotations>> {
@@ -258,7 +258,7 @@ pub(super) async fn change_annotations(
 
 async fn list(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
 ) -> ResultApi<Json<ManualFilesResponse>> {
     let pr = subject(path)?;
@@ -527,7 +527,7 @@ async fn range(
 
 async fn code(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
     query: Result<Query<ManualRangeQuery>, QueryRejection>,
 ) -> ResultApi<Json<LinesResponse>> {
@@ -540,7 +540,7 @@ async fn code(
 
 async fn diff(
     State(state): State<AppState>,
-    session: Session,
+    ScopedReadSession(session): ScopedReadSession,
     path: PrPath,
     query: Result<Query<ManualRangeQuery>, QueryRejection>,
 ) -> ResultApi<Json<DiffResponse>> {

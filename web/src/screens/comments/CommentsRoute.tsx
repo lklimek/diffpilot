@@ -174,7 +174,6 @@ function CommentsPage({
   const navigate = useNavigate();
   const { me, reader } = session;
   const scope = reader?.sessionScope;
-  const login = me.data?.user?.login ?? "anonymous";
   const { canRead, recordingVisit, visitError, retryVisit } = entry;
   const [assessmentIssue, setAssessmentIssue] = useState<AssessmentStartIssue | null>(null);
   const assessmentRequest = useStartCommentAssessment(pr);
@@ -250,7 +249,7 @@ function CommentsPage({
         ? "Sign in to read comments."
         : null;
   const body = (count: (id: string) => number) => {
-    if (!o || !items.data || scope === undefined)
+    if (!o || !items.data || !reader)
       return failed ? (
         <StatusMessage kind="error">{failed}</StatusMessage>
       ) : (
@@ -258,14 +257,14 @@ function CommentsPage({
       );
     const context: CommentsContext = {
       pr,
-      scope,
+      scope: reader.sessionScope,
       overview: o,
       items: items.data,
       needsYou,
       statusHost,
       focusQueueStatus,
       askAnswers: (item) => Math.max(item.ask_answers, count(item.id)),
-      login,
+      login: reader.login,
       now,
     };
     // A failed later read keeps the page (and what was typed on it) with the last data, and says so.
@@ -294,7 +293,7 @@ function CommentsPage({
           html_url: o?.url ?? prGithubUrl(pr),
           head_sha: o?.head ?? "",
         }}
-        login={me.data?.user?.login ?? null}
+        login={reader?.login ?? null}
         view={
           o
             ? {
@@ -484,8 +483,9 @@ function CommentsPage({
             />
           </div>
         )}
-        {o && (
+        {o && reader && (
           <AssessmentBanner
+            login={reader.login}
             progress={o.assessment}
             head={o.head}
             prKey={display}

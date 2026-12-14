@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { useReviewSession } from "../../api/queries";
 import { errorText } from "../../api/client";
 import type { HistoryKind, PrRef, RepoRef } from "../../api/generated/types";
 import { AlarmRow } from "../../components/dashboard/alarm-row/AlarmRow";
@@ -35,16 +34,15 @@ function matches(pr: PrRef, item: { repo: RepoRef | null; number: number | null 
 }
 
 /** Snapshot details My work shows for this PR, using the same reader's data and presentation. */
-export function PrWork({ pr, now }: { pr: PrRef; now: Date }) {
+export function PrWork({ pr, now, scope }: { pr: PrRef; now: Date; scope: number }) {
   const navigate = useNavigate();
   const go = (href: string) => void navigate(href);
-  const scope = useReviewSession().reader?.sessionScope;
   const summary = useDashboardSummary(scope);
   const snapshot = summary.data?.snapshot;
   const items = useDashboardItems(summary.data?.revision, snapshot != null, scope);
   const slackNames = useSlackNames(Boolean(snapshot?.awaiting.some((item) => matches(pr, item))));
-  const hide = useHideMention();
-  const p0Suppression = useP0Suppression();
+  const hide = useHideMention(scope);
+  const p0Suppression = useP0Suppression(scope);
   const restoreP0 = (key: string) => p0Suppression.mutate({ key, suppressed: false, scope });
   const [withBots, setWithBots] = useMentionBots();
   const [mentionsExpanded, setMentionsExpanded] = useState(true);

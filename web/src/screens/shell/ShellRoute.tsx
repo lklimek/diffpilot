@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Navigate, Outlet, useLocation, useOutletContext } from "react-router";
-import { useMe } from "../../api/queries";
+import { useReviewSession } from "../../api/queries";
 import type { AppSection } from "../../components/app-shell/AppNav";
 import { ALL_CARRY_OVERS_PATH } from "../pr/paths";
 import { MY_WORK_PATH, PRS_PATH, SETTINGS_HELP_PATH, SETTINGS_PAGES, SETTINGS_PATH } from "./paths";
@@ -14,7 +14,7 @@ import { DashboardScreen } from "../dashboard/DashboardScreen";
 export interface ShellSlots {
   /** Where a page renders its top-bar actions (`createPortal`); null until the bar is mounted. */
   actions: HTMLElement | null;
-  setCount: (count: number | null) => void;
+  setCount: (count: number | null, scope: number | undefined) => void;
   /** The page's keyboard help; null removes the shortcut from the user menu. */
   setHelp: (help: (() => void) | null) => void;
   signOut: ReturnType<typeof useSessionSignOut>;
@@ -31,7 +31,7 @@ const PAGES: Record<string, { section: AppSection; crumb: string }> = {
 /** Layout route of `/`, `/prs` and `/settings` (plan §F.2): the shell stays while its pages change. */
 export function ShellRoute() {
   const { pathname } = useLocation();
-  const login = useMe().data?.user?.login ?? null;
+  const { reader } = useReviewSession();
   // The router matches `/prs/` as `/prs`.
   const path = pathname.replace(/(.)\/+$/, "$1");
   const settingsPage = SETTINGS_PAGES.find(({ href }) => href === path);
@@ -39,13 +39,18 @@ export function ShellRoute() {
     ? { section: "settings" as const, crumb: settingsPage.label }
     : (PAGES[path] ?? PAGES[MY_WORK_PATH]!);
   const [actions, setActions] = useState<HTMLElement | null>(null);
-  const [count, setCount] = useState<number | null>(null);
+  const [count, setBadge] = useState<{ value: number; scope: number } | null>(null);
+  const setCount = useCallback(
+    (value: number | null, scope: number | undefined) =>
+      setBadge(value !== null && scope !== undefined ? { value, scope } : null),
+    [],
+  );
   const [help, setHelp] = useState<{ open: () => void } | null>(null);
   const setPageHelp = useCallback((open: (() => void) | null) => setHelp(open ? { open } : null), []);
-  const signOut = useSessionSignOut(login);
+  const signOut = useSessionSignOut(reader?.login ?? null);
   const slots = useMemo<ShellSlots>(
     () => ({ actions, setCount, setHelp: setPageHelp, signOut }),
-    [actions, setPageHelp, signOut],
+    [actions, setCount, setPageHelp, signOut],
   );
   return (
     <ShellLayout
@@ -57,8 +62,17 @@ export function ShellRoute() {
         href,
         active: id === settingsPage?.id,
       }))}
-      userMenu={login && <ShellUserMenu key={login} login={login} onHelp={help?.open} signOut={signOut} />}
-      myWorkCount={count}
+      userMenu={
+        reader && (
+          <ShellUserMenu
+            key={reader.sessionScope}
+            login={reader.login}
+            onHelp={help?.open}
+            signOut={signOut}
+          />
+        )
+      }
+      myWorkCount={count && count.scope === reader?.sessionScope ? count.value : null}
       actions={<span ref={setActions} className="contents" />}
     >
       <Outlet context={slots} />

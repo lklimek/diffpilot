@@ -2,7 +2,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../../api/client";
-import { useReviewSession } from "../../api/queries";
+import type { useReviewSession } from "../../api/queries";
 import type { RefreshStatus } from "../../api/generated/types";
 import { useNow } from "../../app/now";
 import { ALL_KINDS, type ItemKind } from "../../components/dashboard/work-list/WorkList";
@@ -135,17 +135,16 @@ function actionError(error: unknown, action: "refresh" | "cancel" | "rank"): str
 }
 
 /** The dashboard page: signed-in user, summary, items, view state, filter and actions. */
-export function useDashboardPage() {
-  const hideMention = useHideMention();
-  const snooze = useSnoozeItem();
-  const p0Suppression = useP0Suppression();
-  const wake = useWakeItem();
-  const watch = useWatchItem();
+export function useDashboardPage({ reader, me }: ReturnType<typeof useReviewSession>) {
+  const scope = reader?.sessionScope;
+  const hideMention = useHideMention(scope);
+  const snooze = useSnoozeItem(scope);
+  const p0Suppression = useP0Suppression(scope);
+  const wake = useWakeItem(scope);
+  const watch = useWatchItem(scope);
   const [withBots, setWithBots] = useMentionBots();
   const [mentionsExpanded, setMentionsExpanded] = useMentionsExpanded();
   const client = useQueryClient();
-  const { me, reader } = useReviewSession();
-  const scope = reader?.sessionScope;
   const user = me.data?.user ?? null;
   const summary = useDashboardSummary(scope);
   const slackNames = useSlackNames(user !== null);
@@ -159,7 +158,7 @@ export function useDashboardPage() {
   const [filter, setFilter] = useKindFilter();
   const start = useStartRefresh();
   const cancel = useCancelRefresh();
-  const rejudge = useRejudgeItem();
+  const rejudge = useRejudgeItem(scope);
   const rank = useRetryRanking();
   const notice = useRankingFinished(data?.latest_refresh, snapshotRefresh.data);
 

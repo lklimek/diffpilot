@@ -300,7 +300,7 @@ export function useStartRefresh() {
       ),
     onSuccess: (status, { scope }) =>
       client.setQueryData<DashboardSummary>(summaryKey(scope), (s) => s && { ...s, latest_refresh: status }),
-    onSettled: () => client.invalidateQueries({ queryKey: SUMMARY_KEY }),
+    onSettled: (_, _error, { scope }) => client.invalidateQueries({ queryKey: summaryKey(scope) }),
   });
 }
 
@@ -311,7 +311,7 @@ export function useCancelRefresh() {
     mutationFn: ({ id, scope }: { id: RefreshId; scope: number | undefined }) =>
       api.cancelDashboardRefresh(id, api.requireSessionScope(scope)),
     onSuccess: (status, { scope }) => applyRefreshStatus(client, scope, status),
-    onSettled: () => client.invalidateQueries({ queryKey: SUMMARY_KEY }),
+    onSettled: (_, _error, { scope }) => client.invalidateQueries({ queryKey: summaryKey(scope) }),
   });
 }
 
@@ -327,7 +327,7 @@ export function useRetryRanking() {
     },
     onSettled: (_, error, { id, scope }) =>
       Promise.all([
-        client.invalidateQueries({ queryKey: SUMMARY_KEY }),
+        client.invalidateQueries({ queryKey: summaryKey(scope) }),
         error && client.invalidateQueries({ queryKey: refreshKey(id, scope) }),
       ]),
   });
@@ -336,20 +336,21 @@ export function useRetryRanking() {
 type ScopedItem = { key: string; scope: number | undefined };
 
 /** Requests a fresh LLM judgement; subsequent item pages carry the state and new judgement. */
-export function useRejudgeItem() {
+export function useRejudgeItem(scope: number | undefined) {
+  const mutationKey = ["rejudge-item", scope];
   const client = useQueryClient();
   const [error, setError] = useState<Error | null>(null);
-  const pendingKeys = usePendingKeys("rejudge-item");
+  const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
-    mutationKey: ["rejudge-item"],
+    mutationKey,
     mutationFn: ({ key, localize, scope }: ScopedItem & { localize: boolean }) =>
       api.rejudgeDashboardItem(key, localize, api.requireSessionScope(scope)),
     onError: setError,
     onSuccess: () => {
       setError(null);
       return Promise.all([
-        client.invalidateQueries({ queryKey: SUMMARY_KEY }),
-        client.invalidateQueries({ queryKey: ["dashboard-items"] }),
+        client.invalidateQueries({ queryKey: summaryKey(scope) }),
+        client.invalidateQueries({ queryKey: ["dashboard-items", scope] }),
       ]);
     },
   });
@@ -418,15 +419,16 @@ export const useSlackNames = (enabled: boolean) => {
 };
 
 /** Hide persists server-side; invalidation also refreshes the navigation count. */
-export function useHideMention() {
+export function useHideMention(scope: number | undefined) {
+  const mutationKey = ["hide-mention", scope];
   const client = useQueryClient();
   const [error, setError] = useState<Error | null>(null);
   const pendingIds = useMutationState({
-    filters: { mutationKey: ["hide-mention"], status: "pending" },
+    filters: { mutationKey, status: "pending" },
     select: (m) => (m.state.variables as { id: string }).id,
   });
   const mutation = useMutation({
-    mutationKey: ["hide-mention"],
+    mutationKey,
     mutationFn: async ({ id, scope }: { id: string; scope: number | undefined }) => {
       try {
         await api.hideDashboardMention(id, api.requireSessionScope(scope));
@@ -437,27 +439,28 @@ export function useHideMention() {
     onError: setError,
     onSuccess: () => {
       setError(null);
-      return client.invalidateQueries({ queryKey: SUMMARY_KEY });
+      return client.invalidateQueries({ queryKey: summaryKey(scope) });
     },
   });
   return { ...mutation, pendingIds, error, isError: error !== null, dismissError: () => setError(null) };
 }
 
-/** Pending item keys of a mutation keyed `key` (its variables start with the item key). */
-function usePendingKeys(key: string): string[] {
+/** Pending item keys for one action and reader, including requests started before a remount. */
+function usePendingKeys(mutationKey: readonly unknown[]): string[] {
   return useMutationState({
-    filters: { mutationKey: [key], status: "pending" },
+    filters: { mutationKey, status: "pending" },
     select: (m) => (m.state.variables as { key: string }).key,
   });
 }
 
 /** Update Watch from a dashboard row, then read its comment counts and saved Watch state. */
-export function useWatchItem() {
+export function useWatchItem(scope: number | undefined) {
+  const mutationKey = ["watch-item", scope];
   const client = useQueryClient();
   const [failure, setFailure] = useState<{ key: string; error: Error; watching: boolean } | null>(null);
-  const pendingKeys = usePendingKeys("watch-item");
+  const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
-    mutationKey: ["watch-item"],
+    mutationKey,
     mutationFn: async ({ pr, watching, scope }: ScopedItem & { pr: PrRef; watching: boolean }) => {
       const session = api.requireSessionScope(scope);
       if (watching) await api.watchPr(pr, session);
@@ -467,9 +470,9 @@ export function useWatchItem() {
     onSuccess: (_, { key }) => {
       setFailure((current) => (current?.key === key ? null : current));
       return Promise.all([
-        client.invalidateQueries({ queryKey: ["dashboard-items"] }),
-        client.invalidateQueries({ queryKey: ["watches"] }),
-        client.invalidateQueries({ queryKey: ["pr-history"] }),
+        client.invalidateQueries({ queryKey: ["dashboard-items", scope] }),
+        client.invalidateQueries({ queryKey: ["watches", scope] }),
+        client.invalidateQueries({ queryKey: ["pr-history", scope] }),
       ]);
     },
   });
@@ -477,12 +480,13 @@ export function useWatchItem() {
 }
 
 /** Changes the reader's P0 alarm preference and reloads the affected ordering and counts. */
-export function useP0Suppression() {
+export function useP0Suppression(scope: number | undefined) {
+  const mutationKey = ["p0-suppression", scope];
   const client = useQueryClient();
   const [failure, setFailure] = useState<{ key: string; error: Error; suppressed: boolean } | null>(null);
-  const pendingKeys = usePendingKeys("p0-suppression");
+  const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
-    mutationKey: ["p0-suppression"],
+    mutationKey,
     mutationFn: async ({ key, suppressed, scope }: ScopedItem & { suppressed: boolean }) => {
       try {
         await api.setP0Suppressed(key, suppressed, api.requireSessionScope(scope));
@@ -494,43 +498,45 @@ export function useP0Suppression() {
     },
     onSettled: () =>
       Promise.all([
-        client.invalidateQueries({ queryKey: SUMMARY_KEY }),
-        client.invalidateQueries({ queryKey: ["dashboard-items"] }),
+        client.invalidateQueries({ queryKey: summaryKey(scope) }),
+        client.invalidateQueries({ queryKey: ["dashboard-items", scope] }),
       ]),
   });
   return { ...mutation, pendingKeys, failure, dismissError: () => setFailure(null) };
 }
 
 /** Snooze of a ranked item (R12, owner SN1): persists server-side; the summary is read again. */
-export function useSnoozeItem() {
+export function useSnoozeItem(scope: number | undefined) {
+  const mutationKey = ["snooze-item", scope];
   const client = useQueryClient();
   const [error, setError] = useState<Error | null>(null);
-  const pendingKeys = usePendingKeys("snooze-item");
+  const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
-    mutationKey: ["snooze-item"],
+    mutationKey,
     mutationFn: ({ key, days, scope }: ScopedItem & { days: number }) =>
       api.snoozeDashboardItem(key, days, api.requireSessionScope(scope)),
     onError: setError,
     onSuccess: () => {
       setError(null);
-      return client.invalidateQueries({ queryKey: SUMMARY_KEY });
+      return client.invalidateQueries({ queryKey: summaryKey(scope) });
     },
   });
   return { ...mutation, pendingKeys, error, isError: error !== null, dismissError: () => setError(null) };
 }
 
 /** "Wake now" of a snoozed item (R13): ends the snooze; the summary is read again. */
-export function useWakeItem() {
+export function useWakeItem(scope: number | undefined) {
+  const mutationKey = ["wake-item", scope];
   const client = useQueryClient();
   const [error, setError] = useState<Error | null>(null);
-  const pendingKeys = usePendingKeys("wake-item");
+  const pendingKeys = usePendingKeys(mutationKey);
   const mutation = useMutation({
-    mutationKey: ["wake-item"],
+    mutationKey,
     mutationFn: ({ key, scope }: ScopedItem) => api.wakeDashboardItem(key, api.requireSessionScope(scope)),
     onError: setError,
     onSuccess: () => {
       setError(null);
-      return client.invalidateQueries({ queryKey: SUMMARY_KEY });
+      return client.invalidateQueries({ queryKey: summaryKey(scope) });
     },
   });
   return { ...mutation, pendingKeys, error, isError: error !== null, dismissError: () => setError(null) };

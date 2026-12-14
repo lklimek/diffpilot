@@ -6,7 +6,7 @@ import { usePrPage, useReadComments, useWatchPr } from "../../api/review-loop";
 import { useNow } from "../../app/now";
 import { usePrTabSubject } from "../../app/tabStatus";
 import { prGithubUrl } from "../../components/github/links";
-import type { AnalysisId, PrRef } from "../../api/generated/types";
+import type { PrRef } from "../../api/generated/types";
 import { AppNav } from "../../components/app-shell/AppNav";
 import { CollapsibleSection } from "../../components/collapsible/CollapsibleSection";
 import { ProcessCommentsCard } from "../../components/comments/ProcessCommentsCard";
@@ -14,6 +14,7 @@ import { OpenExternal } from "../../components/dashboard/common/OpenExternal";
 import { StatusPopover } from "../../components/status/StatusPopover";
 import { SignInCard } from "../../components/sign-in/SignInCard";
 import { StatusMessage } from "../../components/status/StatusMessage";
+import { reviewLocationState } from "../review/locationState";
 import { ReviewTopBar } from "../shell/ReviewTopBar";
 import { APP_NAV_HREFS, MY_WORK_PATH } from "../shell/paths";
 import { PrWork } from "./PrWork";
@@ -23,16 +24,22 @@ import { PrAnalysisTable } from "./PrAnalysisTable";
 
 /** V0 PR page (plan §3.1): header, "Review the code" and "Process PR comments". */
 export function PrScreen() {
+  const session = useReviewSession();
+  return <ReaderPrScreen key={session.reader?.sessionScope} session={session} />;
+}
+
+function ReaderPrScreen({ session }: { session: ReturnType<typeof useReviewSession> }) {
   const params = useParams();
   const admittedPr = useOutletContext<PrRef | null>();
   const pr = admittedPr ?? prOfParams(params);
-  const { reader, me } = useReviewSession();
+  const { reader, me } = session;
   const scope = reader?.sessionScope;
   const page = usePrPage(pr, scope);
-  const { progressId: legacyProgressId } = (useLocation().state ?? {}) as { progressId?: AnalysisId };
-  const progressId = params.analysisId ?? legacyProgressId;
+  const location = useLocation();
+  const progressId =
+    params.analysisId ?? reviewLocationState(location.state, reader?.login, scope)?.progressId;
   usePrTabSubject(pr);
-  const login = me.data?.user?.login ?? null;
+  const login = reader?.login ?? null;
   const check = useResolvePr(prGithubUrl(pr), scope);
   const warningId = useId();
   const sizeWarning = check.data?.size_warning ?? undefined;
@@ -130,7 +137,7 @@ export function PrScreen() {
                   className="rounded-lg border border-border bg-surface px-4 pb-3.5"
                 >
                   <PrReviewPanel
-                    key={`${display}:${scope}`}
+                    key={display}
                     scope={scope}
                     check={check}
                     pr={pr}
@@ -153,7 +160,7 @@ export function PrScreen() {
                   storageKey={key("comments")}
                 />
               </div>
-              {login && !page.isError && <PrWork key={display} pr={data.pr} now={now} />}
+              {login && !page.isError && <PrWork key={display} scope={scope} pr={data.pr} now={now} />}
             </>
           )}
         </main>

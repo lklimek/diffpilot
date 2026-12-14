@@ -857,10 +857,10 @@ export function useAccessTokenActions(scope: number) {
 }
 
 /** `POST /auth/logout`; `everywhere` also ends the other sessions and revokes the personal access tokens. */
-export const useSignOut = () =>
+export const useSignOut = (onRevoked: () => void) =>
   useMutation({
     mutationFn: ({ everywhere, scope }: { everywhere: boolean; scope: number }) =>
-      api.logout({ everywhere }, scope),
+      api.logout({ everywhere }, scope, onRevoked),
   });
 
 /** Durable flow demand, background preference, resume and retry from the Tour, each refreshing the tour. */

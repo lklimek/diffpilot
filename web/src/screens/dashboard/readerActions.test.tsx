@@ -163,3 +163,74 @@ it("waits for the new reader's own Watch state on the same PR", async () => {
   }
   expect(await screen.findByRole("button", { name: "Watching" })).toHaveAttribute("aria-pressed", "true");
 });
+
+it.each([
+  ["PR Watch", prPath, "put", watch],
+  ["PR read", prPath, "post", "/api/v1/prs/acme/node-client/482/comments/read"],
+  ["history Watch", "/prs", "put", watch],
+] as const)(
+  "isolates pending %s and its late failure on the same route",
+  async (action, path, method, url) => {
+    let login = "alice";
+    const requests: (string | null)[] = [];
+    let release!: () => void;
+    const response = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("/api/v1/me", () => sessionResponse(login)),
+      http.get("/api/v1/prs/acme/node-client/482", () =>
+        HttpResponse.json({ ...prPage(), title: `${login}'s PR` }),
+      ),
+      http.get("/api/v1/me/prs", () =>
+        HttpResponse.json({
+          prs: [{ pr: prPage().pr, title: `${login}'s PR`, last_activity_at: "2026-12-01T10:00:00Z" }],
+          next_cursor: null,
+        }),
+      ),
+      http[method](url, async ({ request }) => {
+        const token = request.headers.get("X-CSRF-Token");
+        requests.push(token);
+        if (token === "alice") {
+          await response;
+          return HttpResponse.json({ code: "conflict", message: "Alice's action failed." }, { status: 409 });
+        }
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoute(path, client);
+    const user = userEvent.setup();
+    async function control() {
+      if (action === "history Watch") {
+        const menu = await screen.findByRole("button", { name: "More actions for acme/node-client #482" });
+        if (menu.getAttribute("aria-expanded") !== "true") await user.click(menu);
+        return screen.findByRole("menuitem", { name: "Watch" });
+      }
+      if (action === "PR read") {
+        const badge = screen.getByRole("button", { name: "Questions waiting" });
+        if (badge.getAttribute("aria-expanded") !== "true") await user.click(badge);
+        return screen.findByRole("button", { name: /Read GitHub again|Reading GitHub/ });
+      }
+      return screen.findByRole("button", { name: "Watch" });
+    }
+    try {
+      await screen.findByRole(path === "/prs" ? "link" : "heading", { name: /alice's PR/ });
+      await user.click(await control());
+      await waitFor(() => expect(requests).toEqual(["alice"]));
+      expect(await control()).toHaveAttribute("aria-disabled", "true");
+      login = "bob";
+      await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+      await screen.findByRole(path === "/prs" ? "link" : "heading", { name: /bob's PR/ });
+      expect(await control()).not.toHaveAttribute("aria-disabled", "true");
+      release();
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      expect(screen.queryByText(/Alice's action failed|Your sign-in changed/)).toBeNull();
+      await user.click(await control());
+      await waitFor(() => expect(requests).toEqual(["alice", "bob"]));
+    } finally {
+      release();
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+    }
+  },
+);

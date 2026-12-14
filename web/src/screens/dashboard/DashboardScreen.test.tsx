@@ -1,4 +1,5 @@
-import { screen, waitFor } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, it } from "vitest";
@@ -264,17 +265,93 @@ it.each([
         return new HttpResponse(null, { status: 204 });
       }),
     );
-    renderRoute("/");
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoute("/", client);
     const name = method === "delete" ? `${label} ${pr.id}` : label;
     const action = await screen.findByRole("button", { name });
     login = "bob";
     await userEvent.click(action);
-    await screen.findByText(/Could not (update this P0 alarm|re-judge this item)/);
-    expect(tokens).toEqual(["alice"]);
+    await waitFor(() => expect(tokens).toEqual(["alice"]));
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(screen.queryByText(/Could not (update this P0 alarm|re-judge this item)/)).toBeNull();
     expect(applied).toEqual([]);
 
     await userEvent.click(await screen.findByRole("button", { name }));
     await waitFor(() => expect(applied).toEqual(["bob"]));
     expect(tokens).toEqual(["alice", "bob"]);
+  },
+);
+
+it.each(["failed", "pending", "pending on return"] as const)(
+  "keeps a reader’s %s P0 action out of the next reader’s dashboard",
+  async (state) => {
+    const waiting = summary.snapshot.awaiting[0]!;
+    const label = `Restore P0 ${waiting.id}`;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let login = "alice";
+    const requests: (string | null)[] = [];
+    let release!: () => void;
+    const response = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("/api/v1/me", () => HttpResponse.json({ user: { login, language: "en" }, csrf_token: login })),
+      http.get("/api/v1/dashboard", () =>
+        HttpResponse.json({
+          ...summary,
+          snapshot: {
+            ...summary.snapshot,
+            awaiting: [
+              {
+                ...waiting,
+                title: `${login}'s waiting PR`,
+                p0_restore_key: "shared-pr",
+              },
+            ],
+          },
+        }),
+      ),
+      http.delete("/api/v1/dashboard/items/shared-pr/p0-suppression", async ({ request }) => {
+        const token = request.headers.get("X-CSRF-Token");
+        requests.push(token);
+        if (token === "alice") {
+          await response;
+          return HttpResponse.json({ code: "conflict", message: "Alice's restore failed." }, { status: 409 });
+        }
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    const router = renderRoute("/", client);
+    const control = () => screen.getByRole("button", { name: label });
+    const failure = /Could not update this P0 alarm/;
+    try {
+      await screen.findByText("alice's waiting PR");
+      await userEvent.click(control());
+      await waitFor(() => expect(control()).toHaveAttribute("aria-disabled", "true"));
+      if (state === "failed") {
+        release();
+        await screen.findByText(failure);
+      } else if (state === "pending on return") {
+        await act(() => router.navigate("/prs"));
+        await act(() => router.navigate("/"));
+        await screen.findByText("alice's waiting PR");
+        expect(control()).toHaveAttribute("aria-disabled", "true");
+      }
+      login = "bob";
+      await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+      await screen.findByText("bob's waiting PR");
+      expect(control()).not.toHaveAttribute("aria-disabled", "true");
+      expect(screen.queryByText(failure)).toBeNull();
+      if (state === "pending") {
+        release();
+        await waitFor(() => expect(client.isMutating()).toBe(0));
+        expect(screen.queryByText(failure)).toBeNull();
+      }
+      await userEvent.click(control());
+      await waitFor(() => expect(requests).toEqual(["alice", "bob"]));
+    } finally {
+      release();
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+    }
   },
 );

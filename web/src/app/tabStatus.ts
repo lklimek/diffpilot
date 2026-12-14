@@ -1,7 +1,8 @@
 // The browser tab's title says whether diffpilot is still working or done, for a tab in the background
 // (owner request, 2026-11-18: "diffpilot DET#1234: busy"). Screens feed their current activity; components never touch the title. No live
 // region: the title is not announced.
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+import { api } from "../api/client";
 import type {
   AnalysisState,
   AskQuestion,
@@ -70,6 +71,15 @@ export function createTabStatus() {
     return work;
   };
 
+  const clear = () => {
+    for (const key of [...active.keys()]) drop(key);
+    clearTimeout(linger);
+    subject = null;
+    outcome = null;
+    render();
+  };
+  const unsubscribe = api.subscribeSession(clear);
+
   return {
     /** The page's subject (a PR's display id, "My work"); null for none. */
     setSubject(next: string | null): void {
@@ -109,11 +119,10 @@ export function createTabStatus() {
     },
     /** Removes the listeners and restores the title (tests). */
     dispose(): void {
-      for (const key of [...active.keys()]) drop(key);
-      clearTimeout(linger);
+      unsubscribe();
+      clear();
       document.removeEventListener("visibilitychange", returned);
       window.removeEventListener("focus", returned);
-      document.title = base;
     },
   };
 }
@@ -124,21 +133,25 @@ const tabStatus = () => (shared ??= createTabStatus());
 
 /** Feeds the tab title with a screen's activity `key` (screens only). */
 export function useTabActivity(key: string, activity: TabActivity): void {
+  const scope = useSyncExternalStore(api.subscribeSession, api.currentSessionScope);
   useEffect(() => {
+    if (scope !== api.currentSessionScope()) return;
     const tab = tabStatus();
     if (activity === "busy") tab.start(key);
     else if (activity === null) tab.cancel(key);
     else tab.finish(key, activity);
-  }, [key, activity]);
+  }, [scope, key, activity]);
   useEffect(() => () => shared?.cancel(key), [key]);
 }
 
 /** Sets the title's subject while the screen shows it (screens only). */
 export function useTabSubject(subject: string | null): void {
+  const scope = useSyncExternalStore(api.subscribeSession, api.currentSessionScope);
   useEffect(() => {
+    if (scope !== api.currentSessionScope()) return;
     tabStatus().setSubject(subject);
     return () => shared?.setSubject(null);
-  }, [subject]);
+  }, [scope, subject]);
 }
 
 /** A PR's display id: the repository's short name from the dashboard settings, else its name, and the number. */

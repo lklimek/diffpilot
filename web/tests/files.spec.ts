@@ -30,6 +30,30 @@ test("opens the first file, folds unchanged lines, and Show loads them by range"
   await expectTrustWording(page);
 });
 
+test("a reloaded history entry keeps its line notice only for the reader who opened it", async ({ page }) => {
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.fetch = (...args) => {
+      const input = args[0];
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (url.pathname === "/api/v1/me" && sessionStorage.getItem("test-reader") === "bob")
+        return Promise.resolve(Response.json({ user: { login: "bob" }, csrf_token: "bob-session" }));
+      return original(...args);
+    };
+  });
+  await openFiles(page, link("src/lib.rs", "&line=999"));
+  const notice = page.getByText("Line 999 is outside src/lib.rs at this analysis (20 lines).");
+  await expect(notice).toBeVisible();
+  await expect(page).not.toHaveURL(/line=999/);
+  await page.reload();
+  await expect(notice).toBeVisible();
+  await page.evaluate(() => sessionStorage.setItem("test-reader", "bob"));
+  await page.reload();
+  await expect(page.getByRole("button", { name: /^bob/ })).toBeVisible();
+  await expect(fileTitle(page)).toHaveText("src/lib.rs");
+  await expect(notice).toHaveCount(0);
+});
+
 test("one ◆ per LLM remark in the gutter, and none on lines without one", async ({ page }) => {
   await openFiles(page, link("src/rpc/client.rs"));
   const code = page.getByRole("main");

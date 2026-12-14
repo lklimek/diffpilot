@@ -25,8 +25,15 @@ it("keeps the observed counts when an older server cannot distinguish queued and
 
 it("hides the current state across reloads and reappears when progress changes", () => {
   const focusStatus = vi.fn();
-  const show = (next = progress, prKey = "acme/node-client/482") => (
-    <AssessmentBanner progress={next} head="9f3c2e1" prKey={prKey} now={now} onHide={focusStatus} />
+  const show = (next = progress, prKey = "acme/node-client/482", login = "alice") => (
+    <AssessmentBanner
+      login={login}
+      progress={next}
+      head="9f3c2e1"
+      prKey={prKey}
+      now={now}
+      onHide={focusStatus}
+    />
   );
   const first = render(show());
   expect(screen.getByRole("status")).toHaveTextContent(
@@ -39,6 +46,8 @@ it("hides the current state across reloads and reappears when progress changes",
 
   const { rerender } = render(show());
   expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  rerender(show(progress, "acme/node-client/482", "bob"));
+  expect(screen.getByRole("status")).toHaveTextContent("Assessing 7 comments now");
   rerender(show(progress, "acme/node-client/483"));
   expect(screen.getByRole("status")).toBeVisible();
   rerender(show({ ...progress, in_pass: 6 }));
@@ -52,6 +61,7 @@ it("uses a waiting count without declaring an active pass", () => {
     <AssessmentBanner
       progress={{ ...progress, running: false, in_pass: 0, since: undefined }}
       head="9f3c2e1"
+      login="alice"
       prKey="acme/node-client/482"
       now={now}
       onHide={vi.fn()}

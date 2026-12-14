@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import items from "../../../../fixtures/dashboard/api/items.json";
 import summary from "../../../../fixtures/dashboard/api/summary.json";
 import { FakeEventSource } from "../../__tests__/fake-event-source";
+import { useReviewSession } from "../../api/queries";
 import type { RefreshStatus } from "../../api/generated/types";
 import { handlers } from "../../mocks/handlers";
 import { resetDashboard, setDashboardScenario } from "../../mocks/handlers/dashboard";
@@ -40,7 +41,7 @@ function renderPage() {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return renderHook(() => useDashboardPage(), { wrapper });
+  return renderHook(() => useDashboardPage(useReviewSession()), { wrapper });
 }
 
 const emit = (status: RefreshStatus) =>

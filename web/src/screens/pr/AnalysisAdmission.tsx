@@ -52,14 +52,15 @@ export function AnalysisAdmission() {
 export function LegacyAnalysisRedirect({ view }: { view?: "files" | "deps" | "progress" }) {
   const { analysisId = "" } = useParams();
   const { search, hash } = useLocation();
+  const { reader } = useReviewSession();
   const analysis = useAnalysisOnce(analysisId);
-  if (analysis.isError || !analysis.data) return <AdmissionStatus error={analysis.error} />;
+  if (!reader || analysis.isError || !analysis.data) return <AdmissionStatus error={analysis.error} />;
   const pr = analysis.data.pr;
   if (view === "progress") {
     return (
       <Navigate
         to={{ pathname: prPath(pr), search, hash }}
-        state={{ progressId: analysis.data.id }}
+        state={{ login: reader.login, sessionScope: reader.sessionScope, progressId: analysis.data.id }}
         replace
       />
     );

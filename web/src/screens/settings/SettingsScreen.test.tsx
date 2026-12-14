@@ -1,4 +1,5 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
@@ -148,6 +149,36 @@ it("Sign out everywhere, once confirmed, ends every session and shows the signed
   expect(bodies).toEqual([{ everywhere: true }]);
   expect(window.sessionStorage.getItem("diffpilot.comment-drafts.alice.a1")).toBeNull();
   window.sessionStorage.clear();
+});
+
+it("keeps a confirmed Sign out everywhere successful when the profile recovers after an outage", async () => {
+  let profile = "alice";
+  server.use(
+    http.post("/auth/logout", () => {
+      profile = "offline";
+      return new HttpResponse(null, { status: 204 });
+    }),
+    http.get("/api/v1/me", () =>
+      profile === "offline"
+        ? HttpResponse.error()
+        : HttpResponse.json(
+            profile === "alice"
+              ? { user: { login: "alice" }, csrf_token: "alice" }
+              : { user: null, csrf_token: null },
+          ),
+    ),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderRoute("/settings", client);
+  const account = await region("GitHub sign-in");
+  await userEvent.click(within(account).getByRole("button", { name: "Sign out everywhere" }));
+  await userEvent.click(within(account).getByRole("button", { name: "Yes, sign out everywhere" }));
+  await waitFor(() => expect(client.getQueryState(["me"])?.status).toBe("error"));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  profile = "anonymous";
+  await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+  expect(await screen.findByRole("link", { name: "Sign in with GitHub" })).toBeVisible();
+  expect(screen.queryByText(/Not signed out/)).toBeNull();
 });
 
 it("Sign out of a session that already ended (401) still clears the drafts and shows the signed-out Home", async () => {

@@ -41,9 +41,10 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 - A browser may bind a read to the session that opened its view by sending `X-CSRF-Token`.
   This covers the dashboard summary and items, account and repository settings, LLM activity, PR pages, Comments lists,
   sources, context, GitHub threads, comparisons, logs and decision previews, the reader’s PR history and watches, analysis lists,
-  summaries, tours, files, source ranges, diffs, symbols, dependencies, feedback, review state, historical refreshes,
-  and private Ask and pending-review reads. A mismatch returns 403 `csrf_rejected`. Ordinary JSON reads retain cookie
-  and read-token authentication.
+  summaries, PR analysis work, tours, analysis and manual file lists, source ranges, diffs, symbols, line annotations,
+  dependencies, feedback, review state, historical refreshes, and private Ask and pending-review reads.
+  A mismatch returns 403 `csrf_rejected`. A session cookie alone still works for these JSON reads.
+  On `read` routes, the server ignores the CSRF header when it authenticates a personal access token.
 - For personalized browser streams, send the `X-Stream-Reader` value from the signed-in `GET /api/v1/me`
   response once as the `reader` query parameter. A repeated or mismatched value returns 403 even with a
   valid CSRF header. When `reader` is absent, cookie clients must supply a matching `X-CSRF-Token`.

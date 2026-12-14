@@ -1,3 +1,4 @@
+import { api } from "../api/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AnalysisState, AskQuestion, DashboardSettings, RefreshStatus } from "../api/generated/types";
 import {
@@ -60,6 +61,30 @@ describe("tab status (owner's format: diffpilot DET#1234: busy)", () => {
     vi.advanceTimersByTime(TAB_STATUS_THRESHOLD_MS);
     expect(document.title).toBe("diffpilot: busy");
     tab.dispose();
+  });
+
+  it("clears the previous reader's background activity and PR title on session change", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({
+        user: { login: "alice" },
+        csrf_token: "alice-session",
+      }),
+    );
+    await api.getBrowserSession();
+    const tab = createTabStatus();
+    try {
+      away();
+      tab.setSubject("DET#7");
+      tab.start("ask");
+      vi.advanceTimersByTime(TAB_STATUS_THRESHOLD_MS);
+      tab.finish("ask", "ready");
+      expect(document.title).toBe("diffpilot DET#7: ready");
+      fetch.mockResolvedValueOnce(Response.json({ user: { login: "bob" }, csrf_token: "bob-session" }));
+      await api.getBrowserSession();
+      expect(document.title).toBe("diffpilot");
+    } finally {
+      tab.dispose();
+    }
   });
 
   it("keeps ready while the tab is in the background, until it is visible and focused again", () => {

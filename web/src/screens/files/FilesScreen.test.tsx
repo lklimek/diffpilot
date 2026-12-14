@@ -1,4 +1,5 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -60,6 +61,26 @@ describe("Files view (brief §4.5)", () => {
     expect(screen.getByRole("button", { name: "View: Files" })).toBeVisible();
     expect(inspector()).toHaveTextContent("Select lines by their numbers in the code");
     expectTrustWording(document.body.textContent ?? "");
+  });
+
+  it("restores only the admitted reader's last selection and ignores the legacy browser key", async () => {
+    const selection = "#lines?file=src%2Frpc%2Fclient.rs&side=head&line=100&end=102";
+    localStorage.setItem(`diffpilot.files.last.${ID}`, selection);
+    let login = "alice";
+    server.use(http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })));
+    await open();
+    expect(fileHeading()).toHaveTextContent("src/config.rs");
+    cleanup();
+    await open(selection);
+    expect(inspectorHeading()).toHaveTextContent("client.rs lines 100–102");
+    cleanup();
+    login = "bob";
+    await open();
+    expect(fileHeading()).toHaveTextContent("src/config.rs");
+    cleanup();
+    login = "alice";
+    await open();
+    expect(inspectorHeading()).toHaveTextContent("client.rs lines 100–102");
   });
 
   it("a permalink to lines opens them as the reader's selection; Ask is anchored to them and their one step", async () => {
@@ -715,6 +736,29 @@ describe("Files links and selection edge cases", () => {
       await within(screen.getByRole("main")).findByRole("button", { name: "Select line 13" }),
     );
     expect(screen.queryByText(/is outside src\/lib\.rs/)).toBeNull();
+  });
+
+  it("keeps a canonical line notice in history only for its reader", async () => {
+    let login = "alice";
+    server.use(http.get("/api/v1/me", () => HttpResponse.json({ user: { login }, csrf_token: login })));
+    const client = new QueryClient();
+    const path = `/pr/acme/node-client/482/analyses/${ID}/files`;
+    const router = renderRoute(path + "#lines?file=src%2Flib.rs&side=head&line=999", client);
+    const notice = "Line 999 is outside src/lib.rs at this analysis (20 lines).";
+    await screen.findByText(notice);
+    await act(() => router.navigate(path + "#lines?file=src%2Fconfig.rs&side=head"));
+    await act(() => router.navigate(-1));
+    expect(await screen.findByText(notice)).toBeVisible();
+    login = "bob";
+    await act(() => client.refetchQueries({ queryKey: ["me"], exact: true }));
+    await screen.findByRole("button", { name: /^bob/ });
+    await screen.findByRole("navigation", { name: "Files" });
+    expect(screen.queryByText(notice)).toBeNull();
+    await act(() => router.navigate(1));
+    await act(() => router.navigate(-1));
+    expect(screen.queryByText(notice)).toBeNull();
+    await act(() => router.navigate(path + "#lines?file=src%2Flib.rs&side=head", { state: { notice } }));
+    expect(screen.queryByText(notice)).toBeNull();
   });
 
   it("the not-in-PR notice goes away once the reader opens another file", async () => {
