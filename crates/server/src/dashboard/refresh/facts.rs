@@ -178,6 +178,7 @@ pub(super) fn pr(
         .filter_map(|login| request_time(login))
         .min();
 
+    let mut approved_at = None;
     let mut latest: Vec<(String, String, Option<Timestamp>, bool)> = Vec::new();
     for review in &detail.reviews.nodes {
         let Some(author) = &review.author else {
@@ -193,6 +194,16 @@ pub(super) fn pr(
             continue;
         }
         let bot = is_bot_actor(rules, author);
+        if rules.is_viewer(login) {
+            approved_at = review.submitted_at.filter(|_| {
+                review.state == "APPROVED"
+                    && !detail.head_ref_oid.is_empty()
+                    && review
+                        .commit
+                        .as_ref()
+                        .is_some_and(|commit| commit.oid == detail.head_ref_oid)
+            });
+        }
         latest.retain(|(l, ..)| l != login);
         latest.push((
             login.clone(),
@@ -220,13 +231,20 @@ pub(super) fn pr(
         .map(|(_, _, at, _)| *at)
         .collect::<Option<Vec<_>>>()
         .and_then(|times| times.into_iter().max());
-    let last_comment = detail.comments.nodes.iter().max_by_key(|c| c.created_at);
+    let last_comment = detail
+        .comments
+        .nodes
+        .iter()
+        .filter(|comment| comment.body.trim() != "/self-reviewed")
+        .max_by_key(|c| c.created_at);
     let last_author = last_comment.and_then(|c| c.author.as_ref());
-    let awaiting_our_reply = last_author.is_some_and(|a| {
-        a.login
-            .as_deref()
-            .is_some_and(|login| !scanned(login) && !is_bot_actor(rules, a))
-    });
+    let awaiting_our_reply = !approved_at
+        .is_some_and(|at| last_comment.is_some_and(|c| c.created_at < at))
+        && last_author.is_some_and(|a| {
+            a.login
+                .as_deref()
+                .is_some_and(|login| !scanned(login) && !is_bot_actor(rules, a))
+        });
     let raw_rollup = rollup(
         detail
             .commits
@@ -365,7 +383,16 @@ pub(super) fn pr(
         review_requested_from_others: others,
         others_review_requested_at,
     };
+    // Keep the PR in the snapshot so a webhook can bring it back without another full scan.
+    let review_complete = approved_at.is_some()
+        && !detail.incomplete
+        && detail.review_requests.total_count == Some(detail.review_requests.nodes.len() as u32)
+        && !pending_for_us
+        && !awaiting_our_reply
+        && !detail.assignees.nodes.iter().any(|a| scanned(&a.login))
+        && facts.author.as_deref().is_some_and(|a| !scanned(a));
     StoredPr {
+        review_complete,
         node_id: detail.id.clone(),
         facts,
         stack: detail.stack(),
@@ -541,6 +568,51 @@ mod tests {
                 milestones: MilestoneContext::default(),
             },
         )
+    }
+
+    #[test]
+    fn self_review_command_is_not_a_request_for_a_reply() {
+        let mut data = node();
+        data["comments"]["nodes"] = serde_json::json!([{
+            "author": {"__typename":"User","login":"bob"},
+            "createdAt":"2026-11-17T09:00:00Z", "body":" /self-reviewed\n"
+        }]);
+        let detail = serde_json::from_value(data).expect("detail");
+        assert!(!stored(&detail).facts.awaiting_our_reply);
+    }
+
+    #[test]
+    fn only_a_current_viewer_approval_without_new_work_completes_review() {
+        let mut data = node();
+        data["author"]["login"] = "bob".into();
+        data["reviewRequests"]["totalCount"] = 0.into();
+        let decision = review("Alice", "User", "APPROVED", Some(HEAD));
+        data["reviews"]["nodes"] = serde_json::json!([decision]);
+        data["comments"]["nodes"] = serde_json::json!([{
+            "author":{"__typename":"User","login":"bob"},
+            "createdAt":"2026-11-17T09:00:00Z", "body":"Please review"
+        }]);
+        let read = |data: &serde_json::Value| {
+            stored(&serde_json::from_value(data.clone()).expect("detail"))
+        };
+        assert!(read(&data).review_complete);
+        assert!(!read(&data).facts.awaiting_our_reply);
+        for (path, value) in [
+            ("/headRefOid", OLD_HEAD),
+            ("/reviews/nodes/0/state", "DISMISSED"),
+            ("/reviews/nodes/0/author/login", "other"),
+            ("/author/login", "alice"),
+            ("/comments/nodes/0/createdAt", "2026-11-22T18:00:00Z"),
+        ] {
+            let mut changed = data.clone();
+            *changed.pointer_mut(path).expect("fixture") = value.into();
+            assert!(!read(&changed).review_complete, "{path}");
+        }
+        data["reviewRequests"]["totalCount"] = 1.into();
+        assert!(!read(&data).review_complete);
+        data["reviewRequests"]["nodes"] =
+            serde_json::json!([{"requestedReviewer":{"__typename":"User","login":"alice"}}]);
+        assert!(!read(&data).review_complete);
     }
 
     /// A GitHub App approver without the `[bot]` suffix keeps its Bot type in the facts, so its approval is not a
