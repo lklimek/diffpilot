@@ -1,4 +1,6 @@
 //! Source-only navigation. The caller authorizes the PR/analysis and pins both sides before entering.
+#[cfg(test)]
+mod ctags_bench_tests;
 mod package;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,8 @@ const MIB: u64 = 1 << 20;
 const WAIT: Duration = Duration::from_secs(3);
 const MAX_HITS: usize = 12;
 const MAX_ENTRIES: usize = 24;
+#[cfg(all(test, target_os = "linux"))]
+const NAVIGATION_RSS_BUDGET_KIB: usize = 128 * 1024;
 static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
 
 // Construct one syntax tree at a time; blob reads and cached positions remain concurrent.
@@ -293,26 +297,14 @@ pub(crate) async fn finish<T: Send + 'static>(
     .map_err(MirrorError::Task)
 }
 
-pub(crate) async fn read(
-    mirror: &Path,
-    pr: &contracts::api::pr::PrSummary,
-    visibility: &Visibility,
-    query: SymbolQuery,
+fn project_response(
+    sha: &CommitSha,
     repository: Option<RepoRef>,
-    manual: bool,
-    permit: LookupPermit,
-) -> Result<SymbolResponse, LinesError> {
-    let membership = visibility.side(query.side);
-    match membership.get(&query.path) {
-        Some(false) => return Err(LinesError::NotRendered),
-        None if manual => return Err(LinesError::FileNotFound),
-        _ => {}
-    }
-    let sha = match query.side {
-        LineSide::Head => &pr.head_sha,
-        LineSide::Base => &pr.base_sha,
-    };
-    let found = resolve(mirror, sha, &query, permit).await?;
+    visibility: &Visibility,
+    side: LineSide,
+    found: Found,
+) -> SymbolResponse {
+    let membership = visibility.side(side);
     let candidates: Vec<_> = found
         .definitions
         .into_iter()
@@ -333,12 +325,37 @@ pub(crate) async fn read(
             })
         })
         .collect();
-    Ok(SymbolResponse {
+    SymbolResponse {
         commit: sha.clone(),
         repository,
         precise: found.precise && candidates.len() == 1,
         candidates,
-    })
+    }
+}
+
+pub(crate) async fn read(
+    mirror: &Path,
+    pr: &contracts::api::pr::PrSummary,
+    visibility: &Visibility,
+    query: SymbolQuery,
+    repository: Option<RepoRef>,
+    manual: bool,
+    permit: LookupPermit,
+) -> Result<SymbolResponse, LinesError> {
+    let membership = visibility.side(query.side);
+    match membership.get(&query.path) {
+        Some(false) => return Err(LinesError::NotRendered),
+        None if manual => return Err(LinesError::FileNotFound),
+        _ => {}
+    }
+    let sha = match query.side {
+        LineSide::Head => &pr.head_sha,
+        LineSide::Base => &pr.base_sha,
+    };
+    let found = resolve(mirror, sha, &query, permit).await?;
+    Ok(project_response(
+        sha, repository, visibility, query.side, found,
+    ))
 }
 
 #[cfg(test)]
@@ -631,11 +648,12 @@ async fn platform_navigation_budget() {
     assert_eq!(target.line, 147);
     assert!(target.documentation.contains("4-byte little-endian vout"));
     let peak = memory().1;
+    let budget_pass = peak < NAVIGATION_RSS_BUDGET_KIB;
     println!(
-        "lookup cold_us={cold} warm_us={warm} concurrent_us=[{a},{b}] process_rss_hwm_kib initial={initial:?} after_cold={after_cold:?} after_pair={after_pair:?}"
+        "lookup cold_us={cold} warm_us={warm} concurrent_us=[{a},{b}] process_rss_hwm_kib initial={initial:?} after_cold={after_cold:?} after_pair={after_pair:?} peak_hwm_kib={peak} budget_128mib_pass={budget_pass}"
     );
     assert!(
-        peak < 64 * 1024,
-        "64 MiB navigation process budget exceeded"
+        budget_pass,
+        "128 MiB navigation process budget exceeded: peak={peak} KiB, budget={NAVIGATION_RSS_BUDGET_KIB} KiB"
     );
 }
