@@ -263,6 +263,19 @@ it("sends a write-only API key for this session and shows the active provider", 
   expect(screen.queryByText("Codex plan")).toBeNull();
 });
 
+it("keeps the header limit accessible without accepting a ninth row", async () => {
+  renderRoute("/settings/llm");
+  await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
+  const add = screen.getByRole("button", { name: "Add header" });
+  for (let i = 0; i < 8; i++) await userEvent.click(add);
+  expect(add).toHaveAttribute("aria-disabled", "true");
+  await userEvent.click(add);
+  expect(add).toHaveFocus();
+  expect(screen.queryByLabelText("Header name 9")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Remove header 8" }));
+  expect(add).not.toHaveAttribute("aria-disabled");
+});
+
 it("clears a rejected key and never replays an ambiguous provider change", async () => {
   let writes = 0;
   server.use(

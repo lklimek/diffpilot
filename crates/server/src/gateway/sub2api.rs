@@ -145,3 +145,19 @@ pub(super) async fn connect_validated(
     tx.commit_link(Some(200), None)?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::same_key;
+
+    #[test]
+    fn same_key_compares_exact_bytes_within_the_provider_limit() {
+        let longest = "x".repeat(512);
+        let oversized = "x".repeat(513);
+        assert!(same_key(&longest, &longest));
+        assert!(!same_key(&oversized, &oversized));
+        assert!(!same_key("test", "text"));
+        assert!(!same_key("test", "test\0"));
+        assert!(!same_key("test\x01", "test"));
+    }
+}

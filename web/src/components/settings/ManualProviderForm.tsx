@@ -101,9 +101,11 @@ export function ManualProviderForm({
               <button
                 type="button"
                 className={buttonClass("plain", true)}
-                disabled={busy}
+                aria-disabled={busy || undefined}
                 aria-label={"Remove header " + (index + 1)}
-                onClick={() => setRows(rows.filter((r) => r !== id))}
+                onClick={() => {
+                  if (!busy) setRows(rows.filter((r) => r !== id));
+                }}
               >
                 Remove
               </button>
@@ -121,8 +123,10 @@ export function ManualProviderForm({
           <button
             type="button"
             className={buttonClass("plain", true)}
-            disabled={busy || rows.length >= 8}
-            onClick={() => setRows([...rows, nextRow.current++])}
+            aria-disabled={busy || rows.length >= 8 || undefined}
+            onClick={() => {
+              if (!busy && rows.length < 8) setRows([...rows, nextRow.current++]);
+            }}
           >
             Add header
           </button>
