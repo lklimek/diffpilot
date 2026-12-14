@@ -646,14 +646,6 @@ async fn assessment_continues_after_an_intervening_question() {
 async fn continuation_stops_at_daily_cap() {
     let f = fixture(HEAD).await;
     let payer = contracts::ids::UserId("u1".into());
-    db::repo::assessments::testing::usage(
-        &f.state.db,
-        &payer,
-        Timestamp::now(),
-        DAILY_PASSES_PER_USER - 1,
-    )
-    .await
-    .unwrap();
     for n in 0..=MAX_ITEMS_PER_PASS {
         item(&f.state, &format!("T{n}"), "src/rpc/client.rs", (40, 43)).await;
     }
@@ -665,6 +657,20 @@ async fn continuation_stops_at_daily_cap() {
     );
     let first = live_pass(&f.state).await;
     assert_eq!(first.sent.len(), MAX_ITEMS_PER_PASS);
+    // Exhaust the budget while the first batch is running. Cover a UTC rollover before its follower runs.
+    let used = f
+        .state
+        .db
+        .assessments()
+        .quota(&payer, first.created_at)
+        .await
+        .unwrap();
+    assert_eq!(used.remaining, DAILY_PASSES_PER_USER - 1);
+    for day in [first.created_at, used.resets_at] {
+        db::repo::assessments::testing::usage(&f.state.db, &payer, day, DAILY_PASSES_PER_USER)
+            .await
+            .unwrap();
+    }
     finish_assessment_job(&f.state, &first, None).await;
     wait_follower(first.id).await;
     assert_eq!(

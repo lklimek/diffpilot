@@ -209,9 +209,10 @@ test.describe("My work (msw)", () => {
     const nc = row("acme~node-client~pr~482");
     const platform = row("acme~platform~pr~1203");
     const size = nc.getByRole("button", { name: "Filter by size medium" });
-    await size.focus();
-    await page.keyboard.press("Enter");
+    await size.press("Enter");
+    await expect(page).toHaveURL((url) => url.searchParams.get("f") === "size:medium");
     await nc.getByRole("button", { name: "Filter by label CI failing" }).click();
+    await expect(page).toHaveURL((url) => url.searchParams.get("f") === "size:medium,label:ci_failing");
     await nc.getByRole("button", { name: "Filter by repo acme/node-client" }).click();
     await expect(nc).toBeVisible();
     await expect(platform).toHaveCount(0);

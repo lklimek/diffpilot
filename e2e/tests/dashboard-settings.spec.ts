@@ -13,6 +13,7 @@ import {
   refreshButton,
   saveSettings,
   seedTodos,
+  signInForDashboardSetup,
   waitForRefresh,
   worldSettings,
 } from "../support/dashboard";
@@ -263,7 +264,12 @@ test("a second user sees none of the first user's dashboard, refreshes, events o
   const context = await browser.newContext({ baseURL: stack.url });
   try {
     const bob = await context.newPage();
-    await signIn(bob, "bob");
+    // Disable catch-up before opening My work, which submits the browser time zone.
+    await signInForDashboardSetup(bob);
+    const defaults = await (await bob.request.get("/api/v1/settings/dashboard")).json();
+    await saveSettings(bob, { ...defaults.settings, schedule_enabled: false });
+    await bob.goto("/");
+    await expect(bob.getByRole("banner")).toContainText("bob");
     await expect(bob.getByText("Nothing scanned yet.")).toBeVisible();
     await checkScreen(bob);
     expect(await latestRefresh(bob)).toBeNull();
