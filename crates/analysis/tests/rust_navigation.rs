@@ -1,5 +1,6 @@
 //! Resolve only source-confirmed callable names at byte coordinates in the reviewed tree.
-use analysis::tech::plugin_for;
+use analysis::tech::{DeclarationIndex, plugin_for};
+use std::fmt::Write;
 
 const API: &str = r#"
 /// First paragraph.
@@ -129,6 +130,37 @@ fn source_budget_prevents_parsing_and_non_rust_has_no_provider() {
             .symbol_lookup("app.ts", "fn run(){}", 1, 3)
             .is_none()
     );
+}
+
+#[test]
+fn dense_index_preserves_a_precise_lookup_near_the_work_limit() {
+    let path = "src/defs.rs";
+    let mut defs = String::new();
+    for i in 0..4000 {
+        writeln!(defs, "pub trait T{i} {{fn pick();}}").unwrap();
+    }
+    defs.push_str("pub fn pick(){}");
+    // Keep every comment on the candidate row so neither walk can skip its siblings.
+    defs.push_str(&" /*x*/".repeat(60_000));
+    let files = [("Cargo.toml", PACKAGE), (path, defs.as_str())];
+    let mut index = DeclarationIndex::new();
+    index
+        .entry(path.into())
+        .or_default()
+        .insert("pick".into(), (0..=4000).collect());
+    let origin = "mod defs;\nuse crate::defs::pick;\nfn run(){pick();}";
+    let mut query = lookup("src/lib.rs", origin, "pick();").unwrap().0;
+    for (mode, result) in [
+        ("source walk", query.clone().resolve_round(files)),
+        ("indexed walk", query.resolve_indexed_round(files, &index)),
+    ] {
+        let (hits, precise) = result.expect(mode);
+        assert!(precise);
+        let [hit] = hits.as_slice() else {
+            panic!("expected one destination, got {hits:?}")
+        };
+        assert_eq!((hit.path.as_str(), hit.line, hit.column), (path, 4001, 7));
+    }
 }
 
 #[test]

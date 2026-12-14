@@ -1393,6 +1393,46 @@ fn has_value_constructor(work: &Work, item: Node<'_>, s: &str, name: &str) -> bo
         })
 }
 
+// Seek to covered rows in source order so the stack preserves declaration order and hit limits.
+fn indexed_children<'tree>(
+    work: &Work,
+    parent: Node<'tree>,
+    rows: &BTreeSet<usize>,
+    depth: usize,
+    stack: &mut Vec<(Node<'tree>, usize)>,
+) {
+    let mut cursor = parent.walk();
+    let mut start = parent.start_position();
+    while let Some(&row) = rows.range(start.row..=parent.end_position().row).next() {
+        cursor.reset(parent);
+        if cursor
+            .goto_first_child_for_point(start.max(Point::new(row, 0)))
+            .is_none()
+        {
+            return;
+        }
+        loop {
+            if !work.complete() {
+                return;
+            }
+            let child = cursor.node();
+            if child.start_position().row > row {
+                start = child.start_position();
+                break;
+            }
+            if child.is_named() {
+                if !work.visit() {
+                    return;
+                }
+                stack.push((child, depth));
+            }
+            if !cursor.goto_next_sibling() {
+                return;
+            }
+        }
+    }
+}
+
 fn matches_in(
     work: &Work,
     path: &str,
@@ -1409,13 +1449,6 @@ fn matches_in(
     while let Some((n, depth)) = stack.pop() {
         if !work.visit_depth(depth) {
             break;
-        }
-        if rows.is_some_and(|rows| {
-            rows.range(n.start_position().row..=n.end_position().row)
-                .next()
-                .is_none()
-        }) {
-            continue;
         }
         if matches!(n.kind(), "struct_item" | "enum_item" | "union_item")
             && q.owner
@@ -1514,6 +1547,10 @@ fn matches_in(
             n.kind(),
             "source_file" | "mod_item" | "impl_item" | "trait_item" | "declaration_list"
         ) {
+            if let Some(rows) = rows {
+                indexed_children(work, n, rows, depth + 1, &mut stack);
+                continue;
+            }
             let mut c = n.walk();
             stack.extend(
                 n.named_children(&mut c)
@@ -1888,6 +1925,35 @@ mod budget_tests {
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+
+    #[test]
+    fn indexed_walk_reaches_every_candidate_on_sparse_rows_within_budget() {
+        let unrelated = "fn unrelated() {}\n".repeat(400);
+        let source = format!(
+            "{unrelated}mod nested {{ fn target() {{\n}} fn target() {{}} fn target() {{}} }}\n{unrelated}mod nested {{ fn target() {{}} }}\nfn unfinished("
+        );
+        let q = SymbolLookup {
+            name: "target".into(),
+            module: vec!["nested".into()],
+            ..Default::default()
+        };
+        let tags = BTreeMap::from([("target".into(), vec![400, 401, 802])]);
+        let rows = q.declaration_rows(&source, &tags).unwrap();
+        let work = Work {
+            layout: Layout::target("src/lib.rs"),
+            ..Default::default()
+        };
+        let tree = parse(&work, &source).unwrap();
+        work.remaining.set(400);
+        let (hits, incomplete, _) =
+            matches_in(&work, "src/lib.rs", &source, &tree, &q, None, Some(&rows));
+        assert!(work.complete() && !incomplete);
+        assert_eq!(
+            hits.iter().map(|d| (d.line, d.column)).collect::<Vec<_>>(),
+            [(803, 16), (402, 20), (402, 5), (401, 16)]
+        );
+    }
+
     #[test]
     fn discovery_hints_cover_untagged_raw_and_canonically_equivalent_names() {
         let q = SymbolLookup {
