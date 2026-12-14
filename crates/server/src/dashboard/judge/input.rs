@@ -102,11 +102,9 @@ pub(super) fn candidates(snapshot: &Snapshot, language: LlmLanguage) -> Vec<Cand
     };
     // The read path's rule (K15) without plug-in statements: a statement can only list a PR under Waiting on
     // others (W3b), so every PR the read path ranks is judged, whatever the statements are when it reads (B10).
-    for pr in snapshot
-        .pull_requests
-        .iter()
-        .filter(|pr| snapshot::waiting(&rules, &pr.facts, &Overlay::default()).is_none())
-    {
+    for pr in snapshot.pull_requests.iter().filter(|pr| {
+        !pr.review_complete && snapshot::waiting(&rules, &pr.facts, &Overlay::default()).is_none()
+    }) {
         keep(Source::Pr(pr), score::score_pr(&rules, &pr.facts, None, at));
     }
     for issue in &snapshot.issues {

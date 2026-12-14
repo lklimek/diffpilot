@@ -70,6 +70,7 @@ fn repo(name: &str) -> RepoRef {
 
 fn pr(number: u32, title: &str) -> StoredPr {
     StoredPr {
+        review_complete: false,
         node_id: Some(format!("PR_{number}")),
         stack: None,
         facts: PrFacts {
@@ -1020,6 +1021,20 @@ fn legacy_issue_snapshot_retains_display_without_renewable_access() {
         if missing.contains(&"node_id") {
             assert_eq!(stored.issues[0].membership_repository_id, Some(42));
         }
+    }
+}
+
+#[test]
+fn completed_review_skips_both_needs_you_and_judging_until_reread() {
+    let mut pull = pr(9, "fix: retry");
+    pull.facts.author = Some("bob".into());
+    pull.facts.relations = vec![Relation::ReviewRequested];
+    let mut snap = snapshot(vec![pull], vec![], vec![]);
+    for complete in [false, true, false] {
+        snap.pull_requests[0].review_complete = complete;
+        let view = snapshot::build(&snap, &Default::default(), None, &Default::default(), None);
+        assert_eq!(view.items.is_empty(), complete);
+        assert_eq!(candidates(&snap, LlmLanguage::En).is_empty(), complete);
     }
 }
 

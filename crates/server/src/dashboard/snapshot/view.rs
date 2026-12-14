@@ -235,7 +235,7 @@ pub(crate) fn build_excluded_page(
     for pr in snapshot
         .pull_requests
         .iter()
-        .filter(|pr| waiting(&rules, &pr.facts, overlay).is_none())
+        .filter(|pr| !pr.review_complete && waiting(&rules, &pr.facts, overlay).is_none())
     {
         let key = item_key(ItemTarget::PullRequest {
             repo: pr.facts.repo.clone(),

@@ -129,6 +129,9 @@ impl Snapshot {
 /// A pull request of the snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredPr {
+    /// The viewer approved this head and has no subsequent review or conversation action.
+    #[serde(default)]
+    pub review_complete: bool,
     /// Immutable GitHub pull request node established at discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,

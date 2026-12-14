@@ -78,6 +78,13 @@ impl ScoreRules {
         }
     }
 
+    /// Only the signed-in user can complete their review, regardless of linked logins.
+    pub(crate) fn is_viewer(&self, login: &str) -> bool {
+        self.scanned
+            .first()
+            .is_some_and(|own| own.eq_ignore_ascii_case(login))
+    }
+
     /// The login is the user's own or a linked one (K1).
     pub fn is_scanned(&self, login: &str) -> bool {
         self.scanned.contains(&login.to_lowercase())
