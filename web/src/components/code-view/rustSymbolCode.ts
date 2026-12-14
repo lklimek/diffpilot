@@ -14,7 +14,7 @@ function closesPartialLiteral(text: string, quote: number) {
 }
 
 // Mask trivia without moving UTF-16 indices. Strings interrupt a call suffix; comments act as whitespace.
-function maskRust(text: string, partial: boolean) {
+function maskRust(text: string, partial: boolean, keepAlternative?: (mask: string) => void): string {
   const tokens =
     /(?<![\p{ID_Continue}])(?:br|cr|r)(#{0,255})"|"|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\])'|\/\/[^\n]*|\/\*/gu;
   const ordinaryEnd = /\\[\s\S]|"/g;
@@ -37,9 +37,16 @@ function maskRust(text: string, partial: boolean) {
       while (depth && (mark = delimiters.exec(text))) depth += mark[0] === "/*" ? 1 : -1;
       tokens.lastIndex = depth ? text.length : delimiters.lastIndex;
     } else if (partial && token[0].startsWith("//") && !hasCode && !gap.trim()) {
-      // The visible prefix can finish a block comment opened before this range.
       const close = token[0].indexOf("*/");
-      if (close >= 0) tokens.lastIndex = start + close + 2;
+      if (close >= 0) {
+        // The range could start in a block comment. Keep the line-comment reading for later rows too.
+        if (tokens.lastIndex < text.length)
+          keepAlternative?.(
+            code + gap + " ".repeat(token[0].length) + maskRust(text.slice(tokens.lastIndex), false),
+          );
+        tokens.lastIndex = start + close + 2;
+        partial = false;
+      }
     } else if (token[0] === '"') {
       if (partial && !hasCode && closesPartialLiteral(text, start)) {
         while (text[tokens.lastIndex] === "#") tokens.lastIndex++;
@@ -66,19 +73,25 @@ export const rustSymbolCode = (text: string, line: number) =>
   text.length <= MAX_LINE ? maskRust(text, line > 1) : "";
 
 type Range = Pick<LinesResponse, "from" | "side" | "lines">;
+export type RustSymbolMask = string | [string, string];
 
 export function rustSymbolRows(ranges: Range[]) {
-  const rows = new Map<string, string>();
+  const rows = new Map<string, RustSymbolMask>();
   let side: Range["side"] | undefined,
     next = 0;
   let run: string[] = [];
   const flush = () => {
     if (!run.length) return;
     const first = next - run.length;
-    const code = maskRust(run.join("\n"), first > 1);
+    let alternative: string | undefined;
+    const code = maskRust(run.join("\n"), first > 1, (mask) => {
+      alternative = mask;
+    });
     let at = 0;
     run.forEach((text, i) => {
-      rows.set(`${side}:${first + i}`, code.slice(at, at + text.length));
+      const current = code.slice(at, at + text.length);
+      const other = alternative?.slice(at, at + text.length);
+      rows.set(`${side}:${first + i}`, other === undefined || other === current ? current : [current, other]);
       at += text.length + 1;
     });
     run = [];

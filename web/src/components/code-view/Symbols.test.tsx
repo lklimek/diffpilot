@@ -19,6 +19,95 @@ const target = {
   href: "/review#lines?file=src/lib.rs&line=9",
 };
 
+it("keeps the next row inspectable after a line comment describing delimiters in a partial hunk", () => {
+  const lines = ['// The block ends with */ and a string begins with a " character.', "pub fn target() {}"];
+  const lookup = vi.fn();
+  const lexical = rustSymbolRows([{ from: 20, side: "head", lines }]);
+  render(
+    <SymbolText
+      text={lines[1]!}
+      lexical={lexical.get("head:21")}
+      tokens={undefined}
+      side="head"
+      line={21}
+      lookup={lookup}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Inspect target" }), { ctrlKey: true });
+  expect(lookup).toHaveBeenCalledWith("head", 21, 7, true);
+});
+
+it("recovers a carried block comment only once and skips the following line comment", () => {
+  const text = "// old() */ run(); // docs */ hidden()";
+  const mask = rustSymbolCode(text, 20);
+  expect(mask).toBe(
+    " ".repeat(text.indexOf("run")) + "run(); " + " ".repeat(text.length - text.indexOf("// docs")),
+  );
+  expect(rustSymbolCode(text, 1)).toBe(" ".repeat(text.length));
+});
+
+it("keeps a call after a multiline string opened past a carried comment terminator", () => {
+  const lines = ['// note */ let value = "first', 'second"; pick();'];
+  const lexical = rustSymbolRows([{ from: 20, side: "base", lines }]);
+  render(
+    <SymbolText
+      text={lines[1]!}
+      lexical={lexical.get("base:21")}
+      tokens={undefined}
+      side="base"
+      line={21}
+      lookup={vi.fn(async () => ({ precise: false, candidates: [] }))}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Inspect pick" })).toBeVisible();
+});
+
+it("inspects a call separated from its arguments by a comment in one reading of a partial hunk", async () => {
+  const lines = ['// note */ let value = "first', 'sęcond"; pick /* " note */ (); // hidden()'];
+  const lexical = rustSymbolRows([{ from: 20, side: "base", lines }]);
+  const lookup = vi.fn(async () => ({ precise: true, candidates: [target] }));
+  render(
+    <SymbolText
+      text={lines[1]!}
+      lexical={lexical.get("base:21")}
+      tokens={undefined}
+      side="base"
+      line={21}
+      lookup={lookup}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Inspect hidden" })).toBeNull();
+  const pick = screen.getByRole("button", { name: "Inspect pick" });
+  fireEvent.mouseEnter(pick);
+  expect(await screen.findByText("fn run()")).toBeVisible();
+  expect(lookup).toHaveBeenLastCalledWith("base", 21, 10, false);
+  fireEvent.click(pick, { ctrlKey: true });
+  expect(lookup).toHaveBeenLastCalledWith("base", 21, 10, true);
+});
+
+it("examines an ambiguous line comment at most once per interpretation", () => {
+  const text = "// docs */ // note */ // text */ // end */";
+  const exec = RegExp.prototype.exec;
+  let scanned = 0;
+  const spy = vi.spyOn(RegExp.prototype, "exec").mockImplementation(function (this: RegExp, input: string) {
+    const match = exec.call(this, input);
+    if (match?.[0].startsWith("//")) scanned += match[0].length;
+    return match;
+  });
+  try {
+    rustSymbolCode(text, 20);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(scanned).toBeLessThanOrEqual(2 * text.length);
+});
+
+it("keeps the 4096-character line limit and resumes on the next eligible row", () => {
+  const line = "pick()".padStart(4096);
+  const masks = rustSymbolRows([{ from: 20, side: "base", lines: [line, " " + line, "next()"] }]);
+  expect([...masks.values()]).toEqual([line, "", "next()"]);
+});
+
 it("keeps whitespace inspection linear across a partial range of comments", () => {
   const lines = [...Array<string>(64).fill("// notes"), 'tail"#; run();'];
   const trim = String.prototype.trim;
