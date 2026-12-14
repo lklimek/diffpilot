@@ -284,17 +284,20 @@ async fn read_blobs_in_slot(
     })
     .await
     .map_err(MirrorError::Task)?
-    .map_err(|error| match error {
+    .map_err(|error| blob_error(error, "cat-file", limits.timeout))
+}
+
+/// Classify failures from a bounded pinned-Git read.
+pub(crate) fn blob_error(
+    error: BlobError,
+    operation: &'static str,
+    timeout: Duration,
+) -> MirrorError {
+    match error {
         BlobError::Io(error) => MirrorError::Io(error),
-        BlobError::Git { message } => MirrorError::Git {
-            operation: "cat-file",
-            message,
-        },
-        BlobError::Timeout { .. } => MirrorError::Timeout {
-            operation: "cat-file",
-            timeout: limits.timeout,
-        },
-    })
+        BlobError::Git { message } => MirrorError::Git { operation, message },
+        BlobError::Timeout { .. } => MirrorError::Timeout { operation, timeout },
+    }
 }
 
 /// Every file path in the tree of `commit` (`git ls-tree -r`), in tree order.

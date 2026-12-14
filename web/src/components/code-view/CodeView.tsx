@@ -33,8 +33,7 @@ import { CHANGE_LOOK, changeLineText, flagBar, REMARK_LOOK } from "./changeLook"
 import { foldRuns, type Piece } from "./fold";
 import { buildSegments, type Segment, type Row } from "./rows";
 import { RUST_SYMBOL_KEYS } from "../help/shortcuts";
-import { rustSymbolRows } from "./rustSymbolCode";
-import { SymbolText, type SymbolLookup } from "./Symbols";
+import { symbolMasks, SymbolText, type SymbolLookup } from "./Symbols";
 import { CodeText, useTokens } from "./tokens";
 import { hiddenLines } from "./visibility";
 import { LineGithub, type LineGithubLink } from "./LineGithub";
@@ -183,7 +182,7 @@ interface LineContext {
   onTouchLine: (key: string) => void;
   githubLine?: LineGithubLink;
   symbolLookup?: SymbolLookup;
-  symbolRows?: ReadonlyMap<string, string>;
+  lexical: ReturnType<typeof symbolMasks>;
   onLineAction?: (target: CommentTarget, how: { extend: boolean }) => void;
   onAskLine?: (target: CommentTarget) => void;
   askStatus?: AskStatusAtLine;
@@ -425,7 +424,7 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
         <code className="pr-4 whitespace-pre">
           {ctx.symbolLookup ? (
             <SymbolText
-              code={ctx.symbolRows?.get(key)}
+              lexical={ctx.lexical.get(key)}
               text={text}
               tokens={tokens}
               side={side}
@@ -870,17 +869,16 @@ export function CodeView({
     ],
     [lines, before, after],
   );
-  const symbolRows = useMemo(
+  const lexical = useMemo(
     () =>
-      symbolLookup &&
-      rustSymbolRows(
-        [
-          lines,
-          ...before.map((r) => r.lines),
-          ...after.map((r) => r.lines),
-          ...lines.deleted.map((b) => ({ side: "base" as const, from: b.base_start, lines: b.lines })),
-        ].filter((r) => symbolLookup.supports?.(r.side) !== false),
-      ),
+      symbolMasks(symbolLookup, (add) => {
+        const range = (side: LineSide, from: number, rows: string[]) =>
+          rows.forEach((text, i) => add(side, from + i, text));
+        for (const r of before) range(lines.side, r.lines.from, r.lines.lines);
+        range(lines.side, lines.from, lines.lines);
+        for (const r of after) range(lines.side, r.lines.from, r.lines.lines);
+        for (const d of lines.deleted) range("base", d.base_start, d.lines);
+      }),
     [symbolLookup, lines, before, after],
   );
   const fragmentTokens = useTokens(highlight, lines.path, fragments);
@@ -979,6 +977,7 @@ export function CodeView({
         : ([...byLine].find(([, cs]) => cs.some((c) => c.id === revealComment))?.[0] ?? null);
   const isOpen = (key: string) => toggled.get(key) ?? key === revealKey;
   const ctx: LineContext = {
+    lexical,
     relocations,
     lineAnnotations,
     path: lines.path,
@@ -1002,7 +1001,6 @@ export function CodeView({
     onTouchLine: setTouchKey,
     githubLine,
     symbolLookup,
-    symbolRows,
     onShowInInspector,
     onAskRemark,
     unrated: band === null,

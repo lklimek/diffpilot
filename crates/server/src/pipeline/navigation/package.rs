@@ -1,0 +1,203 @@
+//! Bounded target and module evidence for a position at one pinned commit.
+use super::{Found, LinesError, LookupPermit, MAX_HITS, MIB, WAIT, limits, mirror, parse_in_slot};
+use analysis::blob::{self, Blob, Limits};
+use analysis::tech::SymbolLookup;
+use contracts::ids::CommitSha;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Debug, thiserror::Error)]
+enum EvidenceError {
+    #[error("incomplete pinned source evidence")]
+    Incomplete,
+    #[error(transparent)]
+    Git(#[from] blob::BlobError),
+}
+
+fn read(
+    repo: &Path,
+    revision: &CommitSha,
+    names: &[String],
+    limits: Limits,
+) -> Result<Vec<Blob>, EvidenceError> {
+    let requests: Vec<_> = names.iter().map(|p| (revision, p.as_str())).collect();
+    let until = std::time::Instant::now() + limits.timeout;
+    let left = || until.saturating_duration_since(std::time::Instant::now());
+    let blobs = blob::read_blobs(repo, &requests, limits)?;
+    let parents = names
+        .iter()
+        .zip(&blobs)
+        .filter(|(_, b)| matches!(b, Blob::Missing))
+        .filter_map(|(p, _)| p.rsplit_once('/').map(|(d, _)| d));
+    blob::pinned_directories(repo, revision, parents, left())?.ok_or(EvidenceError::Incomplete)?;
+    let content: Vec<_> = names
+        .iter()
+        .zip(&blobs)
+        .filter_map(|(p, b)| matches!(b, Blob::Content(_)).then_some(p.as_str()))
+        .collect();
+    let regular = blob::regular_blob_paths(repo, revision, &content, left())?;
+    (regular.len() == content.len())
+        .then_some(blobs)
+        .ok_or(EvidenceError::Incomplete)
+}
+
+// The permit remains with any blocking work after cancellation of the HTTP request.
+async fn evidence<T: Send + 'static>(
+    dir: &Path,
+    sha: &CommitSha,
+    permit: LookupPermit,
+    f: impl FnOnce(&Path, &CommitSha) -> Result<T, EvidenceError> + Send + 'static,
+) -> Result<Option<T>, LinesError> {
+    let (repo, rev) = (dir.to_owned(), sha.clone());
+    match mirror::in_read_slot(move || {
+        let _hold = permit;
+        f(&repo, &rev)
+    })
+    .await?
+    {
+        Ok(value) => Ok(Some(value)),
+        Err(EvidenceError::Incomplete) => Ok(None),
+        Err(EvidenceError::Git(error)) => {
+            Err(mirror::blob_error(error, "read Rust target evidence", WAIT).into())
+        }
+    }
+}
+
+#[derive(Default)]
+struct Sources {
+    manifests: Vec<(String, Arc<[u8]>)>,
+    paths: Vec<String>,
+    blobs: Vec<Blob>,
+}
+
+impl Sources {
+    fn documents(&self) -> Option<Vec<(&str, &str)>> {
+        self.manifests
+            .iter()
+            .map(|(p, b)| Some((p.as_str(), std::str::from_utf8(b).ok()?)))
+            .collect()
+    }
+
+    fn resolve(&self, plan: &mut SymbolLookup) -> Option<Found> {
+        plan.paths.clone_from(&self.paths);
+        let mut complete = true;
+        let mut files = self.documents()?;
+        for (path, blob) in self.paths.iter().zip(&self.blobs) {
+            match blob {
+                Blob::Content(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => files.push((path.as_str(), text)),
+                    Err(_) => complete = false,
+                },
+                Blob::Missing => {}
+                Blob::TooLarge { .. } | Blob::OverBudget { .. } => complete = false,
+            }
+        }
+        let (mut definitions, parsed) = plan.resolve_round(files)?;
+        let precise = complete && parsed && definitions.len() == 1;
+        definitions.truncate(MAX_HITS);
+        Some(Found {
+            precise,
+            definitions,
+        })
+    }
+}
+
+pub(super) async fn lookup(
+    dir: &Path,
+    sha: &CommitSha,
+    mut plan: SymbolLookup,
+    permit: LookupPermit,
+) -> Result<Found, LinesError> {
+    let mut sources = Sources::default();
+    let mut names = plan.manifests();
+    if !names.is_empty() {
+        let prepared = evidence(dir, sha, permit.clone(), move |repo, rev| {
+            use EvidenceError::Incomplete;
+            let mut limits = Limits {
+                max_blob_bytes: 64 * 1024,
+                total_bytes: 128 * 1024,
+                timeout: WAIT,
+            };
+            let mut list_slots = 4;
+            let mut read_slots = 12;
+            for pass in 0..2 {
+                read_slots = usize::checked_sub(read_slots, names.len()).ok_or(Incomplete)?;
+                let blobs = read(repo, rev, &names, limits)?;
+                for (p, b) in names.drain(..).zip(blobs) {
+                    match b {
+                        Blob::Content(bytes) => {
+                            limits.total_bytes -= bytes.len() as u64;
+                            sources.manifests.push((p, bytes));
+                        }
+                        Blob::Missing if pass == 0 => {}
+                        _ => return Err(Incomplete),
+                    }
+                }
+                if pass == 1 {
+                    break;
+                }
+                let docs = sources.documents().ok_or(Incomplete)?;
+                let dirs = SymbolLookup::member_directories(&docs).ok_or(Incomplete)?;
+                list_slots = usize::checked_sub(list_slots, dirs.len()).ok_or(Incomplete)?;
+                let entries =
+                    blob::shallow_entries(repo, rev, &dirs, 4, WAIT)?.ok_or(Incomplete)?;
+                names = plan.member_paths(&docs, &entries).ok_or(Incomplete)?;
+                names.retain(|m| !docs.iter().any(|(p, _)| *p == m));
+                if names.is_empty() {
+                    break;
+                }
+            }
+            let docs = sources.documents().ok_or(Incomplete)?;
+            let dirs = SymbolLookup::package_directories(&docs).ok_or(Incomplete)?;
+            let entries =
+                blob::shallow_entries(repo, rev, &dirs, list_slots, WAIT)?.ok_or(Incomplete)?;
+            plan.paths = plan.package_paths(&docs, &entries).ok_or(Incomplete)?;
+            Ok((plan, sources))
+        })
+        .await?;
+        let Some(prepared) = prepared else {
+            return Ok(Found::default());
+        };
+        (plan, sources) = prepared;
+    }
+    let mut remaining = 2 * MIB;
+    let mut follow_up = false;
+    loop {
+        let paths = std::mem::take(&mut plan.paths);
+        if !paths.is_empty() {
+            let loaded = evidence(dir, sha, permit.clone(), move |repo, rev| {
+                let blobs = read(repo, rev, &paths, limits(remaining))?;
+                Ok((paths, blobs))
+            })
+            .await?;
+            let Some((paths, blobs)) = loaded else {
+                return Ok(Found::default());
+            };
+            for blob in &blobs {
+                if let Blob::Content(bytes) = blob {
+                    remaining = remaining.saturating_sub(bytes.len() as u64);
+                }
+            }
+            sources.paths.extend(paths);
+            sources.blobs.extend(blobs);
+        }
+        let parsing = !sources.manifests.is_empty()
+            || sources.blobs.iter().any(|b| matches!(b, Blob::Content(_)));
+        let collect = move || {
+            let result = sources.resolve(&mut plan);
+            (result, plan, sources)
+        };
+        let (result, next, loaded) = if parsing {
+            parse_in_slot(permit.clone(), collect).await?
+        } else {
+            collect()
+        };
+        let result = result.ok_or(LinesError::SymbolBudget)?;
+        if follow_up || next.paths.is_empty() || remaining == 0 {
+            return Ok(result);
+        }
+        plan = next;
+        sources = loaded;
+        follow_up = true;
+    }
+}

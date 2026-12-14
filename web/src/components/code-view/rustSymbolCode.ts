@@ -20,9 +20,11 @@ function maskRust(text: string, partial: boolean) {
   const ordinaryEnd = /\\[\s\S]|"/g;
   const delimiters = /\/\*|\*\//g;
   let from = 0,
-    code = "";
+    code = "",
+    hasCode = false;
   for (let token; (token = tokens.exec(text));) {
     let start = token.index;
+    let gap = text.slice(from, start);
     const comment = token[0].startsWith("/");
     if (token[1] !== undefined) {
       const end = '"' + token[1];
@@ -34,9 +36,15 @@ function maskRust(text: string, partial: boolean) {
       let mark;
       while (depth && (mark = delimiters.exec(text))) depth += mark[0] === "/*" ? 1 : -1;
       tokens.lastIndex = depth ? text.length : delimiters.lastIndex;
+    } else if (partial && token[0].startsWith("//") && !hasCode && !gap.trim()) {
+      // The visible prefix can finish a block comment opened before this range.
+      const close = token[0].indexOf("*/");
+      if (close >= 0) tokens.lastIndex = start + close + 2;
     } else if (token[0] === '"') {
-      if (partial && from === 0 && closesPartialLiteral(text, start)) {
+      if (partial && !hasCode && closesPartialLiteral(text, start)) {
         while (text[tokens.lastIndex] === "#") tokens.lastIndex++;
+        code = "";
+        gap = "";
         start = 0;
       } else {
         ordinaryEnd.lastIndex = tokens.lastIndex;
@@ -47,7 +55,8 @@ function maskRust(text: string, partial: boolean) {
         tokens.lastIndex = mark ? ordinaryEnd.lastIndex : text.length;
       }
     }
-    code += text.slice(from, start) + (comment ? " " : "~").repeat(tokens.lastIndex - start);
+    hasCode ||= !comment || /\S/.test(gap);
+    code += gap + (comment ? " " : "~").repeat(tokens.lastIndex - start);
     from = tokens.lastIndex;
   }
   return code + text.slice(from);

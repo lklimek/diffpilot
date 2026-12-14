@@ -20,13 +20,13 @@ const candidate = {
 const reply: SymbolResponse = {
   commit: pr.head_sha,
   precise: true,
-  repository: { owner: "reader", name: "fork" },
+  repository: { owner: "mona-cat_octo", name: "private-fork" },
   candidates: [candidate],
 };
 
 it("pins a fork, the old base, and the base network for a missing head repository", () => {
   expect(symbolLinks(pr, "a", "head", reply).candidates[0]?.href).toBe(
-    `https://github.com/reader/fork/blob/${pr.head_sha}/src/space%20name.rs#L4`,
+    `https://github.com/mona-cat_octo/private-fork/blob/${pr.head_sha}/src/space%20name.rs#L4`,
   );
   expect(symbolLinks(pr, "a", "head", { ...reply, repository: null }).candidates[0]).toMatchObject({
     href: `https://github.com/org/project/blob/${pr.head_sha}/src/space%20name.rs#L4`,

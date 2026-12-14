@@ -16,6 +16,22 @@ pub struct RepoRef {
 }
 
 impl RepoRef {
+    /// Whether both names are safe GitHub path segments, including managed-user logins.
+    pub fn has_valid_names(&self) -> bool {
+        (1..=39).contains(&self.owner.len())
+            && self
+                .owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && (1..=100).contains(&self.name.len())
+            && self.name != "."
+            && self.name != ".."
+            && self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
     /// Whether this is a canonical GitHub issue URL in this repository.
     pub fn contains_issue_url(&self, reference: &str) -> bool {
         let Some(path) = reference.strip_prefix("https://github.com/") else {

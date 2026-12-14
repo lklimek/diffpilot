@@ -15,12 +15,38 @@ pub struct Other;
 impl Other { pub fn open(&self) {} }
 "#;
 
-fn lookup(path: &str, source: &str, marker: &str) -> Option<analysis::tech::SymbolLookup> {
+struct FixtureLookup(analysis::tech::SymbolLookup, String);
+impl std::ops::Deref for FixtureLookup {
+    type Target = analysis::tech::SymbolLookup;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl FixtureLookup {
+    fn resolve<'a>(
+        &'a self,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> (Vec<analysis::tech::SymbolDefinition>, bool) {
+        let mut files: Vec<_> = files.into_iter().collect();
+        if !files.iter().any(|(path, _)| path.ends_with("Cargo.toml")) {
+            files.push((&self.1, PACKAGE));
+        }
+        self.0.resolve(files)
+    }
+}
+
+fn lookup(path: &str, source: &str, marker: &str) -> Option<FixtureLookup> {
     let byte = source.rfind(marker)?;
     let before = &source[..byte];
     let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
     let column = before.rsplit('\n').next()?.len() as u32;
-    plugin_for(path).symbol_lookup(path, source, line, column)
+    let package = path
+        .rsplit_once("/src/")
+        .map_or("Cargo.toml".into(), |(p, _)| format!("{p}/Cargo.toml"));
+    Some(FixtureLookup(
+        plugin_for(path).symbol_lookup(path, source, line, column)?,
+        package,
+    ))
 }
 
 #[test]
@@ -85,7 +111,7 @@ fn explicit_path_and_unknown_receiver_do_not_collapse_same_names() {
     assert_eq!(q.local[0].label, "net::retry");
     let q = lookup(path, s, "retry(); }").expect("callable fixture");
     assert!(q.uncertain);
-    let mut names = q.local.into_iter().map(|d| d.label).collect::<Vec<_>>();
+    let mut names = q.0.local.into_iter().map(|d| d.label).collect::<Vec<_>>();
     names.sort();
     assert_eq!(names, ["One::retry", "Two::retry"]);
 }
@@ -330,7 +356,7 @@ fn actual() -> u8 { Wallet::open() }
         let (found, complete) = plugin_for("src/lib.rs")
             .symbol_lookup("src/lib.rs", source, row as u32 + 1, column)
             .unwrap()
-            .resolve([]);
+            .resolve([("Cargo.toml", PACKAGE)]);
         assert!(complete);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].documentation, "Root wallet.");
@@ -694,10 +720,18 @@ fn conditional_bindings_must_agree_at_their_declarations() {
 #[test]
 fn inactive_parameter_and_inner_binding_fall_back_to_the_active_binding() {
     let source = "struct A; struct B; impl A {fn open(self){}} impl B {fn open(self){}} fn run(#[cfg(any())] w: A, w: B) {{ #[cfg(any())] let w: A = A; w.open(); }}";
-    let (found, complete) = lookup("src/lib.rs", source, "open();").unwrap().resolve([]);
-    assert!(complete);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].label, "B::open");
+    for code in [
+        source.to_owned(),
+        source.replace(
+            "#[cfg(any())] let w: A = A; w.open();",
+            "let _ = |#[cfg(any())] w: A| w.open();",
+        ),
+    ] {
+        let (found, complete) = lookup("src/lib.rs", &code, "open();").unwrap().resolve([]);
+        assert!(complete);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "B::open");
+    }
 }
 
 #[test]
@@ -865,4 +899,1374 @@ fn an_inner_let_receiver_precedes_block_items_and_outer_lets() {
         hits.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(),
         ["A::open"]
     );
+}
+
+#[test]
+fn raw_shadow_cannot_select_an_outer_receiver() {
+    for (outer, inner) in [("w", "r#w"), ("r#w", "w")] {
+        let s = format!(
+            "struct Wallet; struct Envelope; impl Wallet {{fn open(self){{}}}} impl Envelope {{fn open(self){{}}}} fn review({outer}:Wallet){{let {inner}:Envelope=Envelope; {outer}.open();}}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &s, "open();").unwrap().resolve([]);
+        assert!(complete);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "Envelope::open");
+    }
+}
+
+#[test]
+fn raw_and_plain_bindings_share_a_lexical_name_but_keep_source_coordinates() {
+    for (caller, local) in [("w", "r#w"), ("r#w", "w")] {
+        for (attr, expected) in [
+            ("", Some("Envelope::r#open")),
+            ("#[cfg(any())]", Some("Wallet::r#open")),
+            ("#[cfg(unix)]", None),
+        ] {
+            let source = format!(
+                "struct Wallet; struct Envelope;\nimpl Wallet {{ fn r#open(self) {{}} }}\nimpl Envelope {{ fn r#open(self) {{}} }}\nfn run({caller}:Wallet) {{ {attr} let {local}:Envelope = Envelope; {caller}.open(); }}"
+            );
+            let (found, complete) = lookup("src/lib.rs", &source, "open();")
+                .unwrap()
+                .resolve([]);
+            if let Some(label) = expected {
+                assert!(complete);
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].label, label);
+                let line = source.lines().nth(found[0].line as usize - 1).unwrap();
+                assert!(line[found[0].column as usize..].starts_with("r#open"));
+            } else {
+                assert!(!complete);
+                assert_eq!(found.len(), 2);
+            }
+        }
+        let source = format!("fn {caller}() {{}} fn run({local}:fn()) {{ {caller}(); }}");
+        assert!(lookup("src/lib.rs", &source, &format!("{caller}();")).is_none());
+    }
+}
+
+#[test]
+fn inherent_method_visibility_is_checked_from_the_calls_lexical_module() {
+    for (vis, from_parent, from_root) in [
+        ("", false, false),
+        ("pub(self)", false, false),
+        ("pub(super)", true, false),
+        ("pub(in crate::outer)", true, false),
+        ("pub(in super)", true, false),
+        ("pub(in super::super)", true, true),
+        ("pub(in crate::r#outer::methods)", false, false),
+        ("pub(in crate /* ancestor */ ::outer)", true, false),
+        ("pub(crate)", true, true),
+        ("pub", true, true),
+    ] {
+        let s = format!(
+            r#"pub struct Wallet;
+trait Open {{fn open(self);}} impl Open for Wallet {{ fn open(self) {{}} }}
+mod outer {{
+    pub mod methods {{
+        impl crate::Wallet {{ {vis} fn open(self) {{}} }}
+        fn inside(w: crate::Wallet) {{ w.open(); /* inside */ }}
+        mod deeper {{fn descendant(w: crate::Wallet) {{w.open(); /* descendant */}}}}
+    }}
+    use crate::Open;
+    fn parent(w: crate::Wallet) {{ w.open(); /* parent */ }}
+}}
+fn root(w: Wallet) {{ w.open(); /* root */ }}"#
+        );
+        for (tag, direct) in [
+            ("inside", true),
+            ("descendant", true),
+            ("parent", from_parent),
+            ("root", from_root),
+        ] {
+            let (found, complete) = lookup("src/lib.rs", &s, &format!("open(); /* {tag}"))
+                .unwrap()
+                .resolve([]);
+            assert_eq!(
+                complete && found.len() == 1 && found[0].label == "Wallet::open",
+                direct,
+                "{vis} from {tag}: {found:?}"
+            );
+            if !direct {
+                assert!(
+                    found.iter().all(|d| d.label != "Wallet::open"),
+                    "{vis} from {tag}: {found:?}"
+                );
+                assert!(
+                    found.iter().any(|d| d.label == "<Wallet as Open>::open"),
+                    "{vis} from {tag}: {found:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_inaccessible_associated_method_does_not_remove_the_trait_candidate() {
+    let source = "mod wallet {pub struct Wallet; impl Wallet {fn open(self){}}} trait Open {fn open(self);} impl Open for wallet::Wallet {fn open(self){}} fn run(w:wallet::Wallet){wallet::Wallet::open(w);}";
+    let (found, complete) = lookup("src/lib.rs", source, "open(w);")
+        .unwrap()
+        .resolve([]);
+    assert!(!complete);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, "<wallet::Wallet as Open>::open");
+}
+
+#[test]
+fn raw_generic_bindings_match_plain_arguments_without_changing_the_label() {
+    let s = "struct r#Wallet<T>(T); impl<r#T> r#Wallet<T> { fn r#open(&self) {} } fn run(w:&Wallet<u8>) { w.open(); }";
+    let (found, complete) = lookup("src/lib.rs", s, "open();").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, "r#Wallet::r#open");
+}
+
+#[test]
+fn canonically_equivalent_receivers_follow_the_nearest_binding() {
+    for (caller, local) in [("café", "cafe\u{301}"), ("cafe\u{301}", "café")] {
+        for (attr, expected) in [
+            ("", Some("Envelope::open")),
+            ("#[cfg(any())]", Some("Wallet::open")),
+            ("#[cfg(unix)]", None),
+        ] {
+            let source = format!(
+                "struct Wallet; struct Envelope; impl Wallet {{fn open(self){{}}}} impl Envelope {{fn open(self){{}}}} fn review({caller}:Wallet){{ {attr} let r#{local}:Envelope=Envelope; {caller}.open(); }}"
+            );
+            let (found, complete) = lookup("src/lib.rs", &source, "open();")
+                .unwrap()
+                .resolve([]);
+            if let Some(label) = expected {
+                assert!(complete, "{caller} {attr}");
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].label, label);
+            } else {
+                assert!(!complete);
+                assert_eq!(found.len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn nfc_names_match_through_import_paths_generics_and_visibility_without_moving_source() {
+    let source = "mod café {pub mod definitions {pub struct État<T>(T); impl<E\u{301}> État<É> {pub(in crate::cafe\u{301}) fn r#cre\u{301}er(&self){}}}\nuse crate::cafe\u{301}::definitions::E\u{301}tat as Aliás; fn use_it(w:&Alia\u{301}s<u8>){w.créer();}}";
+    let (found, complete) = lookup("src/lib.rs", source, "créer();")
+        .unwrap()
+        .resolve([]);
+    assert!(complete);
+    assert_eq!(found.len(), 1);
+    let def = &found[0];
+    assert_eq!(def.label, "café::definitions::État::r#cre\u{301}er");
+    assert_eq!(def.line, 1);
+    assert_eq!(def.column as usize, source.find("r#cre").unwrap());
+    assert!(def.signature.contains("r#cre\u{301}er"));
+}
+
+#[test]
+fn statement_macros_with_caller_names_can_shadow_a_receiver() {
+    let prefix = r#"struct Wallet; struct Envelope;
+impl Wallet {fn open(self){}} impl Envelope {fn open(self){}}
+macro_rules! bind {
+    ($name:ident) => {let $name:Envelope=Envelope;};
+    (([{$name:ident}])) => {bind!($name);};
+    ($ignored:literal) => {};
+}
+mod qualified {pub(crate) use bind;}
+macro_rules! expression {($ignored:ident) => {()};}"#;
+    for (stmt, exact) in [
+        ("bind!(w);", false),
+        ("bind![r#w];", false),
+        ("bind!{w}", false),
+        ("qualified::bind!(([{w}]));", false),
+        ("#[cfg(unix)] bind!(w);", false),
+        ("#[cfg_attr(unix, cfg(any()))] bind!(w);", false),
+        ("#[cfg_attr(all(), cfg(any()))] bind!(w);", true),
+        ("#[cfg(any())] bind!(w);", true),
+        ("bind!(other);", false),
+        ("bind!(\"w\" /* w */);", false),
+        ("{ bind!(w); }", true),
+        ("let _ignored = expression!(w);", true),
+        ("bind!(w); let w:crate::Wallet=crate::Wallet;", true),
+        ("bind!(w); #[cfg(unix)] let w:Wallet=Wallet;", false),
+    ] {
+        let s = format!("{prefix} fn check(w:Wallet) {{ {stmt} w.open(); }}");
+        let (found, complete) = lookup("src/lib.rs", &s, "open();").unwrap().resolve([]);
+        assert_eq!(complete, exact, "{stmt}: {found:?}");
+        if exact {
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].label, "Wallet::open");
+        }
+    }
+}
+
+#[test]
+fn a_macro_bound_callable_cannot_borrow_the_outer_functions_docs() {
+    let source = "fn call() {} macro_rules! bind {($f:ident) => {let $f:fn() = || {};};} fn run() {bind!(r#call); call();}";
+    assert!(lookup("src/lib.rs", source, "call();").is_none());
+    let source = source.replace("bind!(r#call); call();", "call(); bind!(r#call);");
+    assert!(lookup("src/lib.rs", &source, "call();").is_none());
+    let source = source.replace("call(); bind!", "call(); #[cfg(any())] bind!");
+    let (found, complete) = lookup("src/lib.rs", &source, "call();")
+        .unwrap()
+        .resolve([]);
+    assert!(complete);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, "call");
+}
+
+#[test]
+fn block_items_and_imports_shadow_a_receiver_throughout_the_block() {
+    let declarations = "struct A; #[derive(Clone, Copy)] pub struct B; impl A {fn check(self) {}} impl B {fn check(self) {}} mod values {pub use crate::B as client;}";
+    for (item, expected) in [
+        ("const r#client: B = B;", Some("B::check")),
+        ("static r#client:B=B;", Some("B::check")),
+        (r#"unsafe extern "Rust" {static client:B;}"#, None),
+        ("use crate::B as r#client;", None),
+        ("use crate::{B as client};", None),
+        ("use values::*;", None),
+        ("struct client; impl client {fn check(self) {}}", None),
+        ("#[cfg(feature=\"inner\")] const client: B = B;", None),
+        ("#[cfg(any())] const client: B = B;", Some("A::check")),
+        ("#[cfg(any())] use values::*;", Some("A::check")),
+        ("use crate::B as unrelated;", Some("A::check")),
+        ("struct client {x:u8}", Some("A::check")),
+        ("{ use values::*; }", Some("A::check")),
+    ] {
+        for body in [
+            format!("{item} r#client.check();"),
+            format!("r#client.check(); {item}"),
+        ] {
+            let source = format!("{declarations} fn probe(client:A) {{unsafe {{ {body} }}}}");
+            let (found, precise) = lookup("src/lib.rs", &source, "check();")
+                .unwrap()
+                .resolve([]);
+            assert_eq!(precise, expected.is_some(), "{body}: {found:?}");
+            if let Some(label) = expected {
+                assert_eq!(found.len(), 1, "{body}: {found:?}");
+                assert_eq!(found[0].label, label, "{body}");
+            }
+        }
+    }
+    let source = format!(
+        "{declarations} mod funcs {{pub fn client(){{}}}} fn probe() {{ use funcs::*; let client:crate::A=A; client.check(); }}"
+    );
+    let (found, precise) = lookup("src/lib.rs", &source, "check();")
+        .unwrap()
+        .resolve([]);
+    assert!(precise && found.len() == 1 && found[0].label == "A::check");
+}
+
+#[test]
+fn a_block_constructor_shadows_an_outer_free_function_in_the_value_namespace() {
+    for (item, shadows) in [
+        ("struct r#make(u8);", true),
+        (
+            "struct make; impl std::ops::Deref for make {type Target=fn(u8)->u8; fn deref(&self)->&Self::Target { &(identity as fn(u8)->u8) }} fn identity(x:u8)->u8{x}",
+            true,
+        ),
+        (r#"unsafe extern "Rust" {fn make(x:u8)->u8;}"#, true),
+        ("#[cfg(feature=\"inner\")] struct make(u8);", true),
+        ("#[cfg(any())] struct make(u8);", false),
+        ("struct make {x:u8}", false),
+        ("{struct make(u8);}", false),
+    ] {
+        for body in [format!("{item} r#make(4);"), format!("r#make(4); {item}")] {
+            let source = format!("fn make(x:u8)->u8{{x+1}} fn run() {{unsafe {{{body}}}}}");
+            let (found, complete) = lookup("src/lib.rs", &source, "r#make(4)")
+                .map(|q| q.resolve([]))
+                .unwrap_or_default();
+            assert_eq!(
+                complete && found.len() == 1 && found[0].label == "make",
+                !shadows,
+                "{body}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_functions_see_enclosing_block_items_on_either_side() {
+    for (item, expected) in [
+        ("const r#target:fn(u8) = other;", None),
+        ("static target:fn(u8) = other;", None),
+        ("struct target(u8);", None),
+        (r#"unsafe extern "Rust" {fn target(n:u8);}"#, None),
+        ("use crate::other as r#target;", Some("other")),
+        ("#[cfg(any())] const target:fn(u8) = other;", Some("target")),
+        (
+            "#[cfg(feature=\"inner\")] const target:fn(u8) = other;",
+            None,
+        ),
+        ("{ const target:fn(u8) = other; }", Some("target")),
+    ] {
+        let inner = "fn nested(){ unsafe {r#target(7);} }";
+        for body in [format!("{item} {inner}"), format!("{inner} {item}")] {
+            let source = format!("fn target(_:u8){{}} fn other(_:u8){{}} fn outer(){{{body}}}");
+            let (found, complete) = lookup("src/lib.rs", &source, "r#target(7)")
+                .map(|q| q.resolve([]))
+                .unwrap_or_default();
+            if let Some(label) = expected {
+                assert!(
+                    complete && found.len() == 1 && found[0].label == label,
+                    "{body}: {found:?}"
+                );
+            } else {
+                assert!(
+                    !(complete && found.len() == 1 && found[0].label == "target"),
+                    "{body}: {found:?}"
+                );
+            }
+        }
+    }
+    let source = "fn other(_:u8){} fn outer(){const target:fn(u8)=other; mod nested {use crate::other as target; fn run(){target(7);}}}";
+    let (found, complete) = lookup("src/lib.rs", source, "target(7)")
+        .unwrap()
+        .resolve([]);
+    assert!(complete && found.len() == 1 && found[0].label == "other");
+    let source = "struct B; impl B{fn inspect(self){}} fn outer(){fn inner(){reader.inspect();} const r#reader:B=B;}";
+    let (found, complete) = lookup("src/lib.rs", source, "inspect();")
+        .unwrap()
+        .resolve([]);
+    assert!(complete && found.len() == 1 && found[0].label == "B::inspect");
+    // Rust rejects both captures. A partial review must not supply their types to the nested call.
+    for outer in ["fn outer(reader:A){", "fn outer(){let reader:A=A;"] {
+        let source = format!(
+            "struct A; impl A{{fn inspect(self){{}}}} {outer} fn inner(){{reader.inspect();}} }}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "inspect();")
+            .unwrap()
+            .resolve([]);
+        assert!(!complete, "{outer}: {found:?}");
+    }
+}
+
+#[test]
+fn a_following_statement_macro_can_supply_a_block_wide_value() {
+    let declarations = "struct A; struct B; impl A{fn inspect(self){}} impl B{fn inspect(self){}} macro_rules! import {($n:ident)=>{use crate::B as $n;};}";
+    for (tail, precise) in [
+        ("import!(r#reader);", false),
+        ("#[cfg(feature=\"inner\")] import!(reader);", false),
+        ("#[cfg(any())] import!(reader);", true),
+        ("{import!(reader);}", true),
+        ("import!(other);", false),
+    ] {
+        let source =
+            format!("{declarations} fn outer(reader:A) {{{{ reader.inspect(); {tail} }}}}");
+        let (found, complete) = lookup("src/lib.rs", &source, "inspect();")
+            .unwrap()
+            .resolve([]);
+        assert_eq!(complete, precise, "{tail}: {found:?}");
+        if precise {
+            assert!(found.len() == 1 && found[0].label == "A::inspect");
+        }
+    }
+    for body in [
+        "fn nested(){target();} provide!(r#target);",
+        "provide!(target); fn nested(){r#target();}",
+        "target(); provide!(target);",
+    ] {
+        let source = format!(
+            "fn target(){{}} macro_rules! provide {{($n:ident)=>{{const $n:fn()=||{{}};}};}} fn outer(){{{body}}}"
+        );
+        let (found, complete) = lookup("src/lib.rs", &source, "target();")
+            .map(|q| q.resolve([]))
+            .unwrap_or_default();
+        assert!(
+            !(complete && found.len() == 1 && found[0].label == "target"),
+            "{body}: {found:?}"
+        );
+    }
+}
+
+fn precise_target(source: &str, marker: &str) -> Option<analysis::tech::SymbolDefinition> {
+    let (mut found, complete) = lookup("src/lib.rs", source, marker)?.resolve([]);
+    if complete && found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
+}
+
+#[test]
+fn statement_macros_can_supply_a_fixed_block_item_name() {
+    let prefix = "fn select()->u8{1}\nmacro_rules! install {($($arg:tt)*)=>{fn select()->u8{2}};}";
+    for (body, exact) in [
+        ("install!(); select()", false),
+        ("install!(other); select()", false),
+        ("let n=select(); install!(); n", false),
+        ("fn inner()->u8{select()} install!{} inner()", false),
+        ("#[cfg(any())] install!(); select()", true),
+        ("{install!();} select()", true),
+        ("let _=stringify!(select); select()", true),
+        ("install!(); crate::select()", true),
+    ] {
+        let source = format!("{prefix} fn probe()->u8{{ {body} }}");
+        let target = precise_target(&source, "select()");
+        assert_eq!(
+            target.is_some_and(|d| d.line == 1 && d.label == "select"),
+            exact,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn match_guard_bindings_apply_to_later_conditions_and_the_arm_value() {
+    let source = r#"fn select()->u8{1}
+fn probe(v:Option<fn()->u8>)->u8 {
+    match () {
+        () if select() == 0 && let Some(select) = v && select() == 2 => select(), // chained
+        _ if let Some(select) = v.or_else(|| { select(); None }) => select(), // single
+        _ => select(), // fallback
+    }
+}"#;
+    for (marker, exact) in [
+        ("select() == 0", true),
+        ("select() == 2", false),
+        ("select(), // chained", false),
+        ("select(); None", true),
+        ("select(), // single", false),
+        ("select(), // fallback", true),
+    ] {
+        let target = precise_target(source, marker);
+        assert_eq!(
+            target.is_some_and(|d| d.line == 1 && d.label == "select"),
+            exact,
+            "{marker}"
+        );
+    }
+}
+
+#[test]
+fn a_statement_macro_can_shadow_a_receiver_type_or_associated_qualifier() {
+    let declarations = "
+        struct A; struct B;
+        impl A {fn check(self){} fn make(){}} impl B {fn check(self){} fn make(){}}
+        macro_rules! provide {
+            ($($arg:literal)?)=>{type A=crate::B;};
+            ($n:ident)=>{type $n=crate::B;};
+        }";
+    for (body, marker, exact) in [
+        (
+            "let value:A=B; value.check(); provide!(r#A);",
+            "check();",
+            false,
+        ),
+        (
+            "provide!(A); let value:A=B; value.check();",
+            "check();",
+            false,
+        ),
+        (
+            "type Other=A; let value:Other=B; value.check(); provide!(A);",
+            "check();",
+            false,
+        ),
+        ("A::make(); provide!(A);", "make();", false),
+        ("A::make(); provide!();", "make();", false),
+        ("provide!(); A::make();", "make();", false),
+        ("provide!(42); A::make();", "make();", false),
+        (
+            "let value:A=B; value.check(); provide!();",
+            "check();",
+            false,
+        ),
+        (
+            "provide!(); let value:A=B; value.check();",
+            "check();",
+            false,
+        ),
+        ("fn inner(){A::make();} provide!(A);", "make();", false),
+        (
+            "A::make(); #[cfg(feature=\"alias\")] provide!(A);",
+            "make();",
+            false,
+        ),
+        ("crate::A::make(); provide!(A);", "make();", true),
+        ("A::make(); #[cfg(any())] provide!(A);", "make();", true),
+        ("{provide!();} A::make();", "make();", true),
+        ("provide!(); input.check();", "check();", false),
+        (
+            "let value:A=A; value.check(); {provide!(A);}",
+            "check();",
+            true,
+        ),
+        (
+            "let value:crate::A=A; value.check(); provide!(A);",
+            "check();",
+            true,
+        ),
+    ] {
+        let source = format!("{declarations} fn probe(input:A){{{body}}}");
+        let target = precise_target(&source, marker);
+        assert_eq!(target.is_some(), exact, "{body}: {target:?}");
+        if let Some(target) = target {
+            assert!(target.label.starts_with("A::"), "{body}: {target:?}");
+        }
+    }
+    let source = "mod normal{pub struct A; impl A{pub fn make(){}}} mod other{pub struct A; impl A{pub fn make(){}}} macro_rules! shadow{($n:ident)=>{use crate::other as $n;};} fn probe(){normal::A::make(); shadow!(normal);}";
+    assert!(precise_target(source, "make();").is_none());
+}
+
+#[test]
+fn a_function_local_module_does_not_share_the_crate_modules_identity() {
+    let source="mod inner{pub fn go(){} pub struct A; impl A{fn hidden(){} pub fn visible(){}}}
+fn outer(){mod inner{pub fn go(){} pub fn local(){go();} pub fn rooted(){crate::inner::go();} pub fn above(){super::inner::go();} pub fn public(){crate::inner::A::visible();}}}";
+    assert!(precise_target(source, "go();} pub fn rooted").is_none_or(|d| d.line != 1));
+    for (marker, label) in [
+        ("go();} pub fn above", "inner::go"),
+        ("go();} pub fn public", "inner::go"),
+        ("visible();", "inner::A::visible"),
+    ] {
+        let target = precise_target(source, marker).expect(marker);
+        assert_eq!((target.line, target.label.as_str()), (1, label));
+    }
+    let private = source.replace("::visible();", "::hidden();");
+    assert!(precise_target(&private, "hidden();").is_none());
+}
+
+#[test]
+fn grouped_self_imports_bind_the_prefixed_module_in_the_type_namespace() {
+    let declarations =
+        "mod inner{pub fn go(){}} mod outer{pub mod inner{pub fn go(){}}} fn pick(){}";
+    for import in [
+        "use crate::outer::inner::{self,go};",
+        "use crate::{outer::{inner::{self as r#inner}}};",
+        "use crate::outer::inner::{self as inner};",
+    ] {
+        let source = format!("{declarations} fn probe(){{{import} inner::go();}}");
+        assert_eq!(
+            precise_target(&source, "go();").expect(import).label,
+            "outer::inner::go"
+        );
+    }
+    for import in [
+        "use unknown::inner::{self};",
+        "use crate::outer /* f */ :: inner :: {self};",
+    ] {
+        let source = format!("{declarations} fn probe(){{{import} inner::go();}}");
+        assert!(
+            precise_target(&source, "go();").is_none_or(|d| d.label == "outer::inner::go"),
+            "{import}"
+        );
+    }
+    for (gate, outer_visible) in [("any()", true), ("feature=\"maybe\"", false)] {
+        let source = format!(
+            "{declarations} fn probe(){{#[cfg({gate})] use crate::outer::inner::{{self}}; inner::go();}}"
+        );
+        let target = precise_target(&source, "go();").map(|d| d.label);
+        assert_eq!(
+            target.as_deref(),
+            outer_visible.then_some("inner::go"),
+            "{gate}"
+        );
+    }
+    let source =
+        format!("{declarations} fn probe(){{use crate::outer::inner::{{self as pick}}; pick();}}");
+    assert_eq!(precise_target(&source, "pick();").unwrap().label, "pick");
+}
+
+#[test]
+fn extern_crate_bindings_select_self_or_leave_an_external_crate_unresolved() {
+    let declarations = "pub struct Actual; impl Actual {pub fn inspect(self){} pub fn make(){}} mod local {pub struct Actual; impl Actual {pub fn inspect(self){} pub fn make(){}}}";
+    for (body, marker, expected) in [
+        (
+            "extern crate self as local; let value:local::Actual=Actual; value.inspect();",
+            "inspect();",
+            Some("Actual::inspect"),
+        ),
+        (
+            "r#local::Actual::make(); extern crate self as local;",
+            "make();",
+            Some("Actual::make"),
+        ),
+        (
+            "crate::local::Actual::make(); extern crate self as local;",
+            "make();",
+            Some("local::Actual::make"),
+        ),
+        (
+            "#[cfg(any())] extern crate self as local; local::Actual::make();",
+            "make();",
+            Some("local::Actual::make"),
+        ),
+        (
+            "#[cfg(feature=\"alias\")] extern crate self as local; local::Actual::make();",
+            "make();",
+            None,
+        ),
+        (
+            "extern crate core as local; local::hint::spin_loop();",
+            "spin_loop();",
+            None,
+        ),
+    ] {
+        let source = format!("{declarations} fn probe(){{{body}}}");
+        let target = precise_target(&source, marker).map(|d| d.label);
+        assert_eq!(target.as_deref(), expected, "{body}");
+    }
+    let source = "mod core{pub mod hint{pub fn spin_loop(){}}} fn probe(){core::hint::spin_loop(); extern crate core;}";
+    assert!(precise_target(source, "spin_loop();").is_none());
+}
+
+#[test]
+fn projected_generic_prefixes_do_not_resolve_to_a_homonymous_module() {
+    let declarations = "pub struct Actual; impl Actual{pub fn inspect(self){} pub fn make(){}} trait Provider{type Item;} mod ProviderType{pub struct Item; impl Item{pub fn inspect(self){} pub fn make(){}}}";
+    for (function, marker, expected) in [
+        (
+            "fn f<ProviderType:Provider<Item=Actual>>(value:ProviderType::Item){value.inspect();}",
+            "inspect();",
+            None,
+        ),
+        (
+            "fn f<#[cfg(any())] ProviderType:Provider<Item=Actual>>(v:ProviderType::Item){v.inspect();}",
+            "inspect();",
+            Some("ProviderType::Item::inspect"),
+        ),
+        (
+            "fn f<#[cfg(feature=\"alias\")] ProviderType:Provider<Item=Actual>>(v:ProviderType::Item){v.inspect();}",
+            "inspect();",
+            None,
+        ),
+        (
+            "fn f<ProviderType:Provider<Item=Actual>>(){r#ProviderType::Item::make();}",
+            "make();",
+            None,
+        ),
+        (
+            "fn f<ProviderType:Provider<Item=Actual>>(value:crate::ProviderType::Item){value.inspect();}",
+            "inspect();",
+            Some("ProviderType::Item::inspect"),
+        ),
+        (
+            "fn f<ProviderType:Provider<Item=Actual>>(){crate::ProviderType::Item::make();}",
+            "make();",
+            Some("ProviderType::Item::make"),
+        ),
+        (
+            "fn f<ProviderType:Provider<Item=Actual>>(){use crate::ProviderType; ProviderType::Item::make();}",
+            "make();",
+            Some("ProviderType::Item::make"),
+        ),
+        (
+            "fn f<Actual>(){crate::Actual::make();}",
+            "make();",
+            Some("Actual::make"),
+        ),
+    ] {
+        let source = format!("{declarations} {function}");
+        let target = precise_target(&source, marker).map(|d| d.label);
+        assert_eq!(target.as_deref(), expected, "{function}");
+    }
+}
+
+#[test]
+fn enum_value_constructors_do_not_open_inherent_functions() {
+    for variant in ["New(u8)", "New", "#[cfg(feature=\"variant\")] New(u8)"] {
+        let source = format!(
+            "enum Task{{{variant}}} impl Task{{fn New(_:u8){{}}}} fn check(){{Task::New(7);}}"
+        );
+        let (found, _) = lookup("src/lib.rs", &source, "New(7)").unwrap().resolve([]);
+        assert!(found.is_empty(), "{variant}: {found:?}");
+    }
+    for (source, marker) in [
+        (
+            "enum Task{#[cfg(any())] New(u8), Other} impl Task{fn New(_:u8){}} fn f(){Task::New(7);}",
+            "New(7)",
+        ),
+        (
+            "enum Task{New{n:u8}} impl Task{fn New(_:u8){}} fn f(){Task::New(7);}",
+            "New(7)",
+        ),
+        (
+            "enum Task{New(u8)} impl Task{fn New(self){}} fn f(t:Task){t.New();}",
+            "New();",
+        ),
+    ] {
+        let (found, complete) = lookup("src/lib.rs", source, marker).unwrap().resolve([]);
+        assert!(complete);
+        assert_eq!(found[0].label, "Task::New");
+    }
+    for (source, marker) in [
+        (
+            "enum Task{r#New(u8)} impl Task{fn New(_:u8){}} type Work=Task; fn f(){Work::New(7);}",
+            "New(7)",
+        ),
+        (
+            "enum Task{New(u8)} impl Task{fn New(_:u8)->Self{Self::New(7)}}",
+            "New(7)",
+        ),
+    ] {
+        let q = lookup("src/lib.rs", source, marker).unwrap();
+        assert!(q.resolve([]).0.is_empty());
+    }
+    let source = "mod api; impl api::Task{fn New(_:u8){}} fn f(){api::Task::New(7);}";
+    let query = lookup("src/lib.rs", source, "New(7)").unwrap();
+    assert!(
+        query
+            .resolve([("src/api.rs", "pub enum Task{New(u8)}")])
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_uninspected_enum_owner_cannot_prove_an_associated_function() {
+    let source = "macro_rules! task { () => {enum Task{New(u8)}} } task!(); impl Task {fn New(_:u8)->Self{Self::New(99)}} fn check(){Task::New(7);}";
+    let q = lookup("src/lib.rs", source, "New(7)").unwrap();
+    let (found, complete) = q.resolve([]);
+    assert!(!complete || found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn conventional_cargo_targets_resolve_crate_paths_from_the_target_file() {
+    let source = "fn run(){}\nmod bin{pub mod cli{pub fn run(){}}}\nfn main(){crate::run(); crate::bin::cli::run();}";
+    for path in [
+        "src/bin/cli.rs",
+        "packages/client/src/bin/cli/main.rs",
+        "examples/cli.rs",
+        "packages/client/examples/main.rs",
+        "packages/client/tests/cli/main.rs",
+        "benches/cli.rs",
+    ] {
+        for (marker, line) in [("run(); crate", 1), ("run();}", 2)] {
+            let manifest = if path.starts_with("packages/client/") {
+                "packages/client/Cargo.toml"
+            } else {
+                "Cargo.toml"
+            };
+            let (found, complete) = lookup(path, source, marker)
+                .unwrap()
+                .resolve([(manifest, PACKAGE)]);
+            assert!(complete, "{path}");
+            assert_eq!(
+                found.iter().map(|d| d.line).collect::<Vec<_>>(),
+                [line],
+                "{path} {marker}"
+            );
+        }
+    }
+    let q = lookup(
+        "src/bin/cli.rs",
+        "mod worker; fn main(){crate::worker::run();}",
+        "run();",
+    )
+    .unwrap();
+    let (found, complete) = q.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("src/bin/worker.rs", "pub fn run(){}"),
+        ("src/lib.rs", "mod worker{pub fn run(){}}"),
+    ]);
+    assert!(complete);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "src/bin/worker.rs");
+}
+
+#[test]
+fn rooted_same_file_targets_require_a_declared_module_origin() {
+    let path = "src/conventional.rs";
+    let source = "pub fn visit(){} fn entry(){crate::conventional::visit();} fn local(){visit();}";
+    let query = lookup(path, source, "visit();} fn local").unwrap();
+    let (found, complete) = query.resolve([(
+        "src/lib.rs",
+        "#[path=\"conventional.rs\"] mod actual; mod conventional{pub fn visit(){}}",
+    )]);
+    assert!(complete);
+    assert_eq!(found[0].path, "src/lib.rs");
+    let (found, complete) =
+        query.resolve([("src/lib.rs", "#[cfg(feature=\"on\")] mod conventional;")]);
+    assert!(!complete || found.is_empty());
+    let (found, complete) = query.resolve([("src/lib.rs", "mod conventional;")]);
+    assert!(complete);
+    assert_eq!(found[0].path, path);
+    let (found, complete) = lookup(path, source, "visit();}").unwrap().resolve([]);
+    assert!(complete);
+    assert_eq!(found[0].line, 1);
+}
+
+const PACKAGE: &str = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\n";
+
+#[test]
+fn shared_source_requires_agreement_from_each_compiling_target() {
+    let source = "pub fn check()->u32{crate::run()}";
+    let query = lookup("src/common.rs", source, "run()").unwrap();
+    let lib = "mod common; pub fn run()->u32{1}";
+    for main in [
+        "mod common; mod imp{pub fn from_bin()->u32{2}} use imp::from_bin as run;",
+        "mod common; pub fn run()->u32{2}",
+    ] {
+        let (found, complete) = query.resolve([
+            ("Cargo.toml", PACKAGE),
+            ("src/lib.rs", lib),
+            ("src/main.rs", main),
+        ]);
+        assert!(!complete || found.len() != 1, "{found:?}");
+    }
+    let (found, complete) = query.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("src/lib.rs", lib),
+        ("src/main.rs", "fn main(){}"),
+    ]);
+    assert!(complete);
+    assert_eq!(found[0].path, "src/lib.rs");
+    let query = lookup(
+        "src/common.rs",
+        "pub fn check(){crate::api::run();}",
+        "run();",
+    )
+    .unwrap();
+    let (found, complete) = query.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("src/lib.rs", "mod common; mod api;"),
+        ("src/main.rs", "mod common; mod api;"),
+        ("src/api.rs", "pub fn run(){}"),
+    ]);
+    assert!(complete);
+    assert_eq!(found[0].path, "src/api.rs");
+}
+
+#[test]
+fn disabled_binary_discovery_respects_a_path_module_and_nested_binary_root() {
+    let manifest = format!("{PACKAGE}autobins=false");
+    let worker = "pub fn run()->u32{1} pub fn check()->u32{crate::run()}";
+    let root = "#[path=\"bin/worker.rs\"] pub mod worker; pub fn run()->u32{2}";
+    let query = lookup("src/bin/worker.rs", worker, "run()}").unwrap();
+    let (found, complete) =
+        query.resolve([("Cargo.toml", manifest.as_str()), ("src/lib.rs", root)]);
+    assert!(complete, "{found:?}");
+    assert_eq!(
+        found.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+        ["src/lib.rs"]
+    );
+    let query = lookup("src/bin/cli/worker.rs", worker, "run()}").unwrap();
+    let (found, complete) = query.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("src/bin/cli/main.rs", "mod worker; fn run()->u32{3}"),
+    ]);
+    assert!(complete);
+    assert_eq!(found[0].path, "src/bin/cli/main.rs");
+}
+
+#[test]
+fn integration_helpers_use_manifest_targets_and_module_declarations() {
+    let helper = "pub fn target()->u32{1} pub fn observed()->u32{crate::target()}";
+    let integration = "mod common; fn target()->u32{2}";
+    let query = lookup("tests/common.rs", helper, "target()}").unwrap();
+    for manifest in [
+        format!("{PACKAGE}autotests=false\n[[test]]\nname='integration'"),
+        format!("{PACKAGE}autotests=false\n[[test]]\nname='checked'\npath='tests/integration.rs'"),
+    ] {
+        let (found, complete) = query.resolve([
+            ("Cargo.toml", manifest.as_str()),
+            ("tests/integration.rs", integration),
+        ]);
+        assert!(complete);
+        assert_eq!(
+            found.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+            ["tests/integration.rs"]
+        );
+    }
+    let (found, complete) = query.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("tests/integration.rs", integration),
+    ]);
+    assert!(!complete || found.len() != 1, "{found:?}");
+    let (found, complete) = query.resolve([("Cargo.toml", PACKAGE)]);
+    assert!(complete);
+    assert_eq!(found[0].path, "tests/common.rs");
+}
+
+#[test]
+fn incomplete_package_target_evidence_cannot_authorize_a_jump() {
+    let source = "pub fn run(){} fn inspect(){crate::run();}";
+    let query = lookup("tests/case.rs", source, "run();").unwrap();
+    for manifest in [
+        "[",
+        "[workspace]",
+        "[package]\nname='sample'\nautotests='no'",
+        "[package]\nname='sample'\n[[test]]\nname='t'\npath='../outside.rs'",
+    ] {
+        let (found, complete) = query.resolve([("Cargo.toml", manifest)]);
+        assert!(!complete || found.is_empty(), "{manifest}: {found:?}");
+    }
+}
+
+#[test]
+fn target_precision_requires_metadata_and_accounts_for_parent_relative_attachments() {
+    let source = "pub fn run()->u8{1} pub fn inspected()->u8{crate::run()}";
+    let query = lookup("src/lib.rs", source, "run()}").unwrap();
+    let (hits, complete) = query.0.resolve([]);
+    assert!(!complete || hits.is_empty(), "{hits:?}");
+    let query = lookup("src/bin/cli.rs", source, "run()}").unwrap();
+    let test = "#[path=\"../src/bin/cli.rs\"] mod cli; fn run()->u8{2}";
+    let (hits, complete) = query.resolve([("Cargo.toml", PACKAGE), ("tests/check.rs", test)]);
+    assert!(!complete || hits.len() != 1, "{hits:?}");
+}
+
+#[test]
+fn an_uninspected_alternative_target_cannot_prove_the_helpers_own_root() {
+    let source = "pub fn run()->u8{1} pub fn inspected()->u8{crate::run()}";
+    let query = lookup("tests/common.rs", source, "run()}").unwrap();
+    let outer = "mod indirect; fn run()->u8{2}";
+    let (hits, complete) = query.resolve([("Cargo.toml", PACKAGE), ("tests/check.rs", outer)]);
+    assert!(!complete || hits.len() != 1, "{hits:?}");
+    let (hits, complete) = query.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("tests/check.rs", outer),
+        ("tests/indirect/mod.rs", "pub fn unrelated(){}"),
+    ]);
+    assert!(complete);
+    assert_eq!(hits[0].path, "tests/common.rs");
+}
+
+#[test]
+fn relocated_modules_load_children_from_their_declared_physical_directory() {
+    let source = "#[path=\"elsewhere/parent.rs\"] mod actual; fn check(){actual::child::run();}";
+    let query = lookup("src/lib.rs", source, "run();").unwrap();
+    let (hits, complete) = query.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("src/elsewhere/parent.rs", "pub mod child;"),
+        ("src/elsewhere/child.rs", "pub fn run(){}"),
+        ("src/actual/child.rs", "pub fn run(){}"),
+    ]);
+    assert!(complete);
+    assert_eq!(hits[0].path, "src/elsewhere/child.rs");
+}
+
+#[test]
+fn conditional_path_override_can_attach_the_helper_to_another_target() {
+    let source = "pub fn run()->u8{1} pub fn inspect()->u8{crate::run()}";
+    let query = lookup("tests/common.rs", source, "run()}").unwrap();
+    let root = r#"#[cfg_attr(feature="reuse",path="../tests/common.rs")] #[path="other.rs"] mod helper; fn run()->u8{2}"#;
+    let (hits, complete) = query.resolve([
+        ("Cargo.toml", PACKAGE),
+        ("src/lib.rs", root),
+        ("src/other.rs", "pub fn inspect()->u8{3}"),
+    ]);
+    assert!(!complete || hits.len() != 1, "{hits:?}");
+}
+
+#[test]
+fn inline_directory_overrides_follow_physical_parents_at_each_level() {
+    for root in [
+        r#"#[path="alt"] mod routed {pub mod child;} fn inspect(){crate::routed::child::run();}"#,
+        r#"mod enclosing {#[path="alt"] pub mod routed {pub mod child;}} fn inspect(){crate::enclosing::routed::child::run();}"#,
+    ] {
+        let prefix = if root.starts_with("mod enclosing") {
+            "src/enclosing"
+        } else {
+            "src"
+        };
+        let actual = format!("{prefix}/alt/child.rs");
+        let decoy = format!("{prefix}/routed/child.rs");
+        let query = lookup("src/lib.rs", root, "run();").unwrap();
+        let (hits, complete) = query.resolve([
+            (actual.as_str(), "\npub fn run(){}"),
+            (decoy.as_str(), "pub fn run(){}"),
+        ]);
+        assert!(complete, "{hits:?}");
+        assert_eq!((&hits[0].path, hits[0].line), (&actual, 2));
+    }
+}
+
+#[test]
+fn unread_sibling_can_repeat_the_origin_in_the_same_target() {
+    let source = "pub fn inspect()->u8{super::run()}";
+    let query = lookup("src/common.rs", source, "run()}").unwrap();
+    let root = "mod common; mod nested; pub fn run()->u8{1}";
+    let mut plan = query.0.clone();
+    let (hits, complete) = plan
+        .resolve_round([("Cargo.toml", PACKAGE), ("src/lib.rs", root)])
+        .unwrap();
+    assert!(!complete, "{hits:?}");
+    assert!(plan.paths.iter().any(|p| p == "src/nested.rs"));
+    let (hits, complete) = query.resolve([
+        ("src/lib.rs", root),
+        (
+            "src/nested.rs",
+            r#"#[path="common.rs"] mod helper; pub fn run()->u8{2}"#,
+        ),
+    ]);
+    assert!(!complete || hits.len() != 1, "{hits:?}");
+    let (hits, complete) = query.resolve([
+        ("src/lib.rs", root),
+        ("src/nested.rs", "pub fn unrelated(){}"),
+    ]);
+    assert!(complete);
+    assert_eq!(hits[0].path, "src/lib.rs");
+}
+
+#[test]
+fn inherited_package_edition_preserves_explicit_and_proven_automatic_targets() {
+    let lib = "pub fn run(){} fn inspect(){crate::run();}";
+    let child = "pub fn go(){} fn inspect(){crate::go();}";
+    let member = "[package]\nname='app'\nversion='1.0.0'\nedition.workspace=true\n[[bin]]\nname='explicit'\npath='entry.rs'";
+    for (edition, automatic) in [("2015", false), ("2024", true)] {
+        let workspace =
+            format!("[workspace]\nmembers=['crates/*']\n[workspace.package]\nedition='{edition}'");
+        let literal = member.replace("edition.workspace=true", &format!("edition='{edition}'"));
+        for manifest in [member, literal.as_str()] {
+            let files = [
+                ("crates/app/Cargo.toml", manifest),
+                ("Cargo.toml", workspace.as_str()),
+                ("crates/app/entry.rs", "fn main(){}"),
+            ];
+            let resolve = |path, source, marker| {
+                let mut query = lookup(path, source, marker).unwrap();
+                let dirs = [analysis::blob::TreeEntry::Directory("crates/app".into())];
+                query.0.member_paths(&files[..2], &dirs).unwrap();
+                query.resolve(files)
+            };
+            let (hits, complete) = resolve("crates/app/src/lib.rs", lib, "run();");
+            assert!(complete, "{hits:?}");
+            let (hits, complete) = resolve("crates/app/src/bin/extra.rs", child, "go();");
+            assert_eq!(complete && hits.len() == 1, automatic, "{hits:?}");
+        }
+    }
+    let missing = [("crates/app/Cargo.toml", member)];
+    assert!(
+        lookup("crates/app/entry.rs", lib, "run();")
+            .unwrap()
+            .resolve(missing)
+            .1
+    );
+    assert!(
+        !lookup("crates/app/src/bin/extra.rs", child, "go();")
+            .unwrap()
+            .resolve(missing)
+            .1
+    );
+}
+
+#[test]
+fn an_unrecognized_workspace_edition_cannot_create_an_automatic_target() {
+    let source = "fn run(){} fn inspect(){crate::run();}";
+    let query = lookup("member/src/bin/extra.rs", source, "run();").unwrap();
+    let files = [
+        (
+            "member/Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\nedition.workspace=true\n[[bin]]\nname='declared'\npath='entry.rs'",
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\n[workspace.package]\nedition='unknown'",
+        ),
+        ("member/entry.rs", "fn main(){}"),
+    ];
+    let (hits, complete) = query.resolve(files);
+    assert!(!complete || hits.len() != 1, "{hits:?}");
+}
+
+#[test]
+fn build_scripts_share_sources_only_when_enabled_in_the_package() {
+    let helper = "pub fn read()->u8{crate::value()}";
+    let lib = "mod common; pub fn value()->u8{1}";
+    for (setting, path, decl) in [
+        (
+            "",
+            "build.rs",
+            r#"#[path="src/common.rs"] mod helper; fn value()->u8{2}"#,
+        ),
+        (
+            "build='tools/collect'",
+            "tools/collect",
+            r#"#[path="../src/common.rs"] mod helper; fn value()->u8{2}"#,
+        ),
+        (
+            "build=false",
+            "build.rs",
+            r#"#[path="src/common.rs"] mod helper; fn value()->u8{2}"#,
+        ),
+    ] {
+        let manifest = format!("{PACKAGE}{setting}");
+        let (hits, complete) = lookup("src/common.rs", helper, "value()}")
+            .unwrap()
+            .resolve([
+                ("Cargo.toml", manifest.as_str()),
+                ("src/lib.rs", lib),
+                (path, decl),
+            ]);
+        assert_eq!(
+            complete && hits.len() == 1,
+            setting == "build=false",
+            "{hits:?}"
+        );
+    }
+}
+
+#[test]
+fn hidden_files_and_directories_only_become_targets_when_explicit() {
+    let source = "pub fn go(){} fn inspect(){crate::go();}";
+    for path in [
+        "tests/.hidden.rs",
+        "tests/.hidden/main.rs",
+        "examples/.case.rs",
+        "src/bin/.cli.rs",
+    ] {
+        let query = lookup(path, source, "go();").unwrap();
+        let (hits, complete) = query.resolve([("Cargo.toml", PACKAGE)]);
+        assert!(!complete || hits.is_empty(), "{path}: {hits:?}");
+        let listed = format!("{PACKAGE}[[bin]]\nname='explicit'\npath='{path}'");
+        assert!(query.resolve([("Cargo.toml", listed.as_str())]).1);
+    }
+    assert!(
+        lookup("tests/visible.rs", source, "go();")
+            .unwrap()
+            .resolve([])
+            .1
+    );
+}
+
+#[test]
+fn evaluated_cfg_paths_retain_definitions_and_uncertain_choices() {
+    for (condition, locations, exact) in [
+        ("all()", vec!["src/alternative.rs"], true),
+        ("all(all(),not(any()))", vec!["src/alternative.rs"], true),
+        ("any()", vec!["src/helper.rs"], true),
+        (
+            "feature=\"x\"",
+            vec!["src/alternative.rs", "src/helper.rs"],
+            false,
+        ),
+    ] {
+        let root = format!(
+            "#[cfg_attr({condition},path=\"alternative.rs\")] mod helper; fn inspect(){{crate::helper::run();}}"
+        );
+        let (hits, complete) = lookup("src/lib.rs", &root, "run();").unwrap().resolve([
+            ("src/alternative.rs", "\npub fn run(){}"),
+            ("src/helper.rs", "pub fn run(){}"),
+        ]);
+        assert_eq!(
+            hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            locations
+        );
+        assert_eq!(complete, exact);
+        if condition == "all()" {
+            assert_eq!(hits[0].line, 2);
+        }
+    }
+    let root = r#"#[cfg_attr(feature="x",path="alternative.rs")] #[path="baseline.rs"] mod helper; fn inspect(){crate::helper::run();}"#;
+    let (hits, complete) = lookup("src/lib.rs", root, "run();").unwrap().resolve([
+        ("src/alternative.rs", "pub fn run(){}"),
+        ("src/baseline.rs", "pub fn run(){}"),
+    ]);
+    assert!(!complete);
+    assert_eq!(
+        hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+        ["src/alternative.rs", "src/baseline.rs"]
+    );
+}
+
+#[test]
+fn out_of_line_modules_in_executable_blocks_can_attach_another_target() {
+    let source = "pub fn go()->u8{crate::pick()}";
+    let query = lookup("src/shared.rs", source, "pick()}").unwrap();
+    let lib = "pub mod shared; pub fn pick()->u8{1}";
+    for second in [
+        r#"fn main(){#[path="shared.rs"] mod other;}"#,
+        r#"fn main(){if true {#[path="shared.rs"] mod other;}}"#,
+        r#"const CHECK: () = {#[path="shared.rs"] mod other;}; fn main(){}"#,
+        r#"#[path="shared.rs"] mod other; fn main(){}"#,
+    ] {
+        let main = format!("fn pick()->u8{{2}} {second}");
+        let (hits, precise) = query.resolve([("src/lib.rs", lib), ("src/main.rs", main.as_str())]);
+        assert!(!precise || hits.len() != 1, "{second}: {hits:?}");
+    }
+    for second in [
+        r#"#[cfg(any())] fn unused(){#[path="shared.rs"] mod other;}"#,
+        r#"fn main(){#[path="other.rs"] mod other;}"#,
+    ] {
+        let (hits, precise) = query.resolve([
+            ("src/lib.rs", lib),
+            ("src/main.rs", second),
+            ("src/other.rs", "pub fn unrelated(){}"),
+        ]);
+        assert!(precise, "{second}: {hits:?}");
+        assert_eq!(hits[0].path, "src/lib.rs");
+    }
+}
+
+#[test]
+fn ancestor_and_member_packages_must_agree_on_the_attached_source() {
+    let root = format!("{PACKAGE}[workspace]\nmembers=['child','peer']");
+    let docs = [
+        ("Cargo.toml", root.as_str()),
+        ("child/Cargo.toml", PACKAGE),
+        ("child/src/lib.rs", "pub mod shared; pub mod api;"),
+        ("child/src/api.rs", "pub fn pick()->u8{1}"),
+        ("src/main.rs", "fn main(){}"),
+        ("peer/src/main.rs", "fn main(){}"),
+    ];
+    let query = lookup(
+        "child/src/shared.rs",
+        "pub fn inspect()->u8{crate::api::pick()}",
+        "pick()}",
+    )
+    .unwrap();
+    assert!(!query.resolve(docs).1);
+    let unknown = format!("{PACKAGE}workspace='../unread'");
+    assert!(
+        !query
+            .resolve(
+                docs.into_iter()
+                    .chain([("peer/Cargo.toml", unknown.as_str())])
+            )
+            .1
+    );
+    for (target, child) in [
+        ("src/lib.rs", "../child/src"),
+        ("peer/src/lib.rs", "../../child/src"),
+    ] {
+        let shared = format!("#[path=\"{child}/shared.rs\"] mod shared;");
+        let same_api = format!("{shared} #[path=\"{child}/api.rs\"] mod api;");
+        let other_api = format!("{shared} mod api {{pub fn pick()->u8{{2}}}}");
+        for (contents, exact) in [
+            ("fn separate(){}", true),
+            (same_api.as_str(), true),
+            (other_api.as_str(), false),
+        ] {
+            let (hits, complete) = query.resolve(
+                docs.into_iter()
+                    .chain([("peer/Cargo.toml", PACKAGE), (target, contents)]),
+            );
+            assert_eq!(complete && hits.len() == 1, exact, "{target}: {hits:?}");
+            if exact {
+                assert_eq!(hits[0].path, "child/src/api.rs");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unread_transitive_workspace_dependency_cannot_certify_a_target() {
+    let source = "pub fn inspect(){crate::pick();}";
+    let query = lookup("a/src/shared.rs", source, "pick();").unwrap();
+    let workspace = "[workspace]\nmembers=['a']\n[workspace.dependencies]\nb={path='b'}";
+    let a =
+        PACKAGE.replace("sample", "a") + "[target.'cfg(unix)'.dev-dependencies]\nb.workspace=true";
+    let b = PACKAGE.replace("sample", "b");
+    let with_c = format!("{b}[build-dependencies]\nc={{path='../c'}}");
+    for (b, exact) in [(b.as_str(), true), (with_c.as_str(), false)] {
+        let (found, complete) = query.resolve([
+            ("Cargo.toml", workspace),
+            ("a/Cargo.toml", &a),
+            ("b/Cargo.toml", b),
+            ("a/src/lib.rs", "mod shared; pub fn pick(){}"),
+            ("b/src/lib.rs", ""),
+        ]);
+        assert_eq!(complete && found.len() == 1, exact, "{found:?}");
+    }
+}
+
+#[test]
+fn cargo_target_paths_accept_equivalent_current_directory_components() {
+    let source = "pub fn pick(){} fn inspect(){crate::pick();}";
+    for (manifest, origin) in [
+        (
+            format!("{PACKAGE}[lib]\npath='././src//lib.rs'"),
+            "src/lib.rs",
+        ),
+        (
+            format!("{PACKAGE}[[bin]]\nname='app'\npath='./bin//app.rs'"),
+            "bin/app.rs",
+        ),
+        (format!("{PACKAGE}build='./tools//build.rs'"), "src/lib.rs"),
+    ] {
+        let (hits, precise) = lookup(origin, source, "pick();").unwrap().resolve([
+            ("Cargo.toml", manifest.as_str()),
+            ("tools/build.rs", "fn main(){}"),
+        ]);
+        assert!(precise, "{manifest}: {hits:?}");
+        assert_eq!(hits[0].path, origin);
+    }
+    let manifest = format!("{PACKAGE}[lib]\npath='./../../escape.rs'");
+    let (hits, precise) = lookup("src/lib.rs", source, "pick();")
+        .unwrap()
+        .resolve([("Cargo.toml", manifest.as_str())]);
+    assert!(!precise || hits.is_empty());
+}
+
+#[test]
+fn disabled_callable_shadows_leave_the_free_function_visible() {
+    for shadow in ["let", "parameter"] {
+        for (attr, expected) in [
+            ("cfg(any())", true),
+            ("cfg(all())", false),
+            ("cfg(feature=\"x\")", false),
+            ("cfg_attr(all(),cfg(any()))", true),
+        ] {
+            let code = if shadow == "let" {
+                format!("fn pick(){{}}\nfn run(){{#[{attr}] let pick = || (); pick();}}")
+            } else {
+                format!("fn pick(){{}}\nfn run(#[{attr}] pick:fn()){{pick();}}")
+            };
+            let (hits, precise) = lookup("src/lib.rs", &code, "pick();")
+                .map(|q| q.resolve([]))
+                .unwrap_or_default();
+            assert_eq!(precise && hits.len() == 1, expected, "{code}");
+            if expected {
+                assert_eq!(hits[0].line, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn qualified_callable_namespace_comes_from_the_declaration() {
+    for (decl, call) in [
+        ("mod API{pub fn pick(){}}", "crate::API::pick()"),
+        ("struct api; impl api{fn pick(){}}", "api::pick()"),
+        (
+            "mod API{pub fn pick(){}} use self::API as api;",
+            "api::pick()",
+        ),
+    ] {
+        let s = format!("{decl}\nfn run(){{{call};}}");
+        let (hits, precise) = lookup("src/lib.rs", &s, "pick();").unwrap().resolve([]);
+        assert!(precise && hits.len() == 1, "{s}: {hits:?}");
+        assert_eq!(hits[0].line, 1);
+    }
+    let s = "mod API; fn run(){crate::API::pick();}";
+    let (hits, precise) = lookup("src/lib.rs", s, "pick();")
+        .unwrap()
+        .resolve([("src/API.rs", "pub fn pick(){}")]);
+    assert!(precise && hits.len() == 1);
+    assert_eq!(hits[0].path, "src/API.rs");
+    for qualifier in ["api", "crate::api"] {
+        let s = format!(
+            r#"#[cfg(feature="x")] mod api{{pub fn pick(){{}}}} #[cfg(not(feature="x"))] struct api; #[cfg(not(feature="x"))] impl api{{fn pick(){{}}}} fn run(){{{qualifier}::pick();}}"#
+        );
+        let (hits, precise) = lookup("src/lib.rs", &s, "pick();")
+            .map(|q| q.resolve([]))
+            .unwrap_or_default();
+        assert!(!precise || hits.len() != 1, "{s}: {hits:?}");
+    }
+}
+
+#[test]
+fn pattern_bindings_apply_only_at_visible_call_positions() {
+    let signature = "mod pick { pub enum State { Ready } pub struct Wrap(pub fn()); pub struct Named { pub pick:fn() } } fn pick()->Option<fn()>{None}";
+    for (stmts, exact) in [
+        ("if let Some(pick) = pick() {}", true),
+        ("if let Some(pick) = None::<fn()>{pick();}", false),
+        ("if let Some(pick) = None::<fn()>{}else{pick();}", true),
+        ("while let Some(pick) = pick() {break;}", true),
+        ("if pick().is_some() && let Some(pick)=None::<fn()>{}", true),
+        ("if let Some(pick)=None::<fn()->bool> && pick() {}", false),
+        (
+            "match pick::State::Ready { pick::State::Ready=>pick() };",
+            true,
+        ),
+        ("let pick::State::Ready=pick::State::Ready; pick();", true),
+        ("let pick::Wrap(pick)=todo!(); pick();", false),
+        ("let pick::Named{pick:local}=todo!(); pick();", true),
+        ("let pick::Named{pick}=todo!(); pick();", false),
+        ("for pick in pick() {}", true),
+        ("for pick in None::<fn()> {pick();}", false),
+        ("let _=|#[cfg(any())] pick:fn()|pick();", true),
+        ("let _=|#[cfg(feature=\"x\")] pick:fn()|pick();", false),
+        ("let _=|_:fn()|pick();", true),
+    ] {
+        let src = format!("{signature}\nfn check(){{{stmts}}}");
+        assert_eq!(precise_target(&src, "pick()").is_some(), exact, "{src}");
+    }
 }

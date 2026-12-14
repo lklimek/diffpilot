@@ -1,5 +1,6 @@
 // In-app paths of the PR page and the Comments view (plan docs/review-workflow-plan.md §3 V0–V6).
 import type { AnalysisId, PrRef } from "../../api/generated/types";
+import { validRepo } from "../../lib/githubRepo";
 import type { CommentsPage } from "../../components/comments/CommentsTabs";
 
 const seg = (value: string | number) => encodeURIComponent(String(value));
@@ -51,26 +52,36 @@ export const prOfParams = (params: { owner?: string; repo?: string; number?: str
   number: Number(params.number ?? 0),
 });
 
+function prFromMatch(match: RegExpExecArray | null): PrRef | null {
+  if (!match) return null;
+  const repo = { owner: match[1]!, name: match[2]! };
+  const number = Number(match[3]);
+  return validRepo(repo) && number <= 0xffffffff ? { repo, number } : null;
+}
+
+/** The owner/repo#number identity stored in dashboard history. */
+export const parsePrId = (id: string) => prFromMatch(/^([^/]+)\/([^/#]+)#([1-9]\d*)$/.exec(id));
+
 /** GitHub pull links and owner/repo#number from the PR opener. */
 export function parsePrRef(input: string): PrRef | null {
   const text = input.trim();
-  let match = /^([a-z\d-]{1,39})\/([a-z\d_.-]{1,100})#([1-9]\d*)$/i.exec(text);
-  if (!match) {
-    try {
-      const url = new URL(text.includes("://") ? text : `https://${text}`);
-      if (
-        (url.protocol !== "https:" && url.protocol !== "http:") ||
-        (url.hostname !== "github.com" && url.hostname !== "www.github.com") ||
-        url.port ||
-        url.username ||
-        url.password
-      )
-        return null;
-      match = /^\/([a-z\d-]{1,39})\/([a-z\d_.-]{1,100})\/pull\/([1-9]\d*)(?:\/|$)/i.exec(url.pathname);
-    } catch {
+  const id = parsePrId(text);
+  if (id) return id;
+  try {
+    const url = new URL(text.includes("://") ? text : `https://${text}`);
+    if (
+      (url.protocol !== "https:" && url.protocol !== "http:") ||
+      (url.hostname !== "github.com" && url.hostname !== "www.github.com") ||
+      url.port ||
+      url.username ||
+      url.password
+    )
       return null;
-    }
+    // Inspect the submitted path before URL normalizes backslashes and dot segments.
+    const rawPath = /^(?:https?:\/\/)?[^/?#\\]+(\/[^?#]*)/i.exec(text)?.[1];
+    if (rawPath !== url.pathname) return null;
+    return prFromMatch(/^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)(?:\/|$)/i.exec(rawPath));
+  } catch {
+    return null;
   }
-  if (!match || match[2] === "." || match[2] === ".." || Number(match[3]) > 0xffffffff) return null;
-  return { repo: { owner: match[1]!, name: match[2]! }, number: Number(match[3]) };
 }

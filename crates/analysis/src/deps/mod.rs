@@ -843,7 +843,13 @@ impl<'b, 't> Builder<'b, 't> {
             let Some(manifest) = self.by_dir.get(dir.as_str()) else {
                 continue;
             };
-            for dependency in path_dependencies(manifest, root) {
+            for dependency in
+                path_dependencies(&manifest.document, root.workspace(), |inherited, path| {
+                    normalise(if inherited { &root.dir } else { &manifest.dir }, path).map(|p| p.0)
+                })
+                .into_iter()
+                .flatten()
+            {
                 let package = self
                     .by_dir
                     .get(dependency.as_str())
@@ -1341,20 +1347,20 @@ struct RootRules {
 
 impl RootRules {
     fn of(root: &Manifest<'_>) -> Self {
+        Self::from_workspace(&root.dir, root.workspace())
+    }
+
+    fn from_workspace(dir: &str, workspace: Option<&dyn TableLike>) -> Self {
         let mut cut = false;
         let mut entries = |key: &str| -> Vec<String> {
-            let Some(list) = root
-                .workspace()
-                .and_then(|w| w.get(key))
-                .and_then(Item::as_array)
-            else {
+            let Some(list) = workspace.and_then(|w| w.get(key)).and_then(Item::as_array) else {
                 return Vec::new();
             };
             cut |= list.len() > MAX_WORKSPACE_ENTRIES;
             list.iter()
                 .take(MAX_WORKSPACE_ENTRIES)
                 .filter_map(|v| v.as_str())
-                .filter_map(|entry| normalise(&root.dir, entry).map(|Inside(p)| p))
+                .filter_map(|entry| normalise(dir, entry).map(|Inside(p)| p))
                 .collect()
         };
         let members = entries("members");
@@ -1382,28 +1388,24 @@ fn within(base: &str, dir: &str) -> bool {
     base.is_empty() || dir == base || dir.starts_with(&format!("{base}/"))
 }
 
-/// Directories of the path dependencies of `manifest` (inherited ones through `root`), inside the repository.
-fn path_dependencies(manifest: &Manifest<'_>, root: &Manifest<'_>) -> Vec<String> {
-    let mut tables: Vec<(DependencyKind, &Item)> = kinds(manifest.document.as_table());
-    if let Some(targets) = manifest
-        .document
-        .get("target")
-        .and_then(Item::as_table_like)
-    {
+/// Visit direct and inherited paths in package and target-specific dependency tables.
+pub(crate) fn path_dependencies<T>(
+    document: &Document<&str>,
+    workspace: Option<&dyn TableLike>,
+    mut path: impl FnMut(bool, &str) -> T,
+) -> Vec<T> {
+    let mut tables: Vec<(DependencyKind, &Item)> = kinds(document.as_table());
+    if let Some(targets) = document.get("target").and_then(Item::as_table_like) {
         for (_, target) in targets.iter() {
             tables.extend(target.as_table_like().map(kinds).unwrap_or_default());
         }
     }
-    let inherited = root
-        .workspace()
+    let inherited = workspace
         .and_then(|w| w.get("dependencies"))
         .and_then(Item::as_table_like);
-    let path_of = |item: &Item| {
-        item.as_table_like()
-            .and_then(|t| t.get("path"))
-            .and_then(Item::as_str)
-            .map(str::to_owned)
-    };
+    fn path_of(item: &Item) -> Option<&str> {
+        item.as_table_like()?.get("path")?.as_str()
+    }
     let mut out = Vec::new();
     for (_, item) in tables {
         let Some(table) = item.as_table_like() else {
@@ -1414,11 +1416,11 @@ fn path_dependencies(manifest: &Manifest<'_>, root: &Manifest<'_>) -> Vec<String
                 inherited
                     .and_then(|t| t.get(key))
                     .and_then(path_of)
-                    .and_then(|path| normalise(&root.dir, &path))
+                    .map(|relative| path(true, relative))
             } else {
-                path_of(value).and_then(|path| normalise(&manifest.dir, &path))
+                path_of(value).map(|relative| path(false, relative))
             };
-            out.extend(found.map(|Inside(dir)| dir));
+            out.extend(found);
         }
     }
     out
@@ -1493,11 +1495,56 @@ fn kinds(table: &dyn TableLike) -> Vec<(DependencyKind, &Item)> {
 }
 
 /// Whether a manifest value is `{ workspace = true }` (or `x.workspace = true`).
-fn inherits(item: &Item) -> bool {
+pub(crate) fn inherits(item: &Item) -> bool {
     item.as_table_like()
         .and_then(|t| t.get("workspace"))
         .and_then(Item::as_bool)
         .unwrap_or(false)
+}
+
+/// Effective edition inherited by a member from the supplied pinned ancestor manifests.
+/// Implicit membership through an unread path dependency remains unproven.
+pub(crate) fn workspace_edition<'a>(
+    member: &str,
+    package: &dyn TableLike,
+    ancestors: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let dir = dir_of(member);
+    let pointer = match package.get("workspace") {
+        Some(item) => Some(normalise(dir, item.as_str()?)?.0),
+        None => None,
+    };
+    for (path, source) in ancestors {
+        let root = dir_of(path);
+        if pointer.as_ref().is_some_and(|p| p != root) {
+            continue;
+        }
+        let doc = cargo::parse(source)?;
+        let Some(workspace) = doc.get("workspace").and_then(Item::as_table_like) else {
+            continue;
+        };
+        let rules = RootRules::from_workspace(root, Some(workspace));
+        if root != dir {
+            if rules.cut {
+                return None;
+            }
+            if rules.excluded(dir) {
+                if pointer.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            if !rules.members.iter().any(|pat| glob_matches(pat, dir)) {
+                return None;
+            }
+        }
+        return workspace
+            .get("package")?
+            .get("edition")?
+            .as_str()
+            .map(str::to_owned);
+    }
+    None
 }
 
 /// The name code uses for a crate or dependency key.

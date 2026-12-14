@@ -1,11 +1,12 @@
 //! Source-only navigation. The caller authorizes the PR/analysis and pins both sides before entering.
+mod package;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use analysis::blob::{Blob, Limits};
-use analysis::tech::{SymbolDefinition, SymbolLookup, plugin_for, supports_symbol_navigation};
+use analysis::tech::{SymbolDefinition, SymbolLookup, plugin_for};
 use contracts::api::navigation::{SymbolCandidate, SymbolQuery, SymbolResponse};
 use contracts::common::{LineSide, RepoRef};
 use contracts::ids::CommitSha;
@@ -143,50 +144,10 @@ async fn confirm(
     dir: &Path,
     sha: &CommitSha,
     key: Key,
-    mut plan: SymbolLookup,
+    plan: SymbolLookup,
     permit: LookupPermit,
 ) -> Result<Found, LinesError> {
-    let paths = std::mem::take(&mut plan.paths);
-    let requests = paths.iter().map(|p| (sha.clone(), p.clone())).collect();
-    let blobs = if paths.is_empty() {
-        vec![]
-    } else {
-        mirror::read_blobs(dir, requests, limits(2 * MIB)).await?
-    };
-    let needs_tree = blobs.iter().any(|blob| matches!(blob, Blob::Content(_)));
-    let collect = move || {
-        plan.paths = paths;
-        let mut complete = true;
-        let mut files = Vec::new();
-        for (path, blob) in plan.paths.iter().zip(&blobs) {
-            match blob {
-                Blob::Content(bytes) => match std::str::from_utf8(bytes) {
-                    Ok(text) => files.push((path.as_str(), text)),
-                    Err(_) => complete = false,
-                },
-                Blob::Missing => {}
-                Blob::TooLarge { .. } | Blob::OverBudget { .. } => complete = false,
-            }
-        }
-        let (mut definitions, parsed) = plan.resolve_with_budget(files)?;
-        complete &= parsed;
-        let precise = complete && definitions.len() == 1;
-        definitions.truncate(MAX_HITS);
-        Some(Found {
-            precise,
-            definitions,
-        })
-    };
-    let found = if needs_tree {
-        parse_in_slot(permit, collect).await?
-    } else {
-        // Only a bounded set of already-resolved declarations remains. The other lookup may parse now.
-        collect()
-    };
-
-    let Some(found) = found else {
-        return Err(LinesError::SymbolBudget);
-    };
+    let found = package::lookup(dir, sha, plan, permit).await?;
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|(existing, _)| existing != &key);
     if cache.len() == MAX_ENTRIES {
@@ -222,15 +183,13 @@ impl Visibility {
         let mut out = Self::default();
         for file in files {
             for side in [LineSide::Head, LineSide::Base] {
-                if let Some(path) = file.path_on(side).filter(|p| supports_symbol_navigation(p)) {
+                if let Some(path) = file.path_on(side) {
                     out.side_mut(side).insert(path.to_owned(), true);
                 }
             }
         }
         for item in &prepass.not_rendered {
-            if supports_symbol_navigation(&item.file) {
-                out.side_mut(item.side).insert(item.file.clone(), false);
-            }
+            out.side_mut(item.side).insert(item.file.clone(), false);
         }
         out
     }
@@ -388,7 +347,7 @@ mod tests {
     use std::{fs, process::Command};
 
     #[test]
-    fn visibility_uses_navigation_eligibility_for_renames_and_hidden_paths() {
+    fn visibility_tracks_both_sides_of_renames_and_hidden_destinations() {
         use analysis::diff::{FileDiff, FileStatus};
         use analysis::prepass::{NotRendered, NotRenderedReason, prepass};
 
@@ -414,11 +373,16 @@ mod tests {
         let visible = Visibility::from_diff(&files, &data);
         assert_eq!(
             visible.head.into_iter().collect::<Vec<_>>(),
-            [("new.rs".into(), true)]
+            [("new.rs".into(), true), ("new.txt".into(), true)]
         );
         assert_eq!(
             visible.base.into_iter().collect::<Vec<_>>(),
-            [("hidden.rs".into(), false), ("old.rs".into(), true)]
+            [
+                ("hidden.rs".into(), false),
+                ("hidden.rs.txt".into(), false),
+                ("old.rs".into(), true),
+                ("old.txt".into(), true),
+            ]
         );
     }
 
@@ -466,6 +430,11 @@ mod tests {
         };
         git(&["init", "-q"]);
         fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'",
+        )
+        .unwrap();
         fs::write(dir.path().join("src/lib.rs"), "mod user; mod api;").unwrap();
         fs::write(
             dir.path().join("src/user.rs"),
@@ -474,7 +443,7 @@ mod tests {
         .unwrap();
         let put = |doc: &str| {
             fs::write(dir.path().join("src/api.rs"), doc).unwrap();
-            git(&["add", "src"]);
+            git(&["add", "src", "Cargo.toml"]);
             git(&["commit", "-qm", "fixture"]);
             CommitSha(git(&["rev-parse", "HEAD"]))
         };

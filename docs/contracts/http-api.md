@@ -136,7 +136,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   concurrently. The resolver builds one Rust syntax tree at a time. An admitted operation holds its
   slot through completion if its reader disconnects.
   Concurrent requests for the same analysis revision share preparation. The application retains the
-  changed Rust paths and their visibility for the four most recently inspected analysis or manual revisions.
+  changed paths and their visibility for the four most recently inspected analysis or manual revisions.
   Opening the manual file list alone does not occupy a navigation entry.
   After 60 seconds Manual Files verifies the PR again with the reader's GitHub credentials. A verified
   matching tenant, PR, repository, base tip and head can join an in-flight preparation or reuse cached
@@ -151,12 +151,42 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   budget. If candidate verification exhausts that budget, the route returns 503 and a later request
   can retry the same position.
   Crate-relative conventional modules, explicit imports and aliases, and simple declared receiver types are
-  supported, including simple block-local type aliases. An associated call matches the implementation
-  owner resolved in the implementation's own scope. Dot calls require a declared self receiver. A direct target requires the receiver
+  supported, including simple block-local type aliases. Relative lookups can use the enclosing source.
+  Root-dependent lookups consider the pinned package manifests above the source and use the
+  inherited workspace edition when membership is established. They also check declared workspace members
+  and their in-workspace path dependencies, including inherited and target-specific entries. A further
+  member beyond the bounded manifest reads leaves the target uncertain.
+  Libraries, binaries, examples, integration tests, benchmarks and the
+  package's build script contribute source contexts. Automatic target discovery skips hidden entries.
+  Literal module paths select physical files or directories for inline modules. Statically known
+  conditional paths select the enabled location; unresolved alternatives can yield several candidates.
+  A direct jump requires the compiling contexts to agree on the definition, including repeated uses
+  of a file inside one target and sources shared by an ancestor package and a member. Block-local
+  module attachments, unread declarations and active macros in another source file can leave the destination uncertain.
+  Discovery considers at most 24 target roots and permits one follow-up read of at most 12 module
+  paths within the same 2 MiB candidate-source budget. A tuple or unit enum
+  constructor takes precedence over a same-named associated function. An associated call matches the implementation
+  owner resolved in the implementation's own scope. An inherent method must be accessible from the
+  call's module. Rust identifiers are compared in Unicode NFC after the raw prefix is removed. Labels and byte positions
+  preserve the reviewed source. Dot calls require a declared self receiver. A direct target requires the receiver
   expression type to match the inherent method's receiver. Automatic borrowing or dereferencing may
   bring an uninspected trait into play, so such methods remain possible targets. Destructured
   bindings need independent evidence of the field's type. A disabled local shadow is skipped.
-  A conditional shadow and its fallback must agree on the receiver for a direct jump.
+  Match-guard `let` bindings are visible in later guard conditions and the arm expression.
+  An active statement macro can supply a block-wide function whose name is absent from the invocation,
+  so an unqualified call in that scope can lose its direct jump.
+  A conditional shadow and its fallback must agree on the receiver for a direct jump. A statement
+  macro can introduce a block-wide item that shadows an outer receiver, even when the invocation
+  follows the call or omits the receiver name. A closer unconditional typed binding can establish the receiver.
+  Block items and imports are visible before their declaration and inside nested functions.
+  Nested functions cannot capture enclosing parameters or local variables. An explicitly typed local
+  constant or static can establish its receiver. A local constructor, foreign declaration or unresolved
+  value import can prevent a direct jump.
+  A macro whose arguments name an unqualified receiver type or path qualifier can also prevent
+  a direct jump. Grouped `self` imports bind their module in the type namespace. An active
+  `extern crate self as alias` names the crate root. A projection through a generic type parameter
+  can leave the destination unresolved. Within a block-local module, a path must reach a known
+  enclosing module or the crate root to identify an indexed definition.
   An unconstrained inherent impl covering every type parameter of a proven, non-defaulted type
   can resolve directly, including through `Self`. Trait dispatch, generic specialization and implementations
   outside the inspected modules can remain unresolved. Direct declarations take precedence over a
@@ -816,7 +846,7 @@ Every v1 `GET` route with session auth is `read` (ADR-019 lists them; paths and 
   counts only (a few hundred bytes; the list can reach tens of KB). Same scope as the rest of the summary.
 - **Item keys** (normative; `ItemKey` in `api/dashboard.rs` is the only constructor and parser, and rejects any
   other form on deserialisation): `<owner>~<repo>~pr~<number>`, `<owner>~<repo>~issue~<number>` (GitHub owner
-  `[A-Za-z0-9-]{1,39}`, repository `[A-Za-z0-9._-]{1,100}`, number without leading zeros, > 0) and
+  `[A-Za-z0-9_-]{1,39}`, repository `[A-Za-z0-9._-]{1,100}`, number without leading zeros, > 0) and
   `memcan~<uuid>` (lowercase hyphenated). URL-safe and stable across refreshes (`/dashboard/items/{key}` may be added
   later); stored judgements, `ScanNote.item` and `ItemText.also_keys` use it. The display alias `WorkItem.id` is
   not unique and never a reference.

@@ -8,12 +8,15 @@ pub(super) enum Nominal {
     #[default]
     Missing,
     Plain(usize),
+    ValueConstructor,
     Unproven,
 }
 
 impl Nominal {
     pub(super) fn include(&mut self, other: Self) {
-        if other != Self::Missing {
+        if *self == Self::ValueConstructor || other == Self::ValueConstructor {
+            *self = Self::ValueConstructor;
+        } else if other != Self::Missing {
             *self = if *self == Self::Missing {
                 other
             } else {
@@ -33,7 +36,11 @@ impl Nominal {
     }
 }
 
-fn plain_parameters<'s>(work: &Work, item: Node<'_>, s: &'s str) -> Option<BTreeSet<&'s str>> {
+fn plain_parameters<'s>(
+    work: &Work,
+    item: Node<'_>,
+    s: &'s str,
+) -> Option<BTreeSet<std::borrow::Cow<'s, str>>> {
     let params = item.child_by_field_name("type_parameters")?;
     let mut names = BTreeSet::new();
     let mut cursor = params.walk();
@@ -48,7 +55,7 @@ fn plain_parameters<'s>(work: &Work, item: Node<'_>, s: &'s str) -> Option<BTree
             || p.has_error()
             || p.child_by_field_name("bounds").is_some()
             || p.child_by_field_name("default_type").is_some()
-            || !names.insert(field(p, "name", s)?)
+            || !names.insert(work.identifier_name(field(p, "name", s)?))
         {
             return None;
         }
@@ -87,7 +94,9 @@ pub(super) fn blanket_arity(
         if matches!(arg.kind(), "line_comment" | "block_comment") {
             continue;
         }
-        if arg.kind() != "type_identifier" || !remaining.remove(text(arg, s)) {
+        if arg.kind() != "type_identifier"
+            || !remaining.remove(work.identifier_name(text(arg, s)).as_ref())
+        {
             return None;
         }
     }

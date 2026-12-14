@@ -178,9 +178,157 @@ fn read_blobs_with(
     Ok(answers)
 }
 
+/// A regular file or directory in a Git tree.
+pub enum TreeEntry {
+    /// A regular blob.
+    File(String),
+    /// A child directory.
+    Directory(String),
+}
+
+/// Verify candidate directories and all their prefixes as pinned Git objects. A blob at any prefix
+/// may be a symlink, so a missing descendant cannot prove absence. No link target is opened.
+pub fn pinned_directories<'a>(
+    repo: &Path,
+    commit: &CommitSha,
+    dirs: impl Iterator<Item = &'a str>,
+    timeout: Duration,
+) -> Result<Option<HashSet<String>>, BlobError> {
+    let mut prefixes = std::collections::BTreeSet::new();
+    for dir in dirs {
+        if !is_tree_path(dir) {
+            return Ok(None);
+        }
+        for prefix in dir
+            .match_indices('/')
+            .map(|(i, _)| &dir[..i])
+            .chain(std::iter::once(dir))
+        {
+            prefixes.insert(prefix);
+            if prefixes.len() > 128 {
+                return Ok(None);
+            }
+        }
+    }
+    if prefixes.is_empty() {
+        return Ok(Some(HashSet::new()));
+    }
+    let names = prefixes
+        .iter()
+        .map(|p| format!("{}:{p}\n", commit.0))
+        .collect();
+    read_git(
+        OsStr::new("git"),
+        repo,
+        &["cat-file", "--batch-check"],
+        names,
+        Instant::now() + timeout,
+        timeout,
+        |out| {
+            let mut trees = HashSet::new();
+            let mut certain = true;
+            for path in prefixes {
+                if let Some(header) = read_header(out)? {
+                    if header.kind == "tree" {
+                        trees.insert(path.to_owned());
+                    } else {
+                        certain = false;
+                    }
+                }
+            }
+            Ok(certain.then_some(trees))
+        },
+    )
+}
+
+/// List immediate entries of bounded pinned directories without walking descendants.
+pub fn shallow_entries(
+    repo: &Path,
+    commit: &CommitSha,
+    dirs: &[String],
+    limit: usize,
+    timeout: Duration,
+) -> Result<Option<Vec<TreeEntry>>, BlobError> {
+    if dirs.len() > 48 || limit > 4 {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + timeout;
+    let Some(trees) = pinned_directories(repo, commit, dirs.iter().map(String::as_str), timeout)?
+    else {
+        return Ok(None);
+    };
+    let dirs: Vec<_> = dirs.iter().filter(|d| trees.contains(d.as_str())).collect();
+    if dirs.len() > limit {
+        return Ok(None);
+    }
+    if dirs.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let paths: Vec<_> = dirs.iter().map(|d| format!("{d}/")).collect();
+    let args: Vec<_> = [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        "--end-of-options",
+        &commit.0,
+        "--",
+    ]
+    .into_iter()
+    .chain(paths.iter().map(String::as_str))
+    .collect();
+    let mut over_limit = false;
+    let result = read_git(
+        OsStr::new("git"),
+        repo,
+        &args,
+        String::new(),
+        deadline,
+        timeout,
+        |stdout| {
+            let mut bytes = Vec::new();
+            stdout.take(32 * 1024 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > 32 * 1024 {
+                over_limit = true;
+                return Err(BlobError::Git {
+                    message: "target directory listing exceeded its limit".into(),
+                });
+            }
+            let mut out = Vec::new();
+            for row in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+                let Some((header, path)) = std::str::from_utf8(row)
+                    .ok()
+                    .and_then(|s| s.split_once('\t'))
+                else {
+                    return Ok(None);
+                };
+                if !is_tree_path(path)
+                    || !path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| dirs.iter().any(|d| d.as_str() == parent))
+                {
+                    return Ok(None);
+                }
+                if header.starts_with("040000 tree ") {
+                    out.push(TreeEntry::Directory(path.to_owned()));
+                } else if header.starts_with("100644 blob ") || header.starts_with("100755 blob ") {
+                    out.push(TreeEntry::File(path.to_owned()));
+                } else if header.starts_with("120000 blob ") {
+                    return Ok(None);
+                }
+                if out.len() > 48 {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(out))
+        },
+    );
+    if over_limit { Ok(None) } else { result }
+}
+
 /// Checks the pinned tree modes of paths already known to resolve to blobs. Directory requests can expand
 /// to many entries, so callers must only pass paths returned as blob content by [`read_blobs`].
-pub(crate) fn regular_blob_paths(
+pub fn regular_blob_paths(
     repo: &Path,
     commit: &CommitSha,
     paths: &[&str],
@@ -428,6 +576,34 @@ mod tests {
             total_bytes,
             timeout: Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn only_existing_target_directories_consume_the_four_listing_slots() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let commit = repo(
+            dir.path(),
+            &[
+                ("a/one.rs", b""),
+                ("b/one.rs", b""),
+                ("c/one.rs", b""),
+                ("d/one.rs", b""),
+                ("e/one.rs", b""),
+            ],
+        );
+        let mut dirs: Vec<_> = ["unused", "a", "missing", "b", "c", "d"]
+            .map(str::to_owned)
+            .into();
+        let found = shallow_entries(dir.path(), &commit, &dirs, 4, Duration::from_secs(5))
+            .expect("read")
+            .expect("bounded listing");
+        assert_eq!(found.len(), 4);
+        dirs.push(String::from("e"));
+        assert!(
+            shallow_entries(dir.path(), &commit, &dirs, 4, Duration::from_secs(5))
+                .expect("read")
+                .is_none()
+        );
     }
 
     #[test]

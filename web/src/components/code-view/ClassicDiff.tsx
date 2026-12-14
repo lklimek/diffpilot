@@ -12,8 +12,7 @@ import type {
 import { CommentMarker, CommentPanel, commentsByLine, lineKey, lineName } from "../comment/LineComments";
 import type { Highlight, Token } from "./highlight";
 import { CodeText, useTokens } from "./tokens";
-import { SymbolText, type SymbolLookup } from "./Symbols";
-import { rustSymbolRows } from "./rustSymbolCode";
+import { symbolMasks, SymbolText, type SymbolLookup } from "./Symbols";
 import { RUST_SYMBOL_KEYS } from "../help/shortcuts";
 import { CHANGE_LOOK, changeLineText } from "./changeLook";
 import { AskLineButton, moveLineFocus, selectedTarget } from "./CodeView";
@@ -103,8 +102,8 @@ function ending(line: DiffLine): string | null {
 
 function Hunk({
   hunk,
+  lexical,
   lookup,
-  symbolRows,
   side,
   tokens,
   comments,
@@ -113,9 +112,9 @@ function Hunk({
   relocations,
 }: {
   hunk: DiffHunk;
+  lexical: ReturnType<typeof symbolMasks>;
   side: LineSide;
   lookup?: SymbolLookup;
-  symbolRows?: ReadonlyMap<string, string>;
   tokens: Token[][] | undefined;
   comments: Comments;
   ask?: AskLines;
@@ -203,7 +202,7 @@ function Hunk({
               <code className="pr-4 whitespace-pre">
                 {lookup && symbolSide && symbolLine !== null ? (
                   <SymbolText
-                    code={symbolRows?.get(lineKey(symbolSide, symbolLine))}
+                    lexical={lexical.get(lineKey(symbolSide, symbolLine))}
                     text={l.text}
                     tokens={tokens?.[i]}
                     side={symbolSide}
@@ -276,19 +275,19 @@ export function ClassicDiff({
     onDelete: onDeleteComment,
   };
   // One highlight call (one budget) for all hunks.
+  const lexical = useMemo(
+    () =>
+      symbolMasks(symbolLookup, (add) => {
+        for (const hunk of diff.hunks)
+          for (const row of hunk.lines) {
+            if (row.old_line !== null) add("base", row.old_line, row.text);
+            if (row.new_line !== null) add("head", row.new_line, row.text);
+          }
+      }),
+    [diff, symbolLookup],
+  );
   const fragments = useMemo(() => diff.hunks.map((h) => h.lines.map((l) => l.text)), [diff]);
   const tokens = useTokens(highlight, diff.path, fragments);
-  const symbolRows = useMemo(() => {
-    if (!symbolLookup) return;
-    return rustSymbolRows(
-      diff.hunks.flatMap((h) =>
-        h.lines.flatMap((l) => [
-          ...(l.old_line === null ? [] : [{ side: "base" as const, from: l.old_line, lines: [l.text] }]),
-          ...(l.new_line === null ? [] : [{ side: "head" as const, from: l.new_line, lines: [l.text] }]),
-        ]),
-      ),
-    );
-  }, [diff, symbolLookup]);
   const keys = diff.hunks.flatMap((h) => h.lines.flatMap((l) => askRef(l)?.key ?? []));
   const ask: AskLines | undefined =
     onAskLine || githubLine || askStatus
@@ -318,9 +317,9 @@ export function ClassicDiff({
           <Hunk
             key={hunk.header}
             hunk={hunk}
+            lexical={lexical}
             side={diff.side}
             lookup={symbolLookup}
-            symbolRows={symbolRows}
             tokens={tokens?.[i] ?? undefined}
             comments={shared}
             ask={ask}

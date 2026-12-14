@@ -1393,24 +1393,6 @@ pub enum ItemTarget {
 #[error("`{0}` is not an item key (<owner>~<repo>~pr|issue~<number> or memcan~<uuid>)")]
 pub struct ItemKeyError(pub String);
 
-/// A GitHub login: 1–39 ASCII letters, digits, `-` or `_` (Enterprise Managed Users).
-fn valid_owner(owner: &str) -> bool {
-    (1..=39).contains(&owner.len())
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// A GitHub repository name: 1–100 ASCII letters, digits, `.`, `_` or `-`, not `.` or `..`.
-fn valid_repo(name: &str) -> bool {
-    (1..=100).contains(&name.len())
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 impl ItemKey {
     /// The key of `target`, owner and repository lowercased (GitHub names are case-insensitive); fails for an
     /// owner or repository name GitHub does not allow, or number 0.
@@ -1421,7 +1403,7 @@ impl ItemKey {
             ItemTarget::Issue { repo, number } => (repo, "issue", number),
         };
         let key = format!("{}~{}~{kind}~{number}", repo.owner, repo.name).to_ascii_lowercase();
-        if valid_owner(&repo.owner) && valid_repo(&repo.name) && *number > 0 {
+        if repo.has_valid_names() && *number > 0 {
             Ok(Self(key))
         } else {
             Err(ItemKeyError(key))

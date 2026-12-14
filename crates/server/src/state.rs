@@ -41,7 +41,7 @@ pub struct AppState {
     pub feed: FeedHub,
     /// Browser readers of webhook-driven Comments pages.
     pub(crate) comments_readers: crate::review_loop::freshness::CommentsReaders,
-    /// Changed Rust paths and their visibility on analyzed revisions.
+    /// Changed paths and their visibility on analyzed and manual revisions.
     pub(crate) navigation_views: crate::pipeline::navigation::Views,
     /// Recent, bounded manual review diffs admitted for individual readers.
     pub(crate) manual_reviews: crate::review::manual::Cache,
