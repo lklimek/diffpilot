@@ -1461,6 +1461,139 @@ async fn a_kept_secret_stays_only_on_the_target_it_was_checked_against() {
     );
 }
 
+/// Saving a disabled webhook with a blank URL and `Keep` never uses a stale pre-read: it inserts an empty URL
+/// when absent and otherwise atomically keeps whichever URL, secret and delivery state the row holds now.
+#[tokio::test]
+async fn put_disabled_webhook_keeping_target_is_atomic_across_changes_and_deletes() {
+    let db = db().await;
+    let rl = db.review_loop();
+
+    // Absent row inserts a disabled blank webhook with no secret.
+    let created = rl
+        .put_disabled_webhook_keeping_target(T, "u1", &[UserEventKind::QuestionsReady])
+        .await
+        .expect("insert blank disabled webhook");
+    assert_eq!(created.kind, ChannelKind::Webhook);
+    assert_eq!(created.url, "");
+    assert_eq!(created.topic, None);
+    assert_eq!(created.secret, None);
+    assert_eq!(created.events, vec![UserEventKind::QuestionsReady]);
+    assert!(!created.enabled);
+
+    // Configured row with URL A, secret and delivery state keeps all three while disabling and updating events.
+    let url_a = "https://hooks.example/a";
+    let configured = rl
+        .put_channel(
+            T,
+            "u1",
+            ChannelKind::Webhook,
+            &ChannelInput {
+                url: url_a.into(),
+                topic: None,
+                secret: SecretUpdate::Set(vec![9, 8, 7]),
+                events: vec![UserEventKind::QuestionsReady],
+                enabled: true,
+            },
+        )
+        .await
+        .expect("configure A");
+    rl.record_channel_delivery(
+        configured.id,
+        UserEventKind::QuestionsReady,
+        DeliveryOutcome::Delivered,
+        None,
+        at(10),
+    )
+    .await
+    .expect("record delivery");
+
+    let disabled_a = rl
+        .put_disabled_webhook_keeping_target(T, "u1", &[UserEventKind::RoundExecuted])
+        .await
+        .expect("disable keeping A");
+    assert_eq!(disabled_a.id, configured.id);
+    assert_eq!(disabled_a.url, url_a);
+    assert_eq!(disabled_a.secret, Some(vec![9, 8, 7]));
+    assert_eq!(disabled_a.events, vec![UserEventKind::RoundExecuted]);
+    assert!(!disabled_a.enabled);
+    assert_eq!(disabled_a.delivery.last.map(|last| last.at), Some(at(10)));
+
+    // Concurrent replacement to URL B without a secret: blank-off Keep keeps B and no secret (never restores A).
+    let url_b = "https://hooks.example/b";
+    rl.put_channel(
+        T,
+        "u1",
+        ChannelKind::Webhook,
+        &ChannelInput {
+            url: url_b.into(),
+            topic: None,
+            secret: SecretUpdate::Clear,
+            events: vec![UserEventKind::QuestionsReady],
+            enabled: true,
+        },
+    )
+    .await
+    .expect("replace with B without secret");
+    let disabled_b = rl
+        .put_disabled_webhook_keeping_target(T, "u1", &[UserEventKind::QuestionsReady])
+        .await
+        .expect("disable keeping B");
+    assert_eq!(disabled_b.url, url_b);
+    assert_eq!(disabled_b.secret, None);
+    assert!(!disabled_b.enabled);
+
+    // Concurrent explicit clear: blank-off Keep keeps the cleared destination.
+    rl.put_channel(
+        T,
+        "u1",
+        ChannelKind::Webhook,
+        &ChannelInput {
+            url: String::new(),
+            topic: None,
+            secret: SecretUpdate::Clear,
+            events: vec![UserEventKind::QuestionsReady],
+            enabled: false,
+        },
+    )
+    .await
+    .expect("clear");
+    let still_blank = rl
+        .put_disabled_webhook_keeping_target(T, "u1", &[UserEventKind::RoundExecuted])
+        .await
+        .expect("keep cleared");
+    assert_eq!(still_blank.url, "");
+    assert_eq!(still_blank.secret, None);
+    assert!(!still_blank.enabled);
+
+    // Concurrent delete after a configured target: blank-off Keep inserts a blank disabled row (never restores B).
+    rl.put_channel(
+        T,
+        "u1",
+        ChannelKind::Webhook,
+        &ChannelInput {
+            url: url_b.into(),
+            topic: None,
+            secret: SecretUpdate::Set(vec![1, 2, 3]),
+            events: vec![UserEventKind::QuestionsReady],
+            enabled: true,
+        },
+    )
+    .await
+    .expect("restore B");
+    assert!(
+        rl.delete_channel("u1", ChannelKind::Webhook)
+            .await
+            .expect("delete")
+    );
+    let after_delete = rl
+        .put_disabled_webhook_keeping_target(T, "u1", &[UserEventKind::QuestionsReady])
+        .await
+        .expect("insert blank after delete");
+    assert_eq!(after_delete.url, "");
+    assert_eq!(after_delete.secret, None);
+    assert!(!after_delete.enabled);
+}
+
 /// Questions ready for a round are written once per watcher: the marker, the event and its deliveries together.
 #[tokio::test]
 async fn questions_ready_is_written_once_per_user_pull_request_and_round() {

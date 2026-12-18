@@ -10,9 +10,10 @@
 ## Context
 v1.3 kept My work fresh by polling while it was open: a full scan every 30 min (15 on open) and a fact probe every
 5 min (plan §M). The owner did not want periodic scans: when something tracked changes on GitHub, only that item
-should refresh; a full scan runs only at night. The server is on the LAN; since 2026-11-25 a public path exists:
-GitHub → Cloudflare WAF (GitHub `hooks` ranges only) → atlas tunnel → traefik → `POST /webhooks/github`
-(`https://webhooks.manago.cloud/diffpilot/github`, Host rewritten, client IP only in `Cf-Connecting-IP`).
+should refresh; a full scan runs only at night. A public webhook can reach a server on a private network through
+a reverse proxy. For example, GitHub delivers to `https://webhooks.example.com/diffpilot/github` through a
+Cloudflare WAF limited to GitHub's `hooks` ranges. The tunnel reaches a reverse proxy that routes the request to
+`POST /webhooks/github`.
 Automatic re-judging of changed items spent the daily cap (120) on items whose ranking barely moved.
 
 ## Decision

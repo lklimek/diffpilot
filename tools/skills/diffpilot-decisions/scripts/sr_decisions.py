@@ -257,7 +257,7 @@ def load_config() -> Config:
         raise SrError(f"SR_REPLY_FOOTER in {path} contains control characters", EXIT_CONFIG)
     http_host = values.get("SR_HTTP_HOST", "").strip().lower()
     if http_host and not HOST_RE.fullmatch(http_host):
-        raise SrError(f"SR_HTTP_HOST in {path} must be a host name such as agentic.lan", EXIT_CONFIG)
+        raise SrError(f"SR_HTTP_HOST in {path} must be a host name such as review.example.test", EXIT_CONFIG)
     url = (values.get("SR_URL") or DEFAULT_URL).rstrip("/")
     bad_url = SrError(f"SR_URL in {path} must be an http(s) base URL such as {DEFAULT_URL}", EXIT_CONFIG)
     parts = urlsplit(url)

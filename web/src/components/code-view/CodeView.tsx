@@ -319,19 +319,7 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
         data-hunk-start={hunkStart || undefined}
         data-hunk-end={hunkEnd || undefined}
         style={shadows.length > 0 ? { boxShadow: shadows.join(", ") } : undefined}
-        onClick={
-          hunk !== null && ctx.onSelectHunk
-            ? (event: MouseEvent) => {
-                // A click in the code, not on a control, and not the end of a text selection.
-                if ((event.target as Element).closest("button, a")) return;
-                if (window.getSelection?.()?.isCollapsed === false) return;
-                ctx.onSelectHunk?.(hunk);
-              }
-            : undefined
-        }
-        className={`group/line grid min-w-full grid-cols-[var(--ln)_var(--gutter)_max-content] ${tall ? "min-h-6 items-center" : ""} ${selected && !background ? "bg-accent-bg" : background} ${
-          hunk !== null && !hunkSelected ? "cursor-pointer" : ""
-        }`}
+        className={`group/line grid min-w-full grid-cols-[var(--ln)_var(--gutter)_max-content] ${tall ? "min-h-6 items-center" : ""} ${selected && !background ? "bg-accent-bg" : background}`}
       >
         {github ? (
           <span className="sticky left-0 grid grid-cols-[18px_minmax(0,1fr)] items-center">
@@ -421,7 +409,18 @@ function Line({ ctx, side, line, text, tokens, row, removed = false, remarks, co
             askStatus && <AskStatusMark status={askStatus} />
           )}
         </span>
-        <code className="pr-4 whitespace-pre">
+        <code
+          className={`mr-4 whitespace-pre ${hunk !== null && !hunkSelected ? "cursor-pointer" : ""}`}
+          onClick={
+            hunk !== null && ctx.onSelectHunk
+              ? (event: MouseEvent) => {
+                  if ((event.target as Element).closest("button, a")) return;
+                  if (window.getSelection?.()?.isCollapsed === false) return;
+                  ctx.onSelectHunk?.(hunk);
+                }
+              : undefined
+          }
+        >
           {ctx.symbolLookup ? (
             <SymbolText
               lexical={ctx.lexical.get(key)}

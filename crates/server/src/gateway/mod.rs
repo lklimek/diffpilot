@@ -21,7 +21,12 @@ use contracts::{
     time::Timestamp,
 };
 use secrecy::SecretBox;
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use store::{Store, digest};
 use tokio::{
     sync::Mutex,
@@ -51,6 +56,9 @@ pub enum Error {
     /// The caller confirmed a different link.
     #[error("provider connection changed")]
     LinkChanged,
+    /// An on-demand test call is already running for this payer.
+    #[error("an LLM test is already running for this account")]
+    TestInProgress,
     /// No valid local virtual key.
     #[error("invalid_virtual_key")]
     Key,
@@ -113,6 +121,7 @@ impl IntoResponse for Error {
         self.log_storage();
         let (status, code) = match &self {
             Self::LinkChanged => (StatusCode::CONFLICT, "link_changed"),
+            Self::TestInProgress => (StatusCode::CONFLICT, "test_in_progress"),
             Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "gateway_busy"),
             Self::Key => (StatusCode::UNAUTHORIZED, "invalid_virtual_key"),
             Self::Unlinked => (StatusCode::FORBIDDEN, "credential_unlinked"),
@@ -221,6 +230,9 @@ pub struct Gateway {
     stopping: std::sync::atomic::AtomicBool,
     key_streams: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>,
     streams: Arc<tokio::sync::Semaphore>,
+    testing: std::sync::Mutex<HashSet<UserId>>,
+    test_timeout: Duration,
+    confirmed_401_body_timeout: Duration,
 }
 
 impl Gateway {
@@ -268,6 +280,9 @@ impl Gateway {
             stopping: std::sync::atomic::AtomicBool::new(false),
             key_streams: Mutex::default(),
             streams: Arc::new(tokio::sync::Semaphore::new(64)),
+            testing: std::sync::Mutex::default(),
+            test_timeout: Duration::from_secs(20),
+            confirmed_401_body_timeout: Duration::from_secs(2),
         })
     }
 
@@ -428,6 +443,12 @@ impl Gateway {
 
 fn now() -> i64 {
     Timestamp::now().as_second()
+}
+pub(super) fn now_micros() -> Timestamp {
+    let now = Timestamp::now();
+    jiff::Timestamp::from_microsecond(now.get().as_microsecond())
+        .map(Timestamp::from)
+        .unwrap_or(now)
 }
 fn payer(container: &ContainerId) -> &UserId {
     match container {

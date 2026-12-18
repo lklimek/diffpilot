@@ -324,6 +324,8 @@ pub const DELETE_COMMENT: Route = route(
 );
 /// Saves the payer's model and reasoning effort.
 pub const SET_LLM: Route = route("setLlm", Put, "/api/v1/settings/llm", SessionCsrf);
+/// Runs one bounded synthetic generation with the payer's saved effective model and active provider.
+pub const TEST_LLM: Route = route("testLlm", Post, "/api/v1/settings/llm/test", SessionCsrf);
 /// Saves the payer's concurrent job limit.
 pub const SET_LLM_JOB_SLOTS: Route = route(
     "setLlmJobSlots",
@@ -1012,6 +1014,7 @@ pub const ROUTES: &[Route] = &[
     SET_LANGUAGE,
     SET_CONTROLLED_OWNERS,
     SET_LLM,
+    TEST_LLM,
     SET_LLM_JOB_SLOTS,
     SET_ASK_EFFORT,
     GET_REPO_SETTINGS,

@@ -12,18 +12,40 @@ use axum::{
     routing::{get, post, put},
 };
 use contracts::{
-    gateway::{CredentialStatus, DeviceLink, LinkCredential},
+    gateway::{CredentialStatus, DeviceLink, LinkCredential, LlmTestResult, TestLlmRequest},
     ids::UserId,
-    routes::{GET_CODEX, GET_CODEX_LINK},
+    routes::{GET_CODEX, GET_CODEX_LINK, TEST_LLM},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, Weak},
 };
 use tokio::sync::Mutex;
 
 type Locks = HashMap<UserId, Weak<Mutex<()>>>;
 static USERS: LazyLock<Mutex<Locks>> = LazyLock::new(Mutex::default);
+static TESTS_IN_FLIGHT: LazyLock<std::sync::Mutex<HashSet<UserId>>> =
+    LazyLock::new(std::sync::Mutex::default);
+
+struct TestInFlightGuard(UserId);
+
+impl TestInFlightGuard {
+    fn acquire(user: &UserId) -> Option<Self> {
+        let mut active = TESTS_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.insert(user.clone()).then(|| Self(user.clone()))
+    }
+}
+
+impl Drop for TestInFlightGuard {
+    fn drop(&mut self) {
+        TESTS_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
 
 async fn lock(user: &UserId) -> tokio::sync::OwnedMutexGuard<()> {
     let mutex = {
@@ -57,6 +79,7 @@ pub fn routes() -> Router<AppState> {
             contracts::routes::SET_SUB2API.path,
             put(sub2api).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(TEST_LLM.path, post(test_llm))
 }
 
 async fn sync(state: &AppState, session: &Session) -> Result<CredentialStatus> {
@@ -186,4 +209,55 @@ async fn unlink(
         .await
         .map_err(failure)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_llm(
+    State(state): State<AppState>,
+    SessionCsrf(session): SessionCsrf,
+) -> Result<Json<LlmTestResult>> {
+    let user = UserId(session.user_id.clone());
+    let _in_flight = TestInFlightGuard::acquire(&user)
+        .ok_or_else(|| failure(SettingsApiError::TestInProgress))?;
+    let choice = crate::model::select_model_for_payer(
+        &state.db,
+        &user,
+        contracts::agent::JobKind::Plan,
+        &crate::model::ModelContext::default(),
+    )
+    .await
+    .map_err(failure)?;
+    let result = admin(&state)?
+        .test_llm(
+            &user,
+            &TestLlmRequest {
+                model: choice.model,
+            },
+        )
+        .await
+        .map_err(|err| match err {
+            crate::gateway::client::Error::Http(ref error)
+                if error.status() == Some(StatusCode::FORBIDDEN) =>
+            {
+                failure(SettingsApiError::CredentialNotLinked)
+            }
+            _ => failure(err),
+        })?;
+    let _guard = lock(&user).await;
+    match tokio::time::timeout(std::time::Duration::from_secs(3), sync(&state, &session)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                user = %session.user_id,
+                error = ?error.0,
+                "gateway status sync failed after on-demand LLM test"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                user = %session.user_id,
+                "gateway status sync timed out after on-demand LLM test"
+            );
+        }
+    }
+    Ok(Json(result))
 }

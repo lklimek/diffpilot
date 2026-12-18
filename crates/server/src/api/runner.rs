@@ -339,7 +339,7 @@ fn scrub_result(result: &mut JobResult, secrets: &[&str]) {
     }
     if let Some(LlmCallOutcome {
         at: _,
-        status: LlmCallStatus::NotWorking { message },
+        status: LlmCallStatus::NotWorking { message, .. },
     }) = llm_call
     {
         *message = scrub(message, secrets);
@@ -559,7 +559,7 @@ async fn apply_result(
         // The provider's raw text (already scrubbed) is for operators: users see a plain sentence by its kind.
         if auth.kind != JobKind::TranslateComment
             && let Some(LlmCallOutcome {
-                status: LlmCallStatus::NotWorking { message },
+                status: LlmCallStatus::NotWorking { message, .. },
                 ..
             }) = &result.llm_call
         {
@@ -1512,6 +1512,7 @@ mod tests {
             at: Timestamp::now(),
             status: LlmCallStatus::NotWorking {
                 message: "You have hit your usage limit.".to_owned(),
+                diagnostic: None,
             },
         };
         let resets_at = Timestamp::now() + SignedDuration::from_hours(2);
@@ -1790,6 +1791,7 @@ mod tests {
             at: Timestamp::now(),
             status: LlmCallStatus::NotWorking {
                 message: format!("refresh failed for {token}"),
+                diagnostic: None,
             },
         });
         let (status, _) = harness

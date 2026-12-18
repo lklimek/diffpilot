@@ -1122,11 +1122,17 @@ fn limiter_memory_is_bounded() {
 #[test]
 fn client_address_trusts_forwarded_for_only_from_a_trusted_proxy() {
     let mut config = crate::config::tests::test_config();
-    config.trusted_proxies = vec!["172.29.73.1/32".parse().expect("net")];
-    let parts = |peer: Option<&str>, forwarded: Option<&str>| {
+    config.trusted_proxies = vec![
+        "192.0.2.10/32".parse().expect("net"),
+        "192.0.2.20/32".parse().expect("net"),
+    ];
+    let parts = |peer: Option<&str>, forwarded: Option<&str>, cloudflare: Option<&str>| {
         let mut builder = Request::get("/");
         if let Some(forwarded) = forwarded {
             builder = builder.header("x-forwarded-for", forwarded);
+        }
+        if let Some(cloudflare) = cloudflare {
+            builder = builder.header("cf-connecting-ip", cloudflare);
         }
         let (mut parts, ()) = builder.body(()).expect("request").into_parts();
         if let Some(peer) = peer {
@@ -1140,16 +1146,31 @@ fn client_address_trusts_forwarded_for_only_from_a_trusted_proxy() {
     let cases = [
         (Some("192.0.2.1:1"), Some("198.51.100.9"), ip("192.0.2.1")),
         (
-            Some("172.29.73.1:1"),
+            Some("192.0.2.10:1"),
             Some("203.0.113.5, 198.51.100.9"),
             ip("198.51.100.9"),
         ),
-        (Some("172.29.73.1:1"), Some("not-an-ip"), ip("172.29.73.1")),
-        (Some("172.29.73.1:1"), None, ip("172.29.73.1")),
+        (
+            Some("192.0.2.10:1"),
+            Some("203.0.113.5, 198.51.100.9, 192.0.2.20"),
+            ip("198.51.100.9"),
+        ),
+        (
+            Some("192.0.2.10:1"),
+            Some("203.0.113.5, malformed, 192.0.2.20"),
+            ip("192.0.2.10"),
+        ),
+        (
+            Some("192.0.2.10:1"),
+            Some("192.0.2.20, 192.0.2.10"),
+            ip("192.0.2.10"),
+        ),
+        (Some("192.0.2.10:1"), Some("not-an-ip"), ip("192.0.2.10")),
+        (Some("192.0.2.10:1"), None, ip("192.0.2.10")),
         (Some("[::ffff:192.0.2.1]:1"), None, ip("192.0.2.1")),
         (Some("[2001:db8:1:2:3:4:5:6]:1"), None, ip("2001:db8:1:2::")),
         (
-            Some("172.29.73.1:1"),
+            Some("192.0.2.10:1"),
             Some("2001:db8:9:9::7"),
             ip("2001:db8:9:9::"),
         ),
@@ -1157,11 +1178,34 @@ fn client_address_trusts_forwarded_for_only_from_a_trusted_proxy() {
     ];
     for (peer, forwarded, expected) in cases {
         assert_eq!(
-            client_address(&parts(peer, forwarded), &config),
+            client_address(&parts(peer, forwarded, None), &config),
             expected,
             "{peer:?} {forwarded:?}"
         );
     }
+    let trusted = parts(
+        Some("192.0.2.20:1"),
+        Some("198.51.100.9"),
+        Some("203.0.113.5"),
+    );
+    assert_eq!(client_address(&trusted, &config), ip("198.51.100.9"));
+    config.prefer_cloudflare_client_ip = true;
+    assert_eq!(client_address(&trusted, &config), ip("203.0.113.5"));
+    let untrusted = parts(
+        Some("192.0.2.1:1"),
+        Some("198.51.100.9"),
+        Some("203.0.113.5"),
+    );
+    assert_eq!(client_address(&untrusted, &config), ip("192.0.2.1"));
+    let mut duplicate = trusted;
+    duplicate
+        .headers
+        .append("cf-connecting-ip", HeaderValue::from_static("203.0.113.6"));
+    assert_eq!(client_address(&duplicate, &config), ip("198.51.100.9"));
+    duplicate
+        .headers
+        .append("x-forwarded-for", HeaderValue::from_static("192.0.2.20"));
+    assert_eq!(client_address(&duplicate, &config), ip("198.51.100.9"));
 }
 
 /// The use is recorded once a minute at most, and R8 shows it.

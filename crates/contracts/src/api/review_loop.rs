@@ -1874,7 +1874,7 @@ pub struct DeliveryStatus {
 pub struct NotificationChannel {
     /// Kind.
     pub kind: ChannelKind,
-    /// ntfy server URL or webhook URL.
+    /// ntfy server URL or webhook URL (empty string for a saved disabled webhook without a destination).
     pub url: String,
     /// ntfy topic.
     pub topic: Option<String>,
@@ -1924,7 +1924,8 @@ impl std::fmt::Debug for SecretChange {
 /// Body of RN2 (`PUT …/channels/{kind}`); 200 `NotificationChannel`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct PutChannelRequest {
-    /// URL (`http`/`https` only; 422 `scheme_not_allowed`).
+    /// URL (`http`/`https` only; 422 `scheme_not_allowed`); may be blank for a disabled `webhook` (`keep` keeps any
+    /// stored URL and secret or stores `""`, `remove` clears both, `replace` is 400 `invalid_request`).
     pub url: String,
     /// ntfy topic.
     pub topic: Option<String>,

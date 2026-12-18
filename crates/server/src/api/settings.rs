@@ -1,7 +1,7 @@
-//! User and repository settings, LLM status (brief §4.4). The LLM status is the outcome of the most recent LLM
-//! call as the runners reported it (`llm_credentials`), never an on-demand check: `null` before the first call. A
-//! failure is told with a fixed plain sentence chosen by its typed cause; the provider's raw text stays in the
-//! database and the logs.
+//! User and repository settings, LLM status (brief §4.4). Reading Settings never probes the provider: `llm_status`
+//! reports the most recent recorded LLM call (`llm_credentials`, from jobs or an explicit Test LLM check) and is
+//! `null` before the first call. Failures expose only typed allowlisted diagnostics or fixed plain sentences; raw
+//! provider bodies stay out of the UI.
 
 use std::borrow::Cow;
 
@@ -17,7 +17,9 @@ use contracts::api::settings::{
     SetControlledOwnersRequest, SetJudgeEffortRequest, SetLanguageRequest, Settings,
 };
 use contracts::common::RepoRef;
-use contracts::job::result::{JobFailureKind, LlmCallOutcome, LlmCallStatus};
+use contracts::job::result::{
+    JobFailureKind, LlmCallDiagnostic, LlmCallOutcome, LlmCallStatus, LlmErrorCode,
+};
 use contracts::routes::{
     GET_REPO_SETTINGS, GET_SETTINGS, SET_ASK_EFFORT, SET_CONTROLLED_OWNERS, SET_JUDGE_EFFORT,
     SET_LANGUAGE, SET_LLM, SET_LLM_JOB_SLOTS,
@@ -39,6 +41,13 @@ use crate::state::AppState;
 /// Plain sentences of a failed LLM call, by typed cause.
 const USAGE_LIMIT: &str = "The LLM provider's usage limit was reached.";
 const SIGN_IN_NEEDED: &str = "Link your Codex account in Settings";
+const MODEL_UNAVAILABLE: &str = "The selected model is unavailable for your provider account.";
+const UPSTREAM_REJECTED: &str = "The request was rejected before or by the LLM provider.";
+const WORKER_UNAVAILABLE: &str = "The worker running the LLM job could not start or be reached.";
+const WORKER_LOST: &str = "The worker running the LLM job disconnected before finishing.";
+const REPORT_VERSION_UNSUPPORTED: &str = "The worker returned an unsupported review report format.";
+const CHECKOUT_FAILED: &str =
+    "Checking out the pull request repository failed before the LLM call.";
 const PROVIDER_REJECTED: &str = "The LLM provider rejected the request or could not answer it.";
 const ANSWER_FORMAT: &str = "The LLM answer was not in the expected format.";
 const TIMED_OUT: &str = "The LLM call took too long and was stopped.";
@@ -51,6 +60,12 @@ pub enum SettingsApiError {
     /// Invalid or rejected personal key.
     #[error("invalid manual provider configuration")]
     InvalidSub2ApiKey,
+    /// No active provider credential is linked for the payer.
+    #[error("no active LLM provider is linked")]
+    CredentialNotLinked,
+    /// Another on-demand LLM test is already running for this payer.
+    #[error("an LLM test is already running for this account")]
+    TestInProgress,
     /// The deployment has no credentials administration connection.
     #[error("the Codex gateway is not configured")]
     GatewayNotConfigured,
@@ -89,6 +104,7 @@ pub enum SettingsApiError {
 impl ApiErrorSource for SettingsApiError {
     fn code(&self) -> ApiErrorCode {
         match self {
+            Self::CredentialNotLinked | Self::TestInProgress => ApiErrorCode::Conflict,
             Self::Gateway(crate::gateway::client::Error::Http(e))
                 if e.status() == Some(StatusCode::CONFLICT) =>
             {
@@ -110,6 +126,12 @@ impl ApiErrorSource for SettingsApiError {
 
     fn public_message(&self) -> Cow<'static, str> {
         match self {
+            Self::CredentialNotLinked => Cow::Borrowed(
+                "Link your Codex account or configure a manual provider before testing.",
+            ),
+            Self::TestInProgress => {
+                Cow::Borrowed("An LLM test is already running for your account.")
+            }
             Self::Gateway(crate::gateway::client::Error::Http(e))
                 if e.status() == Some(StatusCode::CONFLICT) =>
             {
@@ -405,28 +427,70 @@ async fn installations(state: &AppState, session: &Session) -> Option<Vec<AppIns
 }
 
 /// The newest LLM fact: the last call, or a credential reported unusable after it (threat model T13); a failure
-/// carries the plain sentence of its typed cause, never the provider's text.
+/// carries only an allowlisted typed diagnostic or fixed plain sentence, never raw provider text.
 pub(super) fn llm_status(
     last_call: Option<LastCall>,
     unusable_since: Option<Timestamp>,
 ) -> Option<LlmCallOutcome> {
-    let not_working = |at, message: &str| LlmCallOutcome {
+    let not_working = |at, message: String, diagnostic: Option<LlmCallDiagnostic>| LlmCallOutcome {
         at,
         status: LlmCallStatus::NotWorking {
-            message: message.to_owned(),
+            message,
+            diagnostic,
         },
     };
     match (last_call, unusable_since) {
         (Some(call), Some(since)) if call.outcome.at <= since => {
-            Some(not_working(since, SIGN_IN_NEEDED))
+            Some(not_working(since, SIGN_IN_NEEDED.to_owned(), None))
         }
-        (None, Some(since)) => Some(not_working(since, SIGN_IN_NEEDED)),
+        (None, Some(since)) => Some(not_working(since, SIGN_IN_NEEDED.to_owned(), None)),
         (None, None) => None,
         (Some(LastCall { outcome, failure }), _) => Some(match outcome.status {
             LlmCallStatus::Working => outcome,
-            LlmCallStatus::NotWorking { .. } => not_working(outcome.at, plain_failure(failure)),
+            LlmCallStatus::NotWorking { diagnostic, .. } => {
+                match diagnostic.filter(LlmCallDiagnostic::is_valid) {
+                    Some(diagnostic) => {
+                        not_working(outcome.at, diagnostic.plain_message(), Some(diagnostic))
+                    }
+                    None => not_working(
+                        outcome.at,
+                        plain_failure(failure).to_owned(),
+                        failure_diagnostic(failure),
+                    ),
+                }
+            }
         }),
     }
+}
+
+fn failure_diagnostic(failure: Option<CallFailure>) -> Option<LlmCallDiagnostic> {
+    let code = match failure? {
+        CallFailure::UsageLimited => LlmErrorCode::QuotaExceeded,
+        CallFailure::Failed(JobFailureKind::ModelUnavailable) => LlmErrorCode::ModelUnavailable,
+        CallFailure::Failed(
+            JobFailureKind::CredentialUnusable
+            | JobFailureKind::CredentialMissing
+            | JobFailureKind::CredentialRelink,
+        ) => LlmErrorCode::AuthFailed,
+        CallFailure::Failed(JobFailureKind::Timeout) => LlmErrorCode::Timeout,
+        CallFailure::Failed(JobFailureKind::UpstreamRejected) => LlmErrorCode::InvalidRequest,
+        CallFailure::Failed(JobFailureKind::InvalidJsonSchema) => LlmErrorCode::InvalidJsonSchema,
+        CallFailure::Failed(JobFailureKind::OutputNotJson) => LlmErrorCode::OutputNotJson,
+        CallFailure::Failed(JobFailureKind::AskCompactionUnconfirmed) => {
+            LlmErrorCode::AskCompactionUnconfirmed
+        }
+        CallFailure::Failed(JobFailureKind::WorkerUnavailable | JobFailureKind::WorkerLost) => {
+            LlmErrorCode::WorkerUnavailable
+        }
+        CallFailure::Failed(JobFailureKind::Configuration) => LlmErrorCode::Configuration,
+        CallFailure::Failed(
+            JobFailureKind::ProviderFailed
+            | JobFailureKind::ReportVersionUnsupported
+            | JobFailureKind::CheckoutFailed
+            | JobFailureKind::Internal,
+        ) => return None,
+    };
+    Some(LlmCallDiagnostic::of(code))
 }
 
 /// The plain sentence for a failed call's typed cause (also the analysis's failed state, `pipeline`).
@@ -440,6 +504,12 @@ pub(crate) fn plain_failure(failure: Option<CallFailure>) -> &'static str {
             JobFailureKind::Configuration => {
                 "The server configuration prevented the job from running. Ask the administrator."
             }
+            JobFailureKind::ModelUnavailable => MODEL_UNAVAILABLE,
+            JobFailureKind::UpstreamRejected => UPSTREAM_REJECTED,
+            JobFailureKind::WorkerUnavailable => WORKER_UNAVAILABLE,
+            JobFailureKind::WorkerLost => WORKER_LOST,
+            JobFailureKind::ReportVersionUnsupported => REPORT_VERSION_UNSUPPORTED,
+            JobFailureKind::CheckoutFailed => CHECKOUT_FAILED,
             JobFailureKind::ProviderFailed => PROVIDER_REJECTED,
             JobFailureKind::OutputNotJson => ANSWER_FORMAT,
             JobFailureKind::Timeout => TIMED_OUT,
@@ -447,13 +517,7 @@ pub(crate) fn plain_failure(failure: Option<CallFailure>) -> &'static str {
             JobFailureKind::AskCompactionUnconfirmed => {
                 "The answer was discarded because the required context shortening was not confirmed."
             }
-            JobFailureKind::WorkerUnavailable
-            | JobFailureKind::WorkerLost
-            | JobFailureKind::ModelUnavailable
-            | JobFailureKind::UpstreamRejected
-            | JobFailureKind::ReportVersionUnsupported
-            | JobFailureKind::CheckoutFailed
-            | JobFailureKind::Internal => OTHER_FAILURE,
+            JobFailureKind::Internal => OTHER_FAILURE,
         },
         None => OTHER_FAILURE,
     }
@@ -849,6 +913,7 @@ pub(super) mod tests {
                 at: Timestamp::now(),
                 status: LlmCallStatus::NotWorking {
                     message: raw.to_owned(),
+                    diagnostic: None,
                 },
             }),
         };
@@ -1351,6 +1416,34 @@ pub(super) mod tests {
         let (_, read) = h.get(GET_SETTINGS.path).await;
         assert_eq!(read["llm_selection"], saved);
         assert!(logs.text().contains("payer LLM selection changed"));
+    }
+
+    #[tokio::test]
+    async fn payer_model_choice_accepts_and_persists_gpt_6_3_astra() {
+        let h = harness().await;
+        let (_, initial) = h.get(GET_SETTINGS.path).await;
+        assert_eq!(initial["llm_selection"]["current"]["model"], "gpt-6.1-sol");
+        assert!(
+            initial["llm_selection"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "gpt-6.3-astra" && m["label"] == "Astra 6.3")
+        );
+        let choice = json!({"model":"gpt-6.3-astra","reasoning_effort":"medium"});
+        let (status, saved) = h
+            .send(
+                "PUT",
+                "/api/v1/settings/llm",
+                Some(&h.cookie),
+                true,
+                Some(choice.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["current"], choice);
+        let (_, read) = h.get(GET_SETTINGS.path).await;
+        assert_eq!(read["llm_selection"]["current"], choice);
     }
 
     #[tokio::test]

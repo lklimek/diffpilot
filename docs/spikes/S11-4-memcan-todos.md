@@ -56,7 +56,7 @@ TODOs are per project string; MemCan has no user concept and no "list projects" 
 | M9 | `created_at` | age (no `updated_at`; do not claim "last updated") |
 | M10 | `completed_at` | always null for open |
 
-Link: `<SR_MEMCAN_UI_URL>/tasks/<uuid>` where the UI base is `http://agentic.lan:8190/ui` (`/ui/tasks/<uuid>` exists in `memcan-server/src/ui/mod.rs`; UI needs its own login, so the link works only for users signed into MemCan UI). Note: `SR_MEMCAN_UI_URL` must INCLUDE `/ui` (plan §G says `+ /tasks/<uuid>`; define it as the `.../ui` base) and differs from `SR_MEMCAN_URL` (MCP endpoint, not user-facing).
+Link: `<SR_MEMCAN_UI_URL>/tasks/<uuid>` where the UI base is `http://memcan.example.test:8190/ui` (`/ui/tasks/<uuid>` exists in `memcan-server/src/ui/mod.rs`; UI needs its own login, so the link works only for users signed into MemCan UI). Note: `SR_MEMCAN_UI_URL` must INCLUDE `/ui` (plan §G says `+ /tasks/<uuid>`; define it as the `.../ui` base) and differs from `SR_MEMCAN_URL` (MCP endpoint, not user-facing).
 
 ## 7. Failure modes
 
@@ -80,4 +80,4 @@ Link: `<SR_MEMCAN_UI_URL>/tasks/<uuid>` where the UI base is `http://agentic.lan
 
 ## 9. Not verified
 
-Real-size page (only 2 TODOs exist for the project; sizes extrapolated), behaviour on a >100-TODO project, behaviour on a token error (read from source only), whether `SR_MEMCAN_UI_URL` host `agentic.lan:8190` is reachable from the server container, rmcp handling of an exactly-256 KiB answer. No TODO or memory was created or changed.
+Real-size page (only 2 TODOs exist for the project; sizes extrapolated), behaviour on a >100-TODO project, behaviour on a token error (read from source only), whether `SR_MEMCAN_UI_URL` host `memcan.example.test:8190` is reachable from the server container, rmcp handling of an exactly-256 KiB answer. No TODO or memory was created or changed.

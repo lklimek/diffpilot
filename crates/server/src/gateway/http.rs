@@ -96,6 +96,7 @@ pub(super) fn admin_router(gateway: Arc<Gateway>) -> Router {
             "/admin/credentials/{user}/sub2api",
             put(super::sub2api::connect),
         )
+        .route("/admin/credentials/{user}/test", post(test_llm))
         .route("/admin/credentials/{user}/usage", get(usage))
         .route("/admin/credentials/{user}/limits", get(limits))
         .route_layer(middleware::from_fn_with_state(
@@ -195,6 +196,15 @@ async fn link_status(
     Path(user): Path<String>,
 ) -> Result<Response, Error> {
     Ok(Json(g.status_view(&UserId(user), true).await?).into_response())
+}
+
+async fn test_llm(
+    State(g): State<Arc<Gateway>>,
+    Path(user): Path<String>,
+    body: Result<Json<contracts::gateway::TestLlmRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Error> {
+    let Json(command) = body.map_err(|_| Error::Body)?;
+    Ok(Json(g.test_llm(&UserId(user), &command).await?).into_response())
 }
 
 async fn unlink(

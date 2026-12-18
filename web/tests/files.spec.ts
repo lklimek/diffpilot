@@ -84,6 +84,28 @@ test("one ◆ per LLM remark in the gutter, and none on lines without one", asyn
   await expect(inspector(page).getByRole("button", { name: "← Back to hunk" })).toBeVisible();
 });
 
+test("clicking the empty space after a changed line keeps the file at the same scroll position", async ({
+  page,
+}) => {
+  await openFiles(page, link("src/rpc/client.rs"));
+  const column = page.locator("[data-scroll-column]");
+  const row = column.locator('[data-line="140"][data-side="head"]');
+  await expect(row).toBeVisible();
+  await page.waitForLoadState("networkidle");
+  const { x, y, top } = await row.evaluate((line) => {
+    const column = line.closest<HTMLElement>("[data-scroll-column]")!;
+    const bounds = column.getBoundingClientRect();
+    column.scrollTop += line.getBoundingClientRect().top - bounds.top - 10;
+    const row = line.getBoundingClientRect();
+    return { x: bounds.right - 28, y: row.top + row.height / 2, top: column.scrollTop };
+  });
+  expect(top).toBeGreaterThan(0);
+  await page.mouse.click(x, y);
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  expect(await column.evaluate((el) => el.scrollTop)).toBe(top);
+  await expect(inspectorTitle(page)).toHaveText("src/rpc/client.rs");
+});
+
 test("a hunk click lists its flows and steps; Details narrows; Esc goes back", async ({ page }) => {
   await openFiles(page, link("src/rpc/client.rs"));
   await page.locator('[data-line="104"] code').click();

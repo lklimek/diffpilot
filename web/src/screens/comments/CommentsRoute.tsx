@@ -1,8 +1,4 @@
-import {
-  useAssessmentSettings,
-  useSetAssessmentSettings,
-  useAssessmentComparison,
-} from "../../api/assessment-settings";
+import { useAssessmentSettings, useAssessmentComparison } from "../../api/assessment-settings";
 import { AssessmentControls } from "../../components/comments/AssessmentControls";
 import { AssessmentComparisonPanel } from "../../components/comments/AssessmentComparisonReport";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
@@ -199,7 +195,6 @@ function CommentsPage({
     button.focus();
   };
   const assessmentSettings = useAssessmentSettings(scope);
-  const saveAssessment = useSetAssessmentSettings(scope);
   const [showComparison, setShowComparison] = useState(false);
   const comparison = useAssessmentComparison(pr, showComparison, scope);
   const now = new Date(useNow());
@@ -417,18 +412,7 @@ function CommentsPage({
         {watch.isError && <StatusMessage kind="error">{errorText(watch.error)}</StatusMessage>}
         {o && (
           <>
-            {assessmentSettings.data && (
-              <AssessmentControls
-                settings={assessmentSettings.data}
-                now={now}
-                prKey={`${pr.repo.owner}/${pr.repo.name}#${pr.number}`}
-                busy={saveAssessment.isPending}
-                error={saveAssessment.isError ? errorText(saveAssessment.error) : undefined}
-                onSave={(config) =>
-                  saveAssessment.mutate({ config, revision: assessmentSettings.data!.revision })
-                }
-              />
-            )}
+            {assessmentSettings.data && <AssessmentControls settings={assessmentSettings.data} />}
             {assessmentSettings.isError && (
               <StatusMessage kind="error">{errorText(assessmentSettings.error)}</StatusMessage>
             )}

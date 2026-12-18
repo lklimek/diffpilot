@@ -22,15 +22,17 @@ docker run --name "$name" --network none --read-only --cap-drop ALL --security-o
     ! command -v cargo
     ! command -v rustc
     ! command -v github-mcp-server
-    codex --version
+    codex --version | grep -Fq "0.179.0"
     sr-check format >/dev/null
     git config --system --get-all safe.directory | rg "^\*$"
     python3 /etc/codex/claudius/scripts/validate_report.py /etc/codex/claudius/tests/fixtures/reports/v4-comment-assessments-host.json
     test -r /etc/codex/skills/report-format/references/comment-assessments.md
     test -r /etc/codex/skills/severity/SKILL.md
-    # Codex checks for bubblewrap when starting with sandboxing enabled (CS2).
+    # Codex validates system config and checks for bubblewrap when starting with sandboxing enabled (CS2).
     export CODEX_HOME=/tmp/codex
     mkdir "$CODEX_HOME"
+    codex app-server --strict-config --print-startup-config -c project_doc_max_bytes=0 \
+        -c skills.include_instructions=false -c features.hooks=false >/dev/null
     if ! logs=$(RUST_LOG=codex_app_server=error codex app-server -c "sandbox_mode=\"read-only\"" \
         --listen stdio:// </dev/null 2>&1) || printf "%s\n" "$logs" | grep -Fq "Codex could not find bubblewrap on PATH"; then
         printf "%s\n" "$logs" >&2
@@ -76,5 +78,23 @@ docker exec "$name" /bin/sh -ec '
     rg -q fake-B /run/dp/config.toml
     ! rg -q fake-A /run/dp/config.toml
     ! find /work -type f -exec grep -l fake-B {} + | rg .
+    mkdir -p /tmp/strict-cs1
+    ln -sf /run/dp/config.toml /tmp/strict-cs1/config.toml
+    CODEX_HOME=/tmp/strict-cs1 codex app-server --strict-config --print-startup-config \
+        -c project_doc_max_bytes=0 -c skills.include_instructions=false -c features.hooks=false >/dev/null
     echo "IM3 job reset, runtime token rotation and persistent thread state PASS"
+'
+docker exec "$name" python3 /usr/local/bin/worker-config.py cs2
+docker exec "$name" /bin/sh -ec '
+    rg -Fq "sandbox_mode = \"read-only\"" /run/dp/config.toml
+    rg -Fq "shell_tool = false" /run/dp/config.toml
+    if rg -q mcp_servers /run/dp/config.toml; then
+        echo "unexpected mcp_servers stanza in CS2 config" >&2
+        exit 1
+    fi
+    mkdir -p /tmp/strict-cs2
+    ln -sf /run/dp/config.toml /tmp/strict-cs2/config.toml
+    CODEX_HOME=/tmp/strict-cs2 codex app-server --strict-config --print-startup-config \
+        -c project_doc_max_bytes=0 -c skills.include_instructions=false -c features.hooks=false >/dev/null
+    echo "IM3 cs2 strict config preset PASS"
 '

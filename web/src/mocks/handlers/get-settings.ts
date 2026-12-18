@@ -1,3 +1,4 @@
+import { mockTestedLlmStatus } from "./assessment-settings";
 import { savedJobSlots, savedSelection, resetSelection } from "./set-llm";
 import { resetControlledOwners, savedControlledOwners } from "./set-controlled-owners";
 import { HttpResponse } from "msw";
@@ -37,6 +38,7 @@ export const getSettings = route("getSettings", () => {
     }),
     llm_selection: savedSelection ?? settings.llm_selection,
     llm_job_slots: savedJobSlots ?? settings.llm_job_slots ?? 1,
+    llm_status: mockTestedLlmStatus() !== undefined ? mockTestedLlmStatus()! : settings.llm_status,
     language: language ?? settings.language,
     controlled_owners: savedControlledOwners() ??
       settings.controlled_owners ?? { owners: [], changed_by: null, changed_at: null },

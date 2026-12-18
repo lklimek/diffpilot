@@ -19,6 +19,10 @@ export function NotificationChannels({
   const settings = useNotificationSettings(scope);
   const { save, remove, test } = useChannelActions(scope);
   const [tested, setTested] = useState<{ kind: ChannelKind; result: ChannelTestResult } | null>(null);
+  const [removed, setRemoved] = useState<Record<ChannelKind, number>>({ ntfy: 0, webhook: 0 });
+  const [syncedUrl, setSyncedUrl] = useState<
+    Partial<Record<ChannelKind, { seq: number; submitted: string; stored: string }>>
+  >({});
   // The latest action: only its outcome is shown.
   const [acting, setActing] = useState<{ kind: ChannelKind; action: "save" | "remove" | "test" } | null>(
     null,
@@ -41,7 +45,7 @@ export function NotificationChannels({
         const error = failure(kind);
         return (
           <NotificationChannelCard
-            key={`${kind}:${channel?.url ?? ""}:${channel?.secret_last4 ?? ""}`}
+            key={`${kind}:${channel?.url ?? ""}:${channel?.secret_last4 ?? ""}:${removed[kind]}`}
             kind={kind}
             onDirtyChange={kind === "ntfy" ? ntfyDirty : webhookDirty}
             channel={channel}
@@ -49,14 +53,37 @@ export function NotificationChannels({
             error={error ? errorText(error) : null}
             secretRequired={error instanceof ApiError && error.code === "secret_required"}
             testResult={tested?.kind === kind ? tested.result : null}
+            syncedUrl={syncedUrl[kind]}
             now={now}
             onSave={(body) => {
               setActing({ kind, action: "save" });
-              save.mutate({ kind, body });
+              save.mutate(
+                { kind, body },
+                {
+                  onSuccess: (saved) => {
+                    if (saved.url !== body.url) {
+                      setSyncedUrl((current) => ({
+                        ...current,
+                        [kind]: {
+                          seq: (current[kind]?.seq ?? 0) + 1,
+                          submitted: body.url,
+                          stored: saved.url,
+                        },
+                      }));
+                    }
+                    if (!saved.url.trim()) setTested((current) => (current?.kind === kind ? null : current));
+                  },
+                },
+              );
             }}
             onRemove={() => {
               setActing({ kind, action: "remove" });
-              remove.mutate(kind);
+              remove.mutate(kind, {
+                onSuccess: () => {
+                  setRemoved((current) => ({ ...current, [kind]: current[kind] + 1 }));
+                  setTested((current) => (current?.kind === kind ? null : current));
+                },
+              });
             }}
             onTest={() => {
               setActing({ kind, action: "test" });

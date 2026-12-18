@@ -14,12 +14,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use axum::Router;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{ConnectInfo, DefaultBodyLimit};
 use axum::http::StatusCode;
 use axum::middleware::from_fn;
 use axum::routing::post;
+use axum::{Extension, Router};
 use contracts::common::RepoRef;
 use contracts::routes::GITHUB_WEBHOOK;
 use contracts::time::Timestamp;
@@ -274,7 +274,7 @@ pub async fn serve(
             biased;
             _ = stop(&mut stopped) => break,
             _ = connections.join_next(), if !connections.is_empty() => {}
-            (stream, _) = axum::serve::Listener::accept(&mut listener) => {
+            (stream, peer) = axum::serve::Listener::accept(&mut listener) => {
                 let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
                     metrics.refuse_connection();
                     if let Some(count) = refused.record() {
@@ -282,7 +282,7 @@ pub async fn serve(
                     }
                     continue;
                 };
-                let service = TowerToHyperService::new(app.clone());
+                let service = TowerToHyperService::new(app.clone().layer(Extension(ConnectInfo(peer))));
                 let connection = http.serve_connection(TokioIo::new(stream), service);
                 let mut stopped = stopped.clone();
                 connections.spawn(async move {

@@ -24,28 +24,38 @@ use db::repo::review_loop::{ItemRecord, NewPass, PassRecord};
 use futures::StreamExt;
 use serde_json::json;
 
+#[cfg(test)]
 const HOST_VERSION: &str = "13.7.0/71096d7/4.2/brief3";
 
-pub(super) async fn admit(
+struct PreparedPass {
+    tenant: String,
+    user: UserId,
+    pr: PrSummary,
+    id: PassId,
+    input: AssessmentInput,
+    model: ModelChoice,
+    frozen: Frozen,
+    #[cfg(test)]
+    has_api_comments: bool,
+}
+
+async fn prepare(
     state: &AppState,
     review: &NewPass,
     native: &VerifyCommentsInput,
     items: &[ItemRecord],
     snapshot: Option<&Snapshot>,
     language: LlmLanguage,
-    continued: bool,
-) -> Result<super::PassQueued, AssessError> {
+) -> Result<Option<PreparedPass>, AssessError> {
     let user = UserId(review.user_id.clone().ok_or(db::error::DbError::NotFound)?);
     let record = state.db.pull_requests().get(review.pull_request_id).await?;
     if record.pr.head_sha != review.head {
         return Err(AssessError::HeadMoved);
     }
-    let (tenant, pr) = (record.tenant_id, &record.pr);
-    let now = Timestamp::now();
-    let config = state.db.assessments().config(&user).await?;
+    let (tenant, pr) = (record.tenant_id, record.pr);
     let mut data = snapshot
         .and_then(|s| s.pr_data.clone())
-        .unwrap_or_else(|| fallback(pr, items));
+        .unwrap_or_else(|| fallback(&pr, items));
     data.manifest.head = pr.head_sha.0.clone();
     data.manifest.base_sha = pr.base_sha.0.clone();
     data.scope.threads.retain(|thread| {
@@ -76,6 +86,7 @@ pub(super) async fn admit(
         number: pr.number,
     };
     let comments_path = crate::review_loop::notify::comments_path(&pr_ref);
+    #[cfg(test)]
     let mut has_api_comments = false;
     for sent in &review.sent {
         let Some(item) = items
@@ -99,10 +110,13 @@ pub(super) async fn admit(
             "body": item.body,
             "agentItemId": item.id,
         }));
-        has_api_comments = true;
+        #[cfg(test)]
+        {
+            has_api_comments = true;
+        }
     }
     if data.scope.threads.is_empty() && data.scope.sources.is_empty() {
-        return Ok(super::PassQueued::Skipped);
+        return Ok(None);
     }
     if let Ok(mirror) =
         crate::github::mirror::ensure_commits(&state.config, &pr.repo, &[&pr.base_sha]).await
@@ -134,7 +148,7 @@ pub(super) async fn admit(
         purpose_fingerprint: None,
     };
     frozen
-        .ids(state, review.pull_request_id, pr, snapshot)
+        .ids(state, review.pull_request_id, &pr, snapshot)
         .await?;
     let id = PassId::new_random();
     let hash = frozen.write(state, id).await?;
@@ -155,85 +169,83 @@ pub(super) async fn admit(
         snapshot_ref: frozen::reference(id),
         model: model.clone(),
     };
-    let methods = if config.paired(&input.pr, now) {
-        vec![config.primary_method, config.primary_method.other()]
-    } else {
-        vec![config.primary_method]
-    };
-    let mut jobs = Vec::new();
-    for method in methods {
-        jobs.push(MethodJob {
-            version: match method {
-                AssessmentMethod::ClaudiusHost if has_api_comments => format!("{HOST_VERSION}/api1"),
-                AssessmentMethod::ClaudiusHost => HOST_VERSION.into(),
-                AssessmentMethod::PromptV4 => VERIFY_PROMPT_VERSION.to_string(),
-            },
-            spec: JobSpec {
-                job_id: JobId::new_random(),
-                attempt: 0,
-                kind: JobKind::VerifyComments,
-                target: JobTarget::PullRequestComments(PullRequestCommentsTarget {
-                    pull_request_id: review.pull_request_id,
-                    pass_id: id,
-                    repo: RepoCheckout {
-                        clone_url: crate::github::oauth::endpoint(
-                            &state.config.github.clone_url,
-                            &format!("{}/{}.git", pr.repo.owner, pr.repo.name),
-                        )
-                        .to_string(),
-                        base_sha: pr.base_sha.clone(),
-                        head_sha: pr.head_sha.clone(),
-                    },
-                }),
-                prompt: match method {
-                    AssessmentMethod::ClaudiusHost => {
-                        let mut prompt = prompt::render_host(language)?;
-                        if has_api_comments {
-                            prompt.push_str("\nLocal rows in comments.json carrying agentItemId are agent submissions, not GitHub statements. Assess each as one pr_comment with its exact CMT ID from ids.json, supplied URL and a verbatim distinct quote. Never infer recorded decisions from these rows.\n");
-                        }
-                        prompt
-                    }
-                    AssessmentMethod::PromptV4 => prompt::render(native, pr, language)?,
-                },
-                output_schema: match method {
-                    AssessmentMethod::ClaudiusHost => json!({}),
-                    AssessmentMethod::PromptV4 => agent::output_schema(JobKind::VerifyComments)?,
-                },
-                assessment: Some(AssessmentRunRef {
-                    pass_id: id,
-                    method,
-                }),
-                pr_data: Some(frozen.data.clone()),
-                model: model.clone(),
-                limits: JobLimits::default(),
-                payer: user.clone(),
-                session: None,
-                working_session: None,
-                context_pack: None,
-                flow_file: None,
-                skills: if method == AssessmentMethod::ClaudiusHost {
-                    vec!["check-pr-comments".into()]
-                } else {
-                    vec![]
-                },
-                access: Default::default(),
-            },
-        });
-    }
-    let request = NewAssessmentPass {
+    Ok(Some(PreparedPass {
+        tenant,
+        user,
+        pr,
         id,
-        request_key: id.to_string(),
         input,
+        model,
+        frozen,
+        #[cfg(test)]
+        has_api_comments,
+    }))
+}
+
+pub(super) async fn admit(
+    state: &AppState,
+    review: &NewPass,
+    native: &VerifyCommentsInput,
+    items: &[ItemRecord],
+    snapshot: Option<&Snapshot>,
+    language: LlmLanguage,
+    continued: bool,
+) -> Result<super::PassQueued, AssessError> {
+    let Some(prepared) = prepare(state, review, native, items, snapshot, language).await? else {
+        return Ok(super::PassQueued::Skipped);
+    };
+    let now = Timestamp::now();
+    let jobs = vec![MethodJob {
+        version: VERIFY_PROMPT_VERSION.to_string(),
+        spec: JobSpec {
+            job_id: JobId::new_random(),
+            attempt: 0,
+            kind: JobKind::VerifyComments,
+            target: JobTarget::PullRequestComments(PullRequestCommentsTarget {
+                pull_request_id: review.pull_request_id,
+                pass_id: prepared.id,
+                repo: RepoCheckout {
+                    clone_url: crate::github::oauth::endpoint(
+                        &state.config.github.clone_url,
+                        &format!("{}/{}.git", prepared.pr.repo.owner, prepared.pr.repo.name),
+                    )
+                    .to_string(),
+                    base_sha: prepared.pr.base_sha.clone(),
+                    head_sha: prepared.pr.head_sha.clone(),
+                },
+            }),
+            prompt: prompt::render(native, &prepared.pr, language)?,
+            output_schema: agent::output_schema(JobKind::VerifyComments)?,
+            assessment: Some(AssessmentRunRef {
+                pass_id: prepared.id,
+                method: AssessmentMethod::PromptV4,
+            }),
+            pr_data: Some(prepared.frozen.data.clone()),
+            model: prepared.model.clone(),
+            limits: JobLimits::default(),
+            payer: prepared.user.clone(),
+            session: None,
+            working_session: None,
+            context_pack: None,
+            flow_file: None,
+            skills: vec![],
+            access: Default::default(),
+        },
+    }];
+    let request = NewAssessmentPass {
+        id: prepared.id,
+        request_key: prepared.id.to_string(),
+        input: prepared.input,
         jobs,
     };
     let assessments = state.db.assessments();
     let result = if continued {
         assessments
-            .continue_review(&tenant, &user, &request, review, now)
+            .continue_review(&prepared.tenant, &prepared.user, &request, review, now)
             .await
     } else {
         assessments
-            .admit_review(&tenant, &user, &request, review, now)
+            .admit_review(&prepared.tenant, &prepared.user, &request, review, now)
             .await
     };
     match result {
@@ -242,7 +254,8 @@ pub(super) async fn admit(
             Ok(super::PassQueued::Queued)
         }
         Err(error) => {
-            tokio::fs::remove_file(state.config.data_dir.join(frozen::reference(id))).await?;
+            tokio::fs::remove_file(state.config.data_dir.join(frozen::reference(prepared.id)))
+                .await?;
             match error {
                 AssessmentError::Admission(AssessmentAdmissionFailure::AssessmentDailyLimit {
                     ..
@@ -262,6 +275,125 @@ pub(super) async fn admit(
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) struct LegacyAdmit<'a> {
+    pub(super) review: &'a NewPass,
+    pub(super) native: &'a VerifyCommentsInput,
+    pub(super) items: &'a [ItemRecord],
+    pub(super) snapshot: Option<&'a Snapshot>,
+    pub(super) language: LlmLanguage,
+    pub(super) config: &'a AssessmentConfig,
+    pub(super) paired: bool,
+}
+
+#[cfg(test)]
+pub(super) async fn admit_legacy_for_test(
+    state: &AppState,
+    seed: LegacyAdmit<'_>,
+) -> Result<super::PassQueued, AssessError> {
+    let LegacyAdmit {
+        review,
+        native,
+        items,
+        snapshot,
+        language,
+        config,
+        paired,
+    } = seed;
+    let Some(prepared) = prepare(state, review, native, items, snapshot, language).await? else {
+        return Ok(super::PassQueued::Skipped);
+    };
+    let now = Timestamp::now();
+    let methods = if paired {
+        vec![config.primary_method, config.primary_method.other()]
+    } else {
+        vec![config.primary_method]
+    };
+    let mut jobs = Vec::new();
+    for method in methods {
+        jobs.push(MethodJob {
+            version: match method {
+                AssessmentMethod::ClaudiusHost if prepared.has_api_comments => {
+                    format!("{HOST_VERSION}/api1")
+                }
+                AssessmentMethod::ClaudiusHost => HOST_VERSION.into(),
+                AssessmentMethod::PromptV4 => VERIFY_PROMPT_VERSION.to_string(),
+            },
+            spec: JobSpec {
+                job_id: JobId::new_random(),
+                attempt: 0,
+                kind: JobKind::VerifyComments,
+                target: JobTarget::PullRequestComments(PullRequestCommentsTarget {
+                    pull_request_id: review.pull_request_id,
+                    pass_id: prepared.id,
+                    repo: RepoCheckout {
+                        clone_url: crate::github::oauth::endpoint(
+                            &state.config.github.clone_url,
+                            &format!("{}/{}.git", prepared.pr.repo.owner, prepared.pr.repo.name),
+                        )
+                        .to_string(),
+                        base_sha: prepared.pr.base_sha.clone(),
+                        head_sha: prepared.pr.head_sha.clone(),
+                    },
+                }),
+                prompt: match method {
+                    AssessmentMethod::ClaudiusHost => {
+                        let mut prompt = prompt::render_host(language)?;
+                        if prepared.has_api_comments {
+                            prompt.push_str("\nLocal rows in comments.json carrying agentItemId are agent submissions, not GitHub statements. Assess each as one pr_comment with its exact CMT ID from ids.json, supplied URL and a verbatim distinct quote. Never infer recorded decisions from these rows.\n");
+                        }
+                        prompt
+                    }
+                    AssessmentMethod::PromptV4 => prompt::render(native, &prepared.pr, language)?,
+                },
+                output_schema: match method {
+                    AssessmentMethod::ClaudiusHost => json!({}),
+                    AssessmentMethod::PromptV4 => agent::output_schema(JobKind::VerifyComments)?,
+                },
+                assessment: Some(AssessmentRunRef {
+                    pass_id: prepared.id,
+                    method,
+                }),
+                pr_data: Some(prepared.frozen.data.clone()),
+                model: prepared.model.clone(),
+                limits: JobLimits::default(),
+                payer: prepared.user.clone(),
+                session: None,
+                working_session: None,
+                context_pack: None,
+                flow_file: None,
+                skills: if method == AssessmentMethod::ClaudiusHost {
+                    vec!["check-pr-comments".into()]
+                } else {
+                    vec![]
+                },
+                access: Default::default(),
+            },
+        });
+    }
+    let request = NewAssessmentPass {
+        id: prepared.id,
+        request_key: prepared.id.to_string(),
+        input: prepared.input,
+        jobs,
+    };
+    let pass = db::repo::assessments::testing::seed_legacy_pass(
+        &state.db,
+        db::repo::assessments::testing::LegacyPassSeed {
+            tenant: &prepared.tenant,
+            user: &prepared.user,
+            config,
+            paired,
+            request: &request,
+            review: Some(review),
+            now,
+        },
+    )
+    .await?;
+    super::follow(state, pass.id, None);
+    Ok(super::PassQueued::Queued)
 }
 
 fn fallback(pr: &PrSummary, items: &[ItemRecord]) -> PrData {
@@ -339,7 +471,7 @@ pub(super) async fn run(
             let mut events = state.executor.events(&JobHandle { job_id: run.job_id });
             let result = loop {
                 match events.next().await.transpose()? {
-                    Some(JobUpdate::Finished { result, .. }) => break result,
+                    Some(JobUpdate::Finished { result, .. }) => break *result,
                     Some(_) => continue,
                     None => return Err(AssessError::NoResult),
                 }

@@ -203,6 +203,27 @@ pub(crate) async fn request_pass_for_head(
     request(state, pr, reason, None, Some(user), Some(head)).await
 }
 
+#[cfg(test)]
+pub(crate) async fn request_legacy_for_test(
+    state: &AppState,
+    pr: i64,
+    reason: PassReason,
+    by: &str,
+    config: &contracts::assessment::AssessmentConfig,
+    paired: bool,
+) -> Result<PassQueued, AssessError> {
+    request_with_legacy(
+        state,
+        pr,
+        reason,
+        None,
+        Some(by),
+        None,
+        Some((config, paired)),
+    )
+    .await
+}
+
 /// A continuation skips spacing, preserves the interrupted batch across questions and still counts toward the cap.
 async fn request(
     state: &AppState,
@@ -211,6 +232,44 @@ async fn request(
     continuation: Option<&PassRecord>,
     by: Option<&str>,
     expected: Option<&CommitSha>,
+) -> Result<PassQueued, AssessError> {
+    request_with_legacy(state, pr, reason, continuation, by, expected, None).await
+}
+
+#[cfg(not(test))]
+async fn request_with_legacy(
+    state: &AppState,
+    pr: i64,
+    reason: PassReason,
+    continuation: Option<&PassRecord>,
+    by: Option<&str>,
+    expected: Option<&CommitSha>,
+    _legacy: Option<()>,
+) -> Result<PassQueued, AssessError> {
+    request_impl(state, pr, reason, continuation, by, expected).await
+}
+
+#[cfg(test)]
+async fn request_with_legacy(
+    state: &AppState,
+    pr: i64,
+    reason: PassReason,
+    continuation: Option<&PassRecord>,
+    by: Option<&str>,
+    expected: Option<&CommitSha>,
+    legacy: Option<(&contracts::assessment::AssessmentConfig, bool)>,
+) -> Result<PassQueued, AssessError> {
+    request_impl(state, pr, reason, continuation, by, expected, legacy).await
+}
+
+async fn request_impl(
+    state: &AppState,
+    pr: i64,
+    reason: PassReason,
+    continuation: Option<&PassRecord>,
+    by: Option<&str>,
+    expected: Option<&CommitSha>,
+    #[cfg(test)] legacy: Option<(&contracts::assessment::AssessmentConfig, bool)>,
 ) -> Result<PassQueued, AssessError> {
     let db = &state.db;
     if let PassReason::AssessAgain(item) = reason {
@@ -442,6 +501,22 @@ async fn request(
         question: question.as_ref().map(|question| question.question.id),
     };
     if reason != PassReason::Ask {
+        #[cfg(test)]
+        if let Some((config, paired)) = legacy {
+            return paired::admit_legacy_for_test(
+                state,
+                paired::LegacyAdmit {
+                    review: &pass,
+                    native: &input,
+                    items: &items,
+                    snapshot: snapshot.as_ref(),
+                    language,
+                    config,
+                    paired,
+                },
+            )
+            .await;
+        }
         return paired::admit(
             state,
             &pass,
@@ -1110,7 +1185,7 @@ async fn run(state: &AppState, pass: PassId, known: Option<JobId>) -> Result<(),
             }
             JobUpdate::OutputReady(_) => {}
             JobUpdate::Finished { result, .. } => {
-                let made_progress = ingest::result(state, &record, result).await?;
+                let made_progress = ingest::result(state, &record, *result).await?;
                 next(state, &record, made_progress).await;
                 return Ok(());
             }

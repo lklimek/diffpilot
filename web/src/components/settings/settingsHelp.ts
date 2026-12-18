@@ -127,10 +127,11 @@ const HELP = {
   llm_status: {
     section: "LLM & usage",
     title: "LLM status",
-    what: "The outcome of the most recent LLM call and its time, and the tokens the provider reported for your use.",
-    when: "Updated by every LLM call. Read-only.",
-    empty: "Not known yet until the first analysis calls the LLM.",
-    example: "After a failed call the provider's message stands below the status.",
+    what: "The outcome of the most recent LLM call and its time, the latest provider response when available, and the tokens the provider reported for your use.",
+    when: "Updated by jobs and by the explicit Test LLM button. Test LLM sends one small, potentially billable call with your saved model and active provider; opening Settings never probes the provider.",
+    empty: "No LLM call yet until a job or Test LLM runs.",
+    example:
+      "After a failed call a sanitized error summary and timestamp appear below the status (for example HTTP 400, model_unavailable).",
   },
   token_usage: {
     section: "LLM & usage",
@@ -158,6 +159,16 @@ const HELP = {
     empty: "English.",
     limits: "English, Polski or Русский.",
     example: "Polski, then analyse the pull request again to get its texts in Polish.",
+  },
+  comment_assessment: {
+    section: "Review loop",
+    title: "Comment assessment",
+    what: "Assesses pull request comments using prompt_v4 and shows your remaining daily pass quota.",
+    when: "Each manual, automatic, continued or Assess again comment assessment pass runs prompt_v4 and uses one of your 80 daily UTC passes. Automatic retries of an already admitted job keep its slot.",
+    empty: "80 daily passes per UTC day; the count resets at 00:00 UTC.",
+    limits:
+      "New passes always use prompt_v4. The read-only assessment report shows your latest pass for a pull request, including when that pass used a legacy method or paired comparison.",
+    example: "Check remaining passes before requesting assessments across several pull requests.",
   },
   notify_when_done: {
     section: "Review loop",

@@ -8,7 +8,7 @@ model_provider = "diffpilot"
 analytics = { enabled = false }
 agents = { enabled = false }
 skills = { include_instructions = false, bundled = { enabled = false } }
-features = { plugins = false, apps = false, remote_plugin = false, plugin_discovery_prefetch = false, image_generation = false, browser_use = false, computer_use = false, hooks = false, tool_suggest = false, goals = false, daemon_auto_start = false, multi_agent_v2 = false }
+features = { plugins = false, apps = false, remote_plugin = false, image_generation = false, browser_use = false, computer_use = false, hooks = false, tool_suggest = false, goals = false, daemon_auto_start = false, multi_agent_v2 = false }
 
 [model_providers.diffpilot]
 name = "diffpilot"

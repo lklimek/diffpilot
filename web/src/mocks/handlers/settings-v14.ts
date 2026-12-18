@@ -43,7 +43,7 @@ export const settingsV14Handlers = [
           webhook_url:
             scenario().settingsV14 === "unconfigured"
               ? null
-              : "https://webhooks.manago.cloud/diffpilot/github",
+              : "https://webhooks.example.com/diffpilot/github",
         }),
   ),
   route("getRepositoryInstallations", () =>

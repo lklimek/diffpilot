@@ -3662,6 +3662,7 @@ fn handshake_call() -> Option<LlmCallOutcome> {
         at: now(),
         status: LlmCallStatus::NotWorking {
             message: "WebSocket handshake failed.".to_owned(),
+            diagnostic: None,
         },
     })
 }
@@ -4216,7 +4217,6 @@ async fn nonretryable_failures_end_ranking_with_their_plain_cause() {
     use contracts::job::result::JobFailureKind::*;
     let link = "Link your Codex account in Settings";
     let format = "The LLM answer was not in the expected format.";
-    let other = "The LLM call failed for another reason; the server log has the details.";
     for (kind, message) in [
         (
             Configuration,
@@ -4224,12 +4224,24 @@ async fn nonretryable_failures_end_ranking_with_their_plain_cause() {
         ),
         (OutputNotJson, format),
         (CredentialUnusable, link),
-        (CheckoutFailed, other),
+        (
+            CheckoutFailed,
+            "Checking out the pull request repository failed before the LLM call.",
+        ),
         (CredentialMissing, link),
         (CredentialRelink, link),
-        (ModelUnavailable, other),
-        (UpstreamRejected, other),
-        (ReportVersionUnsupported, other),
+        (
+            ModelUnavailable,
+            "The selected model is unavailable for your provider account.",
+        ),
+        (
+            UpstreamRejected,
+            "The request was rejected before or by the LLM provider.",
+        ),
+        (
+            ReportVersionUnsupported,
+            "The worker returned an unsupported review report format.",
+        ),
         (InvalidJsonSchema, format),
         (
             AskCompactionUnconfirmed,

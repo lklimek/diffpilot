@@ -1,10 +1,10 @@
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
-// The LAN deployment (http://agentic:3000) is not a secure context: no Clipboard API there. This loads the real
+// A plain HTTP LAN origin lacks the Clipboard API. This loads the real
 // copyList module from the dev server into a page whose origin is plain HTTP on a LAN host name, clicks a button
 // that copies, and reads the system clipboard back from a secure page of the same browser.
 
-const LAN = "http://agentic.test:3000";
+const LAN = "http://review.example.test:3000";
 
 const HARNESS = `<!doctype html><html><body style="margin:0">
 <div style="height:3000px"></div>

@@ -520,7 +520,7 @@ impl Follower {
             column: "jobs.result",
         }))?;
         self.pending.push_back(JobUpdate::Finished {
-            result,
+            result: Box::new(result),
             github_access,
         });
         Ok(())
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(
             next(&mut executor.events(&handle)).await,
             JobUpdate::Finished {
-                result: succeeded(job, 1),
+                result: Box::new(succeeded(job, 1)),
                 github_access: true
             }
         );
@@ -896,7 +896,7 @@ mod tests {
         assert_eq!(
             next(&mut updates).await,
             JobUpdate::Finished {
-                result: succeeded(job, 1),
+                result: Box::new(succeeded(job, 1)),
                 github_access: false
             }
         );
@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(
             next(&mut finished).await,
             JobUpdate::Finished {
-                result: succeeded(job, 1),
+                result: Box::new(succeeded(job, 1)),
                 github_access: false
             },
             "a finished job yields only its result"
