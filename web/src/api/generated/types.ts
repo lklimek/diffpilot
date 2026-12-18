@@ -755,19 +755,19 @@ proposal: ProposedDecision | null,
 owner_decision: AssessmentOwnerDecision | null, };
 
 /**
- * Per-user settings; changing them alone never schedules work.
+ * Per-user assessment settings; new passes always use `prompt_v4` without A/B pairing.
  */
 export type AssessmentConfig = {
 /**
- * Only this method can change visible items or effects.
+ * Active primary assessment method (`prompt_v4`); legacy values remain deserializable for persisted passes.
  */
 primary_method: AssessmentMethod,
 /**
- * Explicit owner/repo#number selections, empty by default.
+ * Legacy A/B PR selection list; always empty for active settings.
  */
 ab_prs: Array<string>,
 /**
- * Optional UTC deadline, absent by default.
+ * Legacy A/B UTC deadline; always absent for active settings.
  */
 ab_until: string | null, };
 
@@ -826,7 +826,7 @@ snapshot_ref: string,
 model: ModelChoice, };
 
 /**
- * An assessment adapter; native outputs retain their own validation contracts.
+ * An assessment adapter; `prompt_v4` is the only active method and `claudius_host` stays for persisted/in-flight passes.
  */
 export type AssessmentMethod = "claudius_host" | "prompt_v4";
 
@@ -5320,6 +5320,23 @@ paused_until: string | null,
 last_call: LlmCallOutcome | null, };
 
 /**
+ * Allowlisted typed diagnostic of a failed LLM call; never holds free-form upstream text, URLs or secrets.
+ */
+export type LlmCallDiagnostic = {
+/**
+ * Typed failure classification.
+ */
+code: LlmErrorCode,
+/**
+ * Upstream HTTP error status observed by the gateway (400..=599).
+ */
+http_status?: number,
+/**
+ * Allowlisted upstream error code recognized from a structured response or SSE error.
+ */
+upstream_code?: UpstreamErrorCode, };
+
+/**
  * Outcome and time of an LLM call.
  */
 export type LlmCallOutcome = {
@@ -5339,7 +5356,16 @@ export type LlmCallStatus = { "state": "working" } | { "state": "not_working",
 /**
  * Plain error message.
  */
-message: string, };
+message: string,
+/**
+ * Allowlisted typed diagnostic when available; absent on older records.
+ */
+diagnostic?: LlmCallDiagnostic, };
+
+/**
+ * Safe, allowlisted classification of a failed LLM call; never carries raw upstream bodies, prompts, URLs or secrets.
+ */
+export type LlmErrorCode = "model_unavailable" | "auth_failed" | "permission_denied" | "quota_exceeded" | "rate_limited" | "context_length_exceeded" | "invalid_json_schema" | "invalid_request" | "timeout" | "upstream_server_error" | "upstream_unavailable" | "output_not_json" | "ask_compaction_unconfirmed" | "worker_unavailable" | "configuration" | "unknown";
 
 /**
  * A job as visible to the reader.
@@ -5444,6 +5470,31 @@ changed_by: string | null,
  * Time of the last save; null without a personal save.
  */
 changed_at: string | null, };
+
+/**
+ * Safe outcome of an on-demand LLM test call; never carries model output, prompts, URLs or secrets.
+ */
+export type LlmTestResult = {
+/**
+ * When the test finished.
+ */
+at: string,
+/**
+ * Active provider mode that ran the test.
+ */
+mode: CredentialMode,
+/**
+ * Effective model id tested.
+ */
+model: string,
+/**
+ * Wall-clock duration of the upstream call in milliseconds.
+ */
+duration_ms: number,
+/**
+ * Outcome (`working` or `not_working` with allowlisted typed diagnostic).
+ */
+status: LlmCallStatus, };
 
 /**
  * Why sign-in failed; passed to Home as `/?login_error=<code>` by the OAuth callback.
@@ -6120,7 +6171,7 @@ export type NotificationChannel = {
  */
 kind: ChannelKind,
 /**
- * ntfy server URL or webhook URL.
+ * ntfy server URL or webhook URL (empty string for a saved disabled webhook without a destination).
  */
 url: string,
 /**
@@ -7232,7 +7283,8 @@ delivery: DeliveryStatus, };
  */
 export type PutChannelRequest = {
 /**
- * URL (`http`/`https` only; 422 `scheme_not_allowed`).
+ * URL (`http`/`https` only; 422 `scheme_not_allowed`); may be blank for a disabled `webhook` (`keep` keeps any
+ * stored URL and secret or stores `""`, `remove` clears both, `replace` is 400 `invalid_request`).
  */
 url: string,
 /**
@@ -8473,7 +8525,7 @@ llm_job_slots?: number,
  */
 llm_usage?: UsageWindows,
 /**
- * Outcome of the most recent LLM call; null before the first call. No on-demand check.
+ * Outcome of the most recent LLM call (jobs or an explicit Test LLM check); null before the first call. Reading Settings never probes the provider.
  */
 llm_status: LlmCallOutcome | null,
 /**
@@ -8962,6 +9014,15 @@ precise: boolean,
 candidates: Array<SymbolCandidate>, };
 
 /**
+ * Admin request to run one tiny synthetic generation using the payer's active provider.
+ */
+export type TestLlmRequest = {
+/**
+ * Server-selected effective model id from the deployment catalog.
+ */
+model: string, };
+
+/**
  * Immutable thread policy; resend its full configuration on start, fork and resume.
  */
 export type ThreadKind = "analytic" | "ask" | "verify" | "judge";
@@ -9108,6 +9169,11 @@ export type UpdateCommentRequest = {
  * New text.
  */
 body: string, };
+
+/**
+ * Allowlisted upstream error codes recognized from structured provider responses and SSE events.
+ */
+export type UpstreamErrorCode = "model_unavailable" | "model_not_found" | "invalid_credentials" | "authentication_error" | "unauthorized" | "account_deactivated" | "permission_denied" | "access_denied" | "insufficient_permissions" | "usage_limit_reached" | "quota_exceeded" | "insufficient_quota" | "usage_not_included" | "credit_balance_exhausted" | "spend_limit_exceeded" | "billing_hard_limit_reached" | "rate_limit_exceeded" | "too_many_requests" | "context_length_exceeded" | "invalid_json_schema" | "invalid_request_error" | "unsupported_parameter" | "server_error" | "internal_error" | "service_unavailable" | "overloaded" | "timeout";
 
 /**
  * Token usage.

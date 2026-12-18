@@ -501,9 +501,9 @@ def test_loopback_http_and_any_https_are_accepted(env, url):
 
 
 def test_plain_http_is_accepted_only_for_the_configured_lan_host(env, capsys):
-    write_env(env, "http://agentic.lan:3000", "SR_HTTP_HOST=agentic.lan")
-    assert sr_decisions.load_config().url == "http://agentic.lan:3000"
-    write_env(env, "http://other.lan:3000", "SR_HTTP_HOST=agentic.lan")
+    write_env(env, "http://review.example.test:3000", "SR_HTTP_HOST=review.example.test")
+    assert sr_decisions.load_config().url == "http://review.example.test:3000"
+    write_env(env, "http://other.lan:3000", "SR_HTTP_HOST=review.example.test")
     code, _, errout = run(capsys, "check")
     assert code == 2 and "https" in errout
 

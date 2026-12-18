@@ -12,7 +12,7 @@ use secrecy::zeroize::Zeroizing;
 use secrecy::{SecretBox, SecretString};
 use url::Url;
 
-/// Public base URL of the instance, e.g. `https://review.klimek.ws`.
+/// Public base URL of the instance, e.g. `https://review.example.com`.
 pub const PUBLIC_URL: &str = "SR_PUBLIC_URL";
 /// Comma-separated GitHub logins allowed to sign in (default tenant), applied at every start (ADR-007).
 pub const ALLOWED_LOGINS: &str = "SR_ALLOWED_LOGINS";
@@ -34,6 +34,8 @@ pub const GITHUB_WEBHOOK_SECRET_PREVIOUS_FILE: &str = "SR_GITHUB_WEBHOOK_SECRET_
 pub const GITHUB_WEBHOOK_URL: &str = "SR_GITHUB_WEBHOOK_URL";
 /// Comma-separated IP addresses or networks of reverse proxies whose forwarding headers are trusted.
 pub const TRUSTED_PROXIES: &str = "SR_TRUSTED_PROXIES";
+/// Selects the preferred client-IP header from a trusted proxy.
+pub const CLIENT_IP_HEADER: &str = "SR_CLIENT_IP_HEADER";
 /// Directory for the SQLite database and the bare mirrors.
 pub const DATA_DIR: &str = "SR_DATA_DIR";
 /// Base64 of the 32-byte AES-GCM key that encrypts stored tokens.
@@ -113,6 +115,8 @@ pub struct Config {
     pub allowed_logins: Vec<String>,
     /// Reverse proxies whose forwarding headers are trusted (default: none).
     pub trusted_proxies: Vec<IpNet>,
+    /// Prefer the Cloudflare address hint over the forwarded chain.
+    pub(crate) prefer_cloudflare_client_ip: bool,
     /// Directory for the database and the bare mirrors (default `data`).
     pub data_dir: PathBuf,
     /// AES-GCM key for tokens at rest.
@@ -236,6 +240,9 @@ pub enum ConfigError {
         #[source]
         source: ipnet::AddrParseError,
     },
+    /// The client-IP header is unsupported.
+    #[error("environment variable {CLIENT_IP_HEADER} must be x-forwarded-for or cf-connecting-ip")]
+    InvalidClientIpHeader,
     /// The allowed-login list names no login.
     #[error("environment variable {ALLOWED_LOGINS} names no GitHub login, so nobody could sign in")]
     NoAllowedLogins,
@@ -417,6 +424,14 @@ impl Config {
             Some(value) => parse_trusted_proxies(&value)?,
             None => Vec::new(),
         };
+        let prefer_cloudflare_client_ip = match get(CLIENT_IP_HEADER)?
+            .map(|header| header.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("x-forwarded-for") => false,
+            Some("cf-connecting-ip") => true,
+            Some(_) => return Err(ConfigError::InvalidClientIpHeader),
+        };
 
         Ok(Self {
             public_url: parse_http_url(PUBLIC_URL, &require(PUBLIC_URL)?)?,
@@ -442,6 +457,7 @@ impl Config {
                 })
                 .transpose()?,
             trusted_proxies,
+            prefer_cloudflare_client_ip,
             data_dir: PathBuf::from(or_default(DATA_DIR, DEFAULT_DATA_DIR)?),
             secret_key: parse_secret_key(&secret(SECRET_KEY, SECRET_KEY_FILE)?)?,
             runner_secret: SecretString::from(secret(RUNNER_SECRET, RUNNER_SECRET_FILE)?),
@@ -1253,6 +1269,23 @@ pub(crate) mod tests {
                 key: WEBHOOK_LISTEN_ADDR,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn client_ip_header_accepts_supported_names() {
+        let mut env = required_env();
+        assert!(!parse(&env).unwrap().prefer_cloudflare_client_ip);
+        for value in [" ", "X-Forwarded-For"] {
+            env.insert(CLIENT_IP_HEADER, value.to_owned());
+            assert!(!parse(&env).unwrap().prefer_cloudflare_client_ip);
+        }
+        env.insert(CLIENT_IP_HEADER, "Cf-Connecting-IP".to_owned());
+        assert!(parse(&env).unwrap().prefer_cloudflare_client_ip);
+        env.insert(CLIENT_IP_HEADER, "Forwarded".to_owned());
+        assert!(matches!(
+            parse(&env),
+            Err(ConfigError::InvalidClientIpHeader)
         ));
     }
 

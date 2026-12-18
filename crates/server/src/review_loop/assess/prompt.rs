@@ -43,7 +43,8 @@ pub(super) fn render(
         .replacen("{{data}}", &data, 1))
 }
 
-/// The host-supplied report brief with the same language as the native prompt.
+/// Legacy host-supplied report brief, kept only for test seeding of persisted legacy passes.
+#[cfg(test)]
 pub(super) fn render_host(language: LlmLanguage) -> Result<String, AssessError> {
     localize(
         include_str!("../../../../../prompts/check_pr_comments.md"),

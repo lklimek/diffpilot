@@ -26,37 +26,42 @@ test("Settings links and relinks a plan through the isolated fake gateway", asyn
   expect(JSON.stringify(status)).not.toMatch(/access_token|refresh_token|id_token|api_key/);
 });
 
-test("two stale settings editors cannot replace each other's A/B selections", async ({ page }) => {
+test("assessment settings accept prompt_v4 and reject legacy options and stale revisions", async ({
+  page,
+}) => {
   await page.goto("/");
   await page.getByRole("link", { name: "Sign in with GitHub" }).click();
   await expect(page.getByRole("banner")).toContainText("alice");
   const route = "/api/v1/settings/comment-assessment";
   const initial = await (await page.request.get(route)).json();
   const me = await (await page.request.get("/api/v1/me")).json();
-  const first = { ...initial.config, ab_prs: ["acme/first#1"] };
-  const second = { ...initial.config, ab_prs: ["acme/second#2"] };
+  const config = { primary_method: "prompt_v4", ab_prs: [], ab_until: null };
+  expect(initial.config).toEqual(config);
   const headers = { "X-CSRF-Token": me.csrf_token };
   const saved = await page.request.put(route, {
     headers,
-    data: { revision: initial.revision, config: first },
+    data: { revision: initial.revision, config },
   });
-  expect(saved.status()).toBe(200);
+  expect(saved.status(), await saved.text()).toBe(200);
+  expect((await saved.json()).config).toEqual(config);
+  for (const legacy of [
+    { ...config, primary_method: "claudius_host" },
+    { ...config, ab_prs: ["acme/first#1"] },
+  ]) {
+    const rejected = await page.request.put(route, {
+      headers,
+      data: { revision: initial.revision, config: legacy },
+    });
+    expect(rejected.status(), await rejected.text()).toBe(400);
+    expect((await rejected.json()).code).toBe("invalid_request");
+  }
   const stale = await page.request.put(route, {
     headers,
-    data: { revision: initial.revision, config: second },
+    data: { revision: "stale", config },
   });
-  expect(stale.status()).toBe(409);
+  expect(stale.status(), await stale.text()).toBe(409);
   const current = await (await page.request.get(route)).json();
-  expect(current.config).toEqual(first);
+  expect(current.config).toEqual(config);
+  expect(current.revision).toBe(initial.revision);
   expect(current.quota).toEqual(initial.quota);
-  const merged = { ...current.config, ab_prs: [...current.config.ab_prs, "acme/second#2"] };
-  expect(
-    (
-      await page.request.put(route, { headers, data: { revision: current.revision, config: merged } })
-    ).status(),
-  ).toBe(200);
-  expect((await (await page.request.get(route)).json()).config.ab_prs).toEqual([
-    "acme/first#1",
-    "acme/second#2",
-  ]);
 });

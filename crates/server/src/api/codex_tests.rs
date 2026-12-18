@@ -299,7 +299,7 @@ async fn codex_status_refresh_preserves_server_pause_and_typed_failure() {
             .map(|_| until - jiff::SignedDuration::from_secs(1));
         remote.last_call = gateway_call;
         if let Some(LlmCallOutcome {
-            status: LlmCallStatus::NotWorking { message },
+            status: LlmCallStatus::NotWorking { message, .. },
             ..
         }) = &mut remote.last_call
         {
@@ -479,5 +479,314 @@ async fn sub2api_is_session_scoped_and_only_provider_status_is_mirrored() {
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn test_llm_uses_saved_model_enforces_csrf_prevents_duplicates_and_syncs_diagnostics() {
+    use contracts::gateway::{CredentialMode, CredentialState, CredentialStatus, LlmTestResult};
+    use contracts::job::result::{
+        JobFailureKind, LlmCallDiagnostic, LlmCallOutcome, LlmCallStatus, LlmErrorCode,
+        UpstreamErrorCode,
+    };
+    use contracts::routes::{GET_LLM_ACTIVITY, SET_LLM, TEST_LLM};
+
+    let gateway = MockServer::start().await;
+    let mut h = harness().await;
+    std::sync::Arc::get_mut(&mut h.state.config)
+        .unwrap()
+        .codex_gateway = Some(
+        crate::gateway::client::Admin::new(
+            gateway.uri().parse().unwrap(),
+            "fake-credentials-scope".into(),
+        )
+        .unwrap(),
+    );
+
+    // Unauthenticated and missing-CSRF requests are refused before contacting the gateway.
+    let (status, _) = h.send("POST", TEST_LLM.path, None, false, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = h
+        .send("POST", TEST_LLM.path, Some(&h.cookie), false, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(gateway.received_requests().await.unwrap().is_empty());
+
+    // Save Sol 6.2 as the payer's model; the test route must send that saved model to the gateway.
+    let (status, _) = h
+        .send(
+            "PUT",
+            SET_LLM.path,
+            Some(&h.cookie),
+            true,
+            Some(json!({"model": "gpt-6.2-sol", "reasoning_effort": "high"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Unlinked payer -> gateway 403 maps to 409 Conflict.
+    Mock::given(method("POST"))
+        .and(path("/admin/credentials/u1/test"))
+        .and(wiremock::matchers::body_json(
+            json!({"model":"gpt-6.2-sol"}),
+        ))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    let (status, body) = h
+        .send("POST", TEST_LLM.path, Some(&h.cookie), true, None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "conflict");
+    gateway.reset().await;
+
+    // Concrete HTTP 400 model_unavailable diagnostic is returned and mirrored to Settings & Activity.
+    let diag = LlmCallDiagnostic::from_upstream(Some(400), Some("model_unavailable"));
+    let test_at: contracts::time::Timestamp = "2026-12-18T12:00:00Z".parse().unwrap();
+    let test_result = LlmTestResult {
+        at: test_at,
+        mode: CredentialMode::ChatgptPlan,
+        model: "gpt-6.2-sol".into(),
+        duration_ms: 145,
+        status: LlmCallStatus::from_diagnostic(diag),
+    };
+    let gw_status = CredentialStatus {
+        telemetry: contracts::gateway::CredentialTelemetry {
+            link_generation: Some(1),
+            ..Default::default()
+        },
+        challenge: None,
+        mode: CredentialMode::ChatgptPlan,
+        state: CredentialState::Linked,
+        relink_reason: None,
+        label: Some("u1@example.invalid".into()),
+        plan: Some("plus".into()),
+        paused_until: None,
+        last_call: Some(LlmCallOutcome {
+            at: test_at,
+            status: LlmCallStatus::from_diagnostic(diag),
+        }),
+    };
+    Mock::given(method("POST"))
+        .and(path("/admin/credentials/u1/test"))
+        .and(header("authorization", "Bearer fake-credentials-scope"))
+        .and(wiremock::matchers::body_json(
+            json!({"model":"gpt-6.2-sol"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&test_result))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/credentials/u1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&gw_status))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+
+    let (status, body) = h
+        .send("POST", TEST_LLM.path, Some(&h.cookie), true, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: LlmTestResult = serde_json::from_value(body).unwrap();
+    assert_eq!(parsed, test_result);
+
+    // Settings & Activity mirror the typed failure class; the signed-in credential status retains the exact gateway HTTP/code diagnostic.
+    let llm = h.llm_status().await;
+    assert_eq!(llm["status"]["state"], "not_working");
+    assert_eq!(
+        llm["status"]["message"],
+        "The selected model is unavailable for your provider account."
+    );
+    assert_eq!(llm["status"]["diagnostic"]["code"], "model_unavailable");
+
+    let (status, activity) = h.get(GET_LLM_ACTIVITY.path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(activity["last_call"], llm);
+
+    Mock::given(method("GET"))
+        .and(path("/admin/credentials/u1/link"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&gw_status))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/credentials/u1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&gw_status))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    let (status, codex_link) = h.get("/api/v1/settings/codex/link").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        codex_link["last_call"]["status"]["message"],
+        "The selected model is unavailable for your provider account (HTTP 400, model_unavailable)."
+    );
+    assert_eq!(
+        codex_link["last_call"]["status"]["diagnostic"]["http_status"],
+        400
+    );
+    assert_eq!(
+        codex_link["last_call"]["status"]["diagnostic"]["upstream_code"],
+        "model_unavailable"
+    );
+    gateway.reset().await;
+
+    // Normal job hitting confirmed HTTP 401 keeps sign-in advice in Settings and preserves the exact 401 diagnostic in credential status after refresh.
+    let h_401 = harness().await;
+    let mut h_401 = h_401;
+    std::sync::Arc::get_mut(&mut h_401.state.config)
+        .unwrap()
+        .codex_gateway = Some(
+        crate::gateway::client::Admin::new(
+            gateway.uri().parse().unwrap(),
+            "fake-credentials-scope".into(),
+        )
+        .unwrap(),
+    );
+    fail_one_job(
+        &h_401,
+        "u1",
+        JobOutcome::Failed {
+            kind: JobFailureKind::CredentialRelink,
+            message: "relink needed".into(),
+        },
+        "relink needed",
+    )
+    .await;
+    let diag_401 = LlmCallDiagnostic::from_upstream(Some(401), Some("invalid_credentials"));
+    let gw_401_at = Timestamp::now() - jiff::SignedDuration::from_secs(2);
+    let gw_401 = CredentialStatus {
+        telemetry: contracts::gateway::CredentialTelemetry {
+            link_generation: Some(1),
+            ..Default::default()
+        },
+        challenge: None,
+        mode: CredentialMode::ChatgptPlan,
+        state: CredentialState::RelinkNeeded,
+        relink_reason: Some(contracts::gateway::RelinkReason::Terminal),
+        label: Some("u1@example.invalid".into()),
+        plan: Some("plus".into()),
+        paused_until: None,
+        last_call: Some(LlmCallOutcome {
+            at: gw_401_at,
+            status: LlmCallStatus::from_diagnostic(diag_401),
+        }),
+    };
+    Mock::given(method("GET"))
+        .and(path("/admin/credentials/u1/link"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&gw_401))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/credentials/u1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&gw_401))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    let (status, relink_codex) = h_401.get("/api/v1/settings/codex/link").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(relink_codex["state"], "relink_needed");
+    assert_eq!(
+        relink_codex["last_call"]["status"]["diagnostic"]["http_status"],
+        401
+    );
+    assert_eq!(
+        relink_codex["last_call"]["status"]["diagnostic"]["upstream_code"],
+        "invalid_credentials"
+    );
+    let relink_settings = h_401.llm_status().await;
+    assert_eq!(
+        relink_settings["status"]["message"],
+        "Link your Codex account in Settings"
+    );
+    gateway.reset().await;
+
+    // Concurrent duplicate test for the same user is rejected immediately without calling the gateway twice.
+    let working_at: contracts::time::Timestamp = "2026-12-18T12:01:00Z".parse().unwrap();
+    let ok_result = LlmTestResult {
+        at: working_at,
+        mode: CredentialMode::Sub2api,
+        model: "gpt-6.2-sol".into(),
+        duration_ms: 80,
+        status: LlmCallStatus::Working,
+    };
+    let mut working_status = gw_status.clone();
+    working_status.mode = CredentialMode::Sub2api;
+    working_status.last_call = Some(LlmCallOutcome {
+        at: working_at,
+        status: LlmCallStatus::Working,
+    });
+    Mock::given(method("POST"))
+        .and(path("/admin/credentials/u1/test"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(200))
+                .set_body_json(&ok_result),
+        )
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/credentials/u1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&working_status))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+
+    let first = h.send("POST", TEST_LLM.path, Some(&h.cookie), true, None);
+    let second = async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        h.send("POST", TEST_LLM.path, Some(&h.cookie), true, None)
+            .await
+    };
+    let ((s1, b1), (s2, b2)) = tokio::join!(first, second);
+    assert_eq!(s1, StatusCode::OK, "{b1}");
+    assert_eq!(s2, StatusCode::CONFLICT, "{b2}");
+    assert_eq!(b2["code"], "conflict");
+    assert_eq!(h.llm_status().await["status"]["state"], "working");
+    gateway.reset().await;
+
+    // Runner ModelUnavailable and UpstreamRejected have concrete messages even without gateway sync.
+    for (kind, expected_snippet) in [
+        (
+            JobFailureKind::ModelUnavailable,
+            "selected model is unavailable",
+        ),
+        (
+            JobFailureKind::UpstreamRejected,
+            "rejected before or by the LLM provider",
+        ),
+        (
+            JobFailureKind::WorkerUnavailable,
+            "worker running the LLM job",
+        ),
+        (
+            JobFailureKind::WorkerLost,
+            "worker running the LLM job disconnected",
+        ),
+    ] {
+        let h2 = harness().await;
+        fail_one_job(
+            &h2,
+            "u1",
+            JobOutcome::Failed {
+                kind,
+                message: "raw-canary".into(),
+            },
+            "raw-canary",
+        )
+        .await;
+        let llm = h2.llm_status().await;
+        let message = llm["status"]["message"].as_str().unwrap();
+        assert!(message.contains(expected_snippet), "{kind:?}: {message}");
+        assert!(!message.contains("server log"), "{kind:?}: {message}");
+        assert!(!message.contains("raw-canary"), "{kind:?}: {message}");
+    }
+    let _ = (
+        LlmErrorCode::ModelUnavailable,
+        UpstreamErrorCode::ModelUnavailable,
     );
 }

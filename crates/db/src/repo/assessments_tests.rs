@@ -402,6 +402,17 @@ async fn assessment_cancelled_before_claim_is_terminal_without_an_attempt() {
     );
 }
 fn request(key: &str, paired: bool) -> NewAssessmentPass {
+    if paired {
+        request_methods(
+            key,
+            &[AssessmentMethod::ClaudiusHost, AssessmentMethod::PromptV4],
+        )
+    } else {
+        request_methods(key, &[AssessmentMethod::PromptV4])
+    }
+}
+
+fn request_methods(key: &str, methods: &[AssessmentMethod]) -> NewAssessmentPass {
     let id = PassId::new_random();
     let mut input = AssessmentInput {
         pr: "o/r#1".into(),
@@ -416,13 +427,9 @@ fn request(key: &str, paired: bool) -> NewAssessmentPass {
             reasoning_effort: contracts::job::spec::ReasoningEffort::High,
         },
     };
-    let methods = if paired {
-        vec![AssessmentMethod::ClaudiusHost, AssessmentMethod::PromptV4]
-    } else {
-        vec![AssessmentMethod::ClaudiusHost]
-    };
     let jobs = methods
-        .into_iter()
+        .iter()
+        .copied()
         .map(|method| {
             let mut spec = analyses::testing::job_spec(
                 contracts::ids::AnalysisId::new_random(),
@@ -540,17 +547,32 @@ async fn assessment_admission_is_atomic_and_idempotent_across_restart_and_midnig
     // Reset the paused credential explicitly; gateway status refreshes retain usage pauses.
     db.llm_credentials().remove_status("u1").await.unwrap();
     seed(&db).await;
-    let mut config = AssessmentConfig::default();
-    config.ab_prs.push("o/r#1".into());
-    db.assessments()
-        .set_config("default", &user(), &config)
-        .await
-        .unwrap();
-    let mut broken = request("broken-pair", true);
-    broken.jobs[1].spec.job_id = broken.jobs[0].spec.job_id;
+    assessments::testing::seed_legacy_config(
+        &db,
+        &user(),
+        &AssessmentConfig {
+            primary_method: AssessmentMethod::ClaudiusHost,
+            ab_prs: vec!["o/r#1".into()],
+            ab_until: Some(at("2099-01-01T00:00:00Z")),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.assessments().config(&user()).await.unwrap(),
+        AssessmentConfig::prompt_v4_only()
+    );
+    let broken = request("broken-pair", true);
     assert!(
         db.assessments()
             .admit("default", &user(), &broken, now)
+            .await
+            .is_err()
+    );
+    let legacy_single = request_methods("legacy-host", &[AssessmentMethod::ClaudiusHost]);
+    assert!(
+        db.assessments()
+            .admit("default", &user(), &legacy_single, now)
             .await
             .is_err()
     );
@@ -562,21 +584,21 @@ async fn assessment_admission_is_atomic_and_idempotent_across_restart_and_midnig
             .remaining,
         80
     );
-    let pair = request("pair", true);
+    let single = request("single", false);
     let first = db
         .assessments()
-        .admit("default", &user(), &pair, now)
+        .admit("default", &user(), &single, now)
         .await
         .unwrap();
-    assert!(first.paired);
-    assert_eq!(
-        db.assessments()
-            .runs("default", &user(), first.id)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert!(!first.paired);
+    assert_eq!(first.config, AssessmentConfig::prompt_v4_only());
+    let runs = db
+        .assessments()
+        .runs("default", &user(), first.id)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].reference.method, AssessmentMethod::PromptV4);
     assert_eq!(
         db.assessments()
             .quota(&user(), now)
@@ -585,25 +607,14 @@ async fn assessment_admission_is_atomic_and_idempotent_across_restart_and_midnig
             .remaining,
         79
     );
-    // A configuration change and a different proposed ID never alter a retry's snapshot/day.
-    db.assessments()
-        .set_config("default", &user(), &AssessmentConfig::default())
-        .await
-        .unwrap();
-    let retry = request("pair", false);
+    // A repeated request key with a different proposed ID returns the original snapshot/day.
+    let retry = request("single", false);
     assert_eq!(
         db.assessments()
             .admit("default", &user(), &retry, now)
             .await
             .unwrap(),
         first
-    );
-    let invalid = request("invalid", true); // Pair no longer selected.
-    assert!(
-        db.assessments()
-            .admit("default", &user(), &invalid, now)
-            .await
-            .is_err()
     );
     assert_eq!(
         db.assessments()
@@ -756,12 +767,17 @@ async fn assessment_quota_race_admits_exactly_eighty_and_deduplicates_keys() {
 }
 
 fn item(run: AssessmentRunRef, key: &str) -> AssessmentComparisonItem {
+    let method_version = if run.method == AssessmentMethod::ClaudiusHost {
+        "4.2.0".into()
+    } else {
+        "4".into()
+    };
     AssessmentComparisonItem {
         recorded_decision: None,
         comparison_key: key.into(),
         local_id: "local-1".into(),
         run,
-        method_version: "4.2.0".into(),
+        method_version,
         source: AssessmentSource::Inline {
             thread_id: "T1".into(),
             version: "a".repeat(64),
@@ -1185,19 +1201,25 @@ async fn assessment_results_fence_attempts_and_keep_secondary_comparison_only() 
     seed(&db).await;
     let now = at("2026-11-23T12:00:00Z");
     let config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
         ab_prs: vec!["o/r#1".into()],
-        ..Default::default()
+        ab_until: None,
     };
-    db.assessments()
-        .set_config("default", &user(), &config)
-        .await
-        .unwrap();
     let req = request("pair", true);
-    let pass = db
-        .assessments()
-        .admit("default", &user(), &req, now)
-        .await
-        .unwrap();
+    let pass = assessments::testing::seed_legacy_pass(
+        &db,
+        assessments::testing::LegacyPassSeed {
+            tenant: "default",
+            user: &user(),
+            config: &config,
+            paired: true,
+            request: &req,
+            review: None,
+            now,
+        },
+    )
+    .await
+    .unwrap();
     let run = AssessmentRunRef {
         pass_id: pass.id,
         method: AssessmentMethod::PromptV4,
@@ -1382,23 +1404,26 @@ async fn assessment_owner_history_uses_actual_decisions_at_cutoff_and_rejects_ot
     seed(&db).await;
     let now = at("2026-11-23T12:00:00Z");
     let item_id = seed_item(&db).await;
-    db.assessments()
-        .set_config(
-            "default",
-            &user(),
-            &AssessmentConfig {
-                ab_prs: vec!["o/r#1".into()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
+        ab_prs: vec!["o/r#1".into()],
+        ab_until: None,
+    };
     let req = request("primary", true);
-    let pass = db
-        .assessments()
-        .admit("default", &user(), &req, now)
-        .await
-        .unwrap();
+    let pass = assessments::testing::seed_legacy_pass(
+        &db,
+        assessments::testing::LegacyPassSeed {
+            tenant: "default",
+            user: &user(),
+            config: &config,
+            paired: true,
+            request: &req,
+            review: None,
+            now,
+        },
+    )
+    .await
+    .unwrap();
     let run = AssessmentRunRef {
         pass_id: pass.id,
         method: AssessmentMethod::ClaudiusHost,
@@ -1552,23 +1577,40 @@ async fn assessment_foreign_keys_prevent_cross_payer_pass_and_secondary_primary_
     let now = at("2026-11-23T12:00:00Z");
     let item_id = seed_item(&db).await;
     let config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
         ab_prs: vec!["o/r#1".into()],
-        ..Default::default()
+        ab_until: None,
     };
-    db.assessments()
-        .set_config("default", &user(), &config)
-        .await
-        .unwrap();
     let a = request("a", true);
     let b = request("b", true);
-    db.assessments()
-        .admit("default", &user(), &a, now)
-        .await
-        .unwrap();
-    db.assessments()
-        .admit("default", &user(), &b, now)
-        .await
-        .unwrap();
+    assessments::testing::seed_legacy_pass(
+        &db,
+        assessments::testing::LegacyPassSeed {
+            tenant: "default",
+            user: &user(),
+            config: &config,
+            paired: true,
+            request: &a,
+            review: None,
+            now,
+        },
+    )
+    .await
+    .unwrap();
+    assessments::testing::seed_legacy_pass(
+        &db,
+        assessments::testing::LegacyPassSeed {
+            tenant: "default",
+            user: &user(),
+            config: &config,
+            paired: true,
+            request: &b,
+            review: None,
+            now,
+        },
+    )
+    .await
+    .unwrap();
     for (pass, job, method, payer) in [
         (a.id, a.jobs[1].spec.job_id, "prompt_v4", "u1"),
         (a.id, b.jobs[0].spec.job_id, "claudius_host", "u1"),
@@ -1611,7 +1653,7 @@ async fn assessment_body_owner_choice_binds_point_hash_and_source_version_separa
         .unwrap();
     let run = AssessmentRunRef {
         pass_id: pass.id,
-        method: AssessmentMethod::ClaudiusHost,
+        method: AssessmentMethod::PromptV4,
     };
     sqlx::query("UPDATE jobs SET attempt=1,state='running' WHERE id=?")
         .bind(req.jobs[0].spec.job_id.to_string())
@@ -1674,22 +1716,26 @@ async fn assessment_repository_attributes_primary_and_refuses_secondary_writes()
     seed(&db).await;
     let now = at("2026-11-23T12:00:00Z");
     let item_id = seed_item(&db).await;
-    db.assessments()
-        .set_config(
-            "default",
-            &user(),
-            &AssessmentConfig {
-                ab_prs: vec!["o/r#1".into()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
+        ab_prs: vec!["o/r#1".into()],
+        ab_until: None,
+    };
     let req = request("attribution", true);
-    db.assessments()
-        .admit("default", &user(), &req, now)
-        .await
-        .unwrap();
+    assessments::testing::seed_legacy_pass(
+        &db,
+        assessments::testing::LegacyPassSeed {
+            tenant: "default",
+            user: &user(),
+            config: &config,
+            paired: true,
+            request: &req,
+            review: None,
+            now,
+        },
+    )
+    .await
+    .unwrap();
     let assessment = |job| {
         serde_json::from_value::<contracts::api::review_loop::CommentAssessment>(serde_json::json!({"job":job,"head":"head","assessed_at":now,"validity":"valid","evidence":[],"category":"correctness","necessity":{"verdict":"in","reason":"Relevant"},"gates":[],"elsewhere":[],"reply_drafts":[],"recommendation":{"kind":"fix_here","reason":"Relevant","reason_class":"real bug"},"prompt_version":4})).unwrap()
     };
@@ -2087,25 +2133,134 @@ async fn assessment_primary_preserves_items_gone_during_the_pass() {
 }
 
 #[tokio::test]
-async fn configuration_revision_rejects_stale_tabs_without_losing_selections() {
+async fn configuration_revision_rejects_stale_tabs_and_legacy_options() {
     let db = Db::in_memory().await.unwrap();
     seed(&db).await;
+    assessments::testing::seed_legacy_config(
+        &db,
+        &user(),
+        &AssessmentConfig {
+            primary_method: AssessmentMethod::ClaudiusHost,
+            ab_prs: vec!["acme/a#1".into()],
+            ab_until: Some(at("2099-01-01T00:00:00Z")),
+        },
+    )
+    .await
+    .unwrap();
     let initial = db.assessments().config_snapshot(&user()).await.unwrap();
-    let mut first = initial.0.clone();
-    first.ab_prs.push("acme/a#1".into());
-    db.assessments()
-        .set_config_if_current("default", &user(), &first, &initial.1)
-        .await
-        .unwrap();
-    let mut second = initial.0;
-    second.ab_prs.push("acme/b#2".into());
+    assert_eq!(initial.0, AssessmentConfig::prompt_v4_only());
+    for invalid in [
+        AssessmentConfig {
+            primary_method: AssessmentMethod::ClaudiusHost,
+            ab_prs: vec![],
+            ab_until: None,
+        },
+        AssessmentConfig {
+            primary_method: AssessmentMethod::PromptV4,
+            ab_prs: vec!["acme/a#1".into()],
+            ab_until: None,
+        },
+        AssessmentConfig {
+            primary_method: AssessmentMethod::PromptV4,
+            ab_prs: vec![],
+            ab_until: Some(at("2099-01-01T00:00:00Z")),
+        },
+    ] {
+        assert!(matches!(
+            db.assessments()
+                .set_config_if_current("default", &user(), &invalid, &initial.1)
+                .await,
+            Err(crate::error::DbError::Conflict)
+        ));
+    }
     assert!(matches!(
         db.assessments()
-            .set_config_if_current("default", &user(), &second, &initial.1)
+            .set_config_if_current("default", &user(), &initial.0, "stale-revision")
             .await,
         Err(crate::error::DbError::Conflict)
     ));
-    assert_eq!(db.assessments().config(&user()).await.unwrap(), first);
+    db.assessments()
+        .set_config_if_current("default", &user(), &initial.0, &initial.1)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.assessments().config(&user()).await.unwrap(),
+        AssessmentConfig::prompt_v4_only()
+    );
+}
+
+#[tokio::test]
+async fn admit_review_schedules_only_prompt_v4_for_legacy_and_absent_config() {
+    let now = at("2026-11-23T12:00:00Z");
+    for seed_legacy in [false, true] {
+        let db = Db::in_memory().await.unwrap();
+        seed(&db).await;
+        let item_id = seed_item(&db).await;
+        if seed_legacy {
+            assessments::testing::seed_legacy_config(
+                &db,
+                &user(),
+                &AssessmentConfig {
+                    primary_method: AssessmentMethod::ClaudiusHost,
+                    ab_prs: vec!["o/r#1".into()],
+                    ab_until: Some(at("2099-01-01T00:00:00Z")),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let review = review_loop::NewPass {
+            pull_request_id: 1,
+            user_id: Some(user().0),
+            cause: review_loop::PassCause::Opened,
+            head: contracts::ids::CommitSha("head".into()),
+            sent: vec![review_loop::SentItem {
+                item: item_id,
+                no: 1,
+                fingerprint: "fp".into(),
+            }],
+            question: None,
+        };
+        assert!(
+            db.assessments()
+                .admit_review(
+                    "default",
+                    &user(),
+                    &request("reject-paired", true),
+                    &review,
+                    now
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            db.assessments()
+                .admit_review(
+                    "default",
+                    &user(),
+                    &request_methods("reject-host", &[AssessmentMethod::ClaudiusHost]),
+                    &review,
+                    now
+                )
+                .await
+                .is_err()
+        );
+        let req = request("admit-v4", false);
+        let pass = db
+            .assessments()
+            .admit_review("default", &user(), &req, &review, now)
+            .await
+            .unwrap();
+        assert!(!pass.paired);
+        assert_eq!(pass.config, AssessmentConfig::prompt_v4_only());
+        let runs = db
+            .assessments()
+            .runs("default", &user(), pass.id)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].reference.method, AssessmentMethod::PromptV4);
+    }
 }
 
 #[tokio::test]

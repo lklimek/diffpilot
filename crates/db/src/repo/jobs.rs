@@ -545,9 +545,13 @@ fn retain_translation_accounting(result: &mut JobResult) {
     result.session = None;
     result.skills_commit = None;
     if let Some(call) = &mut result.llm_call
-        && let LlmCallStatus::NotWorking { message } = &mut call.status
+        && let LlmCallStatus::NotWorking {
+            message,
+            diagnostic,
+        } = &mut call.status
     {
         *message = FAILED.into();
+        *diagnostic = None;
     }
 }
 
@@ -563,17 +567,20 @@ async fn apply_credential_effects(
     if let Some(call) = &result.llm_call {
         let message = match &call.status {
             LlmCallStatus::Working => None,
-            LlmCallStatus::NotWorking { message } => Some(message.as_str()),
+            LlmCallStatus::NotWorking { message, .. } => Some(message.as_str()),
         };
         let failure = match message {
             Some(_) => CallFailure::of(&result.outcome).map(CallFailure::wire),
             None => None,
         };
+        let call_at = ts(call.at);
         sqlx::query(
-            "UPDATE llm_credentials SET last_call_at = ?, last_call_ok = ?, last_call_message = ?,
-                 last_call_failure = ? WHERE user_id = ? AND link_generation = ?",
+            "UPDATE llm_credentials SET last_call_at = ?1, last_call_ok = ?2, last_call_message = ?3,
+                 last_call_failure = ?4
+             WHERE user_id = ?5 AND link_generation = ?6
+               AND (last_call_at IS NULL OR last_call_at <= ?1)",
         )
-        .bind(ts(call.at))
+        .bind(&call_at)
         .bind(message.is_none())
         .bind(message)
         .bind(failure)
@@ -2149,6 +2156,7 @@ mod tests {
                 at: at(6),
                 status: LlmCallStatus::NotWorking {
                     message: "private diagnostic".into(),
+                    diagnostic: None,
                 },
             });
             jobs.complete(&reported, at(6)).await.unwrap();
@@ -2165,7 +2173,8 @@ mod tests {
                 Some(LlmCallOutcome {
                     at: at(6),
                     status: LlmCallStatus::NotWorking {
-                        message: "Translation failed.".into()
+                        message: "Translation failed.".into(),
+                        diagnostic: None,
                     }
                 })
             );
@@ -3141,6 +3150,7 @@ mod tests {
                 at: at(4),
                 status: LlmCallStatus::NotWorking {
                     message: "old quota".into(),
+                    diagnostic: None,
                 },
             });
             if complete_before_relink {
@@ -3290,6 +3300,7 @@ mod tests {
             at: at(9),
             status: LlmCallStatus::NotWorking {
                 message: "Usage limit reached.".to_owned(),
+                diagnostic: None,
             },
         });
         // A failure of the credential write (a crash between the two writes) leaves no result behind.

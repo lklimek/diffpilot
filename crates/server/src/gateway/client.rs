@@ -54,12 +54,13 @@ impl Admin {
         })
     }
 
-    async fn request(
+    async fn request_with_timeout(
         &self,
         user: &UserId,
         suffix: Option<&str>,
         method: Method,
         body: Option<&impl serde::Serialize>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<reqwest::Response, Error> {
         let mut url = self.base.clone();
         url.set_query(None);
@@ -76,6 +77,9 @@ impl Admin {
             .client
             .request(method, url)
             .bearer_auth(self.token.expose_secret());
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -84,6 +88,17 @@ impl Admin {
             return Err(Error::Status);
         }
         Ok(response)
+    }
+
+    async fn request(
+        &self,
+        user: &UserId,
+        suffix: Option<&str>,
+        method: Method,
+        body: Option<&impl serde::Serialize>,
+    ) -> Result<reqwest::Response, Error> {
+        self.request_with_timeout(user, suffix, method, body, None)
+            .await
     }
 
     async fn decode<T: serde::de::DeserializeOwned>(
@@ -130,6 +145,26 @@ impl Admin {
             return Err(Error::Status);
         }
         Ok(())
+    }
+
+    /// Runs one bounded synthetic generation through the gateway using the payer's active provider.
+    pub async fn test_llm(
+        &self,
+        user: &UserId,
+        command: &contracts::gateway::TestLlmRequest,
+    ) -> Result<contracts::gateway::LlmTestResult, Error> {
+        Self::decode(
+            self.request_with_timeout(
+                user,
+                Some("test"),
+                Method::POST,
+                Some(command),
+                // Exceeds the gateway's 20s shared test budget so the server receives typed timeouts.
+                Some(std::time::Duration::from_secs(30)),
+            )
+            .await?,
+        )
+        .await
     }
 
     /// Explicit user unlink is the only server action that authorizes upstream revocation.

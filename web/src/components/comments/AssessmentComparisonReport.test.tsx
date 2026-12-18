@@ -58,5 +58,25 @@ it("labels per-point differences without scoring incomplete rows", () => {
 
 it("keeps a closed, unrequested report free of loading content", () => {
   render(<AssessmentComparisonPanel expanded={false} loading onOpenChange={vi.fn()} />);
-  expect(screen.queryByText("Loading comparison…")).toBeNull();
+  expect(screen.getByText("Assessment report (read-only)")).toBeVisible();
+  expect(screen.queryByText("Loading assessment report…")).toBeNull();
+});
+
+it("renders a single-method prompt_v4 pass without a secondary claudius_host column", () => {
+  const report = structuredClone(assessmentComparison);
+  report.pass.paired = false;
+  report.pass.config = { primary_method: "prompt_v4", ab_prs: [], ab_until: null };
+  report.summary.methods = [{ ...report.summary.methods[0]!, method: "prompt_v4", failed: false }];
+  report.runs = [{ ...report.runs[0]!, reference: { pass_id: "pass-1", method: "prompt_v4" }, version: "4" }];
+  report.items = [
+    { ...report.items[0]!, run: { pass_id: "pass-1", method: "prompt_v4" }, method_version: "4" },
+  ];
+  const { container } = render(<AssessmentComparisonReport report={report} />);
+  expect(screen.getByRole("region", { name: "Assessment report" })).toBeVisible();
+  const table = screen.getByRole("table", { name: "Assessment items" });
+  expect(within(table).getByRole("columnheader", { name: "Method: prompt_v4" })).toBeVisible();
+  expect(within(table).queryByRole("columnheader", { name: /Secondary/ })).toBeNull();
+  expect(within(table).queryByRole("columnheader", { name: "Comparison" })).toBeNull();
+  expect(container.textContent).not.toContain("claudius_host");
+  expectTrustWording(container.textContent ?? "");
 });

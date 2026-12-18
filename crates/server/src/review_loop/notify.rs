@@ -183,20 +183,10 @@ struct Stored<'a> {
     url: &'a str,
 }
 
-fn check_target(
-    state: &AppState,
-    kind: ChannelKind,
-    url: &str,
-    topic: Option<&str>,
-    secret: &SecretChange,
-    stored: Option<Stored<'_>>,
-) -> Result<Checked, NotifyError> {
-    let url = check_url(url, Reach::of(&state.config))?;
+fn check_topic(kind: ChannelKind, topic: Option<&str>) -> Result<Option<String>, NotifyError> {
     let topic = topic.map(str::trim).filter(|topic| !topic.is_empty());
-    let topic = match (kind, topic) {
-        (ChannelKind::Ntfy, None) => {
-            return Err(NotifyError::Topic("an ntfy channel needs a topic"));
-        }
+    match (kind, topic) {
+        (ChannelKind::Ntfy, None) => Err(NotifyError::Topic("an ntfy channel needs a topic")),
         (ChannelKind::Ntfy, Some(topic)) => {
             let valid = topic.chars().count() <= MAX_TOPIC_CHARS
                 && topic
@@ -207,13 +197,23 @@ fn check_target(
                     "an ntfy topic is 1 to 64 letters, digits, - or _",
                 ));
             }
-            Some(topic.to_owned())
+            Ok(Some(topic.to_owned()))
         }
-        (ChannelKind::Webhook, None) => None,
-        (ChannelKind::Webhook, Some(_)) => {
-            return Err(NotifyError::Topic("a webhook has no topic"));
-        }
-    };
+        (ChannelKind::Webhook, None) => Ok(None),
+        (ChannelKind::Webhook, Some(_)) => Err(NotifyError::Topic("a webhook has no topic")),
+    }
+}
+
+fn check_target(
+    state: &AppState,
+    kind: ChannelKind,
+    url: &str,
+    topic: Option<&str>,
+    secret: &SecretChange,
+    stored: Option<Stored<'_>>,
+) -> Result<Checked, NotifyError> {
+    let url = check_url(url, Reach::of(&state.config))?;
+    let topic = check_topic(kind, topic)?;
     match secret {
         SecretChange::Replace { value } => {
             let usable = SECRET_CHARS.contains(&value.chars().count())
@@ -326,42 +326,75 @@ pub async fn put_channel(
     kind: ChannelKind,
     request: &PutChannelRequest,
 ) -> Result<NotificationChannel, NotifyError> {
-    let seen = state
-        .db
-        .review_loop()
-        .channels(&session.user_id)
-        .await?
-        .into_iter()
-        .find(|channel| channel.kind == kind && channel.secret.is_some())
-        .map(|channel| (channel.kind, channel.url));
-    let checked = check_target(
-        state,
-        kind,
-        &request.url,
-        request.topic.as_deref(),
-        &request.secret,
-        seen.as_ref().map(|(kind, url)| Stored { kind: *kind, url }),
-    )?;
-    let row = channel_row(&session.user_id, kind);
-    let secret = secret_update(&cipher(state), channel_aad(&row), &request.secret, seen)?;
     let mut events = Vec::new();
     for event in &request.events {
         if !events.contains(event) {
             events.push(*event);
         }
     }
-    let input = ChannelInput {
-        url: String::from(checked.url),
-        topic: checked.topic,
-        secret,
-        events,
-        enabled: request.enabled,
-    };
-    let record = state
-        .db
-        .review_loop()
-        .put_channel(&session.tenant_id, &session.user_id, kind, &input)
-        .await?;
+    let record =
+        if kind == ChannelKind::Webhook && !request.enabled && request.url.trim().is_empty() {
+            let topic = check_topic(kind, request.topic.as_deref())?;
+            match &request.secret {
+                SecretChange::Keep => {
+                    state
+                        .db
+                        .review_loop()
+                        .put_disabled_webhook_keeping_target(
+                            &session.tenant_id,
+                            &session.user_id,
+                            &events,
+                        )
+                        .await?
+                }
+                SecretChange::Remove => {
+                    let input = ChannelInput {
+                        url: String::new(),
+                        topic,
+                        secret: SecretUpdate::Clear,
+                        events,
+                        enabled: false,
+                    };
+                    state
+                        .db
+                        .review_loop()
+                        .put_channel(&session.tenant_id, &session.user_id, kind, &input)
+                        .await?
+                }
+                SecretChange::Replace { .. } => return Err(UrlError::Invalid.into()),
+            }
+        } else {
+            let seen = state
+                .db
+                .review_loop()
+                .channels(&session.user_id)
+                .await?
+                .into_iter()
+                .find(|channel| channel.kind == kind && channel.secret.is_some())
+                .map(|channel| (channel.kind, channel.url));
+            let checked = check_target(
+                state,
+                kind,
+                &request.url,
+                request.topic.as_deref(),
+                &request.secret,
+                seen.as_ref().map(|(kind, url)| Stored { kind: *kind, url }),
+            )?;
+            let row = channel_row(&session.user_id, kind);
+            let secret = secret_update(&cipher(state), channel_aad(&row), &request.secret, seen)?;
+            let input = ChannelInput {
+                url: String::from(checked.url),
+                topic: checked.topic,
+                secret,
+                events,
+                enabled: request.enabled,
+            };
+            state
+                .db
+                .review_loop()
+                .put_channel(&session.tenant_id, &session.user_id, kind, &input)
+                .await?
+        };
     tracing::info!(
         user = %session.user_id,
         kind = kind_name(kind),
@@ -400,7 +433,7 @@ pub async fn test_channel(
         .channels(&session.user_id)
         .await?
         .into_iter()
-        .find(|channel| channel.kind == kind)
+        .find(|channel| channel.kind == kind && !channel.url.trim().is_empty())
         .ok_or(NotifyError::NotFound)?;
     let event = UserEvent {
         id: UserEventId::new_random(),
@@ -728,6 +761,9 @@ async fn try_attempt(
             };
             if !channel.enabled {
                 return give_up("channel turned off").await;
+            }
+            if channel.url.trim().is_empty() {
+                return give_up("channel has no URL").await;
             }
             let Some(event) = rl.user_event(*event).await? else {
                 return give_up("event removed").await;

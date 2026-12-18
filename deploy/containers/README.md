@@ -71,7 +71,7 @@ an unattached container and keeps its work volume. Per-job MemCan presence, URL 
 template hash; credentials are absent from the container's environment and template labels.
 Ensure regenerates job config using a fixed short-lived Docker exec, and app-server waits for the initial
 runtime config. The token is passed only to that exec and written to `/run/dp/config.toml` on tmpfs;
-`$CODEX_HOME/config.toml` links there. Codex 0.171 config edits resolve symlink targets, keeping trust/skill
+`$CODEX_HOME/config.toml` links there. Codex 0.179 config edits resolve symlink targets, keeping trust/skill
 writes on tmpfs. W4 supplies the fixed per-thread MCP configuration on every start/fork/resume (CCR2).
 
 Before every job the reset empties HOME, including shell startup files and Git config. From CODEX_HOME it

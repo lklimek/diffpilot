@@ -5,6 +5,7 @@ import type {
   AssessmentQuota,
   CredentialStatus,
   LlmCallOutcome,
+  LlmTestResult,
   RankingUsage,
   UsageTotals,
   UsageWindows,
@@ -50,6 +51,14 @@ function tokenUsageFallback(usage: UsageWindows | UsageTotals | null | undefined
   return "0 jobs with token reports";
 }
 
+function microsecondInstant(iso: string): string {
+  const match = /^(.+T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/.exec(iso);
+  const head = match?.[1];
+  if (!head) return iso;
+  const fraction = (match[2] ?? "").slice(0, 6).replace(/0+$/, "");
+  return fraction ? `${head}.${fraction}Z` : `${head}Z`;
+}
+
 /** Usage based on server counts and the last observations from the provider. */
 export function UsageLimitsSection({
   ranking,
@@ -61,8 +70,15 @@ export function UsageLimitsSection({
   tokens,
   tokensError,
   codex,
+  codexError,
   now,
   lastCall,
+  onTestLlm,
+  testingLlm,
+  testLlmResult,
+  testLlmError,
+  testedModelLabel,
+  modelLabels,
 }: {
   ranking?: RankingUsage | null;
   rankingError?: string;
@@ -73,8 +89,15 @@ export function UsageLimitsSection({
   tokens?: UsageWindows | null;
   tokensError?: string;
   codex?: CredentialStatus;
+  codexError?: string;
   now: Date;
   lastCall?: LlmCallOutcome | null;
+  onTestLlm?: () => void;
+  testingLlm?: boolean;
+  testLlmResult?: LlmTestResult;
+  testLlmError?: string;
+  testedModelLabel?: string;
+  modelLabels?: Readonly<Record<string, string>>;
 }) {
   const [confirm, setConfirm] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -219,16 +242,100 @@ export function UsageLimitsSection({
         )}
         {lastCall !== undefined && (
           <Tile title="Last LLM call">
-            {lastCall ? (
-              <>
-                <p>
-                  {lastCall.status.state === "working" ? "Succeeded" : "Failed"} · {dateTimeText(lastCall.at)}
-                </p>
-                {lastCall.status.state === "not_working" && <p>{lastCall.status.message}</p>}
-              </>
-            ) : (
-              <p>No LLM call yet.</p>
-            )}
+            {(() => {
+              const providerCall = codex?.last_call ?? null;
+              const sameCall =
+                lastCall != null &&
+                providerCall != null &&
+                microsecondInstant(lastCall.at) === microsecondInstant(providerCall.at) &&
+                lastCall.status.state === providerCall.status.state;
+              const primaryCall =
+                sameCall && providerCall.status.state === "not_working" && providerCall.status.diagnostic
+                  ? providerCall
+                  : (lastCall ?? providerCall);
+              const showSeparateProvider =
+                lastCall != null &&
+                providerCall != null &&
+                !sameCall &&
+                (lastCall.status.state === "not_working" || providerCall.status.state === "not_working");
+              const showRelinkAlongside =
+                sameCall &&
+                lastCall.status.state === "not_working" &&
+                providerCall.status.state === "not_working" &&
+                providerCall.status.diagnostic != null &&
+                lastCall.status.message !== providerCall.status.message &&
+                lastCall.status.message.includes("Link your Codex account");
+              if (!primaryCall) return <p>No LLM call yet.</p>;
+              return (
+                <>
+                  <p>
+                    {primaryCall.status.state === "working" ? "Succeeded" : "Failed"} ·{" "}
+                    {dateTimeText(primaryCall.at)}
+                  </p>
+                  {primaryCall.status.state === "not_working" && <p>{primaryCall.status.message}</p>}
+                  {showRelinkAlongside && lastCall.status.state === "not_working" && (
+                    <p>{lastCall.status.message}</p>
+                  )}
+                  {showSeparateProvider && (
+                    <div className="mt-1 grid gap-0.5 border-t border-border pt-1">
+                      <p className="text-xs text-muted">
+                        Latest provider response ·{" "}
+                        {providerCall.status.state === "working" ? "Succeeded" : "Failed"} ·{" "}
+                        {dateTimeText(providerCall.at)}
+                      </p>
+                      {providerCall.status.state === "not_working" && <p>{providerCall.status.message}</p>}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+            {onTestLlm &&
+              (() => {
+                const linked = codex?.state === "linked";
+                const testBlocked = Boolean(testingLlm) || !linked;
+                const testTip = testingLlm
+                  ? "Wait for the current LLM test to finish."
+                  : !codex
+                    ? codexError
+                      ? "Provider status could not be loaded."
+                      : "Provider status is loading."
+                    : !linked
+                      ? "Link your Codex account or save a manual provider first."
+                      : `Runs one small synthetic test call using ${testedModelLabel ?? "your saved model"} and your active provider.`;
+                const testedName = testLlmResult
+                  ? (modelLabels?.[testLlmResult.model] ?? testLlmResult.model)
+                  : undefined;
+                return (
+                  <div className="mt-1 grid gap-1">
+                    <Tooltip tip={testTip}>
+                      <button
+                        type="button"
+                        aria-disabled={testBlocked || undefined}
+                        className={`${buttonClass("plain", true)} w-fit`}
+                        onClick={() => {
+                          if (!testBlocked) onTestLlm();
+                        }}
+                      >
+                        {testingLlm ? "Testing LLM…" : "Test LLM"}
+                      </button>
+                    </Tooltip>
+                    {testingLlm && <p role="status">Testing {testedModelLabel ?? "your saved model"}…</p>}
+                    {!testingLlm && testLlmError && <p role="alert">{testLlmError}</p>}
+                    {!testingLlm &&
+                      !testLlmError &&
+                      testLlmResult &&
+                      (testLlmResult.status.state === "working" ? (
+                        <p role="status">
+                          Test succeeded · {testedName} · {testLlmResult.duration_ms} ms
+                        </p>
+                      ) : (
+                        <p role="alert">
+                          Test failed · {testedName}: {testLlmResult.status.message}
+                        </p>
+                      ))}
+                  </div>
+                );
+              })()}
           </Tile>
         )}
       </div>

@@ -36,6 +36,117 @@ describe("Settings (brief §4.4)", () => {
     expect(llm).toHaveTextContent("The LLM provider's usage limit was reached.");
   });
 
+  it("Test LLM sends a CSRF POST with no browser model or secret, prevents duplicates and surfaces upstream failure", async () => {
+    let testRequests = 0;
+    let csrf: string | null = null;
+    let rawBody = "";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const linked = {
+      telemetry: {
+        link_generation: 1,
+        linked_at: "2026-12-18T10:00:00Z",
+        primary: null,
+        secondary: null,
+        tokens_today: null,
+        tokens_month: null,
+        live_containers: [],
+      },
+      challenge: null,
+      mode: "sub2api",
+      state: "linked",
+      relink_reason: null,
+      label: "https://api.example/v1",
+      plan: null,
+      paused_until: null,
+      last_call: null,
+    };
+    const failureMsg =
+      "The selected model is unavailable for your provider account (HTTP 400, model_unavailable).";
+    let failedCall: { at: string; status: { state: "not_working"; message: string } } | null = null;
+    server.use(
+      http.get("/api/v1/settings/codex/link", () => HttpResponse.json({ ...linked, last_call: failedCall })),
+      http.get("/api/v1/settings", () =>
+        HttpResponse.json({
+          llm_selection: {
+            models: [
+              { id: "gpt-6.2-sol", label: "Sol 6.2" },
+              { id: "gpt-6.1-sol", label: "Sol 6.1" },
+            ],
+            efforts: ["low", "medium", "high"],
+            current: { model: "gpt-6.2-sol", reasoning_effort: "high" },
+            judge_effort: "low",
+            ask_effort: "medium",
+            changed_by: "alice",
+            changed_at: "2026-12-18T09:00:00Z",
+          },
+          llm_job_slots: 1,
+          llm_usage: { today: null, last_7_days: null, this_month: null },
+          llm_status: failedCall,
+          memcan_status: { state: "not_checked", last_success_at: null },
+          language: "en",
+          app_installations: [],
+          repos: [],
+          controlled_owners: { owners: [], changed_by: null, changed_at: null },
+        }),
+      ),
+      http.post("/api/v1/settings/llm/test", async ({ request }) => {
+        testRequests++;
+        csrf = request.headers.get("X-CSRF-Token");
+        rawBody = await request.text();
+        await gate;
+        const at = "2026-12-18T12:00:00Z";
+        failedCall = { at, status: { state: "not_working", message: failureMsg } };
+        return HttpResponse.json({
+          at,
+          mode: "sub2api",
+          model: "gpt-6.2-sol",
+          duration_ms: 180,
+          status: {
+            state: "not_working",
+            message: failureMsg,
+            diagnostic: { code: "model_unavailable", http_status: 400, upstream_code: "model_unavailable" },
+          },
+        });
+      }),
+    );
+
+    renderRoute("/settings/llm");
+    const llm = await region("Last LLM call");
+    const button = await within(llm).findByRole("button", { name: "Test LLM" });
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
+    await userEvent.click(button);
+    // Double-click while running must not fire a second request.
+    const busy = await within(llm).findByRole("button", { name: "Testing LLM…" });
+    expect(busy).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(busy);
+    expect(testRequests).toBe(1);
+    expect(csrf).not.toBeNull();
+    expect(rawBody).toBe("");
+
+    release();
+    expect(await within(llm).findByRole("alert")).toHaveTextContent(failureMsg);
+    await waitFor(() => expect(llm).toHaveTextContent(/^Last LLM callFailed/));
+    expectTrustWording(document.body.textContent ?? "");
+  });
+
+  it("Test LLM updates the Last LLM call tile after refetch through the default local mocks", async () => {
+    renderRoute("/settings/llm");
+    const llm = await region("Last LLM call");
+    // Link via manual provider in the default MSW mocks so Test LLM is enabled.
+    await userEvent.selectOptions(await screen.findByLabelText("Provider"), "sub2api");
+    await userEvent.type(await screen.findByLabelText("API base URL"), "https://api.example.com/v1");
+    await userEvent.type(await screen.findByLabelText("API key"), "sk-fake-only");
+    await userEvent.click(screen.getByRole("button", { name: "Connect provider" }));
+    const button = await within(llm).findByRole("button", { name: "Test LLM" });
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
+    await userEvent.click(button);
+    await waitFor(() => expect(within(llm).getByRole("status")).toHaveTextContent(/Test succeeded/));
+    await waitFor(() => expect(llm).toHaveTextContent(/^Last LLM callSucceeded/));
+  });
+
   it("installations not checked: said plainly, the rest still shown", async () => {
     setScenario("installations-not-checked");
     renderRoute("/settings/github-sync");

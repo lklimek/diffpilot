@@ -1,7 +1,7 @@
 # ADR-025: Per-payer containers and gateway boundary
 
 - Status: accepted, implemented container runtime; KL1-A amended for manual provider keys.
-- Source: [design v3.3](http://agentic/diffpilot/2026-11-23/v13-containers/design-v3.md),
+- Source: container runtime design v3.3,
   S14-1/2/3/4/5, 2026-11-23; integrated claudius 13.7.0 source pin `71096d7` (W5-authorized update from 13.5.0 `460e5fd`).
 
 Every PR job uses a persistent container per (PR,payer), with one turn at a time. JudgeWork uses a separate
@@ -38,6 +38,22 @@ A/B pair at admission. Both methods share immutable input, head/base and model, 
 fences; only the primary changes visible items and effects. The secondary stores comparison data only. One
 logical pass, including a pair, consumes one of 80 UTC daily slots atomically with all method jobs; retries keep
 the same pass/day. Actual owner decision revisions are append-only comparison truth.
+
+### 2026-12-18 amendment: `prompt_v4`-only comment assessment
+
+Owner decision (2026-12-18): new comment assessments schedule only `prompt_v4` without A/B pairing, for every
+payer (manual, automatic, continuation, and `assess again` passes). Active UI controls to select another method
+or configure/trigger A/B are removed; Settings and Comments display `prompt_v4` alongside the existing 80/day
+UTC pass quota and actions. Effective settings normalize any pre-existing stored `claudius_host`, `ab_prs`, or
+`ab_until` values to single-method `prompt_v4` without a destructive migration, and `PUT /settings/comment-assessment`
+rejects non-`prompt_v4` or A/B updates with HTTP 400.
+
+Deliberate data-preservation boundary: already persisted or in-flight legacy `claudius_host` and paired passes
+remain readable/displayable (including read-only historical comparisons and owner-decision history) and
+completable/recoverable. `AssessmentMethod::ClaudiusHost`, the existing DB schema constraints, runner handling
+of queued legacy jobs, and the host report adapter remain strictly for compatibility with historical/in-flight
+passes and are never offered or scheduled for new work. Existing decisions, quotas, deduplication, permissions,
+and integration history remain unchanged.
 
 The owner's 2026-11-23 cut-over decision supersedes the empty start, guarded 0030 and D18/W10 settings
 export/import. Migration 0030 upgrades the existing database in place, atomically cleaning analysis/runtime

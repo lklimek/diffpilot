@@ -510,7 +510,10 @@ fn to_result(
             // An interrupted call says nothing about whether the LLM works.
             let llm_call = (!matches!(outcome, JobOutcome::Cancelled)).then_some(LlmCallOutcome {
                 at,
-                status: LlmCallStatus::NotWorking { message },
+                status: LlmCallStatus::NotWorking {
+                    message,
+                    diagnostic: None,
+                },
             });
             JobResult {
                 assessment: spec.assessment.clone().map(Box::new),

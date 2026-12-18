@@ -92,12 +92,9 @@ impl Db {
 }
 
 impl Assessments<'_> {
-    /// Read effective settings, defaulting to claudius_host and no pairing.
-    pub async fn config(&self, user: &UserId) -> Result<AssessmentConfig, DbError> {
-        let mut tx = read_tx(self.pool).await?;
-        let config = config_in(&mut tx, user).await?;
-        tx.commit().await?;
-        Ok(config)
+    /// Read effective settings, always normalized to `prompt_v4` with A/B disabled.
+    pub async fn config(&self, _user: &UserId) -> Result<AssessmentConfig, DbError> {
+        Ok(AssessmentConfig::prompt_v4_only())
     }
 
     /// Store settings for an existing tenant member; never enqueue a job.
@@ -138,9 +135,12 @@ impl Assessments<'_> {
         config: &AssessmentConfig,
         revision: Option<&str>,
     ) -> Result<(), DbError> {
+        if !config.is_prompt_v4_only() {
+            return Err(DbError::Conflict);
+        }
         let mut tx = write_tx(self.pool).await?;
         if let Some(revision) = revision {
-            let current = config_in(&mut tx, user).await?;
+            let current = AssessmentConfig::prompt_v4_only();
             if serde_json::to_string(&current)? != revision {
                 return Err(DbError::Conflict);
             }
@@ -279,8 +279,8 @@ impl Assessments<'_> {
         if !usable {
             return Err(AssessmentAdmissionFailure::CredentialMissing.into());
         }
-        let config = config_in(&mut tx, user).await?;
-        let paired = config.paired(&request.input.pr, now);
+        let config = AssessmentConfig::prompt_v4_only();
+        let paired = false;
         validate_jobs(user, request, &config, paired)?;
         let (day, resets_at) = utc_day(now)?;
         let reserved=sqlx::query("INSERT INTO assessment_daily_usage(user_id,day_utc,passes) VALUES(?,?,1) ON CONFLICT(user_id,day_utc) DO UPDATE SET passes=passes+1 WHERE passes<80")
@@ -858,27 +858,6 @@ fn utc_day(now: Timestamp) -> Result<(String, Timestamp), DbError> {
     Ok((midnight.to_string()[..10].to_owned(), next))
 }
 
-async fn config_in(tx: &mut SqliteConnection, user: &UserId) -> Result<AssessmentConfig, DbError> {
-    let row = sqlx::query("SELECT * FROM assessment_config WHERE user_id=?")
-        .bind(&user.0)
-        .fetch_optional(&mut *tx)
-        .await?;
-    row.map(|r| {
-        Ok(AssessmentConfig {
-            primary_method: parse_wire(
-                &r.try_get::<String, _>("primary_method")?,
-                "assessment_config.primary_method",
-            )?,
-            ab_prs: serde_json::from_str(&r.try_get::<String, _>("ab_prs")?)?,
-            ab_until: r
-                .try_get::<Option<String>, _>("ab_until")?
-                .map(|s| parse_ts(&s, "assessment_config.ab_until"))
-                .transpose()?,
-        })
-    })
-    .unwrap_or_else(|| Ok(AssessmentConfig::default()))
-}
-
 fn pass_from_row(row: &SqliteRow) -> Result<AssessmentPass, DbError> {
     Ok(AssessmentPass {
         id: parse_wire(&row.try_get::<String, _>("id")?, "assessment_passes.id")?,
@@ -1083,7 +1062,7 @@ async fn meter_in(
 }
 
 /// Synthetic admission state for downstream tests; never built into release binaries.
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 pub mod testing {
     use super::*;
     /// Seed a UTC day's used slots without running any provider.
@@ -1094,5 +1073,163 @@ pub mod testing {
             .bind(&user.0).bind(day).bind(passes).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Seed a pre-existing legacy `assessment_config` row to test normalization and admission.
+    pub async fn seed_legacy_config(
+        db: &Db,
+        user: &UserId,
+        config: &AssessmentConfig,
+    ) -> Result<(), DbError> {
+        let mut tx = write_tx(&db.pool).await?;
+        sqlx::query("INSERT INTO assessment_config(user_id,primary_method,ab_prs,ab_until) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET primary_method=excluded.primary_method,ab_prs=excluded.ab_prs,ab_until=excluded.ab_until")
+            .bind(&user.0)
+            .bind(wire_name(config.primary_method)?)
+            .bind(serde_json::to_string(&config.ab_prs)?)
+            .bind(config.ab_until.map(ts))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Parameters for seeding a persisted legacy pass in compatibility tests.
+    #[derive(Debug)]
+    pub struct LegacyPassSeed<'a> {
+        /// Tenant ID.
+        pub tenant: &'a str,
+        /// Payer user ID.
+        pub user: &'a UserId,
+        /// Frozen historical configuration.
+        pub config: &'a AssessmentConfig,
+        /// Whether the historical pass was paired.
+        pub paired: bool,
+        /// Frozen pass snapshot and method jobs.
+        pub request: &'a NewAssessmentPass,
+        /// Optional linked visible review pass.
+        pub review: Option<&'a super::super::review_loop::NewPass>,
+        /// Admission timestamp.
+        pub now: Timestamp,
+    }
+
+    /// Seed an already-persisted/queued legacy pass (e.g. `claudius_host` or paired) for compatibility tests.
+    pub async fn seed_legacy_pass(
+        db: &Db,
+        seed: LegacyPassSeed<'_>,
+    ) -> Result<AssessmentPass, AssessmentError> {
+        let LegacyPassSeed {
+            tenant,
+            user,
+            config,
+            paired,
+            request,
+            review,
+            now,
+        } = seed;
+        validate_jobs(user, request, config, paired)?;
+        let mut tx = write_tx(&db.pool).await?;
+        let (day, resets_at) = utc_day(now)?;
+        let reserved = sqlx::query("INSERT INTO assessment_daily_usage(user_id,day_utc,passes) VALUES(?,?,1) ON CONFLICT(user_id,day_utc) DO UPDATE SET passes=passes+1 WHERE passes<80")
+            .bind(&user.0)
+            .bind(&day)
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+        if reserved.rows_affected() != 1 {
+            return Err(AssessmentAdmissionFailure::AssessmentDailyLimit { resets_at }.into());
+        }
+        let input = &request.input;
+        sqlx::query("INSERT INTO assessment_passes(id,tenant_id,payer_id,pull_request_id,request_key,head,base,input_hash,scope_hash,snapshot_ref,primary_method,paired,config,input,day_utc,admitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(request.id.to_string())
+            .bind(tenant)
+            .bind(&user.0)
+            .bind(input.pull_request_id)
+            .bind(&request.request_key)
+            .bind(&input.head.0)
+            .bind(&input.base.0)
+            .bind(&input.input_hash)
+            .bind(&input.scope_hash)
+            .bind(&input.snapshot_ref)
+            .bind(wire_name(config.primary_method)?)
+            .bind(paired)
+            .bind(serde_json::to_string(config).map_err(DbError::from)?)
+            .bind(serde_json::to_string(input).map_err(DbError::from)?)
+            .bind(&day)
+            .bind(ts(now))
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+        for job in &request.jobs {
+            let mut spec = job.spec.clone();
+            spec.attempt = 0;
+            spec.access = Default::default();
+            let method = spec.assessment.as_ref().ok_or(DbError::Conflict)?.method;
+            sqlx::query("INSERT INTO assessment_method_runs(pass_id,method,tenant_id,payer_id,job_id,version) VALUES(?,?,?,?,?,?)")
+                .bind(request.id.to_string())
+                .bind(wire_name(method)?)
+                .bind(tenant)
+                .bind(&user.0)
+                .bind(spec.job_id.to_string())
+                .bind(&job.version)
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+            sqlx::query("INSERT INTO jobs(id,tenant_id,assessment_pass_id,assessment_method,kind,priority,state,spec,payer_id,pull_request_id,stage,created_at) VALUES(?,?,?,?,'verify_comments',0,'queued',?,?,?,?,?)")
+                .bind(spec.job_id.to_string())
+                .bind(tenant)
+                .bind(request.id.to_string())
+                .bind(wire_name(method)?)
+                .bind(serde_json::to_string(&spec).map_err(DbError::from)?)
+                .bind(&user.0)
+                .bind(input.pull_request_id)
+                .bind(format!("verify:{}", request.id))
+                .bind(ts(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+        }
+        if let Some(review) = review {
+            sqlx::query("INSERT INTO comment_passes(id,tenant_id,pull_request_id,user_id,cause,head,items,state,created_at,sent,job_id) VALUES(?,?,?,?,?,?,?,'running',?,?,?)")
+                .bind(request.id.to_string())
+                .bind(tenant)
+                .bind(input.pull_request_id)
+                .bind(&user.0)
+                .bind(wire_name(review.cause)?)
+                .bind(&input.head.0)
+                .bind(review.sent.len() as i64)
+                .bind(ts(now))
+                .bind(serde_json::to_string(&review.sent).map_err(DbError::from)?)
+                .bind(request.jobs[0].spec.job_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+            if review.cause == PassCause::Opened {
+                record_request(
+                    &mut tx,
+                    DemandSubject {
+                        tenant,
+                        pr_id: input.pull_request_id,
+                        head: &input.head,
+                        language: Default::default(),
+                    },
+                    &user.0,
+                    DemandKind::Comments,
+                    true,
+                    now,
+                )
+                .await?;
+            }
+        }
+        tx.commit().await.map_err(DbError::from)?;
+        db.job_changes.publish(tenant);
+        Ok(AssessmentPass {
+            id: request.id,
+            payer: user.clone(),
+            input: input.clone(),
+            config: config.clone(),
+            paired,
+            day_utc: day,
+            admitted_at: now,
+        })
     }
 }

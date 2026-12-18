@@ -14,11 +14,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Uri};
@@ -551,30 +551,9 @@ fn is_token_attempt(headers: &HeaderMap) -> bool {
     })
 }
 
-/// The client key of the failed-attempt limit: the TCP peer, or, when the peer is a trusted proxy
-/// (`SR_TRUSTED_PROXIES`), the last `X-Forwarded-For` entry, which that proxy appended; an IPv6 address counts as
-/// its /64 network (one subscriber's prefix).
+/// Group IPv6 addresses by their /64 network for failed token attempts.
 fn client_address(parts: &Parts, config: &Config) -> Option<IpAddr> {
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(peer)| peer.ip().to_canonical())?;
-    let forwarded = || {
-        parts
-            .headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .last()
-            .and_then(|address| address.trim().parse::<IpAddr>().ok())
-            .map(|address| address.to_canonical())
-    };
-    let client = if config.trusted_proxies.iter().any(|net| net.contains(&peer)) {
-        forwarded().unwrap_or(peer)
-    } else {
-        peer
-    };
+    let client = crate::client_ip::resolve(&parts.headers, &parts.extensions, config)?;
     Some(match client {
         IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(
             address.to_bits() & !u128::from(u64::MAX),

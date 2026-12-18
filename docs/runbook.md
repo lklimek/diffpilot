@@ -108,12 +108,12 @@ them, and never revokes upstream credentials. Do not run against another install
 
 ## LLM credential (Settings linking and relinking)
 
-Select Manual configuration under Settings → LLM & usage → Codex account. Enter a Responses API base URL
-and personal key, then click Connect provider. The gateway supports `https://api.openai.com/v1` and
-`https://sub2api.manago.cloud/v1` by default. For the latter, click Add header and enter
-`x-openai-actor-authorization` with value `local-image-extension`. You can supply up to eight distinct
-provider headers. Values stay hidden after saving. Enter them again when replacing the connection.
-Operators can replace these defaults with a comma-separated list of trusted HTTPS roots in
+Select Manual configuration under Settings → LLM & usage → Codex account. Enter an allowed Responses API
+base URL and personal key, then click Connect provider. Use `https://api.openai.com/v1` for direct OpenAI access.
+If another provider requires extra headers, use Add header and enter the names and values supplied by the
+provider or workspace operator. You can supply up to eight distinct provider headers. Values stay hidden after
+saving. Enter them again when replacing the connection.
+Operators can set a comma-separated list of trusted HTTPS roots in
 `SR_GATEWAY_MANUAL_ENDPOINTS` (no trailing slash, credentials, query or fragment). Recreate the gateway
 to apply changes. Removed endpoints stop working for existing links. Keep request bodies out of logs.
 The default model is `gpt-6.1-sol`. Check that your selected model is available for this key. The catalog
@@ -164,7 +164,7 @@ the matching pre-migration full DB-volume backup; never start old binaries again
 2. Leave `SR_GITHUB_WEBHOOK_SECRET` and `SR_GITHUB_WEBHOOK_SECRET_FILE` unset for the first v1.4 deploy: if the
    environment file already has either line, comment it out. This preserves hourly watch probes until the
    cutover. After the deploy, Settings › GitHub sync must show the webhook as not configured. Set `SR_GITHUB_WEBHOOK_URL` to
-   `https://webhooks.manago.cloud/diffpilot/github` so Settings shows the URL to enter in GitHub. Remove
+   `https://webhooks.example.com/diffpilot/github` so Settings shows the URL to enter in GitHub. Remove
    `SR_MAINTAINER_DELEGATES` from the deployment environment. Members now configure their
    [linked logins](settings.md#linked-logins) in Settings to relay decision proposals.
 3. Write `/srv/diffpilot/compose.webhook-port.yaml` and add `-f /srv/diffpilot/compose.webhook-port.yaml` to `sr`,
@@ -208,7 +208,7 @@ the matching pre-migration full DB-volume backup; never start old binaries again
 
    ```sh
    traefik_ip='<traefik-ip>'
-   webhook_host='webhooks.manago.cloud'
+   webhook_host='webhooks.example.com'
    delivery_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
    bad_signature=$(printf '%064d' 0)
    curl -sS -o /dev/null -w '%{http_code}\n' \

@@ -68,6 +68,7 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
 | GET | `/api/v1/analyses/{id}` | read | – | `AnalysisSummary` |
 | GET | `/api/v1/analyses/{id}/events` | read | optional `reader` query (browser) | SSE (`sse-events.md`) |
 | PUT | `/api/v1/settings/llm` | session_csrf | `ModelChoice` | Authenticated payer's `LlmSelection` |
+| POST | `/api/v1/settings/llm/test` | session_csrf | – | `LlmTestResult` (one bounded synthetic generation with the authenticated payer's saved effective model and active provider; 409 `conflict` when unlinked or a test is already running) |
 | PUT | `/api/v1/settings/llm/job-slots` | session_csrf | `LlmJobSlots` | Saved `LlmJobSlots` |
 | PUT | `/api/v1/settings/llm/ask-effort` | session_csrf | `SetAskEffortRequest` | Authenticated payer's `LlmSelection` with updated `ask_effort` |
 | POST | `/api/v1/analyses/{id}/pause` | session_csrf | – | `AnalysisSummary` |
@@ -458,13 +459,19 @@ basic format, missing seconds, `±hh`, `±hhmm` and sub-minute offsets, comma fr
   `/api/v1/repos/{owner}/{name}/settings` (owner and name match case-insensitively; any other repository is
   `not_found`). Its rules, related repositories and profile source come from the newest stored pre-pass of the
   repository; without one the route answers `analysis_not_finished` ("Not known yet …"), never invented values.
-  `llm_status` is the newest LLM fact: the outcome of the most recent call the runners reported, or a credential
-  reported unusable after it (`not_working`, threat model T13); `null` before the first call. A failure's
-  `message` is one fixed plain sentence chosen by the typed cause stored with the call
-  (`llm_credentials.last_call_failure`, from the job outcome): usage limit reached; sign-in to the LLM provider
-  needed; the provider rejected the request; the answer was not in the expected format; the call took too long;
-  the call failed for another reason (also when no cause is stored). The provider's raw text stays in the
-  database and the server log, never in the response. Installations are read from GitHub with the user token
+  `llm_status` is the newest LLM fact across jobs, proxied provider calls, and explicit
+  `POST /api/v1/settings/llm/test` checks synced from the gateway (newest timestamp wins), or a credential
+  reported unusable at or after that call (`not_working`, threat model T13); `null` before the first call. A
+  `not_working` status carries a plain `message` plus an optional allowlisted `diagnostic` (`code`, optional
+  `http_status` 400–599, optional allowlisted `upstream_code`), never raw provider text, URLs, or secrets.
+  When a valid `diagnostic` is present, `message` is formatted from it (`LlmCallDiagnostic::plain_message`);
+  otherwise `message` is chosen from the fixed sentence set for `llm_credentials.last_call_failure`
+  (`settings::plain_failure`: usage limit reached, sign-in/relink needed, configuration error, model
+  unavailable, upstream request rejection, worker unavailable or disconnected, unsupported report version,
+  checkout failed, provider rejected or could not answer, answer format or schema error, timeout, unconfirmed
+  ask compaction, or another failure — also when no cause is stored). Raw job failure text stays in the
+  database and the server log, never in the response. See `CredentialStatus.last_call` for the gateway's own
+  provider-side observation (including upstream status and allowlisted code on proxied calls and Test LLM runs). Installations are read from GitHub with the user token
   (`GET /user/installations`, suspended ones left out); when the user token is missing, GitHub rejects it or
   GitHub fails, `app_installations` is `null` ("not checked", no cause given; signing in again may help) and the
   rest of Settings is still returned, the session stays valid; `[]` means none installed. After a GitHub 401 the
@@ -1044,8 +1051,8 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | RC6 | POST | `…/comments/items/{item}/assess` | session_csrf | – | 202; 409 `conflict` while a pass is live; 429 `AssessmentAdmissionFailure::AssessmentDailyLimit { resets_at }` at 80 admitted UTC daily passes; 409 `credential_missing` without a usable selected provider |
 | C20 | POST | `…/comments/assess` | session_csrf | – | 202 if a pass is queued, 204 if the request creates no pass. Uses the same admission rules as RC6. |
 | C11 | POST | `…/comments/visit` | session_csrf | – | 204; advances the visit cursor once on Comments entry |
-| CA1 | GET | `/api/v1/settings/comment-assessment` | read | – | `AssessmentSettings`: primary/A-B configuration and remaining/reset quota |
-| CA2 | PUT | `/api/v1/settings/comment-assessment` | session_csrf | `AssessmentSettingsUpdate` | `AssessmentSettings`; stale revision → 409; never schedules assessment; at most 100 distinct `owner/repo#number` selections |
+| CA1 | GET | `/api/v1/settings/comment-assessment` | read | – | `AssessmentSettings`: normalized `prompt_v4` configuration, opaque revision and remaining/reset quota |
+| CA2 | PUT | `/api/v1/settings/comment-assessment` | session_csrf | `AssessmentSettingsUpdate` | `AssessmentSettings`; accepts only `prompt_v4` with empty `ab_prs` and null `ab_until` (other values → 400 `invalid_request` before revision check); stale revision → 409; never schedules assessment |
 | CA3 | GET | `…/comments/assessment-comparison` | read | optional `cutoff` (UTC timestamp) | Latest `AssessmentComparison` for this PR and payer, including exact-count summary, nullable verdict/proposal, owner revisions and method usage; 404 without a payer-owned pass; no GitHub fetch |
 | CA4 | GET | `…/comments/sources` | read | – | `CommentSource[]`, including cleaned context and zero-point versions; no GitHub fetch |
 | RC8 | POST | `…/comments/items/{item}/decisions` | session_csrf | `DecideRequest` | 201 `Decision`; 409 `item_changed`; 409 `conflict` when its `plan_digest` no longer matches the plan |
@@ -1063,8 +1070,8 @@ Fixtures: `fixtures/review-loop/` (spike S13-1).
 | RW2 | GET | `/api/v1/watches` | read | – | `WatchList` (with the reader's assessment passes of the last 24 h and the daily limit) |
 | RW3 | GET | `/api/v1/events` | read | optional `reader` query (browser) | SSE `UserStreamEvent`: `user_event`, `heartbeat`, `llm_activity` (`sse-events.md`) |
 | RN1 | GET | `/api/v1/settings/notifications` | session | – | `NotificationSettings` (secrets as `secret_last4` only) |
-| RN2 | PUT / DELETE | `/api/v1/settings/notifications/channels/{kind}` | session_csrf | `PutChannelRequest` / – | `NotificationChannel` / 204; 422 `scheme_not_allowed`; 400 `invalid_request` for a URL with credentials, a loopback, link-local or reserved address or a denied private address, a bad ntfy topic or secret; 422 `secret_required` when a kept secret would follow a changed URL scheme, host or port; 409 `conflict` when the stored target changed while the request was checked; `secret` is a `SecretChange` (absent or `keep`, `replace`, `remove`) |
-| RN3 | POST | `…/channels/{kind}/test` | session_csrf | – | `ChannelTestResult` (one attempt); 429 `rate_limited` with `Retry-After` when 30 messages went to the channel within the hour (nothing sent, health unchanged) |
+| RN2 | PUT / DELETE | `/api/v1/settings/notifications/channels/{kind}` | session_csrf | `PutChannelRequest` / – | `NotificationChannel` / 204; 422 `scheme_not_allowed`; 400 `invalid_request` for a URL with credentials, a loopback, link-local or reserved address or a denied private address, a bad ntfy topic or secret; 422 `secret_required` when a kept secret would follow a changed URL scheme, host or port; 409 `conflict` when the stored target changed while the request was checked; `secret` is a `SecretChange` (absent or `keep`, `replace`, `remove`). A disabled `webhook` (`enabled: false`) may be saved with a blank URL: with absent/`keep` `secret`, any stored URL and secret are kept, and the response includes the URL and only `secret_last4` (or `""` and `null` when unconfigured); with `remove`, both URL (`""`) and secret are cleared; `replace` is 400 `invalid_request`. Enabled channels and `ntfy` still require a valid URL |
+| RN3 | POST | `…/channels/{kind}/test` | session_csrf | – | `ChannelTestResult` (one attempt); 404 `not_found` when the channel is absent or has a blank URL (nothing sent, no send slot consumed, health unchanged); 429 `rate_limited` with `Retry-After` when 30 messages went to the channel within the hour (nothing sent, health unchanged) |
 | RF1 | GET | `/api/v1/decision-feed` | read | `FeedQuery` | `DecisionFeed`; `ETag` |
 | RF1b | GET | `/api/v1/decision-feed/decisions/{id}` | read | – | `FeedDecision` (the `fetch` link of `decision_available` and of push messages) |
 | RF2 | GET | `/api/v1/decision-feed/events` | read | `FeedQuery` | SSE `FeedEvent`; registers the subscription |
@@ -1179,13 +1186,15 @@ service and the same authenticated Settings routes, with no release-build seedin
 
 
 The W1 `api::assessment` contracts define `GET`/`PUT /api/v1/settings/comment-assessment` (PUT body:
-`AssessmentSettingsUpdate { config, revision }`, GET: `AssessmentSettings` with its opaque config revision) and `GET …/comments/assessment-comparison`
-(`AssessmentComparison`, payer/PR scoped). They carry frozen method references, actual owner revisions and
-safe remaining/reset quota. `AssessmentAdmissionFailure` distinguishes daily limit (with `resets_at`) from
-missing usable credentials. W5/W6 implement route access checks and orchestration; changing configuration
-alone never schedules work. Conditional writes compare the opaque config revision inside `write_tx`; a stale
-request returns 409 without replacing another tab's selections. Clients refresh and require an explicit retry.
-Cards show only the frozen primary; secondary results are comparison-only.
+`AssessmentSettingsUpdate { config, revision }`, GET: `AssessmentSettings` with its normalized `prompt_v4`
+configuration and opaque config revision) and `GET …/comments/assessment-comparison`
+(`AssessmentComparison`, payer/PR scoped, returning the payer's latest pass for the PR). They carry frozen method
+references, actual owner revisions and safe remaining/reset quota. `AssessmentAdmissionFailure` distinguishes
+daily limit (with `resets_at`) from missing usable credentials. W5/W6 implement route access checks and
+orchestration; changing configuration alone never schedules work. `PUT` rejects any non-`prompt_v4` primary or
+non-empty `ab_prs`/`ab_until` with 400 `invalid_request` before checking the revision; conditional writes then
+compare the opaque config revision inside `write_tx` and return 409 on a stale revision. Cards show only the
+frozen primary; historical secondary results remain comparison-only.
 
 
 ## v1.4 dashboard, Comments and activity

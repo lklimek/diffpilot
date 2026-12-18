@@ -84,26 +84,27 @@ export function AssessmentComparisonPanel({
   return (
     <details onToggle={(e) => onOpenChange(e.currentTarget.open)}>
       <summary className="min-h-6 cursor-pointer content-center text-sm text-accent">
-        Assessment comparison (read-only)
+        Assessment report (read-only)
       </summary>
       {expanded &&
         (error ? (
           <StatusMessage kind="error">{error}</StatusMessage>
         ) : loading ? (
-          <StatusMessage kind="loading">Loading comparison…</StatusMessage>
+          <StatusMessage kind="loading">Loading assessment report…</StatusMessage>
         ) : report ? (
           <AssessmentComparisonReport report={report} />
         ) : (
-          <p>No assessment comparison yet.</p>
+          <p>No assessment report yet.</p>
         ))}
     </details>
   );
 }
 
-/** Read-only facts and LLM proposals from one frozen pass, including incomplete results. */
+/** Read-only facts and LLM proposals from one frozen pass, including historical paired results. */
 export function AssessmentComparisonReport({ report }: { report: AssessmentComparison }) {
   const primary = report.pass.config.primary_method;
   const secondary: AssessmentMethod = primary === "claudius_host" ? "prompt_v4" : "claudius_host";
+  const paired = report.pass.paired || report.runs.length > 1;
   const groups = new Map<string, Partial<Record<AssessmentMethod, AssessmentComparisonItem>>>();
   for (const item of report.items) {
     const key = item.comparison_key;
@@ -111,9 +112,18 @@ export function AssessmentComparisonReport({ report }: { report: AssessmentCompa
     group[item.run.method] = item;
     groups.set(key, group);
   }
+  const headers = paired
+    ? [
+        "Item / source",
+        `Primary: ${primary}`,
+        `Secondary: ${secondary}`,
+        "Recorded owner choice",
+        "Comparison",
+      ]
+    : ["Item / source", `Method: ${primary}`, "Recorded owner choice"];
   return (
     <section
-      aria-label="Assessment comparison report"
+      aria-label={paired ? "Assessment comparison report" : "Assessment report"}
       className="my-3 grid gap-3 rounded border border-border bg-surface p-3 text-sm"
     >
       <p>
@@ -121,12 +131,17 @@ export function AssessmentComparisonReport({ report }: { report: AssessmentCompa
         {report.cutoff}.
       </p>
       <p>
-        Read-only comparison. LLM interpretations and proposals are separate from recorded owner choices.
-        Comment cards keep the primary for this pass: {primary}.
+        Read-only {paired ? "comparison" : "assessment report"}. LLM interpretations and proposals are
+        separate from recorded owner choices. Comment cards keep the primary for this pass: {primary}.
       </p>
       <p>
-        Verdict differences: {report.summary.verdict_disagreements} / {report.summary.verdict_compared}{" "}
-        comparable points. Pending owner choices: {report.summary.pending_owner}.
+        {paired && (
+          <>
+            Verdict differences: {report.summary.verdict_disagreements} / {report.summary.verdict_compared}{" "}
+            comparable points.{" "}
+          </>
+        )}
+        Pending owner choices: {report.summary.pending_owner}.
       </p>
       {report.summary.methods.map((score) => (
         <p key={score.method}>
@@ -149,13 +164,7 @@ export function AssessmentComparisonReport({ report }: { report: AssessmentCompa
         <table aria-label="Assessment items" className="w-full border-collapse text-left">
           <thead>
             <tr>
-              {[
-                "Item / source",
-                `Primary: ${primary}`,
-                `Secondary: ${secondary}`,
-                "Recorded owner choice",
-                "Comparison",
-              ].map((label) => (
+              {headers.map((label) => (
                 <th key={label} scope="col" className="border-b border-border p-2">
                   {label}
                 </th>
@@ -188,9 +197,11 @@ export function AssessmentComparisonReport({ report }: { report: AssessmentCompa
                   <td className="border-b border-border p-2">
                     <MethodItem item={group[primary]} />
                   </td>
-                  <td className="border-b border-border p-2">
-                    <MethodItem item={group[secondary]} />
-                  </td>
+                  {paired && (
+                    <td className="border-b border-border p-2">
+                      <MethodItem item={group[secondary]} />
+                    </td>
+                  )}
                   <td className="border-b border-border p-2">
                     {owner ? (
                       <>
@@ -201,16 +212,20 @@ export function AssessmentComparisonReport({ report }: { report: AssessmentCompa
                       "No recorded owner choice"
                     )}
                   </td>
-                  <td className="border-b border-border p-2">
-                    {comparisonText(group[primary], group[secondary])}
-                  </td>
+                  {paired && (
+                    <td className="border-b border-border p-2">
+                      {comparisonText(group[primary], group[secondary])}
+                    </td>
+                  )}
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
-      {report.items.length === 0 && <p>No comparison items in this pass.</p>}
+      {report.items.length === 0 && (
+        <p>{paired ? "No comparison items in this pass." : "No assessment items in this pass."}</p>
+      )}
     </section>
   );
 }

@@ -344,6 +344,40 @@ impl ReviewLoop<'_> {
         Ok(channel)
     }
 
+    /// Saves a disabled webhook with a blank request URL while keeping any existing destination and secret
+    /// atomically; inserts an empty URL when no webhook exists yet.
+    pub async fn put_disabled_webhook_keeping_target(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        events: &[UserEventKind],
+    ) -> Result<ChannelRecord, DbError> {
+        let mut tx = write_tx(self.pool).await?;
+        let kind = wire(ChannelKind::Webhook)?;
+        sqlx::query(
+            "INSERT INTO notification_channels (id, tenant_id, user_id, kind, url, topic, secret, events, enabled)
+             VALUES (?1, ?2, ?3, ?4, '', NULL, NULL, ?5, 0)
+             ON CONFLICT (user_id, kind) DO UPDATE SET topic = NULL, events = excluded.events, enabled = 0",
+        )
+        .bind(ChannelId::new_random().to_string())
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(&kind)
+        .bind(json(&events)?)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CHANNEL_COLUMNS} FROM notification_channels WHERE user_id = ? AND kind = ?"
+        )))
+        .bind(user_id)
+        .bind(&kind)
+        .fetch_one(&mut *tx)
+        .await?;
+        let channel = channel_from_row(&row)?;
+        tx.commit().await?;
+        Ok(channel)
+    }
+
     /// The user's channels.
     pub async fn channels(&self, user_id: &str) -> Result<Vec<ChannelRecord>, DbError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -852,7 +886,7 @@ pub(super) async fn insert_event(
              created_at, updated_at)
          SELECT e.tenant_id, e.id, c.id, 'pending', ?2, ?2, ?2
          FROM user_events e JOIN notification_channels c ON c.user_id = e.user_id
-         WHERE e.id = ?1 AND e.kind <> 'test' AND c.enabled = 1
+         WHERE e.id = ?1 AND e.kind <> 'test' AND c.enabled = 1 AND trim(c.url) <> ''
            AND EXISTS (SELECT 1 FROM json_each(c.events) j WHERE j.value = e.kind)
          ON CONFLICT DO NOTHING",
     )

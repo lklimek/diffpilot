@@ -41,10 +41,10 @@ pub(super) async fn receive(State(hooks): State<Webhooks>, request: Request) -> 
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let client_ip = crate::client_ip::resolve(headers, request.extensions(), &hooks.config);
     let Some(signature) = signature(headers) else {
-        return reject_signature(&hooks, cf_ip(headers));
+        return reject_signature(&hooks, client_ip);
     };
-    let cf_ip = cf_ip(headers);
     let target_type = header(headers, "x-github-hook-installation-target-type")
         .filter(|value| changes::code(value))
         .map(str::to_owned);
@@ -70,7 +70,7 @@ pub(super) async fn receive(State(hooks): State<Webhooks>, request: Request) -> 
     {
         "previous"
     } else {
-        return reject_signature(&hooks, cf_ip);
+        return reject_signature(&hooks, client_ip);
     };
     if target_type.as_deref() != Some("integration")
         || target_id != Some(hooks.config.github.app_id)
@@ -229,15 +229,11 @@ fn verifies(secret: &SecretString, body: &[u8], signature: &[u8]) -> bool {
     .is_ok()
 }
 
-fn cf_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    header(headers, "cf-connecting-ip")?.parse().ok()
-}
-
-fn reject_signature(hooks: &Webhooks, cf_ip: Option<IpAddr>) -> Response {
+fn reject_signature(hooks: &Webhooks, client_ip: Option<IpAddr>) -> Response {
     if let Some(count) = hooks.warning(Warning::Signature) {
         tracing::warn!(
             count,
-            cf_ip = cf_ip.map(tracing::field::display),
+            client_ip = client_ip.map(tracing::field::display),
             code = "signature",
             "GitHub webhook signature rejected"
         );

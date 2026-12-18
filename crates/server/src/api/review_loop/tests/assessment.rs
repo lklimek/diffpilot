@@ -4,12 +4,38 @@ use super::*;
 async fn assessment_settings_default_and_changes_never_schedule_work() {
     let w = world().await;
     let settings = w.get("/api/v1/settings/comment-assessment").await;
-    assert_eq!(settings["config"]["primary_method"], "claudius_host");
+    assert_eq!(settings["config"]["primary_method"], "prompt_v4");
     assert_eq!(settings["config"]["ab_prs"], json!([]));
+    assert_eq!(settings["config"]["ab_until"], Value::Null);
     assert_eq!(settings["quota"]["remaining"], 80);
-    let (status,updated)=w.call("PUT","/api/v1/settings/comment-assessment",Some(json!({"revision":settings["revision"],"config":{"primary_method":"prompt_v4","ab_prs":["acme/node-client#482"],"ab_until":null}}))).await;
+    db::repo::assessments::testing::seed_legacy_config(
+        &w.state.db,
+        &contracts::ids::UserId("u1".into()),
+        &contracts::assessment::AssessmentConfig {
+            primary_method: contracts::assessment::AssessmentMethod::ClaudiusHost,
+            ab_prs: vec!["acme/node-client#482".into()],
+            ab_until: Some("2099-01-01T00:00:00Z".parse().unwrap()),
+        },
+    )
+    .await
+    .unwrap();
+    let normalized = w.get("/api/v1/settings/comment-assessment").await;
+    assert_eq!(normalized["config"]["primary_method"], "prompt_v4");
+    assert_eq!(normalized["config"]["ab_prs"], json!([]));
+    assert_eq!(normalized["config"]["ab_until"], Value::Null);
+    let (status, updated) = w
+        .call(
+            "PUT",
+            "/api/v1/settings/comment-assessment",
+            Some(json!({
+                "revision": normalized["revision"],
+                "config": {"primary_method": "prompt_v4", "ab_prs": [], "ab_until": null}
+            })),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["config"]["primary_method"], "prompt_v4");
+    assert_eq!(updated["config"]["ab_prs"], json!([]));
     assert_eq!(updated["quota"]["remaining"], 80);
     assert!(
         w.state
@@ -20,14 +46,17 @@ async fn assessment_settings_default_and_changes_never_schedule_work() {
             .unwrap()
             .is_empty()
     );
-    let (status, _) = w
-        .call(
-            "PUT",
-            "/api/v1/settings/comment-assessment",
-            Some(json!({"ab_prs":["../../../other"]})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for rejected in [
+        json!({"revision": updated["revision"], "config": {"primary_method": "claudius_host", "ab_prs": [], "ab_until": null}}),
+        json!({"revision": updated["revision"], "config": {"primary_method": "prompt_v4", "ab_prs": ["acme/node-client#482"], "ab_until": null}}),
+        json!({"revision": updated["revision"], "config": {"primary_method": "prompt_v4", "ab_prs": [], "ab_until": "2099-01-01T00:00:00Z"}}),
+        json!({"ab_prs": ["../../../other"]}),
+    ] {
+        let (status, _) = w
+            .call("PUT", "/api/v1/settings/comment-assessment", Some(rejected))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]
@@ -78,21 +107,15 @@ async fn seed_comparison(w: &World, payer: &str, paired: bool) -> contracts::ids
         .unwrap();
     let id = PassId::new_random();
     let user = UserId(payer.into());
-    if paired {
-        w.state
-            .db
-            .assessments()
-            .set_config(
-                DEFAULT_TENANT,
-                &user,
-                &AssessmentConfig {
-                    ab_prs: vec!["acme/node-client#482".into()],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    }
+    let legacy_config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
+        ab_prs: if paired {
+            vec!["acme/node-client#482".into()]
+        } else {
+            vec![]
+        },
+        ab_until: None,
+    };
     let mut spec = db::repo::analyses::testing::job_spec(
         AnalysisId::new_random(),
         contracts::agent::JobKind::VerifyComments,
@@ -133,22 +156,25 @@ async fn seed_comparison(w: &World, payer: &str, paired: bool) -> contracts::ids
         snapshot_ref: "fake/frozen".into(),
         model: spec.model,
     };
-    w.state
-        .db
-        .assessments()
-        .admit(
-            DEFAULT_TENANT,
-            &user,
-            &NewAssessmentPass {
+    db::repo::assessments::testing::seed_legacy_pass(
+        &w.state.db,
+        db::repo::assessments::testing::LegacyPassSeed {
+            tenant: DEFAULT_TENANT,
+            user: &user,
+            config: &legacy_config,
+            paired,
+            request: &NewAssessmentPass {
                 id,
                 request_key: id.to_string(),
                 input,
                 jobs,
             },
-            Timestamp::now(),
-        )
-        .await
-        .unwrap();
+            review: None,
+            now: Timestamp::now(),
+        },
+    )
+    .await
+    .unwrap();
     for _ in 0..if paired { 2 } else { 1 } {
         let now = Timestamp::now();
         let job = w
@@ -408,14 +434,14 @@ async fn assess_again_snapshot_failure_returns_an_error_without_charging_quota()
 async fn assessment_settings_stale_tab_returns_conflict_and_preserves_the_first_write() {
     let w = world().await;
     let initial = w.get("/api/v1/settings/comment-assessment").await;
-    let update = json!({"revision":initial["revision"],"config":{"primary_method":"claudius_host","ab_prs":["acme/a#1"],"ab_until":null}});
+    let update = json!({"revision":initial["revision"],"config":{"primary_method":"prompt_v4","ab_prs":[],"ab_until":null}});
     assert_eq!(
         w.call("PUT", "/api/v1/settings/comment-assessment", Some(update))
             .await
             .0,
         StatusCode::OK
     );
-    let stale = json!({"revision":initial["revision"],"config":{"primary_method":"prompt_v4","ab_prs":["acme/b#2"],"ab_until":null}});
+    let stale = json!({"revision":"stale-revision","config":{"primary_method":"prompt_v4","ab_prs":[],"ab_until":null}});
     assert_eq!(
         w.call("PUT", "/api/v1/settings/comment-assessment", Some(stale))
             .await
@@ -423,8 +449,8 @@ async fn assessment_settings_stale_tab_returns_conflict_and_preserves_the_first_
         StatusCode::CONFLICT
     );
     assert_eq!(
-        w.get("/api/v1/settings/comment-assessment").await["config"]["ab_prs"],
-        json!(["acme/a#1"])
+        w.get("/api/v1/settings/comment-assessment").await["config"],
+        json!({"primary_method": "prompt_v4", "ab_prs": [], "ab_until": null})
     );
 }
 
@@ -599,17 +625,18 @@ async fn assess_again_replaces_the_card_using_the_settings_language() {
 
     let w = world().await;
     w.link_llm().await;
-    let settings = w.get("/api/v1/settings/comment-assessment").await;
-    let update = json!({
-        "revision": settings["revision"],
-        "config": {"primary_method":"claudius_host","ab_prs":["acme/node-client#482"],"ab_until":null}
-    });
-    assert_eq!(
-        w.call("PUT", "/api/v1/settings/comment-assessment", Some(update))
-            .await
-            .0,
-        StatusCode::OK
-    );
+    // Even with legacy claudius_host + A/B stored in DB, AssessAgain schedules exactly one prompt_v4 job.
+    db::repo::assessments::testing::seed_legacy_config(
+        &w.state.db,
+        &contracts::ids::UserId("u1".into()),
+        &contracts::assessment::AssessmentConfig {
+            primary_method: AssessmentMethod::ClaudiusHost,
+            ab_prs: vec!["acme/node-client#482".into()],
+            ab_until: Some("2099-01-01T00:00:00Z".parse().unwrap()),
+        },
+    )
+    .await
+    .unwrap();
     w.assess(L2, recommend(DecisionKind::FixHere, "backoff"), vec![])
         .await;
     let item = w.item(L2).await;
@@ -647,72 +674,97 @@ async fn assess_again_replaces_the_card_using_the_settings_language() {
         let pass = rl.latest_pass(w.pr_id().await).await.unwrap().unwrap();
         assert_eq!(pass.sent.len(), 1);
         assert_eq!(pass.sent[0].item, item_id);
-        for _ in 0..2 {
-            let now = Timestamp::now();
-            let job = w
-                .state
-                .db
-                .jobs()
-                .claim(ClaimParams {
-                    payer_ids: &["u1".into()],
-                    job_token_hash: b"fake",
-                    lease_until: now + SignedDuration::from_mins(5),
-                    now,
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            let run = job.spec.assessment.unwrap();
-            assert_eq!(run.pass_id, pass.id);
-            assert!(
-                job.spec
-                    .prompt
-                    .contains(&format!("Write every text value in {language}")),
-                "{:?} did not receive {language}",
-                run.method
-            );
-            assert!(job.spec.prompt.contains("which are always in English"));
-            assert!(job.spec.prompt.contains("Keep source quotations verbatim"));
-            let report = (run.method == AssessmentMethod::ClaudiusHost).then(|| {
-                serde_json::from_value(json!({
-                    "schema_version": "4.2.0",
-                    "metadata": {
-                        "report_type":"comment_check", "input_mode":"host_supplied",
-                        "pr_number":482, "commit":pass.head
+        let runs = w
+            .state
+            .db
+            .assessments()
+            .runs(
+                DEFAULT_TENANT,
+                &contracts::ids::UserId("u1".into()),
+                pass.id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].reference.method, AssessmentMethod::PromptV4);
+        let now = Timestamp::now();
+        let job = w
+            .state
+            .db
+            .jobs()
+            .claim(ClaimParams {
+                payer_ids: &["u1".into()],
+                job_token_hash: b"fake",
+                lease_until: now + SignedDuration::from_mins(5),
+                now,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let run = job.spec.assessment.unwrap();
+        assert_eq!(run.pass_id, pass.id);
+        assert_eq!(run.method, AssessmentMethod::PromptV4);
+        assert!(
+            job.spec
+                .prompt
+                .contains(&format!("Write every text value in {language}")),
+            "{:?} did not receive {language}",
+            run.method
+        );
+        assert!(job.spec.prompt.contains("which are always in English"));
+        assert!(job.spec.prompt.contains("Keep source quotations verbatim"));
+        w.state
+            .db
+            .jobs()
+            .complete(
+                &JobResult {
+                    assessment: Some(Box::new(run)),
+                    report: None,
+                    job_id: job.id,
+                    attempt: job.attempt,
+                    outcome: JobOutcome::Succeeded {
+                        output: json!({
+                            "purpose": "Retry calls",
+                            "items": [{
+                                "item": format!("C{}", pass.sent[0].no),
+                                "validity": "valid",
+                                "evidence": [{"path": "src/rpc/client.rs", "line": 42, "note": localized_reason}],
+                                "pre_existing": false,
+                                "category": "correctness",
+                                "necessity": "in",
+                                "necessity_reason": localized_reason,
+                                "better_pr": null,
+                                "gates": [],
+                                "elsewhere": [],
+                                "fix_sketch": localized_reason,
+                                "fix_size": "S",
+                                "reply_drafts": [draft],
+                                "recommendation": {
+                                    "kind": "fix_here",
+                                    "reason": localized_reason,
+                                    "reason_class": "unbounded retry",
+                                    "target_pr": null,
+                                    "target_url": null,
+                                    "title": null
+                                },
+                                "code": {
+                                    "path": "src/rpc/client.rs",
+                                    "enclosing": {"start_line": 38, "end_line": 43},
+                                    "description": localized_reason
+                                }
+                            }],
+                            "answer": null
+                        }),
                     },
-                    "comment_assessments": [{
-                        "id": format!("CMT-{:03}", pass.sent[0].no),
-                        "reviewer":"thepastaclaw", "source_kind":"inline",
-                        "thread_id":"PRRT_fixture482_l2", "comment_url":item["url"],
-                        "description":localized_reason, "reasoning":localized_reason,
-                        "assessment":"valid", "proposed_action":localized_reason,
-                        "proposed_decision":{"kind":"fix_here"}, "proposed_reply":draft
-                    }]
-                }))
-                .unwrap()
-            });
-            w.state
-                .db
-                .jobs()
-                .complete(
-                    &JobResult {
-                        assessment: Some(Box::new(run)),
-                        report,
-                        job_id: job.id,
-                        attempt: job.attempt,
-                        outcome: JobOutcome::Succeeded {
-                            output: json!({"purpose":"Retry calls","items":[],"answer":null}),
-                        },
-                        session: None,
-                        usage: None,
-                        skills_commit: None,
-                        llm_call: None,
-                    },
-                    now,
-                )
-                .await
-                .unwrap();
-        }
+                    session: None,
+                    usage: None,
+                    skills_commit: None,
+                    llm_call: None,
+                },
+                now,
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while rl.pass(pass.id).await.unwrap().finished_at.is_none() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -933,7 +985,18 @@ async fn overview_carries_reader_watch() {
 
 #[tokio::test]
 async fn llm_title_first_sentence_cut() {
+    use contracts::agent::JobKind;
+    use contracts::agent::verify_comments::{
+        ItemAssessment, RecommendationOutput, RecommendedDecision, VerifyCommentsOutput,
+        VerifyValidity,
+    };
+    use contracts::api::review_loop::{AssessmentEvidence, CodeSummary, FixSize};
+    use contracts::assessment::{AssessmentMethod, AssessmentRunStatus};
+    use contracts::common::LineRange;
+    use contracts::ids::UserId;
     use contracts::job::result::{JobOutcome, JobResult};
+    use db::repo::review_loop::PassState;
+
     let w = world().await;
     w.link_llm().await;
     let item = w.item(L2).await;
@@ -958,37 +1021,58 @@ async fn llm_title_first_sentence_cut() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(job.spec.kind, JobKind::VerifyComments);
+    let run = job.spec.assessment.expect("assessment run");
+    assert_eq!(run.method, AssessmentMethod::PromptV4);
+    let pass = run.pass_id;
     let expected =
         "Łącznik retry clears the backoff deadline before the response handler can inspect it";
-    let report = json!({
-        "schema_version": "4.2.0",
-        "metadata": {
-            "report_type": "comment_check",
-            "input_mode": "host_supplied",
-            "pr_number": 482,
-            "commit": crate::test_support::github::HEAD
-        },
-        "comment_assessments": [{
-            "id": format!("CMT-{:03}", item["no"].as_u64().unwrap()),
-            "reviewer": "thepastaclaw",
-            "source_kind": "inline",
-            "thread_id": "PRRT_fixture482_l2",
-            "comment_url": item["url"],
-            "description": format!("{expected} consistently. This is a second sentence."),
-            "reasoning": "The deadline should bound retries.",
-            "assessment": "valid",
-            "proposed_action": "Fix here",
-            "proposed_decision": {"kind": "fix_here"}
-        }]
-    });
-    let pass = job.spec.assessment.as_ref().unwrap().pass_id;
+    let output = VerifyCommentsOutput {
+        purpose: "Retry calls".into(),
+        items: vec![ItemAssessment {
+            item: format!("C{}", item["no"].as_u64().unwrap()),
+            validity: VerifyValidity::Valid,
+            evidence: vec![AssessmentEvidence {
+                path: "src/rpc/client.rs".into(),
+                line: 42,
+                note: "The deadline should bound retries.".into(),
+            }],
+            pre_existing: false,
+            category: "correctness".into(),
+            necessity: NecessityVerdict::In,
+            necessity_reason: "The deadline should bound retries.".into(),
+            better_pr: None,
+            gates: vec![],
+            elsewhere: vec![],
+            fix_sketch: Some("Bound the retry loop by the deadline.".into()),
+            fix_size: Some(FixSize::S),
+            reply_drafts: vec!["Per maintainer decision, we will bound the retries.".into()],
+            recommendation: RecommendationOutput {
+                kind: RecommendedDecision::FixHere,
+                reason: format!("{expected} consistently. This is a second sentence."),
+                reason_class: "unbounded retry".into(),
+                target_pr: None,
+                target_url: None,
+                title: None,
+            },
+            code: Some(CodeSummary {
+                path: "src/rpc/client.rs".into(),
+                enclosing: LineRange {
+                    start_line: 38,
+                    end_line: 43,
+                },
+                description: "The retry helper drives backoff attempts.".into(),
+            }),
+        }],
+        answer: None,
+    };
     let result = JobResult {
-        assessment: job.spec.assessment.map(Box::new),
-        report: Some(Box::new(serde_json::from_value(report).unwrap())),
+        assessment: Some(Box::new(run)),
+        report: None,
         job_id: job.id,
         attempt: job.attempt,
         outcome: JobOutcome::Succeeded {
-            output: Value::Null,
+            output: serde_json::to_value(output).unwrap(),
         },
         session: None,
         usage: None,
@@ -1017,7 +1101,21 @@ async fn llm_title_first_sentence_cut() {
     })
     .await
     .unwrap();
-    assert_eq!(w.item(L2).await["llm_title"], format!("{expected}…"));
+    let finished = w.state.db.review_loop().pass(pass).await.unwrap();
+    assert_eq!(finished.state, PassState::Finished);
+    let runs = w
+        .state
+        .db
+        .assessments()
+        .runs(DEFAULT_TENANT, &UserId("u1".into()), pass)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].reference.method, AssessmentMethod::PromptV4);
+    assert_eq!(runs[0].status, AssessmentRunStatus::Succeeded);
+    let assessed = w.item(L2).await;
+    assert_eq!(assessed["assessment"]["job"], job.id.to_string());
+    assert_eq!(assessed["llm_title"], format!("{expected}…"));
 }
 
 #[tokio::test]

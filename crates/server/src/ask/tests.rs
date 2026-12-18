@@ -602,7 +602,7 @@ fn good_answer() -> Value {
 
 fn succeeded(job: JobId, output: Value) -> JobUpdate {
     JobUpdate::Finished {
-        result: JobResult {
+        result: Box::new(JobResult {
             assessment: None,
             report: None,
             job_id: job,
@@ -612,14 +612,14 @@ fn succeeded(job: JobId, output: Value) -> JobUpdate {
             usage: None,
             skills_commit: None,
             llm_call: None,
-        },
+        }),
         github_access: false,
     }
 }
 
 fn finished(job: JobId, outcome: JobOutcome) -> JobUpdate {
     JobUpdate::Finished {
-        result: JobResult {
+        result: Box::new(JobResult {
             assessment: None,
             report: None,
             job_id: job,
@@ -629,7 +629,7 @@ fn finished(job: JobId, outcome: JobOutcome) -> JobUpdate {
             usage: None,
             skills_commit: None,
             llm_call: None,
-        },
+        }),
         github_access: false,
     }
 }
@@ -1046,6 +1046,7 @@ async fn failed_ask_shows_a_plain_sentence_and_logs_no_secret_or_question() {
                 at: Timestamp::now(),
                 status: LlmCallStatus::NotWorking {
                     message: provider_text.clone(),
+                    diagnostic: None,
                 },
             }),
         },

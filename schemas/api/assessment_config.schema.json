@@ -1,16 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AssessmentConfig",
-  "description": "Per-user settings; changing them alone never schedules work.",
+  "description": "Per-user assessment settings; new passes always use `prompt_v4` without A/B pairing.",
   "type": "object",
   "properties": {
     "primary_method": {
-      "description": "Only this method can change visible items or effects.",
+      "description": "Active primary assessment method (`prompt_v4`); legacy values remain deserializable for persisted passes.",
       "$ref": "#/$defs/AssessmentMethod",
-      "default": "claudius_host"
+      "default": "prompt_v4"
     },
     "ab_prs": {
-      "description": "Explicit owner/repo#number selections, empty by default.",
+      "description": "Legacy A/B PR selection list; always empty for active settings.",
       "type": "array",
       "items": {
         "type": "string"
@@ -18,7 +18,7 @@
       "default": []
     },
     "ab_until": {
-      "description": "Optional UTC deadline, absent by default.",
+      "description": "Legacy A/B UTC deadline; always absent for active settings.",
       "type": [
         "string",
         "null"
@@ -30,15 +30,15 @@
   "additionalProperties": false,
   "$defs": {
     "AssessmentMethod": {
-      "description": "An assessment adapter; native outputs retain their own validation contracts.",
+      "description": "An assessment adapter; `prompt_v4` is the only active method and `claudius_host` stays for persisted/in-flight passes.",
       "oneOf": [
         {
-          "description": "Host-supplied claudius 4.2 report.",
+          "description": "Legacy host-supplied claudius 4.2 report; retained only for persisted and in-flight passes.",
           "type": "string",
           "const": "claudius_host"
         },
         {
-          "description": "Existing strict prompt v4 output.",
+          "description": "Active strict prompt v4 output.",
           "type": "string",
           "const": "prompt_v4"
         }

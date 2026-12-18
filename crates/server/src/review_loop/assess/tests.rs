@@ -263,6 +263,187 @@ fn succeeded(job: JobId, output: Value) -> JobResult {
 }
 
 #[tokio::test]
+async fn new_admission_always_schedules_only_one_prompt_v4_for_legacy_and_absent_config() {
+    use contracts::assessment::{AssessmentConfig, AssessmentMethod};
+    let payer = contracts::ids::UserId("u1".into());
+    for (seed_legacy, use_watch) in [(false, false), (true, false), (true, true)] {
+        let f = fixture(HEAD).await;
+        let item = item(&f.state, "T1", "src/rpc/client.rs", (40, 43)).await;
+        if seed_legacy {
+            db::repo::assessments::testing::seed_legacy_config(
+                &f.state.db,
+                &payer,
+                &AssessmentConfig {
+                    primary_method: AssessmentMethod::ClaudiusHost,
+                    ab_prs: vec!["acme/node-client#482".into()],
+                    ab_until: Some("2099-01-01T00:00:00Z".parse().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        } else {
+            // Test a user with no row in assessment_config at all.
+            let fresh_payer = contracts::ids::UserId("u-fresh".into());
+            f.state
+                .db
+                .users()
+                .upsert_member(
+                    DEFAULT_TENANT,
+                    &fresh_payer.0,
+                    &db::repo::users::GithubProfile {
+                        github_id: 999,
+                        login: "fresh-user".into(),
+                        name: None,
+                        avatar_url: None,
+                    },
+                    Timestamp::now(),
+                )
+                .await
+                .unwrap();
+            f.state
+                .db
+                .llm_credentials()
+                .put_status(
+                    DEFAULT_TENANT,
+                    &fresh_payer.0,
+                    &contracts::gateway::CredentialStatus {
+                        challenge: None,
+                        telemetry: Default::default(),
+                        mode: contracts::gateway::CredentialMode::ChatgptPlan,
+                        state: contracts::gateway::CredentialState::Linked,
+                        relink_reason: None,
+                        label: Some("fresh".into()),
+                        plan: Some("fake".into()),
+                        paused_until: None,
+                        last_call: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                super::request_pass_for(&f.state, PR, PassReason::Opened, &fresh_payer.0)
+                    .await
+                    .unwrap(),
+                PassQueued::Queued
+            );
+            let pass = live_pass(&f.state).await;
+            let frozen = f
+                .state
+                .db
+                .assessments()
+                .pass(DEFAULT_TENANT, &fresh_payer, pass.id)
+                .await
+                .unwrap();
+            assert!(!frozen.paired);
+            assert_eq!(frozen.config, AssessmentConfig::prompt_v4_only());
+            let runs = f
+                .state
+                .db
+                .assessments()
+                .runs(DEFAULT_TENANT, &fresh_payer, pass.id)
+                .await
+                .unwrap();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].reference.method, AssessmentMethod::PromptV4);
+            let now = Timestamp::now();
+            let job = f
+                .state
+                .db
+                .jobs()
+                .claim(db::repo::jobs::ClaimParams {
+                    payer_ids: std::slice::from_ref(&fresh_payer.0),
+                    job_token_hash: b"fake",
+                    lease_until: now + SignedDuration::from_mins(5),
+                    now,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                job.spec.assessment.as_ref().unwrap().method,
+                AssessmentMethod::PromptV4
+            );
+            assert!(
+                f.state
+                    .db
+                    .jobs()
+                    .claim(db::repo::jobs::ClaimParams {
+                        payer_ids: &[fresh_payer.0],
+                        job_token_hash: b"fake",
+                        lease_until: now + SignedDuration::from_mins(5),
+                        now,
+                    })
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            continue;
+        }
+        let reason = if use_watch {
+            watch(&f.state).await;
+            PassReason::Watch
+        } else {
+            PassReason::AssessAgain(item.id)
+        };
+        assert_eq!(
+            request_pass(&f.state, PR, reason).await.unwrap(),
+            PassQueued::Queued
+        );
+        let pass = live_pass(&f.state).await;
+        let frozen = f
+            .state
+            .db
+            .assessments()
+            .pass(DEFAULT_TENANT, &payer, pass.id)
+            .await
+            .unwrap();
+        assert!(!frozen.paired);
+        assert_eq!(frozen.config, AssessmentConfig::prompt_v4_only());
+        let runs = f
+            .state
+            .db
+            .assessments()
+            .runs(DEFAULT_TENANT, &payer, pass.id)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].reference.method, AssessmentMethod::PromptV4);
+        let now = Timestamp::now();
+        let job = f
+            .state
+            .db
+            .jobs()
+            .claim(db::repo::jobs::ClaimParams {
+                payer_ids: &["u1".into()],
+                job_token_hash: b"fake",
+                lease_until: now + SignedDuration::from_mins(5),
+                now,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            job.spec.assessment.as_ref().unwrap().method,
+            AssessmentMethod::PromptV4
+        );
+        assert!(
+            f.state
+                .db
+                .jobs()
+                .claim(db::repo::jobs::ClaimParams {
+                    payer_ids: &["u1".into()],
+                    job_token_hash: b"fake",
+                    lease_until: now + SignedDuration::from_mins(5),
+                    now,
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn paired_pass_freezes_head_config_and_primary_effects() {
     use contracts::assessment::{AssessmentConfig, AssessmentMethod, AssessmentRunStatus};
     let f = fixture(HEAD).await;
@@ -282,23 +463,22 @@ async fn paired_pass_freezes_head_config_and_primary_effects() {
         )
         .await
         .unwrap();
-    f.state
-        .db
-        .assessments()
-        .set_config(
-            DEFAULT_TENANT,
-            &payer,
-            &AssessmentConfig {
-                ab_prs: vec!["acme/node-client#482".into()],
-                ..Default::default()
-            },
+    let legacy_config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
+        ab_prs: vec!["acme/node-client#482".into()],
+        ab_until: None,
+    };
+    assert_eq!(
+        super::request_legacy_for_test(
+            &f.state,
+            PR,
+            PassReason::Opened,
+            "u1",
+            &legacy_config,
+            true,
         )
         .await
-        .unwrap();
-    assert_eq!(
-        request_pass(&f.state, PR, PassReason::Opened)
-            .await
-            .unwrap(),
+        .unwrap(),
         PassQueued::Queued
     );
     let pass = live_pass(&f.state).await;
@@ -824,21 +1004,12 @@ async fn paired_failed_method_retry_keeps_primary_snapshot_and_one_slot() {
     let f = fixture(HEAD).await;
     let item = item(&f.state, "T1", "src/rpc/client.rs", (40, 43)).await;
     let payer = contracts::ids::UserId("u1".into());
-    f.state
-        .db
-        .assessments()
-        .set_config(
-            DEFAULT_TENANT,
-            &payer,
-            &AssessmentConfig {
-                primary_method: AssessmentMethod::PromptV4,
-                ab_prs: vec!["acme/node-client#482".into()],
-                ab_until: None,
-            },
-        )
-        .await
-        .unwrap();
-    request_pass(&f.state, PR, PassReason::Opened)
+    let legacy_config = AssessmentConfig {
+        primary_method: AssessmentMethod::PromptV4,
+        ab_prs: vec!["acme/node-client#482".into()],
+        ab_until: None,
+    };
+    super::request_legacy_for_test(&f.state, PR, PassReason::Opened, "u1", &legacy_config, true)
         .await
         .unwrap();
     let pass = live_pass(&f.state).await;
@@ -941,20 +1112,12 @@ async fn paired_primary_failure_never_promotes_the_secondary() {
     let item = item(&f.state, "T1", "src/rpc/client.rs", (40, 43)).await;
     self::item(&f.state, "T2", "src/rpc/client.rs", (40, 43)).await;
     let payer = contracts::ids::UserId("u1".into());
-    f.state
-        .db
-        .assessments()
-        .set_config(
-            DEFAULT_TENANT,
-            &payer,
-            &AssessmentConfig {
-                ab_prs: vec!["acme/node-client#482".into()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    request_pass(&f.state, PR, PassReason::Opened)
+    let legacy_config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
+        ab_prs: vec!["acme/node-client#482".into()],
+        ab_until: None,
+    };
+    super::request_legacy_for_test(&f.state, PR, PassReason::Opened, "u1", &legacy_config, true)
         .await
         .unwrap();
     let pass = live_pass(&f.state).await;
@@ -1054,20 +1217,11 @@ async fn both_assessment_methods_accept_the_same_standalone_agent_item() {
     for primary in [AssessmentMethod::ClaudiusHost, AssessmentMethod::PromptV4] {
         let f = fixture(HEAD).await;
         let payer = UserId("u1".into());
-        f.state
-            .db
-            .assessments()
-            .set_config(
-                DEFAULT_TENANT,
-                &payer,
-                &AssessmentConfig {
-                    primary_method: primary,
-                    ab_prs: vec!["acme/node-client#482".into()],
-                    ab_until: None,
-                },
-            )
-            .await
-            .unwrap();
+        let legacy_config = AssessmentConfig {
+            primary_method: primary,
+            ab_prs: vec!["acme/node-client#482".into()],
+            ab_until: None,
+        };
         let rl = f.state.db.review_loop();
         let token = AccessTokenId("agent123".into());
         let (submission, fresh) = rl
@@ -1096,9 +1250,16 @@ async fn both_assessment_methods_accept_the_same_standalone_agent_item() {
         assert!(fresh);
         assert_eq!(submission.item_no, Some(1));
         assert_eq!(
-            request_pass(&f.state, PR, PassReason::Opened)
-                .await
-                .unwrap(),
+            super::request_legacy_for_test(
+                &f.state,
+                PR,
+                PassReason::Opened,
+                "u1",
+                &legacy_config,
+                true,
+            )
+            .await
+            .unwrap(),
             PassQueued::Queued
         );
         let pass = live_pass(&f.state).await;
@@ -1185,20 +1346,11 @@ async fn paired_body_points_allocate_ids_only_for_the_primary_and_keep_direct_du
     for primary in [AssessmentMethod::ClaudiusHost, AssessmentMethod::PromptV4] {
         let f = fixture(HEAD).await;
         let payer = contracts::ids::UserId("u1".into());
-        f.state
-            .db
-            .assessments()
-            .set_config(
-                DEFAULT_TENANT,
-                &payer,
-                &AssessmentConfig {
-                    primary_method: primary,
-                    ab_prs: vec!["acme/node-client#482".into()],
-                    ab_until: None,
-                },
-            )
-            .await
-            .unwrap();
+        let legacy_config = AssessmentConfig {
+            primary_method: primary,
+            ab_prs: vec!["acme/node-client#482".into()],
+            ab_until: None,
+        };
         let quote_a = "Bound the retry loop.";
         let quote_b = "Release the lock before waiting.";
         let body = format!("{quote_a} {quote_b}");
@@ -1261,9 +1413,16 @@ async fn paired_body_points_allocate_ids_only_for_the_primary_and_keep_direct_du
         let data = json!({"manifest":{"repo":"acme/node-client","pr":482,"head":HEAD,"base_sha":BASE,"base_ref":"main","title":"Retry calls","body":"Bound retries","pr_author":"alice","maintainers":["owner"],"bots":[]},"threads":[],"review_comments":[],"reviews":[{"id":"R2","html_url":review,"user":{"login":"owner"},"body":quote_a}],"comments":[{"id":42,"url":comment,"author":{"login":"owner"},"body":body}],"conventions":{},"ids":{"next_id":3,"items":[]},"scope":{"threads":[],"sources":[comment,review]}});
         let description = "Bound retries. ".repeat(prompts::MAX_DESCRIPTION_CHARS / 10);
         store_read(&f.state, &description, json!({"pr_data":data})).await;
-        request_pass(&f.state, PR, PassReason::Opened)
-            .await
-            .unwrap();
+        super::request_legacy_for_test(
+            &f.state,
+            PR,
+            PassReason::Opened,
+            "u1",
+            &legacy_config,
+            true,
+        )
+        .await
+        .unwrap();
         let pass = live_pass(&f.state).await;
         let mut report = json!({"schema_version":"4.2.0","metadata":{"report_type":"comment_check","input_mode":"host_supplied","pr_number":482,"commit":HEAD},"comment_assessments":[
             {"id":"CMT-001","source_kind":"pr_comment","reviewer":"owner","comment_url":comment,"source_quote":quote_a,"description":"Bound retries","reasoning":"The loop has no upper bound.","assessment":"valid","proposed_action":"Fix here","proposed_decision":{"kind":"fix_here"}},

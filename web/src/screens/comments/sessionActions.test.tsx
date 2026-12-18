@@ -200,7 +200,6 @@ it("keeps Retry for an unconfirmed Comments entry bound to its original reader",
 it.each([
   ["Decide", pr + "/comments?item=C14", "post", comments + "/items/C14/decisions"],
   ["Reject all 2", pr + "/comments?item=C18", "post", comments + "/decision-batches"],
-  ["Compare both methods on this PR", pr + "/comments", "put", "/api/v1/settings/comment-assessment"],
   ["Retry", pr + "/analyses/" + liveAnalysis().id + "/progress", "post", "/api/v1/analyses/:id/retry"],
   [
     "Confirm cancel",
@@ -252,10 +251,7 @@ it.each([
           ? "Reset my limits"
           : undefined;
   if (open) await userEvent.click(await screen.findByRole("button", { name: open }));
-  const control = await screen.findByRole(
-    label === "Compare both methods on this PR" ? "checkbox" : "button",
-    { name: new RegExp(label) },
-  );
+  const control = await screen.findByRole("button", { name: new RegExp(label) });
   await waitFor(() => expect(control).not.toHaveAttribute("aria-disabled"));
   const scope = api.currentSessionScope();
   reader.switchAccount();
@@ -290,7 +286,7 @@ it("hides the previous reader's comparison and quota while the new reader waits 
   );
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   renderRoute(pr + "/comments", client);
-  const title = "Assessment comparison (read-only)";
+  const title = "Assessment report (read-only)";
   await userEvent.click(await screen.findByText(title));
   await screen.findByText(/Pass pass-1/);
   await screen.findByText(/79 of 80 daily passes/);
@@ -303,7 +299,7 @@ it("hides the previous reader's comparison and quota while the new reader waits 
   } finally {
     release();
   }
-  expect(await screen.findByText("No assessment comparison yet.")).toBeVisible();
+  expect(await screen.findByText("No assessment report yet.")).toBeVisible();
   expect(await screen.findByText(/12 of 80 daily passes/)).toBeVisible();
 });
 

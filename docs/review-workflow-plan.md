@@ -535,8 +535,8 @@ Integers only on the wire; open enums (tolerant readers); JSON Schemas for read 
 | RW2 | GET | `/watches` | read | → watched PRs with probe and automatic-assessment state |
 | RW3 | GET | `/events` | read | SSE per user: `questions_ready`, `round_executed` (browser notifications) |
 | RN1 | GET | `/settings/notifications` | session | → browser toggle, channels (secrets masked), last delivery per channel |
-| RN2 | PUT / DELETE | `/settings/notifications/channels/{kind}` | session_csrf | `{url, topic?, secret?, events, enabled}` → 200 (masked); 422 `scheme_not_allowed`; an absent `secret` keeps the stored one |
-| RN3 | POST | `/settings/notifications/channels/{kind}/test` | session_csrf | → 200 `{outcome, http_status?, error?}` (one attempt, no retry) |
+| RN2 | PUT / DELETE | `/settings/notifications/channels/{kind}` | session_csrf | `{url, topic?, secret?, events, enabled}` → 200 (masked); 422 `scheme_not_allowed`; an absent `secret` keeps the stored one; a disabled `webhook` may save with a blank URL (`keep` preserves any stored URL and secret or stores `""`, `remove` clears both, `replace` is 400 `invalid_request`) |
+| RN3 | POST | `/settings/notifications/channels/{kind}/test` | session_csrf | → 200 `{outcome, http_status?, error?}` (one attempt, no retry); 404 `not_found` when absent or URL is blank |
 | RF5 | PUT / DELETE | `/decision-feed/push-target` | `review_loop:execute` | `{kind, url, topic?, secret?}` → 200 (masked); the calling token's own target only |
 | RF1 | GET | `/decision-feed` | read | `capabilities`, `repo?`, `cursor` → open decisions with effects; `ETag` |
 | RF2 | GET | `/decision-feed/events` | read | SSE `FeedEvent`; registers the subscription (T-L8) |

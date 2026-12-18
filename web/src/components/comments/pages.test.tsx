@@ -204,7 +204,9 @@ describe("DecisionLog (V3)", () => {
   };
 
   it("agents with push targets, decisions with via, comment and agent reports", () => {
-    render(<DecisionLog log={log()} pr={PR} now={NOW} storageKey="t" origin="http://agentic:3000" />);
+    render(
+      <DecisionLog log={log()} pr={PR} now={NOW} storageKey="t" origin="http://review.example.test:3000" />,
+    );
     expect(screen.getByText("build-host-2")).toBeVisible();
     expect(screen.getByText(/failing since 09:20: HTTP 502/)).toBeVisible();
     expect(screen.getByText(/Accept despite the gate \(G-FUNDS\)/)).toBeVisible();
@@ -225,7 +227,15 @@ describe("DecisionLog (V3)", () => {
       override: null,
     };
     const withImport = { ...stored, decisions: [...stored.decisions, imported] };
-    render(<DecisionLog log={withImport} pr={PR} now={NOW} storageKey="t" origin="http://agentic:3000" />);
+    render(
+      <DecisionLog
+        log={withImport}
+        pr={PR}
+        now={NOW}
+        storageKey="t"
+        origin="http://review.example.test:3000"
+      />,
+    );
     expect(screen.queryByText(/by external-maintainer/)).toBeNull();
     const source = screen.getByRole("combobox", { name: "Decision source" });
     expect(source).toHaveDisplayValue("DiffPilot");
@@ -276,7 +286,7 @@ describe("DecisionLog (V3)", () => {
         pr={PR}
         now={NOW}
         storageKey="t"
-        origin="http://agentic:3000"
+        origin="http://review.example.test:3000"
       />,
     );
     expect(screen.getByRole("option", { name: "GitHub (1)" })).toBeInTheDocument();
@@ -310,7 +320,7 @@ describe("DecisionLog (V3)", () => {
         pr={PR}
         now={NOW}
         storageKey="t"
-        origin="http://agentic:3000"
+        origin="http://review.example.test:3000"
       />,
     );
     expect(screen.getByText(/follow-up issue: /)).toBeVisible();
@@ -344,7 +354,7 @@ describe("DecisionLog (V3)", () => {
       pr: PR,
       now: NOW,
       storageKey: "t",
-      origin: "http://agentic:3000",
+      origin: "http://review.example.test:3000",
       onUndoMark: vi.fn(),
     };
     const { rerender } = render(<DecisionLog {...props} undoBusy />);
@@ -373,7 +383,7 @@ describe("DecisionLog (V3)", () => {
     const posted =
       "Per maintainer decision, accepted despite G-FUNDS: Pre-existing fee display; tracked in #455.";
     const { unmount } = render(
-      <DecisionLog log={log()} pr={PR} now={NOW} storageKey="t" origin="http://agentic:3000" />,
+      <DecisionLog log={log()} pr={PR} now={NOW} storageKey="t" origin="http://review.example.test:3000" />,
     );
     expect(screen.getByText(`Public reply: "${posted}"`)).toBeVisible();
     expect(screen.queryByText(/Reason \(not posted\)/)).toBeNull();
@@ -383,7 +393,9 @@ describe("DecisionLog (V3)", () => {
       reason: "Soft limit.",
       reply_text: "Kept as is, see #490.",
     });
-    render(<DecisionLog log={edited} pr={PR} now={NOW} storageKey="t" origin="http://agentic:3000" />);
+    render(
+      <DecisionLog log={edited} pr={PR} now={NOW} storageKey="t" origin="http://review.example.test:3000" />,
+    );
     expect(screen.getByText('Public reply: "Kept as is, see #490."')).toBeVisible();
     expect(screen.getByText('Reason (not posted): "Soft limit."')).toBeVisible();
   });
@@ -398,7 +410,7 @@ describe("DecisionLog (V3)", () => {
         pr={PR}
         now={NOW}
         storageKey="t"
-        origin="http://agentic:3000"
+        origin="http://review.example.test:3000"
       />,
     );
     const reply = screen.getByText(/^Public reply: "Finding:/);
@@ -427,7 +439,7 @@ describe("DecisionLog (V3)", () => {
         pr={PR}
         now={NOW}
         storageKey="t"
-        origin="http://agentic:3000"
+        origin="http://review.example.test:3000"
       />,
     );
     expect(screen.getByText(/another user's token, address not shown/)).toBeVisible();
@@ -441,7 +453,7 @@ describe("DecisionLog (V3)", () => {
       <DecisionLog
         log={withDecision({ undone_at: "2026-11-18T09:05:00Z", kind: "another_round", item_no: 24 })}
         pr={PR}
-        origin="http://agentic:3000"
+        origin="http://review.example.test:3000"
         now={NOW}
         storageKey="t"
       />,
@@ -457,7 +469,7 @@ describe("DecisionLog (V3)", () => {
         pr={PR}
         now={NOW}
         storageKey="t"
-        origin="http://agentic:3000"
+        origin="http://review.example.test:3000"
       />,
     );
     expect(screen.queryByRole("link", { name: /Open the reported/ })).toBeNull();
@@ -471,7 +483,7 @@ describe("DecisionLog (V3)", () => {
         pr={PR}
         now={NOW}
         storageKey="t"
-        origin="http://agentic:3000"
+        origin="http://review.example.test:3000"
       />,
     );
     expect(screen.getByRole("link", { name: "Open commit 4c1d9e0 on GitHub (new tab)" })).toHaveAttribute(
@@ -561,5 +573,83 @@ describe("NotificationChannelCard (V7)", () => {
     await userEvent.click(screen.getByRole("button", { name: "Replace" }));
     await userEvent.click(screen.getByRole("button", { name: "Save channel" }));
     expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ secret: { action: "keep" } }));
+  });
+
+  it("saves an unconfigured webhook as off with a blank URL", async () => {
+    const onSave = vi.fn();
+    render(
+      <NotificationChannelCard
+        kind="webhook"
+        channel={null}
+        onSave={onSave}
+        onRemove={vi.fn()}
+        onTest={vi.fn()}
+        testResult={null}
+        busy={false}
+        error={null}
+        now={NOW}
+      />,
+    );
+    const toggle = screen.getByRole("checkbox", { name: "On" });
+    expect(toggle).toBeChecked();
+    await userEvent.click(toggle);
+    await userEvent.click(screen.getByRole("button", { name: "Save channel" }));
+    expect(onSave).toHaveBeenCalledWith({
+      url: "",
+      topic: null,
+      secret: { action: "keep" },
+      events: ["questions_ready", "round_executed"],
+      enabled: false,
+    });
+  });
+
+  it("disables Send test with feedback for a saved blank webhook while keeping configured channels testable", async () => {
+    const onBlankTest = vi.fn();
+    const { rerender } = render(
+      <NotificationChannelCard
+        kind="webhook"
+        channel={{
+          kind: "webhook",
+          url: "",
+          topic: null,
+          secret_last4: null,
+          events: ["questions_ready", "round_executed"],
+          enabled: false,
+          delivery: { last: null, last_error: null, failing_since: null },
+        }}
+        onSave={vi.fn()}
+        onRemove={vi.fn()}
+        onTest={onBlankTest}
+        testResult={null}
+        busy={false}
+        error={null}
+        now={NOW}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "On" })).not.toBeChecked();
+    const testButton = screen.getByRole("button", { name: "Send test" });
+    expect(testButton).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(testButton);
+    expect(onBlankTest).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent(/save a.*url/i);
+
+    const onConfiguredTest = vi.fn();
+    rerender(
+      <NotificationChannelCard
+        kind="webhook"
+        channel={{ ...webhook!, enabled: false }}
+        onSave={vi.fn()}
+        onRemove={vi.fn()}
+        onTest={onConfiguredTest}
+        testResult={null}
+        busy={false}
+        error={null}
+        now={NOW}
+      />,
+    );
+    const configuredTestButton = screen.getByRole("button", { name: "Send test" });
+    expect(configuredTestButton).not.toHaveAttribute("aria-disabled");
+    await userEvent.click(configuredTestButton);
+    expect(onConfiguredTest).toHaveBeenCalledTimes(1);
   });
 });

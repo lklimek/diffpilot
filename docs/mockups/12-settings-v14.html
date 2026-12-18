@@ -104,7 +104,7 @@
      </div>
      <div class="tile"><h3>Last LLM call</h3>
       <div><span class="b b-ok" data-tip="The most recent LLM call succeeded.">working</span> 10:46 today</div>
-      <div class="small muted">Outcome of the most recent call; there is no on-demand check. Credentials stay on the server.</div>
+      <div class="small muted">Outcome of the most recent call; opening Settings never probes the provider, while an explicit Test LLM check can run on demand. Credentials stay on the server.</div>
      </div>
     </div>
    </section>
@@ -145,7 +145,7 @@
    <div class="row" style="justify-content:flex-end;margin:-6px 0 16px"><span class="small muted" role="status">2 unsaved changes</span><button class="btn pri" type="button" data-toast="Saved (mock)">Save GitHub sync</button></div>
    <section class="sec14" aria-labelledby="ga-h"><h2 id="ga-h">GitHub App</h2>
     <div class="frow"><span class="lab">Installations</span><div><span class="b b-ok">active</span> acme &middot; 2 repositories <a class="btn sm" href="https://github.com/settings/installations" target="_blank" rel="noopener noreferrer">Manage on GitHub <svg class="ghi" aria-hidden="true"><use href="#gh"/></svg><span class="vh">(new tab)</span></a></div><p class="help">Repositories without an installation are not live-updated.</p></div>
-    <div class="frow"><span class="lab">Webhook URL</span><div class="copy"><code>https://webhooks.manago.cloud/diffpilot/github</code><button class="btn sm" type="button" data-toast="Copied (mock)">Copy</button></div><p class="help">Set this URL in the GitHub App&rsquo;s webhook settings so that GitHub events update My work.</p></div>
+    <div class="frow"><span class="lab">Webhook URL</span><div class="copy"><code>https://webhooks.example.com/diffpilot/github</code><button class="btn sm" type="button" data-toast="Copied (mock)">Copy</button></div><p class="help">Set this URL in the GitHub App&rsquo;s webhook settings so that GitHub events update My work.</p></div>
    </section>
    <section class="sec14" aria-labelledby="co-h"><h2 id="co-h">Controlled owners</h2>
     <div class="frow"><label class="lab" for="i1">Owners</label><div class="row"><input id="i1" type="text" value="acme" style="max-width:360px"><button class="btn" type="button" data-toast="Saved (mock)">Save</button></div><p class="help">Owners whose repositories this installation may read.</p></div>

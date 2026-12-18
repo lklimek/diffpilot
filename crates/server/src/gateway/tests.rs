@@ -995,6 +995,7 @@ async fn staged_device_link_commits_without_refresh_and_keeps_secrets_gateway_on
             at: Timestamp::now(),
             status: contracts::job::result::LlmCallStatus::NotWorking {
                 message: "old quota".into(),
+                diagnostic: None,
             },
         });
         tx.record.observe_limits(
@@ -3050,4 +3051,1327 @@ async fn manual_headers_reach_catalog_and_inference_after_restart() {
     .await;
     assert_eq!(collect(response).await.as_ref(), body.as_bytes());
     assert!(plan.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn proxy_records_allowlisted_upstream_diagnostics_on_http_and_sse_errors() {
+    use contracts::job::result::{
+        LlmCallDiagnostic, LlmCallStatus, LlmErrorCode, UpstreamErrorCode,
+    };
+
+    let (_dir, up, g, u) = fixture().await;
+    seed(&g, &u, bundle(now() + 3600)).await;
+    let key = g
+        .mint(&ContainerId::Judge { payer: u.clone() })
+        .await
+        .unwrap();
+
+    // 1. HTTP 400 model_unavailable when a catalog model is unavailable for the account.
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "code": "model_unavailable",
+                "message": "The model gpt-6.2-sol is unavailable at https://internal.invalid/v1 with sk-canary"
+            }
+        })))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"model":"gpt-6.2-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let _ = collect(response).await;
+    let last = g.status(&u).await.unwrap().last_call.unwrap();
+    let expected = LlmCallDiagnostic {
+        code: LlmErrorCode::ModelUnavailable,
+        http_status: Some(400),
+        upstream_code: Some(UpstreamErrorCode::ModelUnavailable),
+    };
+    assert_eq!(last.status, LlmCallStatus::from_diagnostic(expected));
+    let serialized = serde_json::to_string(&last).unwrap();
+    assert!(!serialized.contains("internal.invalid"));
+    assert!(!serialized.contains("sk-canary"));
+    up.reset().await;
+
+    // 2. HTTP 400 with unknown/untrusted code drops the raw code and keeps only HTTP status.
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": "sk-secret-raw-code", "message": "raw"}
+        })))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"model":"gpt-6.2-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let _ = collect(response).await;
+    let last = g.status(&u).await.unwrap().last_call.unwrap();
+    assert_eq!(
+        last.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::InvalidRequest,
+            http_status: Some(400),
+            upstream_code: None,
+        })
+    );
+    assert!(!serde_json::to_string(&last).unwrap().contains("sk-secret"));
+    up.reset().await;
+
+    // 3. SSE response.failed with quota code records typed diagnostic and reset deadline.
+    let reset = now() + 1800;
+    let sse_failed = format!(
+        "data: {}\r\n\r\n",
+        json!({"type":"response.failed","response":{"error":{"code":"usage_limit_reached","resets_at":reset,"message":"raw quota text"}}})
+    );
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(sse_failed))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"model":"gpt-6.1-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = collect(response).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut tasks = g.tasks.lock().await;
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let status = g.status(&u).await.unwrap();
+    assert_eq!(status.paused_until.map(Timestamp::as_second), Some(reset));
+    assert_eq!(
+        status.last_call.unwrap().status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::QuotaExceeded,
+            http_status: None,
+            upstream_code: Some(UpstreamErrorCode::UsageLimitReached),
+        })
+    );
+    up.reset().await;
+
+    // 4. SSE top-level error event with model_unavailable records typed diagnostic.
+    let sse_error = format!(
+        "data: {}\r\n\r\n",
+        json!({"type":"error","error":{"code":"model_unavailable","message":"raw sse text"}})
+    );
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(sse_error))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"model":"gpt-6.2-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = collect(response).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut tasks = g.tasks.lock().await;
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let last = g.status(&u).await.unwrap().last_call.unwrap();
+    assert_eq!(
+        last.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::ModelUnavailable,
+            http_status: None,
+            upstream_code: Some(UpstreamErrorCode::ModelUnavailable),
+        })
+    );
+    assert!(
+        !serde_json::to_string(&last)
+            .unwrap()
+            .contains("raw sse text")
+    );
+    g.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_llm_runs_bounded_synthetic_generation_across_modes_and_enforces_guards() {
+    use contracts::gateway::{CredentialMode, LlmTestResult};
+    use contracts::job::result::{
+        LlmCallDiagnostic, LlmCallStatus, LlmErrorCode, UpstreamErrorCode,
+    };
+    use wiremock::matchers::header;
+
+    let (dir, plan, _, u) = fixture().await;
+    let manual = MockServer::start().await;
+    let mut g = Gateway::for_test(dir.path(), &plan.uri()).unwrap();
+    g.upstream.manual_endpoints.push(manual.uri());
+    g.test_timeout = Duration::from_millis(250);
+    let g = Arc::new(g);
+    let route = "/admin/credentials/payer-1/test";
+
+    // Unlinked payer is rejected with 403 and makes no upstream call.
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "POST",
+            route,
+            &"c".repeat(32),
+            json!({"model":"gpt-6.1-sol"})
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Keys scope cannot invoke the test route.
+    assert_eq!(
+        call(
+            g.admin_router(),
+            "POST",
+            route,
+            &"k".repeat(32),
+            json!({"model":"gpt-6.1-sol"})
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(plan.received_requests().await.unwrap().is_empty());
+
+    // 1. ChatGPT plan mode: synthetic generation succeeds, meters usage, captures plan headers.
+    seed(&g, &u, bundle(now() + 3600)).await;
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .and(header("authorization", "Bearer fake-access"))
+        .and(header("chatgpt-account-id", "fake-account"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-codex-primary-used-percent", "12")
+                .set_body_bytes(completed("test-plan-1")),
+        )
+        .expect(1)
+        .mount(&plan)
+        .await;
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.2-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(result.mode, CredentialMode::ChatgptPlan);
+    assert_eq!(result.model, "gpt-6.2-sol");
+    assert_eq!(result.status, LlmCallStatus::Working);
+    let reqs = plan.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let sent: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(sent["model"], "gpt-6.2-sol");
+    assert_eq!(sent["store"], false);
+    assert_eq!(sent["stream"], true);
+    assert_eq!(sent["tools"], json!([]));
+    assert_eq!(sent["tool_choice"], "none");
+    assert!(validate_body(&sent).is_ok());
+    assert_eq!(g.usage(&u, None).await.unwrap().usage.input_tokens, 10);
+    assert_eq!(
+        g.status(&u)
+            .await
+            .unwrap()
+            .telemetry
+            .primary
+            .unwrap()
+            .used_percent,
+        Some(12.0)
+    );
+    plan.reset().await;
+
+    // 2. HTTP 200 HTML / non-completion body is rejected as failure, not success.
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy error</html>"))
+        .expect(1)
+        .mount(&plan)
+        .await;
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(
+        result.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable))
+    );
+    plan.reset().await;
+
+    // 3. Concurrent duplicate test is rejected with 409 and upstream times out cleanly within test_timeout.
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(600))
+                .set_body_bytes(completed("slow")),
+        )
+        .expect(1)
+        .mount(&plan)
+        .await;
+    let g1 = g.clone();
+    let first = tokio::spawn(async move {
+        call(
+            g1.admin_router(),
+            "POST",
+            route,
+            &"c".repeat(32),
+            json!({"model":"gpt-6.1-sol"}),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let duplicate = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let first_resp = first.await.unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let timeout_res: LlmTestResult = serde_json::from_slice(&collect(first_resp).await).unwrap();
+    assert_eq!(
+        timeout_res.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::Timeout))
+    );
+    assert_eq!(plan.received_requests().await.unwrap().len(), 1);
+    plan.reset().await;
+
+    // 4. Manual/Sub2API mode: uses saved endpoint & headers, handles 400 model_unavailable and 401 without duplicate retry.
+    Mock::given(path("/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"gpt-6.2-sol"}]})),
+        )
+        .expect(1)
+        .mount(&manual)
+        .await;
+    let connect_cmd = serde_json::from_value(json!({
+        "base_url": manual.uri(),
+        "api_key": "sk-manual-test",
+        "link_generation": 0,
+        "headers": [{"name":"X-Custom","value":"secret-hdr"}]
+    }))
+    .unwrap();
+    super::sub2api::connect_validated(g.clone(), u.clone(), connect_cmd)
+        .await
+        .unwrap();
+
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .and(header("authorization", "Bearer sk-manual-test"))
+        .and(header("x-custom", "secret-hdr"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": "model_unavailable", "message": "raw manual message sk-manual-test"}
+        })))
+        .expect(1)
+        .mount(&manual)
+        .await;
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.2-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(result.mode, CredentialMode::Sub2api);
+    assert_eq!(
+        result.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::ModelUnavailable,
+            http_status: Some(400),
+            upstream_code: Some(UpstreamErrorCode::ModelUnavailable),
+        })
+    );
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("sk-manual-test")
+    );
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("secret-hdr")
+    );
+    manual.reset().await;
+
+    // 5. Manual 401 marks terminal once without retrying the static key.
+    Mock::given(path("/responses"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "invalid_api_key", "message": "bad key"}
+        })))
+        .expect(1)
+        .mount(&manual)
+        .await;
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(
+        result.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::AuthFailed,
+            http_status: Some(401),
+            upstream_code: Some(UpstreamErrorCode::InvalidCredentials),
+        })
+    );
+    assert_eq!(
+        g.status(&u).await.unwrap().state,
+        CredentialState::RelinkNeeded
+    );
+    assert_eq!(manual.received_requests().await.unwrap().len(), 1);
+    g.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_llm_bounds_total_deadline_across_refresh_and_stalled_sse_body() {
+    use contracts::gateway::LlmTestResult;
+    use contracts::job::result::{LlmCallDiagnostic, LlmCallStatus, LlmErrorCode};
+
+    let (dir, up, _, u) = fixture().await;
+    let route = "/admin/credentials/payer-1/test";
+
+    // 1. Slow proactive refresh exceeding test_timeout returns Timeout without calling /responses,
+    //    while the independent refresh task still finishes and commits the rotated token.
+    let mut g = Gateway::for_test(dir.path(), &up.uri()).unwrap();
+    g.test_timeout = Duration::from_millis(150);
+    let g = Arc::new(g);
+    seed(&g, &u, bundle(now() + 5)).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(350))
+                .set_body_json(token_json("fake-refresh-rotated")),
+        )
+        .expect(1)
+        .mount(&up)
+        .await;
+    let started = std::time::Instant::now();
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "test_llm waited for full refresh: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(
+        result.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::Timeout))
+    );
+    // Wait for the independent refresh task to finish and verify no /responses request was sent.
+    let tx = g.store.lock(&u).await.unwrap();
+    assert_eq!(tx.record.generation, 1);
+    assert_eq!(
+        tx.record.bundle.as_ref().unwrap().refresh.expose(),
+        "fake-refresh-rotated"
+    );
+    drop(tx);
+    assert!(
+        up.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|req| req.url.path() != "/responses")
+    );
+    up.reset().await;
+
+    // 2. Refresh consumes part of the shared budget; generation only receives the remainder.
+    let mut g2 = Gateway::for_test(dir.path(), &up.uri()).unwrap();
+    g2.test_timeout = Duration::from_millis(240);
+    let g2 = Arc::new(g2);
+    seed(&g2, &u, bundle(now() + 5)).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .set_body_json(token_json("fake-refresh-shared")),
+        )
+        .expect(1)
+        .mount(&up)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(200))
+                .set_body_bytes(completed("too-late")),
+        )
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g2.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(
+        result.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::Timeout))
+    );
+    up.reset().await;
+
+    // 3a. Fresh token on 401 reuses the token without OAuth refresh and bounds the confirmation retry.
+    seed(&g2, &u, bundle(now() + 3600)).await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&up)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(450)))
+        .expect(1)
+        .mount(&up)
+        .await;
+    let response = call(
+        g2.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(
+        result.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::Timeout))
+    );
+    assert_eq!(g2.status(&u).await.unwrap().state, CredentialState::Linked);
+    let received = up.received_requests().await.unwrap();
+    assert_eq!(
+        received
+            .iter()
+            .filter(|req| req.url.path() == "/oauth/token")
+            .count(),
+        0
+    );
+    assert_eq!(
+        received
+            .iter()
+            .filter(|req| req.url.path() == "/responses")
+            .count(),
+        2
+    );
+    up.reset().await;
+
+    // 3b. When the token enters its refresh window before 401 recovery, the slow refresh is bounded
+    //     by the remaining deadline without sending a second /responses call.
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir_refresh = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir_refresh.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut g_refresh =
+            Gateway::for_test(dir_refresh.path(), &format!("http://{address}")).unwrap();
+        g_refresh.test_timeout = Duration::from_millis(240);
+        let g_refresh = Arc::new(g_refresh);
+        seed(&g_refresh, &u, bundle(now() + 3600)).await;
+
+        let responses_calls = Arc::new(AtomicUsize::new(0));
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_reason = Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let g_route = g_refresh.clone();
+        let u_route = u.clone();
+        let responses_route = responses_calls.clone();
+        let token_route = token_calls.clone();
+        let reason_route = refresh_reason.clone();
+        let app = axum::Router::new()
+            .route(
+                "/responses",
+                axum::routing::post(move || {
+                    let g_route = g_route.clone();
+                    let u_route = u_route.clone();
+                    let responses_route = responses_route.clone();
+                    async move {
+                        responses_route.fetch_add(1, Ordering::SeqCst);
+                        seed(&g_route, &u_route, bundle(now() + 5)).await;
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
+            .route(
+                "/oauth/token",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let token_route = token_route.clone();
+                    let reason_route = reason_route.clone();
+                    async move {
+                        token_route.fetch_add(1, Ordering::SeqCst);
+                        *reason_route.lock().unwrap() = body
+                            .get("refresh_reason")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        axum::Json(token_json("fake-refresh-401"))
+                    }
+                }),
+            );
+        let server_refresh = tokio::spawn(async move { axum::serve(listener, app).await });
+        let response = call(
+            g_refresh.admin_router(),
+            "POST",
+            route,
+            &"c".repeat(32),
+            json!({"model":"gpt-6.1-sol"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+        assert_eq!(
+            result.status,
+            LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::Timeout))
+        );
+        let tx = g_refresh.store.lock(&u).await.unwrap();
+        assert_eq!(tx.record.generation, 1);
+        assert_eq!(
+            tx.record.bundle.as_ref().unwrap().refresh.expose(),
+            "fake-refresh-401"
+        );
+        drop(tx);
+        assert_eq!(responses_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            refresh_reason.lock().unwrap().as_deref(),
+            Some("unauthorized_recovery")
+        );
+        server_refresh.abort();
+        g_refresh.shutdown().await;
+    }
+    g.shutdown().await;
+    g2.shutdown().await;
+
+    // 4. Stalled SSE body (headers + first chunk sent immediately, body hangs) maps to Timeout.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stalled = axum::Router::new().route(
+        "/responses",
+        axum::routing::post(|| async {
+            let stream = futures::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                            b"data: {\"type\":\"response.in_progress\"}\n\n",
+                        )),
+                        1,
+                    )),
+                    1 => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        None
+                    }
+                    _ => None,
+                }
+            });
+            Body::from_stream(stream)
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, stalled).await });
+    let mut g3 = Gateway::for_test(dir.path(), &format!("http://{address}")).unwrap();
+    g3.test_timeout = Duration::from_millis(180);
+    let g3 = Arc::new(g3);
+    seed(&g3, &u, bundle(now() + 3600)).await;
+    let response = call(
+        g3.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(
+        result.status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::Timeout))
+    );
+    server.abort();
+    g3.shutdown().await;
+}
+
+fn truncated_body(first_chunk: Bytes, reason: &'static str) -> Body {
+    // Suspend after the first chunk so Hyper flushes headers and partial data before aborting.
+    Body::from_stream(futures::stream::unfold(
+        (0u8, Some(first_chunk)),
+        move |(step, chunk)| async move {
+            match step {
+                0 => Some((Ok::<_, std::io::Error>(chunk?), (1, None))),
+                1 => {
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            reason,
+                        )),
+                        (2, None),
+                    ))
+                }
+                _ => None,
+            }
+        },
+    ))
+}
+
+#[tokio::test]
+async fn proxy_preserves_http_status_on_unreadable_body_and_tracks_sse_terminal_outcomes() {
+    use contracts::job::result::{
+        LlmCallDiagnostic, LlmCallOutcome, LlmCallStatus, LlmErrorCode, UpstreamErrorCode,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_for_route = mode.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let fake = axum::Router::new().route(
+        "/responses",
+        axum::routing::post(move || {
+            let mode = mode_for_route.load(Ordering::SeqCst);
+            async move {
+                match mode {
+                    // 0: HTTP 400 with truncated/broken stream body
+                    0 => (
+                        StatusCode::BAD_REQUEST,
+                        truncated_body(Bytes::from_static(b"{\"error\":"), "truncated"),
+                    )
+                        .into_response(),
+                    // 1: HTTP 200 SSE ending in EOF without terminal event
+                    1 => Body::from("data: {\"type\":\"response.in_progress\"}\n\n").into_response(),
+                    // 2: HTTP 200 SSE emitting response.incomplete
+                    2 => Body::from("data: {\"type\":\"response.incomplete\"}\n\n").into_response(),
+                    // 3: HTTP 200 SSE emitting response.completed with malformed usage
+                    3 => Body::from(
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"bad-u\",\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":99},\"output_tokens\":1}}}\n\n",
+                    )
+                    .into_response(),
+                    // 4: HTTP 200 SSE emitting response.failed followed by connection drop
+                    _ => {
+                        let failed = format!(
+                            "data: {}\n\n",
+                            json!({"type":"response.failed","response":{"error":{"code":"model_unavailable","message":"raw"}}})
+                        );
+                        truncated_body(Bytes::from(failed), "drop after failed").into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, fake).await });
+    let g = Arc::new(Gateway::for_test(d.path(), &format!("http://{address}")).unwrap());
+    let u = UserId("proxy-diag-payer".into());
+    seed(&g, &u, bundle(now() + 3600)).await;
+    let key = g
+        .mint(&ContainerId::Judge { payer: u.clone() })
+        .await
+        .unwrap();
+
+    let reset_to_working = || async {
+        let mut tx = g.store.lock(&u).await.unwrap();
+        tx.record.last_call = Some(LlmCallOutcome {
+            at: Timestamp::now(),
+            status: LlmCallStatus::Working,
+        });
+        tx.save().unwrap();
+    };
+    let drain_tasks = || async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tasks = g.tasks.lock().await;
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    };
+
+    // Case 0: Truncated 400 body still records HTTP 400 (does not leave prior Working).
+    reset_to_working().await;
+    mode.store(0, Ordering::SeqCst);
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"model":"gpt-6.2-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let rejection = response
+        .extensions()
+        .get::<super::http::ModelRejection>()
+        .copied()
+        .expect("upstream rejection metadata");
+    assert_eq!(rejection.reason, "upstream_rejected");
+    assert_eq!(rejection.upstream_status, Some(StatusCode::BAD_REQUEST));
+    let _ = collect(response).await;
+    assert_eq!(
+        g.status(&u).await.unwrap().last_call.unwrap().status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::InvalidRequest,
+            http_status: Some(400),
+            upstream_code: None,
+        })
+    );
+
+    // Cases 1..=3: EOF without terminal, response.incomplete, malformed usage -> all record UpstreamUnavailable.
+    for case in [1usize, 2, 3] {
+        reset_to_working().await;
+        mode.store(case, Ordering::SeqCst);
+        let response = call(
+            g.model_router(),
+            "POST",
+            "/v1/responses",
+            key.key.expose(),
+            json!({"model":"gpt-6.2-sol","store":false,"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+        drain_tasks().await;
+        assert_eq!(
+            g.status(&u).await.unwrap().last_call.unwrap().status,
+            LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(
+                LlmErrorCode::UpstreamUnavailable
+            )),
+            "case {case} must not leave prior Working"
+        );
+    }
+
+    // Case 4: response.failed followed by connection drop preserves model_unavailable.
+    reset_to_working().await;
+    mode.store(4, Ordering::SeqCst);
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"model":"gpt-6.2-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .is_err(),
+        "case 4 must abort the client stream after the upstream drop"
+    );
+    drain_tasks().await;
+    assert_eq!(
+        g.status(&u).await.unwrap().last_call.unwrap().status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::ModelUnavailable,
+            http_status: None,
+            upstream_code: Some(UpstreamErrorCode::ModelUnavailable),
+        })
+    );
+
+    server.abort();
+    g.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_llm_observes_late_sse_failures_preserves_metering_and_bounds_tail_wait() {
+    use contracts::gateway::LlmTestResult;
+    use contracts::job::result::{
+        LlmCallDiagnostic, LlmCallStatus, LlmErrorCode, UpstreamErrorCode,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reset_same_chunk = now() + 900;
+    let reset_split_chunk = now() + 1800;
+    let reset_after_unknown = now() + 2700;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_for_route = mode.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let fake = axum::Router::new().route(
+        "/responses",
+        axum::routing::post(move || {
+            let mode = mode_for_route.load(Ordering::SeqCst);
+            async move {
+                match mode {
+                    // 0: completed + response.failed quota error in one chunk (mirrors normal-job fixture).
+                    0 => {
+                        let failed = json!({
+                            "type": "response.failed",
+                            "response": {
+                                "error": {
+                                    "code": "usage_limit_reached",
+                                    "resets_at": reset_same_chunk,
+                                    "message": "raw secret https://internal.invalid sk-secret-tail"
+                                }
+                            }
+                        });
+                        Body::from(format!(
+                            "{}data: {failed}\n\n",
+                            completed("test-late-quota-1")
+                        ))
+                        .into_response()
+                    }
+                    // 1: duplicated completed ID in chunk 0, followed by response.failed in chunk 1.
+                    1 => {
+                        let dup = format!(
+                            "{}{}",
+                            completed("test-dup-quota"),
+                            completed("test-dup-quota")
+                        );
+                        let failed = format!(
+                            "data: {}\n\n",
+                            json!({
+                                "type": "response.failed",
+                                "response": {
+                                    "error": {
+                                        "code": "quota_exceeded",
+                                        "resets_at": reset_split_chunk,
+                                        "message": "raw split secret"
+                                    }
+                                }
+                            })
+                        );
+                        let stream = futures::stream::unfold(0u8, move |step| {
+                            let dup = dup.clone();
+                            let failed = failed.clone();
+                            async move {
+                                match step {
+                                    0 => Some((Ok::<_, std::io::Error>(Bytes::from(dup)), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(30)).await;
+                                        Some((Ok::<_, std::io::Error>(Bytes::from(failed)), 2))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        });
+                        Body::from_stream(stream).into_response()
+                    }
+                    // 2: valid completed event followed by an idle open SSE stream.
+                    2 => {
+                        let done = completed("test-lingering-1");
+                        let stream = futures::stream::unfold(0u8, move |step| {
+                            let done = done.clone();
+                            async move {
+                                match step {
+                                    0 => Some((Ok::<_, std::io::Error>(Bytes::from(done)), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                        None
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        });
+                        Body::from_stream(stream).into_response()
+                    }
+                    // 3: completed + response.failed with an unrecognized upstream error code.
+                    3 => {
+                        let failed = json!({
+                            "type": "response.failed",
+                            "response": {
+                                "error": {
+                                    "code": "mystery_internal_failure",
+                                    "resets_at": reset_after_unknown,
+                                    "message": "raw unknown secret https://internal.invalid sk-secret-unknown"
+                                }
+                            }
+                        });
+                        Body::from(format!(
+                            "{}data: {failed}\n\n",
+                            completed("test-late-unknown-1")
+                        ))
+                        .into_response()
+                    }
+                    // 4: unrecognized response.failed followed by an allowlisted quota error in chunk 1.
+                    _ => {
+                        let unknown = format!(
+                            "data: {}\n\n",
+                            json!({
+                                "type": "response.failed",
+                                "response": {
+                                    "error": {
+                                        "code": "mystery_transient_code",
+                                        "message": "raw transient secret"
+                                    }
+                                }
+                            })
+                        );
+                        let quota = format!(
+                            "data: {}\n\n",
+                            json!({
+                                "type": "response.failed",
+                                "response": {
+                                    "error": {
+                                        "code": "quota_exceeded",
+                                        "resets_at": reset_after_unknown,
+                                        "message": "raw late quota secret"
+                                    }
+                                }
+                            })
+                        );
+                        let stream = futures::stream::unfold(0u8, move |step| {
+                            let unknown = unknown.clone();
+                            let quota = quota.clone();
+                            async move {
+                                match step {
+                                    0 => Some((Ok::<_, std::io::Error>(Bytes::from(unknown)), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(30)).await;
+                                        Some((Ok::<_, std::io::Error>(Bytes::from(quota)), 2))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        });
+                        Body::from_stream(stream).into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, fake).await });
+    let mut g = Gateway::for_test(d.path(), &format!("http://{address}")).unwrap();
+    g.test_timeout = Duration::from_secs(2);
+    let g = Arc::new(g);
+    let u = UserId("payer-1".into());
+    seed(&g, &u, bundle(now() + 3600)).await;
+    let route = "/admin/credentials/payer-1/test";
+
+    // Case 0: Same-chunk completed + response.failed reports QuotaExceeded, pauses, and meters once.
+    mode.store(0, Ordering::SeqCst);
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    let expected = LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+        code: LlmErrorCode::QuotaExceeded,
+        http_status: None,
+        upstream_code: Some(UpstreamErrorCode::UsageLimitReached),
+    });
+    assert_eq!(result.status, expected);
+    let status = g.status(&u).await.unwrap();
+    let last_call = status.last_call.as_ref().unwrap();
+    assert_eq!(last_call.status, expected);
+    assert_eq!(last_call.at.get().subsec_nanosecond() % 1_000, 0);
+    assert_eq!(
+        status.paused_until.map(Timestamp::as_second),
+        Some(reset_same_chunk)
+    );
+    let usage = g.usage(&u, None).await.unwrap().usage;
+    assert_eq!(usage.input_tokens, 10);
+    assert_eq!(usage.requests, Some(1));
+    let serialized = format!(
+        "{}{}",
+        serde_json::to_string(&result).unwrap(),
+        serde_json::to_string(&status).unwrap()
+    );
+    for secret in ["raw secret", "internal.invalid", "sk-secret-tail"] {
+        assert!(!serialized.contains(secret), "leaked {secret}");
+    }
+
+    // Case 1: Split-chunk duplicate completed + late response.failed deduplicates usage and records failure.
+    mode.store(1, Ordering::SeqCst);
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    let expected = LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+        code: LlmErrorCode::QuotaExceeded,
+        http_status: None,
+        upstream_code: Some(UpstreamErrorCode::QuotaExceeded),
+    });
+    assert_eq!(result.status, expected);
+    let status = g.status(&u).await.unwrap();
+    assert_eq!(status.last_call.as_ref().unwrap().status, expected);
+    assert_eq!(
+        status.paused_until.map(Timestamp::as_second),
+        Some(reset_split_chunk)
+    );
+    let usage = g.usage(&u, None).await.unwrap().usage;
+    assert_eq!(usage.input_tokens, 20);
+    assert_eq!(usage.requests, Some(2));
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("raw split secret")
+    );
+
+    // Case 2: Open idle stream after response.completed returns Working within bounded post-completion drain.
+    mode.store(2, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "post-completion wait exceeded bounded tail drain: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    assert_eq!(result.status, LlmCallStatus::Working);
+    let status = g.status(&u).await.unwrap();
+    let last_call = status.last_call.unwrap();
+    assert_eq!(last_call.status, LlmCallStatus::Working);
+    assert_eq!(last_call.at.get().subsec_nanosecond() % 1_000, 0);
+    let usage = g.usage(&u, None).await.unwrap().usage;
+    assert_eq!(usage.input_tokens, 30);
+    assert_eq!(usage.requests, Some(3));
+
+    let u_unknown = UserId("payer-unknown".into());
+    seed(&g, &u_unknown, bundle(now() + 3600)).await;
+    let route_unknown = "/admin/credentials/payer-unknown/test";
+
+    // Case 3: Completed + unrecognized response.failed records Unknown without pausing or leaking raw text.
+    mode.store(3, Ordering::SeqCst);
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route_unknown,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    let expected = LlmCallStatus::from_diagnostic(LlmCallDiagnostic::of(LlmErrorCode::Unknown));
+    assert_eq!(result.status, expected);
+    assert_eq!(
+        result.status,
+        LlmCallStatus::NotWorking {
+            message: "The LLM provider reported an unrecognized error.".to_owned(),
+            diagnostic: Some(LlmCallDiagnostic {
+                code: LlmErrorCode::Unknown,
+                http_status: None,
+                upstream_code: None,
+            }),
+        }
+    );
+    let status = g.status(&u_unknown).await.unwrap();
+    assert_eq!(status.last_call.as_ref().unwrap().status, expected);
+    assert_eq!(status.paused_until, None);
+    let usage = g.usage(&u_unknown, None).await.unwrap().usage;
+    assert_eq!(usage.input_tokens, 10);
+    assert_eq!(usage.requests, Some(1));
+    let serialized = format!(
+        "{}{}",
+        serde_json::to_string(&result).unwrap(),
+        serde_json::to_string(&status).unwrap()
+    );
+    for secret in [
+        "mystery_internal_failure",
+        "raw unknown secret",
+        "internal.invalid",
+        "sk-secret-unknown",
+        "server log",
+    ] {
+        assert!(!serialized.contains(secret), "leaked {secret}");
+    }
+
+    // Case 4: Unrecognized response.failed deferred in the tail window lets a later quota error win and pause.
+    mode.store(4, Ordering::SeqCst);
+    let response = call(
+        g.admin_router(),
+        "POST",
+        route_unknown,
+        &"c".repeat(32),
+        json!({"model":"gpt-6.1-sol"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: LlmTestResult = serde_json::from_slice(&collect(response).await).unwrap();
+    let expected = LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+        code: LlmErrorCode::QuotaExceeded,
+        http_status: None,
+        upstream_code: Some(UpstreamErrorCode::QuotaExceeded),
+    });
+    assert_eq!(result.status, expected);
+    let status = g.status(&u_unknown).await.unwrap();
+    assert_eq!(status.last_call.as_ref().unwrap().status, expected);
+    assert_eq!(
+        status.paused_until.map(Timestamp::as_second),
+        Some(reset_after_unknown)
+    );
+    let usage = g.usage(&u_unknown, None).await.unwrap().usage;
+    assert_eq!(usage.input_tokens, 10);
+    assert_eq!(usage.requests, Some(1));
+    let serialized = format!(
+        "{}{}",
+        serde_json::to_string(&result).unwrap(),
+        serde_json::to_string(&status).unwrap()
+    );
+    for secret in [
+        "mystery_transient_code",
+        "raw transient secret",
+        "raw late quota secret",
+    ] {
+        assert!(!serialized.contains(secret), "leaked {secret}");
+    }
+
+    server.abort();
+    g.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_confirmed_401_commits_relink_when_error_body_stalls() {
+    use contracts::job::result::{LlmCallDiagnostic, LlmCallStatus, LlmErrorCode};
+
+    let d = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stalled_401 = axum::Router::new().route(
+        "/responses",
+        axum::routing::post(|| async {
+            let stream = futures::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => Some((
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"{\"error\":")),
+                        1,
+                    )),
+                    1 => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        None
+                    }
+                    _ => None,
+                }
+            });
+            (StatusCode::UNAUTHORIZED, Body::from_stream(stream)).into_response()
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, stalled_401).await });
+    let mut g = Gateway::for_test(d.path(), &format!("http://{address}")).unwrap();
+    g.confirmed_401_body_timeout = Duration::from_millis(100);
+    let g = Arc::new(g);
+    let u = UserId("stalled-401-payer".into());
+    seed(&g, &u, bundle(now() + 3600)).await;
+    let key = g
+        .mint(&ContainerId::Judge { payer: u.clone() })
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let response = call(
+        g.model_router(),
+        "POST",
+        "/v1/responses",
+        key.key.expose(),
+        json!({"model":"gpt-6.2-sol","store":false,"stream":true}),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "confirmed 401 stalled on optional body: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let status = g.status(&u).await.unwrap();
+    assert_eq!(status.relink_reason, Some(RelinkReason::Terminal));
+    assert_eq!(
+        status.last_call.unwrap().status,
+        LlmCallStatus::from_diagnostic(LlmCallDiagnostic {
+            code: LlmErrorCode::AuthFailed,
+            http_status: Some(401),
+            upstream_code: None,
+        })
+    );
+
+    server.abort();
+    g.shutdown().await;
 }

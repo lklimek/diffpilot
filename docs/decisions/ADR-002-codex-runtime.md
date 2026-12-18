@@ -95,3 +95,31 @@ This amendment and [ADR-025](ADR-025-container-runtime.md) take precedence over 
   `severity`) and the required-skills check at start stay for them. A list that still names `check-pr-comments` is
   accepted.
 - Comment assessments made from then on carry no claudius commit (`skills_commit` null).
+
+## Amendment (2026-12-18, Codex CLI 0.179.0)
+- Worker image Codex CLI upgrades from `0.171.0` to `0.179.0` (`codex-package-x86_64-unknown-linux-musl.tar.gz`,
+  SHA-256 pinned in `deploy/worker/Dockerfile`). Upstream `LICENSE`, `NOTICE`, and
+  `codex-rs/vendor/bubblewrap/COPYING` digests were re-verified unchanged at tag `rust-v0.179.0`.
+- The catalog adds `gpt-6.3-astra` ("Astra 6.3") with the existing effort levels (`low`, `medium`, `high`); the
+  default fallback stays `gpt-6.1-sol`, effort `high`. Runner `model_window` configures `gpt-6.3-astra` at
+  `272_000` tokens from the Codex catalog `context_window` (not the upstream API's higher `max_context_window`).
+  The fake-upstream app-server test verifies that `gpt-6.3-astra` dispatches and completes a turn with the 272k
+  window when advertised by `model/list`, and fails with `ModelUnavailable` before `thread/start` when absent.
+- `deploy/worker/config.toml` removes `features.plugin_discovery_prefetch`, which Codex 0.179.0 marks
+  `removed`. Both CS1 and CS2 presets pass `codex app-server --strict-config --print-startup-config`.
+- Offline compatibility smoke against the pinned 0.179.0 binary confirmed:
+  - `codex app-server --listen unix:///run/dp/app.sock` (requires restrictive parent directory permissions,
+    satisfied by `/run/dp` `mode=0700`) with `codex app-server proxy --sock /run/dp/app.sock` and WebSocket
+    JSON-RPC.
+  - `model/list` (`GET /v1/models?client_version=0.179.0`) returns `gpt-6.3-astra` and all existing diffpilot
+    models when the upstream returns a Codex-shaped catalog; a standard OpenAI-shaped `/v1/models` `data` array
+    fails Codex catalog decode and triggers Codex's built-in catalog fallback rather than verifying upstream
+    account/model access (real model turns still depend on the configured provider offering the requested slug).
+  - `skills/config/write` preserves the `$CODEX_HOME/config.toml` symlink and writes through to `/run/dp/config.toml`.
+  - `fs/*`, `command/exec`, `thread/{start,resume,fork,compact/start}`, `turn/{start,interrupt}`,
+    `invalid_json_schema` error mapping, and the cold-resume fork ID-only rejoin workaround remain compatible;
+    `POST /v1/responses` sends uncompressed JSON passing gateway body/tool policy with sub-agent and hosted
+    web/image/browser/computer tools disabled.
+  - Compatibility note: `thread/resume` and `thread/fork` now emit a non-blocking `deprecationNotice` advising
+    `excludeTurns: true` with `thread/turns/list` and `thread/items/list` for paginated threads; full-history
+    hydration remains functional in 0.179.0.

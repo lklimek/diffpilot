@@ -108,7 +108,7 @@ can judge the PR at project scale, not only line by line.
 | PR size | No limit. Huge PRs (10k+ lines) are split into many agent runs; long runtime is acceptable. |
 | LLM | Codex CLI on a ChatGPT Pro subscription (no 5-hour window). Installation-wide model and reasoning effort in Settings, default Sol/high (§5 Model selection). Provider trait designed for a second provider. Usage-limit pause and resume must work but are not a first-stage priority. Superseded by ADR-025: each user links their own provider through the Codex gateway (amendment 2026-11-26). |
 | Agent access | Read-only checkout, no code execution. MemCan MCP (read and write), the `claudius` plugin, GitHub's `github-mcp-server` in read-only mode with a short-lived read-only installation token, related repos as extra context. Superseded by ADR-025 and the ADR-005 amendment: a read-only `gh` with the token in a per-job file (amendment 2026-11-26). |
-| Deployment | docker compose, Portainer-compatible. Public base URL is configuration (`SR_PUBLIC_URL`; the owner's instance: `https://review.klimek.ws`). TLS is terminated by an existing reverse proxy; the server speaks HTTP behind it. |
+| Deployment | docker compose, Portainer-compatible. Public base URL is configuration (`SR_PUBLIC_URL`; example `https://review.example.com`). TLS is terminated by an existing reverse proxy; the server speaks HTTP behind it. |
 
 ### Later
 - Later versions (not yet assigned to a number): Groups workspace (flows as a navigable list with a
@@ -397,9 +397,11 @@ returning to an interrupted review.
   installation. Show who changed it and when; saving is read-only while pending. Changes apply to later
   submissions, including remaining jobs of running analyses, with Sol/high as the default.
 - LLM status: the outcome of the most recent LLM call — "working" if it succeeded, otherwise "not working"
-  with the plain error message — and the time of that call. No on-demand check. Credentials never reach the
-  browser. The first Codex login is a one-time manual command in the runner container (runbook); there is no
-  login UI. Superseded by ADR-025: each user links their own provider in Settings (ChatGPT device login or personal Responses API key).
+  with the plain error message — and the time of that call. Reading Settings never probes the provider;
+  an explicit, bounded Test LLM check may run on demand using the saved model and active provider.
+  Credentials never reach the browser. The first Codex login is a one-time manual command in the runner
+  container (runbook); there is no login UI. Superseded by ADR-025: each user links their own provider in
+  Settings (ChatGPT device login or personal Responses API key).
 - Language of LLM texts.
 - GitHub App installation status.
 - Per repository, read-only: built-in "not analysed" rules (path globs and line regexes), related

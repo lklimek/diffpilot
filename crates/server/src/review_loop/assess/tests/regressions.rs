@@ -9,18 +9,21 @@ async fn host_fixture(count: usize) -> (Fixture, Vec<ItemRecord>) {
     host_source_fixture(count, false).await
 }
 
+async fn request_host_pass(
+    state: &AppState,
+    pr: i64,
+    reason: PassReason,
+) -> Result<PassQueued, AssessError> {
+    let config = AssessmentConfig {
+        primary_method: AssessmentMethod::ClaudiusHost,
+        ab_prs: vec![],
+        ab_until: None,
+    };
+    super::super::request_legacy_for_test(state, pr, reason, "u1", &config, false).await
+}
+
 async fn host_source_fixture(count: usize, review_body: bool) -> (Fixture, Vec<ItemRecord>) {
     let f = fixture(HEAD).await;
-    f.state
-        .db
-        .assessments()
-        .set_config(
-            DEFAULT_TENANT,
-            &contracts::ids::UserId("u1".into()),
-            &AssessmentConfig::default(),
-        )
-        .await
-        .unwrap();
     let mut source_records = vec![];
     let mut sources = vec![];
     let mut items = vec![];
@@ -200,7 +203,7 @@ async fn host_incomplete_standing_targets_do_not_block_admission() {
         let (f, items) = host_fixture(2).await;
         choose(&f.state, &items[0], kind, Some(target), vec![]).await;
         assert_eq!(
-            request_pass(&f.state, PR, PassReason::Opened)
+            request_host_pass(&f.state, PR, PassReason::Opened)
                 .await
                 .unwrap(),
             PassQueued::Queued
@@ -305,7 +308,7 @@ async fn marked_points_keep_their_ids_when_a_sibling_is_reassessed() {
     let (f, items) = host_fixture(1).await;
     let first = "Bound the retry loop for request 1.";
     let second = "Release the lock before waiting.";
-    request_pass(&f.state, PR, PassReason::Opened)
+    request_host_pass(&f.state, PR, PassReason::Opened)
         .await
         .unwrap();
     complete_host(
@@ -337,7 +340,7 @@ async fn marked_points_keep_their_ids_when_a_sibling_is_reassessed() {
 
     move_head(&f.state, BASE).await;
     assert_eq!(
-        request_pass(&f.state, PR, PassReason::AssessAgain(sibling.id))
+        request_host_pass(&f.state, PR, PassReason::AssessAgain(sibling.id))
             .await
             .unwrap(),
         PassQueued::Queued
@@ -418,7 +421,7 @@ async fn marked_points_keep_their_ids_when_a_sibling_is_reassessed() {
 
     // A report can use a fresh ID even though it was given the existing one.
     assert_eq!(
-        request_pass(&f.state, PR, PassReason::AssessAgain(sibling.id))
+        request_host_pass(&f.state, PR, PassReason::AssessAgain(sibling.id))
             .await
             .unwrap(),
         PassQueued::Queued
@@ -497,7 +500,7 @@ async fn fresh_id_near_marked_point(
     let mut first = host_row(source, 100, "Bound the retry loop for request 1.");
     first["location"] = json!("src/rpc/client.rs:40-42");
     let second = "Release the lock before waiting.";
-    request_pass(&f.state, PR, PassReason::Opened)
+    request_host_pass(&f.state, PR, PassReason::Opened)
         .await
         .unwrap();
     complete_host(&f.state, vec![first, host_row(source, 101, second)]).await;
@@ -536,7 +539,7 @@ async fn fresh_id_near_marked_point(
         store_read(&f.state, "Bound retries", json!({"pr_data": data})).await;
     }
     assert_eq!(
-        request_pass(&f.state, PR, PassReason::AssessAgain(sibling.id))
+        request_host_pass(&f.state, PR, PassReason::AssessAgain(sibling.id))
             .await
             .unwrap(),
         PassQueued::Queued,
@@ -609,7 +612,7 @@ async fn host_point_owner_effects(changed: bool) {
     if changed {
         move_head(&f.state, BASE).await;
     }
-    request_pass(&f.state, PR, PassReason::Opened)
+    request_host_pass(&f.state, PR, PassReason::Opened)
         .await
         .unwrap();
     let quote = "Release the lock before waiting.";
@@ -645,7 +648,7 @@ async fn host_point_owner_effects(changed: bool) {
     .await;
     move_head(&f.state, HEAD).await;
     assert_eq!(
-        request_pass(&f.state, PR, PassReason::AssessAgain(items[1].id))
+        request_host_pass(&f.state, PR, PassReason::AssessAgain(items[1].id))
             .await
             .unwrap(),
         PassQueued::Queued
@@ -723,7 +726,7 @@ async fn host_point_owner_effects(changed: bool) {
 #[tokio::test]
 async fn host_omitted_source_is_missing_but_explicit_status_is_consumed() {
     let (f, items) = host_fixture(2).await;
-    request_pass(&f.state, PR, PassReason::Opened)
+    request_host_pass(&f.state, PR, PassReason::Opened)
         .await
         .unwrap();
     let status = json!({"id":"CMT-100","source_kind":"status","reviewer":"owner","comment_url":items[1].url,"description":"No requests","reasoning":"This source reports progress.","proposed_action":"Keep context"});
@@ -777,7 +780,7 @@ async fn host_omitted_source_is_missing_but_explicit_status_is_consumed() {
 async fn host_cross_source_duplicates_are_not_resent_at_same_version() {
     for duplicate_no in [2, 100] {
         let (f, items) = host_fixture(2).await;
-        request_pass(&f.state, PR, PassReason::Opened)
+        request_host_pass(&f.state, PR, PassReason::Opened)
             .await
             .unwrap();
         let mut duplicate = host_row(&items[1], duplicate_no, &items[1].body);
@@ -789,7 +792,7 @@ async fn host_cross_source_duplicates_are_not_resent_at_same_version() {
         )
         .await;
         assert_eq!(
-            request_pass(&f.state, PR, PassReason::Opened)
+            request_host_pass(&f.state, PR, PassReason::Opened)
                 .await
                 .unwrap(),
             PassQueued::Skipped
@@ -802,23 +805,13 @@ async fn host_merged_only_threads_are_not_resent_at_same_version() {
     let f = fixture(HEAD).await;
     let first = item(&f.state, "T1", "src/rpc/client.rs", (40, 43)).await;
     item(&f.state, "T2", "src/rpc/client.rs", (40, 43)).await;
-    f.state
-        .db
-        .assessments()
-        .set_config(
-            DEFAULT_TENANT,
-            &contracts::ids::UserId("u1".into()),
-            &AssessmentConfig::default(),
-        )
-        .await
-        .unwrap();
-    request_pass(&f.state, PR, PassReason::Opened)
+    request_host_pass(&f.state, PR, PassReason::Opened)
         .await
         .unwrap();
     let row = json!({"id":format!("CMT-{:03}",first.no),"source_kind":"inline","reviewer":"thepastaclaw","thread_id":"T1","merged_thread_ids":["T2"],"comment_url":"","description":"Bound retries","reasoning":"The loop has no upper bound.","assessment":"valid","proposed_action":"Fix here","proposed_decision":{"kind":"fix_here"}});
     complete_host(&f.state, vec![row]).await;
     assert_eq!(
-        request_pass(&f.state, PR, PassReason::Opened)
+        request_host_pass(&f.state, PR, PassReason::Opened)
             .await
             .unwrap(),
         PassQueued::Skipped
@@ -828,7 +821,7 @@ async fn host_merged_only_threads_are_not_resent_at_same_version() {
 #[tokio::test]
 async fn host_source_cap_continues_to_the_sixth_source() {
     let (f, items) = host_fixture(6).await;
-    request_pass(&f.state, PR, PassReason::Opened)
+    request_host_pass(&f.state, PR, PassReason::Opened)
         .await
         .unwrap();
     let pass = live_pass(&f.state).await;
@@ -866,7 +859,7 @@ async fn host_source_cap_continues_to_the_sixth_source() {
 #[tokio::test]
 async fn host_new_ids_retire_unreused_server_placeholders() {
     let (f, items) = host_fixture(1).await;
-    request_pass(&f.state, PR, PassReason::Opened)
+    request_host_pass(&f.state, PR, PassReason::Opened)
         .await
         .unwrap();
     complete_host(
@@ -889,7 +882,7 @@ async fn host_new_ids_retire_unreused_server_placeholders() {
             .is_some()
     );
     assert_eq!(
-        request_pass(&f.state, PR, PassReason::Opened)
+        request_host_pass(&f.state, PR, PassReason::Opened)
             .await
             .unwrap(),
         PassQueued::Skipped
@@ -951,7 +944,7 @@ async fn host_proposal_titles_use_the_public_text_guard() {
         ("This is verified.", None),
     ] {
         let (f, items) = host_fixture(1).await;
-        request_pass(&f.state, PR, PassReason::Opened)
+        request_host_pass(&f.state, PR, PassReason::Opened)
             .await
             .unwrap();
         let mut row = host_row(&items[0], 1, &items[0].body);

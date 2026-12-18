@@ -309,7 +309,7 @@ impl JobExecutor for ScriptedExecutor {
         };
         let github_access = self.github_access.lock().expect("lock").contains(&stage);
         let finished = Ok(JobUpdate::Finished {
-            result,
+            result: Box::new(result),
             github_access,
         });
         match paused {

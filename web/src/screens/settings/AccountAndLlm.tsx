@@ -84,11 +84,21 @@ export function LlmPage({
   const sessionScope = settings.sessionScope;
   const languageMutationIsCurrent = setLanguage.variables?.sessionScope === sessionScope;
   const save = async (sessionScope: number, { model, ask, ranking, slots }: LlmChoiceChanges) => {
-    if (model) await setLlm.mutateAsync({ value: model, sessionScope });
+    if (model) {
+      await setLlm.mutateAsync({ value: model, sessionScope });
+      codex.testLlm.reset();
+    }
     if (ask) await setAskEffort.mutateAsync({ value: ask, sessionScope });
     if (ranking) await setJudgeEffort.mutateAsync({ value: ranking, sessionScope });
     if (slots !== undefined) await setSlots.mutateAsync({ value: slots, sessionScope });
   };
+  const selection = settings.data?.llm_selection;
+  const modelLabels = selection
+    ? Object.fromEntries(selection.models.map((option) => [option.id, option.label]))
+    : undefined;
+  const testedModelLabel = selection
+    ? (modelLabels?.[selection.current.model] ?? selection.current.model)
+    : undefined;
   return (
     <>
       <div id={LLM_USAGE_SECTION} className="scroll-mt-14">
@@ -106,8 +116,15 @@ export function LlmPage({
           tokens={settings.data && (settings.data.llm_usage ?? null)}
           tokensError={!settings.data && settings.isError ? errorText(settings.error) : undefined}
           codex={codex.status.data}
+          codexError={!codex.status.data && codex.status.isError ? errorText(codex.status.error) : undefined}
           now={now}
           lastCall={settings.data?.llm_status}
+          onTestLlm={() => codex.testLlm.mutate()}
+          testingLlm={codex.testLlm.isPending}
+          testLlmResult={codex.testLlm.data}
+          testLlmError={codex.testLlm.error ? errorText(codex.testLlm.error) : undefined}
+          testedModelLabel={testedModelLabel}
+          modelLabels={modelLabels}
         />
       </div>
       <CodexAccountCard
@@ -120,6 +137,7 @@ export function LlmPage({
         error={codexError ? errorText(codexError) : undefined}
         onLink={() => {
           codex.unlink.reset();
+          codex.testLlm.reset();
           codex.link.mutate();
         }}
         onUnlink={() => codex.unlink.mutate(codex.status.data?.telemetry.link_generation ?? 0)}

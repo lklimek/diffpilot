@@ -20,7 +20,6 @@
 #   SR_DEV_DASHBOARD_WORLD    dashboard world fake GitHub serves (default: fixtures/dashboard/github)
 #   SR_DEV_DASHBOARD_WORLD_AT the instant that world was written for; fake GitHub moves its dates so that this
 #                             instant is the start-up time (default: 2026-11-18T19:30:00Z; empty: dates as written)
-#   SR_DEV_ASSESSMENT_METHOD optional fake fixture method: claudius_host or prompt_v4; default retains Settings
 #   SR_DEV_REVIEW_LOOP_RECORDINGS review-loop reads fake GitHub serves for PR 482: threads, reviews and comments of
 #                             Comments and the PR page (absolute path, e.g. <repo>/fixtures/review-loop/github;
 #                             default: none). A read that finds new comments queues a verify_comments job.
@@ -253,7 +252,7 @@ start server "$state" "${server_env[@]}" "$server_bin"
 wait_for server "$url/api/v1/me"
 if ! skipped runner; then
   # Link the synthetic payer through the authenticated Settings route and fake gateway.
-  python3 - "$url" "${SR_DEV_ASSESSMENT_METHOD:-}" <<'PY'
+  python3 - "$url" <<'PY'
 import http.cookiejar
 import json
 import sys
@@ -271,16 +270,6 @@ client.open(sys.argv[1] + "/api/v1/settings/codex/link", timeout=20).close()
 with client.open(sys.argv[1] + "/api/v1/settings/codex", timeout=20) as response:
     if json.load(response)["state"] != "linked":
         raise SystemExit("fake gateway did not link the payer")
-# An isolated fixture can explicitly select either assessment adapter.
-if sys.argv[2]:
-    route = sys.argv[1] + "/api/v1/settings/comment-assessment"
-    with client.open(route, timeout=20) as response:
-        settings = json.load(response)
-    settings["config"]["primary_method"] = sys.argv[2]
-    request = urllib.request.Request(route,
-        method="PUT", data=json.dumps({"revision":settings["revision"], "config":settings["config"]}).encode(),
-        headers={"Content-Type":"application/json", "X-CSRF-Token":me["csrf_token"], "Origin":sys.argv[1]})
-    client.open(request, timeout=20).close()
 PY
   start runner "$state" "${runner_env[@]}" "$runner_bin"
 fi

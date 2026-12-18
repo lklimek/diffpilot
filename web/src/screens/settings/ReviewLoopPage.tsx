@@ -1,8 +1,7 @@
 import { useCallback, useState } from "react";
-import { useAssessmentSettings, useSetAssessmentSettings } from "../../api/assessment-settings";
+import { useAssessmentSettings } from "../../api/assessment-settings";
 import { useMarkedItems } from "../../api/review-loop";
-import { ApiError, errorText } from "../../api/client";
-import { useNow } from "../../app/now";
+import { errorText } from "../../api/client";
 import { useNotifySetting } from "../../app/workNotifications";
 import { AssessmentSettingsCard } from "../../components/settings/AssessmentSettingsCard";
 import { MarkedItemsCard } from "../../components/settings/MarkedItemsCard";
@@ -21,44 +20,17 @@ export function ReviewLoopPage({
 }) {
   const assessment = useAssessmentSettings(scope);
   const marks = useMarkedItems(scope);
-  const save = useSetAssessmentSettings(scope);
-  const [saveCount, setSaveCount] = useState(0);
-  const [dirty, setDirty] = useState({ assessment: false, ntfy: false, webhook: false });
-  const assessmentDirty = useCallback(
-    (value: boolean) => setDirty((current) => ({ ...current, assessment: value })),
-    [],
-  );
+  const [dirty, setDirty] = useState({ ntfy: false, webhook: false });
   const channelDirty = useCallback(
     (kind: "ntfy" | "webhook", value: boolean) => setDirty((current) => ({ ...current, [kind]: value })),
     [],
   );
-  useReportDirty(dirty.assessment || dirty.ntfy || dirty.webhook, onDirtyChange);
-  const now = new Date(useNow());
+  useReportDirty(dirty.ntfy || dirty.webhook, onDirtyChange);
   const notify = useNotifySetting();
   return (
     <>
       {assessment.data ? (
-        <AssessmentSettingsCard
-          key={saveCount}
-          settings={assessment.data}
-          now={now}
-          busy={save.isPending}
-          saved={save.isSuccess}
-          error={
-            save.isError
-              ? save.error instanceof ApiError && save.error.code === "conflict"
-                ? "Settings changed elsewhere. Your edits are kept. Check the changed values and save again."
-                : errorText(save.error)
-              : undefined
-          }
-          onSave={(config) =>
-            save.mutate(
-              { config, revision: assessment.data!.revision },
-              { onSuccess: () => setSaveCount((count) => count + 1) },
-            )
-          }
-          onDirtyChange={assessmentDirty}
-        />
+        <AssessmentSettingsCard settings={assessment.data} />
       ) : (
         <Section title="Comment assessment">
           <StatusMessage kind={assessment.isError ? "error" : "loading"}>

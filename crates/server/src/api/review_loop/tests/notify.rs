@@ -804,3 +804,257 @@ async fn subscriber_push_targets_of_other_users_are_hidden() {
     assert!(theirs.contains("colleague-secret-topic"), "{theirs}");
     assert!(!theirs.contains("own-hook-id"), "{theirs}");
 }
+
+#[tokio::test]
+async fn disabled_webhook_saves_with_blank_url_and_never_sends() {
+    let w = world().await;
+    w.get(&format!("{PR}/comments")).await;
+
+    for raw in ["", "   \t  "] {
+        let (status, saved) = put_channel(
+            &w,
+            "webhook",
+            json!({
+                "url": raw,
+                "topic": null,
+                "secret": {"action": "keep"},
+                "events": ["questions_ready", "round_executed"],
+                "enabled": false,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw={raw:?}: {saved}");
+        assert_eq!(saved["kind"], "webhook");
+        assert_eq!(saved["url"], "");
+        assert_eq!(saved["enabled"], false);
+        assert_eq!(saved["secret_last4"], Value::Null);
+    }
+
+    // Persists off on reload.
+    let settings = w.get("/api/v1/settings/notifications").await;
+    assert_eq!(settings["channels"].as_array().map(Vec::len), Some(1));
+    assert_eq!(settings["channels"][0]["kind"], "webhook");
+    assert_eq!(settings["channels"][0]["url"], "");
+    assert_eq!(settings["channels"][0]["enabled"], false);
+
+    // Testing an unconfigured saved webhook is refused without marking it failing or consuming a send slot.
+    let (status, error) = w
+        .post(&format!("{CHANNELS}/webhook/test"), json!(null))
+        .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found")),
+        "{error}"
+    );
+    let rl = w.state.db.review_loop();
+    rl.take_send_slot(
+        DEFAULT_TENANT,
+        "channel:u1/webhook",
+        1,
+        SignedDuration::from_hours(1),
+        Timestamp::now(),
+    )
+    .await
+    .expect("slot")
+    .expect("failed blank test consumed no send slot");
+    let settings = w.get("/api/v1/settings/notifications").await;
+    assert_eq!(settings["channels"][0]["delivery"]["last"], Value::Null);
+    assert_eq!(
+        settings["channels"][0]["delivery"]["failing_since"],
+        Value::Null
+    );
+
+    // Events do not queue or send through the blank disabled channel.
+    questions_ready(&w).await;
+    assert!(
+        rl.due_deliveries(Timestamp::now() + SignedDuration::from_hours(1), 10)
+            .await
+            .expect("due")
+            .is_empty(),
+        "blank disabled webhook must not enqueue deliveries"
+    );
+    deliver(&w, Timestamp::now()).await;
+    let settings = w.get("/api/v1/settings/notifications").await;
+    assert_eq!(settings["channels"][0]["delivery"]["last"], Value::Null);
+    assert_eq!(
+        settings["channels"][0]["delivery"]["failing_since"],
+        Value::Null
+    );
+
+    // Webhook topic and secret-replace checks remain strict even when off and blank.
+    let (status, error) = put_channel(
+        &w,
+        "webhook",
+        json!({"url": "", "topic": "not-allowed", "events": [], "enabled": false}),
+    )
+    .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+        "{error}"
+    );
+    let rejected_secret = crate::secrets::random_token().expect("token");
+    let (status, error) = put_channel(
+        &w,
+        "webhook",
+        json!({"url": "", "topic": null, "secret": {"action": "replace", "value": rejected_secret},
+            "events": [], "enabled": false}),
+    )
+    .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+        "{error}"
+    );
+
+    // Re-enabling still requires a nonempty eligible URL.
+    for raw in ["", "   "] {
+        let (status, error) = put_channel(
+            &w,
+            "webhook",
+            json!({"url": raw, "topic": null, "events": ["questions_ready"], "enabled": true}),
+        )
+        .await;
+        assert_eq!(
+            (status, &error["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+            "raw={raw:?}: {error}"
+        );
+    }
+
+    // ntfy and agent push targets still require a valid URL.
+    let (status, error) = put_channel(
+        &w,
+        "ntfy",
+        json!({"url": "", "topic": "dp-alice", "events": ["questions_ready"], "enabled": false}),
+    )
+    .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+        "{error}"
+    );
+    let (token, _) = agent(&w, &EXECUTE).await;
+    let (status, _, error) = with_token(
+        &w,
+        &token,
+        "PUT",
+        "/api/v1/decision-feed/push-target",
+        Some(json!({"kind": "webhook", "url": ""})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+}
+
+#[tokio::test]
+async fn disabling_configured_webhook_with_blank_url_preserves_target_and_secret_until_removed() {
+    let w = world().await;
+    w.get(&format!("{PR}/comments")).await;
+    let server = target(200).await;
+    let hook_url = format!("{}/api/webhook/diffpilot", server.uri());
+    let auth_header = format!("Bearer {}", crate::secrets::random_token().expect("token"));
+    let expected_last4 = &auth_header[auth_header.len() - 4..];
+    webhook(&w, &server, Some(&auth_header)).await;
+
+    let body = |url: &str, action: &str, enabled: bool| {
+        json!({
+            "url": url,
+            "topic": null,
+            "secret": {"action": action},
+            "events": ["questions_ready"],
+            "enabled": enabled,
+        })
+    };
+
+    // Switching off with blank/whitespace URL and Keep preserves stored target and secret safely.
+    let (status, disabled) = put_channel(&w, "webhook", body("   ", "keep", false)).await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["url"], hook_url);
+    assert_eq!(disabled["secret_last4"], expected_last4);
+
+    // Reload shows off with stored target and secret intact.
+    let settings = w.get("/api/v1/settings/notifications").await;
+    assert_eq!(settings["channels"][0]["enabled"], false);
+    assert_eq!(settings["channels"][0]["url"], hook_url);
+    assert_eq!(settings["channels"][0]["secret_last4"], expected_last4);
+
+    // Events do not queue or deliver while off.
+    questions_ready(&w).await;
+    assert!(
+        w.state
+            .db
+            .review_loop()
+            .due_deliveries(Timestamp::now() + SignedDuration::from_hours(1), 10)
+            .await
+            .expect("due")
+            .is_empty(),
+        "disabled webhook must not enqueue deliveries"
+    );
+    deliver(&w, Timestamp::now()).await;
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+    );
+
+    // Deliberate test on a configured (even disabled) webhook still delivers normally.
+    let (status, result) = w
+        .post(&format!("{CHANNELS}/webhook/test"), json!(null))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["outcome"], "delivered");
+    let received = server.received_requests().await.expect("recorded");
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].headers["authorization"], auth_header.as_str());
+
+    // Re-enabling against a different origin with Keep is still refused (secret origin fence).
+    let (status, error) = put_channel(
+        &w,
+        "webhook",
+        body("https://attacker.example/hook", "keep", true),
+    )
+    .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("secret_required")),
+        "{error}"
+    );
+
+    // Re-enabling against the same origin with Keep works and retains the secret.
+    let (status, reenabled) = put_channel(&w, "webhook", body(&hook_url, "keep", true)).await;
+    assert_eq!(status, StatusCode::OK, "{reenabled}");
+    assert_eq!(reenabled["enabled"], true);
+    assert_eq!(reenabled["secret_last4"], expected_last4);
+
+    // Explicit secret removal while switching off with a blank URL clears both secret and URL.
+    let (status, cleared) = put_channel(&w, "webhook", body("", "remove", false)).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["enabled"], false);
+    assert_eq!(cleared["url"], "");
+    assert_eq!(cleared["secret_last4"], Value::Null);
+    let (status, _) = w
+        .post(&format!("{CHANNELS}/webhook/test"), json!(null))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A configured webhook without a secret also keeps its stored URL when switched off with omitted secret (Keep),
+    // and honors explicit DELETE removal.
+    webhook(&w, &server, None).await;
+    let (status, off_no_secret) = put_channel(
+        &w,
+        "webhook",
+        json!({"url": "", "topic": null, "events": ["questions_ready"], "enabled": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{off_no_secret}");
+    assert_eq!(off_no_secret["enabled"], false);
+    assert_eq!(off_no_secret["url"], hook_url);
+    assert_eq!(off_no_secret["secret_last4"], Value::Null);
+    let (status, _) = w.call("DELETE", &format!("{CHANNELS}/webhook"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let settings = w.get("/api/v1/settings/notifications").await;
+    assert_eq!(settings["channels"], json!([]));
+}

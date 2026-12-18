@@ -80,7 +80,7 @@ pub enum JobUpdate {
     /// ends with a server-built `cancelled` result.
     Finished {
         /// The result.
-        result: JobResult,
+        result: Box<JobResult>,
         /// The attempt that produced the result ran with a GitHub installation token (set when it started), so
         /// its agent could read GitHub.
         github_access: bool,
