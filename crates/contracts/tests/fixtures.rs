@@ -695,8 +695,17 @@ fn codex_streams_are_well_formed() {
                     .and_then(|e| e["item"]["text"].as_str())
                     .expect("final agent message");
                 if let Some(output) = entry["output"].as_str() {
-                    let parsed: Value =
+                    let mut parsed: Value =
                         serde_json::from_str(message).expect("final message is JSON");
+                    if output.starts_with("agent/flow-") {
+                        // The recorded streams predate decomposition. Missing parents are primary steps.
+                        for step in parsed["steps"].as_array_mut().expect("flow steps") {
+                            step.as_object_mut()
+                                .expect("step object")
+                                .entry("parent_step")
+                                .or_insert(Value::Null);
+                        }
+                    }
                     assert_eq!(parsed, json(output), "{file}: final output equals {output}");
                 }
             }
