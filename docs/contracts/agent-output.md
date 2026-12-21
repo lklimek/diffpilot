@@ -63,7 +63,8 @@ output against the schema, then verifies it (`analysis::verify`), then projects 
   `file`, `side`, `start_line`, `end_line`, `symbol`, `kind` (`modified | added | moved | renamed | deleted_site |
   context`), `moved_from` (base location of a moved block or null), `called_by`, `decides`, `next`, `why`,
   `annotations[]`, `assessment` (required on every step, including low-risk and context steps).
-  An optional `parent_step` names an earlier local step for diagram decomposition. It does not change execution edges.
+  `parent_step` names an earlier local step for diagram decomposition. Use null in strict JSON and omit
+  the field in the tagged file for primary steps. Execution edges remain independent.
 - `annotations[]`: `type` (`behaviour | consequence | flag | note`), `basis`, `start_line`, `end_line`
   (inside the step, step's side), **`was` and `is`** (nonempty before/after facts for `behaviour`, empty strings
   for the other types), `text` (the consequence, the flag's title or the note; null exactly

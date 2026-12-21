@@ -23,11 +23,11 @@ test("nested flow takes a new column and grows the main row as details open", as
   const edge = pane.getByRole("button", { name: /Retry only when the configured attempt limit/ });
   expect(await edge.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
   await edge.hover();
-  await expect(pane.getByRole("tooltip")).toContainText(
-    "remaining request deadline both allow another attempt",
-  );
+  await expect(
+    pane.getByRole("tooltip").filter({ hasText: "remaining request deadline both allow another attempt" }),
+  ).toBeVisible();
   await node("6").hover();
-  await expect(pane.getByRole("tooltip")).toContainText(/src\/rpc\/client\.rs:\d+/);
+  await expect(pane.getByRole("tooltip").filter({ hasText: /src\/rpc\/client\.rs:\d+/ })).toBeVisible();
   await node("6").click();
   await expect(node("6")).toHaveAttribute("aria-current", "step");
   await expect(page).toHaveURL(/#f1\.6/);

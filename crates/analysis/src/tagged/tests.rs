@@ -46,7 +46,7 @@ fn nesting_survives_the_tagged_and_stored_formats() {
     );
     let document = parse(&text, &Catalog::default()).unwrap();
     let stored = serde_json::to_value(&document).unwrap();
-    assert!(stored["steps"][0].get("parent_step").is_none());
+    assert_eq!(stored["steps"][0]["parent_step"], serde_json::Value::Null);
     assert_eq!(stored["steps"][1]["parent_step"], "s1");
     let encoded = encode(&document, &Catalog::default()).unwrap();
     assert!(encoded.contains("parent_step: s1\n"));

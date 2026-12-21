@@ -8,6 +8,7 @@
   "steps": [
     {
       "id": "s1",
+      "parent_step": null,
       "title": "Default timeout 30 s → 5 s",
       "file": "src/config.rs",
       "side": "head",
@@ -100,6 +101,7 @@
     },
     {
       "id": "s2",
+      "parent_step": null,
       "title": "Affected code: sync::fetch_headers",
       "file": "src/sync/mod.rs",
       "side": "head",

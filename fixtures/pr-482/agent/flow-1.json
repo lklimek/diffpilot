@@ -8,6 +8,7 @@
   "steps": [
     {
       "id": "s1",
+      "parent_step": null,
       "title": "Trigger: callers of send",
       "file": "src/mempool/mod.rs",
       "side": "head",
@@ -82,6 +83,7 @@
     },
     {
       "id": "s2",
+      "parent_step": null,
       "title": "Attempt: build the request and send once",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -142,6 +144,7 @@
     },
     {
       "id": "s3",
+      "parent_step": null,
       "title": "Outcome of the attempt?",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -181,6 +184,7 @@
     },
     {
       "id": "s4",
+      "parent_step": null,
       "title": "Return the response",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -220,6 +224,7 @@
     },
     {
       "id": "s5",
+      "parent_step": null,
       "title": "Retry allowed?",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -317,6 +322,7 @@
     },
     {
       "id": "s6",
+      "parent_step": null,
       "title": "Wait, then try again",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -396,6 +402,7 @@
     },
     {
       "id": "s7",
+      "parent_step": null,
       "title": "Give up: Exhausted",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -491,6 +498,7 @@
     },
     {
       "id": "s8",
+      "parent_step": null,
       "title": "Other errors returned as before",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -530,6 +538,7 @@
     },
     {
       "id": "s9",
+      "parent_step": null,
       "title": "Client holds a retry policy",
       "file": "src/rpc/client.rs",
       "side": "head",
@@ -599,6 +608,7 @@
     },
     {
       "id": "s10",
+      "parent_step": null,
       "title": "Retry policy: attempt limit and delays",
       "file": "src/rpc/retry.rs",
       "side": "head",

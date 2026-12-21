@@ -166,57 +166,57 @@ export function NestedFlowDiagram({
           const branchId = `${id}-${node.step_id}`;
           const location = locations[node.step_id];
           const decision = decisions[node.step_id];
-          const control = (
-            <button
-              ref={(button) => {
-                if (button) cards.current.set(node.step_id, button);
-                else cards.current.delete(node.step_id);
-              }}
-              type="button"
-              data-step={node.step_id}
-              aria-label={`Step ${node.number}, ${kind.word}: ${node.label}`}
-              aria-current={currentStepId === node.step_id ? "step" : undefined}
-              onClick={() => onSelectStep(node.step_id)}
-              className="flex min-h-11 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md p-2 text-left text-[12px] leading-snug text-text hover:text-accent"
-            >
-              <span aria-hidden className="shrink-0 rounded bg-surface px-1 font-mono font-semibold">
-                {kind.glyph} {node.number}
-              </span>
-              <span className="line-clamp-3 min-w-0 break-words font-semibold">{node.label}</span>
-            </button>
-          );
           return (
             <li key={node.step_id} className="grid grid-cols-[min(16rem,75vw)_max-content] items-start">
               <div className="flex min-w-0 flex-col self-stretch">
                 <div
                   className={`flex items-center rounded-md border ${kind.card} ${currentStepId === node.step_id ? "ring-2 ring-accent" : ""}`}
                 >
-                  {location || decision ? (
+                  <Tooltip
+                    className="block min-w-0 flex-1"
+                    tip={
+                      <>
+                        {location && <code className="block break-all">{location}</code>}
+                        <span className="block break-words">{decision || node.label}</span>
+                      </>
+                    }
+                  >
+                    <button
+                      ref={(button) => {
+                        if (button) cards.current.set(node.step_id, button);
+                        else cards.current.delete(node.step_id);
+                      }}
+                      type="button"
+                      data-step={node.step_id}
+                      aria-label={`Step ${node.number}, ${kind.word}: ${node.label}`}
+                      aria-current={currentStepId === node.step_id ? "step" : undefined}
+                      onClick={() => onSelectStep(node.step_id)}
+                      className="flex min-h-11 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md p-2 text-left text-[12px] leading-snug text-text hover:text-accent"
+                    >
+                      <span aria-hidden className="shrink-0 rounded bg-surface px-1 font-mono font-semibold">
+                        {kind.glyph} {node.number}
+                      </span>
+                      <span className="line-clamp-3 min-w-0 break-words font-semibold">{node.label}</span>
+                    </button>
+                  </Tooltip>
+                  {children.length > 0 && (
                     <Tooltip
-                      className="block min-w-0 flex-1"
+                      className="mr-1.5 shrink-0"
                       tip={
-                        <>
-                          {location && <code className="block break-all">{location}</code>}
-                          {decision && <span className="block break-words">{decision}</span>}
-                        </>
+                        open ? "Hides this step’s details." : "Shows this step’s details in the next column."
                       }
                     >
-                      {control}
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        aria-controls={branchId}
+                        aria-label={`${open ? "Collapse" : "Expand"} substeps of step ${node.number}`}
+                        className="h-7 w-7 cursor-pointer rounded border border-border bg-surface text-accent hover:border-accent"
+                        onClick={() => toggle(step, open)}
+                      >
+                        {open ? "−" : "+"}
+                      </button>
                     </Tooltip>
-                  ) : (
-                    control
-                  )}
-                  {children.length > 0 && (
-                    <button
-                      type="button"
-                      aria-expanded={open}
-                      aria-controls={branchId}
-                      aria-label={`${open ? "Collapse" : "Expand"} substeps of step ${node.number}`}
-                      className="mr-1.5 h-7 w-7 shrink-0 cursor-pointer rounded border border-border bg-surface text-accent hover:border-accent"
-                      onClick={() => toggle(step, open)}
-                    >
-                      {open ? "−" : "+"}
-                    </button>
                   )}
                 </div>
                 {links.length > 0 && (
@@ -249,7 +249,7 @@ export function NestedFlowDiagram({
                 <div
                   id={branchId}
                   hidden={!open}
-                  className={`relative mb-2 ml-7 rounded-lg border border-border bg-surface-2 p-2 before:absolute before:top-5 before:-left-7 before:w-7 before:border-t before:border-dashed before:border-muted/60 ${step.next && forward.length > 0 ? "mb-8" : ""}`}
+                  className={`relative ml-7 rounded-lg border border-border bg-surface-2 p-2 before:absolute before:top-5 before:-left-7 before:w-7 before:border-t before:border-dashed before:border-muted/60 ${forward.length > 0 ? "mb-8" : "mb-2"}`}
                 >
                   {open && (
                     <>

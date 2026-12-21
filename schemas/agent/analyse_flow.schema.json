@@ -41,7 +41,7 @@
             "type": "string"
           },
           "parent_step": {
-            "description": "Earlier step whose side path or detailed operation this step explains.",
+            "description": "Earlier step whose side path or detailed operation this step explains, or null on the primary path.",
             "type": [
               "string",
               "null"

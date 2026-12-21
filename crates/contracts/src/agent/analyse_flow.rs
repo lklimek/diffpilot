@@ -63,8 +63,7 @@ pub struct FlowIntroduction {
 pub struct AgentStep {
     /// Step id, unique within this output; used by edges and references.
     pub id: String,
-    /// Earlier step whose side path or detailed operation this step explains.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Earlier step whose side path or detailed operation this step explains, or null on the primary path.
     pub parent_step: Option<String>,
     /// Short title, also the diagram label.
     pub title: String,

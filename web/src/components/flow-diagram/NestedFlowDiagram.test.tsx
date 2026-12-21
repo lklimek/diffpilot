@@ -48,7 +48,7 @@ it("discloses each nested lane and retains the selection and transition targets"
   expect(firstLane).toContainElement(detail);
   const filter = step("Filter files");
   await user.hover(filter);
-  expect(screen.getByRole("tooltip")).toHaveTextContent("src/preview/filter.ts:47–58");
+  expect(screen.getByRole("tooltip", { name: /src\/preview\/filter\.ts:47–58/ })).toBeVisible();
   await user.unhover(filter);
   await user.click(filter);
   expect(onSelectStep).toHaveBeenLastCalledWith("c");
