@@ -34,7 +34,7 @@ Values are trimmed; an empty value counts as unset. Error messages name the vari
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `SR_PUBLIC_URL` | yes | — | Public base URL (owner: `https://review.klimek.ws`); OAuth callback `…/auth/github/callback`. http/https. |
+| `SR_PUBLIC_URL` | yes | — | Public base URL (example `https://review.example.com`); OAuth callback `…/auth/github/callback`. http/https. |
 | `SR_LISTEN_ADDR` | no | `0.0.0.0:3000` | HTTP listen address. TLS is terminated by the owner's reverse proxy; no built-in TLS or ACME. |
 | `SR_RUNNER_LISTEN_ADDR` | no | `0.0.0.0:3001` | Runner-only listener: serves `/runner/v1/*` and nothing else; never routed through the reverse proxy (threat model WP1-T). Must differ from `SR_LISTEN_ADDR`. |
 | `SR_TRUSTED_PROXIES` | no | none | Comma-separated IP addresses or networks of reverse proxies whose forwarding headers are trusted. |

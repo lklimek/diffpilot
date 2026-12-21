@@ -12,8 +12,8 @@ RUN --mount=type=cache,id=v13w3-cargo-registry,target=/usr/local/cargo/registry 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS codex
 ENV CARGO_BUILD_JOBS=2
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
-ARG CODEX_VERSION=0.171.0
-ARG CODEX_SHA256=8391d67757496bfd14893eca6cbf0c96994bf2627566ff1f018f70600c9ef6b3
+ARG CODEX_VERSION=0.179.0
+ARG CODEX_SHA256=415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf
 RUN curl -fsSL "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-package-x86_64-unknown-linux-musl.tar.gz" -o /tmp/codex.tar.gz \
  && echo "${CODEX_SHA256}  /tmp/codex.tar.gz" | sha256sum -c - \
  && mkdir /opt/codex && tar -xzf /tmp/codex.tar.gz -C /opt/codex --no-same-owner \

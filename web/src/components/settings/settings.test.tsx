@@ -2,9 +2,10 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { expectTrustWording } from "../../__tests__/wording";
-import type { RepoSettings } from "../../api/generated/types";
+import type { CredentialStatus, RepoSettings } from "../../api/generated/types";
 import { AppInstallationsCard } from "./AppInstallationsCard";
 import { LanguageCard } from "./LanguageCard";
+import { dateTimeText } from "../format/time";
 import { UsageLimitsSection } from "./UsageLimitsSection";
 import { RepoSettingsCard } from "./RepoSettingsCard";
 
@@ -42,6 +43,327 @@ describe("Last LLM call", () => {
     const call = screen.getByRole("region", { name: "Last LLM call" });
     expect(call).toHaveTextContent("No LLM call yet.");
     expectTrustWording(call.textContent ?? "");
+  });
+
+  it("shows concrete upstream error diagnostics and drives the Test LLM button states", async () => {
+    const onTestLlm = vi.fn();
+    const linked = (mode: "chatgpt_plan" | "sub2api") => ({
+      telemetry: {
+        linked_at: at,
+        primary: null,
+        secondary: null,
+        tokens_today: null,
+        tokens_month: null,
+        live_containers: [],
+      },
+      challenge: null,
+      mode,
+      state: "linked" as const,
+      relink_reason: null,
+      label: mode === "sub2api" ? "https://api.example/v1" : "alice@example.invalid",
+      plan: mode === "chatgpt_plan" ? "plus" : null,
+      paused_until: null,
+      last_call: null,
+    });
+
+    const { rerender } = render(
+      <UsageLimitsSection
+        now={new Date(at)}
+        onReset={vi.fn()}
+        codex={{ ...linked("chatgpt_plan"), state: "relink_needed", relink_reason: "terminal" }}
+        lastCall={{
+          at,
+          status: {
+            state: "not_working",
+            message:
+              "The selected model is unavailable for your provider account (HTTP 400, model_unavailable).",
+            diagnostic: { code: "model_unavailable", http_status: 400, upstream_code: "model_unavailable" },
+          },
+        }}
+        onTestLlm={onTestLlm}
+        testedModelLabel="Sol 6.2"
+        modelLabels={{ "gpt-6.2-sol": "Sol 6.2" }}
+      />,
+    );
+    const region = screen.getByRole("region", { name: "Last LLM call" });
+    expect(region).toHaveTextContent(
+      "The selected model is unavailable for your provider account (HTTP 400, model_unavailable).",
+    );
+    const button = within(region).getByRole("button", { name: "Test LLM" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(button);
+    expect(onTestLlm).not.toHaveBeenCalled();
+
+    // Linked in manual/Sub2API mode: enabled and triggers once.
+    rerender(
+      <UsageLimitsSection
+        now={new Date(at)}
+        onReset={vi.fn()}
+        codex={linked("sub2api")}
+        lastCall={null}
+        onTestLlm={onTestLlm}
+        testedModelLabel="Sol 6.2"
+        modelLabels={{ "gpt-6.2-sol": "Sol 6.2" }}
+      />,
+    );
+    const enabled = within(region).getByRole("button", { name: "Test LLM" });
+    expect(enabled).not.toHaveAttribute("aria-disabled");
+    await userEvent.click(enabled);
+    expect(onTestLlm).toHaveBeenCalledTimes(1);
+
+    // Running state prevents duplicate clicks.
+    rerender(
+      <UsageLimitsSection
+        now={new Date(at)}
+        onReset={vi.fn()}
+        codex={linked("sub2api")}
+        lastCall={null}
+        onTestLlm={onTestLlm}
+        testingLlm
+        testedModelLabel="Sol 6.2"
+        modelLabels={{ "gpt-6.2-sol": "Sol 6.2" }}
+      />,
+    );
+    const busyBtn = within(region).getByRole("button", { name: "Testing LLM…" });
+    expect(busyBtn).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(busyBtn);
+    expect(onTestLlm).toHaveBeenCalledTimes(1);
+    expect(within(region).getByRole("status")).toHaveTextContent("Testing Sol 6.2…");
+
+    // Actionable failure result.
+    rerender(
+      <UsageLimitsSection
+        now={new Date(at)}
+        onReset={vi.fn()}
+        codex={linked("chatgpt_plan")}
+        lastCall={null}
+        onTestLlm={onTestLlm}
+        testedModelLabel="Sol 6.2"
+        modelLabels={{ "gpt-6.2-sol": "Sol 6.2" }}
+        testLlmResult={{
+          at,
+          mode: "chatgpt_plan",
+          model: "gpt-6.2-sol",
+          duration_ms: 210,
+          status: {
+            state: "not_working",
+            message:
+              "The selected model is unavailable for your provider account (HTTP 400, model_unavailable).",
+            diagnostic: { code: "model_unavailable", http_status: 400, upstream_code: "model_unavailable" },
+          },
+        }}
+      />,
+    );
+    expect(within(region).getByRole("alert")).toHaveTextContent(
+      "Test failed · Sol 6.2: The selected model is unavailable for your provider account (HTTP 400, model_unavailable).",
+    );
+    expectTrustWording(region.textContent ?? "");
+
+    // Actionable success result.
+    rerender(
+      <UsageLimitsSection
+        now={new Date(at)}
+        onReset={vi.fn()}
+        codex={linked("chatgpt_plan")}
+        lastCall={{ at, status: { state: "working" } }}
+        onTestLlm={onTestLlm}
+        testedModelLabel="Sol 6.2"
+        modelLabels={{ "gpt-6.2-sol": "Sol 6.2" }}
+        testLlmResult={{
+          at,
+          mode: "chatgpt_plan",
+          model: "gpt-6.2-sol",
+          duration_ms: 95,
+          status: { state: "working" },
+        }}
+      />,
+    );
+    expect(within(region).getByRole("status")).toHaveTextContent("Test succeeded · Sol 6.2 · 95 ms");
+    expectTrustWording(region.textContent ?? "");
+  });
+
+  it("shows the provider's HTTP 401 diagnostic alongside the relink instruction with its own timestamp", () => {
+    const jobAt = "2026-12-18T12:00:05Z";
+    const providerAt = "2026-12-18T12:00:02Z";
+    const relinkCodex: CredentialStatus = {
+      telemetry: {
+        link_generation: 1,
+        linked_at: "2026-12-18T10:00:00Z",
+        primary: null,
+        secondary: null,
+        tokens_today: null,
+        tokens_month: null,
+        live_containers: [],
+      },
+      challenge: null,
+      mode: "chatgpt_plan",
+      state: "relink_needed",
+      relink_reason: "terminal",
+      label: "alice@example.invalid",
+      plan: "plus",
+      paused_until: null,
+      last_call: {
+        at: providerAt,
+        status: {
+          state: "not_working",
+          message:
+            "The LLM provider rejected your credentials (HTTP 401, invalid_credentials). Relink or replace your credentials in Settings.",
+          diagnostic: { code: "auth_failed", http_status: 401, upstream_code: "invalid_credentials" },
+        },
+      },
+    };
+    render(
+      <UsageLimitsSection
+        now={new Date(jobAt)}
+        onReset={vi.fn()}
+        codex={relinkCodex}
+        lastCall={{
+          at: jobAt,
+          status: { state: "not_working", message: "Link your Codex account in Settings" },
+        }}
+      />,
+    );
+    const region = screen.getByRole("region", { name: "Last LLM call" });
+    expect(region).toHaveTextContent(`Failed · ${dateTimeText(jobAt)}`);
+    expect(region).toHaveTextContent("Link your Codex account in Settings");
+    expect(region).toHaveTextContent(`Latest provider response · Failed · ${dateTimeText(providerAt)}`);
+    expect(region).toHaveTextContent(
+      "The LLM provider rejected your credentials (HTTP 401, invalid_credentials).",
+    );
+    expectTrustWording(region.textContent ?? "");
+  });
+
+  it("keeps distinct job and provider failures separate without misattributing timestamps", () => {
+    const jobAt = "2026-12-18T12:00:05Z";
+    const providerAt = "2026-12-18T12:00:02Z";
+    const codex: CredentialStatus = {
+      telemetry: {
+        link_generation: 1,
+        linked_at: "2026-12-18T10:00:00Z",
+        primary: null,
+        secondary: null,
+        tokens_today: null,
+        tokens_month: null,
+        live_containers: [],
+      },
+      challenge: null,
+      mode: "sub2api",
+      state: "linked",
+      relink_reason: null,
+      label: "https://api.example/v1",
+      plan: null,
+      paused_until: null,
+      last_call: {
+        at: providerAt,
+        status: {
+          state: "not_working",
+          message:
+            "The selected model is unavailable for your provider account (HTTP 400, model_unavailable).",
+          diagnostic: { code: "model_unavailable", http_status: 400, upstream_code: "model_unavailable" },
+        },
+      },
+    };
+    render(
+      <UsageLimitsSection
+        now={new Date(jobAt)}
+        onReset={vi.fn()}
+        codex={codex}
+        lastCall={{
+          at: jobAt,
+          status: {
+            state: "not_working",
+            message: "The LLM provider rejected the request or could not answer it.",
+          },
+        }}
+      />,
+    );
+    const region = screen.getByRole("region", { name: "Last LLM call" });
+    expect(region).toHaveTextContent(`Failed · ${dateTimeText(jobAt)}`);
+    expect(region).toHaveTextContent("The LLM provider rejected the request or could not answer it.");
+    expect(region).toHaveTextContent(`Latest provider response · Failed · ${dateTimeText(providerAt)}`);
+    expect(region).toHaveTextContent(
+      "The selected model is unavailable for your provider account (HTTP 400, model_unavailable).",
+    );
+    expectTrustWording(region.textContent ?? "");
+  });
+
+  it("treats microsecond stored timestamps and nanosecond gateway timestamps as the same call", () => {
+    const storedAt = "2026-12-18T12:00:00.123456Z";
+    const gatewayAt = "2026-12-18T12:00:00.123456789Z";
+    const codex: CredentialStatus = {
+      telemetry: {
+        link_generation: 1,
+        linked_at: "2026-12-18T10:00:00Z",
+        primary: null,
+        secondary: null,
+        tokens_today: null,
+        tokens_month: null,
+        live_containers: [],
+      },
+      challenge: null,
+      mode: "chatgpt_plan",
+      state: "linked",
+      relink_reason: null,
+      label: "alice@example.invalid",
+      plan: "plus",
+      paused_until: null,
+      last_call: {
+        at: gatewayAt,
+        status: {
+          state: "not_working",
+          message: "The LLM provider rate-limited the request (HTTP 429, rate_limit_exceeded).",
+          diagnostic: { code: "rate_limited", http_status: 429, upstream_code: "rate_limit_exceeded" },
+        },
+      },
+    };
+    render(
+      <UsageLimitsSection
+        now={new Date(storedAt)}
+        onReset={vi.fn()}
+        codex={codex}
+        lastCall={{
+          at: storedAt,
+          status: {
+            state: "not_working",
+            message: "The LLM provider rejected the request or could not answer it.",
+          },
+        }}
+      />,
+    );
+    const region = screen.getByRole("region", { name: "Last LLM call" });
+    expect(region).toHaveTextContent(
+      "The LLM provider rate-limited the request (HTTP 429, rate_limit_exceeded).",
+    );
+    expect(region).not.toHaveTextContent("Latest provider response");
+    expect(region).not.toHaveTextContent("The LLM provider rejected the request or could not answer it.");
+    expectTrustWording(region.textContent ?? "");
+  });
+
+  it("explains when provider status failed to load instead of claiming it is still loading", async () => {
+    const onTestLlm = vi.fn();
+    const { rerender } = render(
+      <UsageLimitsSection now={new Date(at)} onReset={vi.fn()} lastCall={null} onTestLlm={onTestLlm} />,
+    );
+    const region = screen.getByRole("region", { name: "Last LLM call" });
+    const loadingButton = within(region).getByRole("button", { name: "Test LLM" });
+    expect(loadingButton).toHaveAttribute("aria-disabled", "true");
+    expect(loadingButton).toHaveAccessibleDescription("Provider status is loading.");
+
+    rerender(
+      <UsageLimitsSection
+        now={new Date(at)}
+        onReset={vi.fn()}
+        codexError="the Codex gateway is not configured"
+        lastCall={null}
+        onTestLlm={onTestLlm}
+      />,
+    );
+    const unavailableButton = within(region).getByRole("button", { name: "Test LLM" });
+    expect(unavailableButton).toHaveAttribute("aria-disabled", "true");
+    expect(unavailableButton).toHaveAccessibleDescription("Provider status could not be loaded.");
+    await userEvent.click(unavailableButton);
+    expect(onTestLlm).not.toHaveBeenCalled();
+    expectTrustWording(region.textContent ?? "");
   });
 });
 

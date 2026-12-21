@@ -7,10 +7,127 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use contracts::{ids::UserId, job::result::Usage};
+use contracts::{
+    gateway::{CredentialMode, LlmTestResult, TestLlmRequest},
+    ids::UserId,
+    job::result::{
+        LlmCallDiagnostic, LlmCallOutcome, LlmCallStatus, LlmErrorCode, UpstreamErrorCode, Usage,
+    },
+    time::Timestamp,
+};
 use futures::StreamExt;
-use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const TEST_MAX_STREAM_BYTES: usize = 512 * 1024;
+const TEST_MAX_ERROR_BYTES: usize = 256 * 1024;
+const TEST_POST_COMPLETION_DRAIN: Duration = Duration::from_millis(250);
+const ADMIN_TEST_KEY: &str = "admin_test";
+
+struct TestGuard<'a> {
+    set: &'a std::sync::Mutex<std::collections::HashSet<UserId>>,
+    user: UserId,
+}
+
+impl Drop for TestGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.user);
+    }
+}
+
+pub(super) fn extract_upstream_code(value: &Value) -> Option<&str> {
+    [
+        value.pointer("/error/code"),
+        value.pointer("/error/type"),
+        value.pointer("/detail/code"),
+        value.pointer("/detail/error/code"),
+        value.get("code"),
+        value.get("error"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find(|raw| UpstreamErrorCode::parse_allowlisted(raw).is_some())
+}
+
+pub(super) fn extract_sse_error(event: &Value) -> Option<(LlmCallDiagnostic, Option<i64>)> {
+    match event.get("type").and_then(Value::as_str) {
+        Some("response.failed") => {
+            let error = event.pointer("/response/error").unwrap_or(&Value::Null);
+            let raw_code = [error.get("code"), error.get("type")]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|raw| UpstreamErrorCode::parse_allowlisted(raw).is_some());
+            let diagnostic = LlmCallDiagnostic::from_upstream(None, raw_code);
+            let resets_at = error.get("resets_at").and_then(Value::as_i64);
+            Some((diagnostic, resets_at))
+        }
+        Some("error") => {
+            let nested = event.get("error").unwrap_or(&Value::Null);
+            let raw_code = [
+                nested.get("code"),
+                nested.get("type"),
+                event.get("code"),
+                event.get("error"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|raw| UpstreamErrorCode::parse_allowlisted(raw).is_some());
+            let diagnostic = LlmCallDiagnostic::from_upstream(None, raw_code);
+            let resets_at = nested
+                .get("resets_at")
+                .or_else(|| event.get("resets_at"))
+                .and_then(Value::as_i64);
+            Some((diagnostic, resets_at))
+        }
+        _ => None,
+    }
+}
+
+fn transport_diagnostic(error: &reqwest::Error) -> LlmCallDiagnostic {
+    LlmCallDiagnostic::of(if error.is_timeout() {
+        LlmErrorCode::Timeout
+    } else {
+        LlmErrorCode::UpstreamUnavailable
+    })
+}
+
+fn diagnostic_outcome(diagnostic: LlmCallDiagnostic) -> LlmCallOutcome {
+    LlmCallOutcome {
+        at: super::now_micros(),
+        status: LlmCallStatus::from_diagnostic(diagnostic),
+    }
+}
+
+fn valid_test_completion(event: &Value) -> Result<Option<(String, Usage)>, Error> {
+    let Some((id, usage)) = completion(event)? else {
+        return Ok(None);
+    };
+    let response = event.get("response").ok_or(Error::Usage)?;
+    if response
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status != "completed")
+    {
+        return Err(Error::Body);
+    }
+    if response.get("error").is_some_and(|err| !err.is_null()) {
+        return Err(Error::Body);
+    }
+    if usage.output_tokens == 0 {
+        return Err(Error::Body);
+    }
+    Ok(Some((id, usage)))
+}
 
 pub(super) struct Models {
     etag: String,
@@ -141,15 +258,21 @@ pub(super) fn response_headers(headers: &HeaderMap) -> HeaderMap {
         .collect()
 }
 
+#[derive(Default)]
+struct ModelRequestOptions<'a> {
+    query: Option<&'a str>,
+    etag: Option<&'a str>,
+    timeout: Option<Duration>,
+}
+
 impl Gateway {
     async fn send_model(
         &self,
         route: &str,
-        query: Option<&str>,
         body: Option<&Value>,
         headers: &HeaderMap,
         access: &Access,
-        etag: Option<&str>,
+        options: ModelRequestOptions<'_>,
     ) -> Result<reqwest::Response, Error> {
         let backend = match (&access.account, &access.endpoint) {
             (Some(_), None) => &self.upstream.backend,
@@ -158,7 +281,7 @@ impl Gateway {
         };
         let mut url =
             reqwest::Url::parse(&format!("{backend}/{route}")).map_err(|_| Error::Configuration)?;
-        if let Some(version) = query {
+        if let Some(version) = options.query {
             url.query_pairs_mut().append_pair("client_version", version);
         }
         let mut request = if body.is_some() {
@@ -166,6 +289,9 @@ impl Gateway {
         } else {
             self.upstream.model_client.get(url)
         };
+        if let Some(timeout) = options.timeout {
+            request = request.timeout(timeout);
+        }
         for (name, value) in headers
             .iter()
             .filter(|(n, _)| forward_request(n.as_str()) && !connection_header(headers, n.as_str()))
@@ -186,13 +312,417 @@ impl Gateway {
         if access.fedramp {
             request = request.header("X-OpenAI-Fedramp", "true");
         }
-        if let Some(etag) = etag {
+        if let Some(etag) = options.etag {
             request = request.header("if-none-match", etag);
         }
         if let Some(body) = body {
             request = request.json(body);
         }
         Ok(request.send().await?)
+    }
+
+    async fn record_failure(
+        &self,
+        user: &UserId,
+        link_generation: u32,
+        diagnostic: LlmCallDiagnostic,
+        resets_at: Option<Option<i64>>,
+    ) -> Result<LlmCallOutcome, Error> {
+        let outcome = diagnostic_outcome(diagnostic);
+        let mut tx = self.store.lock(user).await?;
+        if tx.record.active_link(link_generation) {
+            tx.record.last_call = Some(outcome.clone());
+            if let Some(reset) = resets_at {
+                tx.record.observe_reset(reset);
+            }
+            tx.save()?;
+        }
+        Ok(outcome)
+    }
+
+    /// Runs one bounded synthetic Responses generation using the payer's active provider.
+    pub(super) async fn test_llm(
+        &self,
+        user: &UserId,
+        command: &TestLlmRequest,
+    ) -> Result<LlmTestResult, Error> {
+        if !command.valid() {
+            return Err(Error::Body);
+        }
+        let _guard = {
+            let mut active = self
+                .testing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !active.insert(user.clone()) {
+                return Err(Error::TestInProgress);
+            }
+            TestGuard {
+                set: &self.testing,
+                user: user.clone(),
+            }
+        };
+        let _permit = self
+            .streams
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        let started = Instant::now();
+        let deadline = started + self.test_timeout;
+        let duration_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let tx = tokio::time::timeout(remaining(), self.store.lock(user))
+            .await
+            .map_err(|_| Error::Busy)??;
+        let mode = if tx.record.sub2api.is_some() {
+            CredentialMode::Sub2api
+        } else {
+            CredentialMode::ChatgptPlan
+        };
+        let result_with = |at, status| LlmTestResult {
+            at,
+            mode,
+            model: command.model.clone(),
+            duration_ms: duration_ms(),
+            status,
+        };
+        let access =
+            match tokio::time::timeout(remaining(), self.access_locked(user, tx, None)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    // An independent refresh task retains lock ownership; return Timeout without starting a paid call.
+                    let outcome = diagnostic_outcome(LlmCallDiagnostic::of(LlmErrorCode::Timeout));
+                    return Ok(result_with(outcome.at, outcome.status));
+                }
+            };
+        let payload = json!({
+            "model": command.model,
+            "store": false,
+            "stream": true,
+            "tools": [],
+            "tool_choice": "none",
+            "reasoning": { "effort": "low" },
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "Reply with OK."
+                }]
+            }]
+        });
+        validate_body(&payload)?;
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+        let budget = remaining();
+        if budget.is_zero() {
+            let outcome = self
+                .record_failure(
+                    user,
+                    access.link_generation,
+                    LlmCallDiagnostic::of(LlmErrorCode::Timeout),
+                    None,
+                )
+                .await?;
+            return Ok(result_with(outcome.at, outcome.status));
+        }
+        let mut response = match self
+            .send_model(
+                "responses",
+                Some(&payload),
+                &headers,
+                &access,
+                ModelRequestOptions {
+                    timeout: Some(budget),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(Error::Http(error)) => {
+                let outcome = self
+                    .record_failure(
+                        user,
+                        access.link_generation,
+                        transport_diagnostic(&error),
+                        None,
+                    )
+                    .await?;
+                return Ok(result_with(outcome.at, outcome.status));
+            }
+            Err(error) => return Err(error),
+        };
+        let (generation, link_generation) = if response.status() == StatusCode::UNAUTHORIZED {
+            let confirmed = if access.account.is_some() {
+                let budget = remaining();
+                if budget.is_zero() {
+                    let outcome = self
+                        .record_failure(
+                            user,
+                            access.link_generation,
+                            LlmCallDiagnostic::of(LlmErrorCode::Timeout),
+                            None,
+                        )
+                        .await?;
+                    return Ok(result_with(outcome.at, outcome.status));
+                }
+                tokio::time::sleep(Duration::from_millis(50).min(budget)).await;
+                let previous_link = access.link_generation;
+                let budget = remaining();
+                if budget.is_zero() {
+                    let outcome = self
+                        .record_failure(
+                            user,
+                            previous_link,
+                            LlmCallDiagnostic::of(LlmErrorCode::Timeout),
+                            None,
+                        )
+                        .await?;
+                    return Ok(result_with(outcome.at, outcome.status));
+                }
+                let refreshed =
+                    match tokio::time::timeout(budget, self.access(user, Some(access.generation)))
+                        .await
+                    {
+                        Ok(Ok(refreshed)) => refreshed,
+                        Ok(Err(Error::Unlinked)) => {
+                            let diagnostic = LlmCallDiagnostic::from_upstream(Some(401), None);
+                            let outcome = self
+                                .record_failure(user, previous_link, diagnostic, None)
+                                .await?;
+                            return Ok(result_with(outcome.at, outcome.status));
+                        }
+                        Ok(Err(error)) => return Err(error),
+                        Err(_) => {
+                            let outcome =
+                                diagnostic_outcome(LlmCallDiagnostic::of(LlmErrorCode::Timeout));
+                            return Ok(result_with(outcome.at, outcome.status));
+                        }
+                    };
+                if previous_link != refreshed.link_generation {
+                    return Err(Error::LinkChanged);
+                }
+                let budget = remaining();
+                if budget.is_zero() {
+                    let outcome = self
+                        .record_failure(
+                            user,
+                            refreshed.link_generation,
+                            LlmCallDiagnostic::of(LlmErrorCode::Timeout),
+                            None,
+                        )
+                        .await?;
+                    return Ok(result_with(outcome.at, outcome.status));
+                }
+                response = match self
+                    .send_model(
+                        "responses",
+                        Some(&payload),
+                        &headers,
+                        &refreshed,
+                        ModelRequestOptions {
+                            timeout: Some(budget),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(Error::Http(error)) => {
+                        let outcome = self
+                            .record_failure(
+                                user,
+                                refreshed.link_generation,
+                                transport_diagnostic(&error),
+                                None,
+                            )
+                            .await?;
+                        return Ok(result_with(outcome.at, outcome.status));
+                    }
+                    Err(error) => return Err(error),
+                };
+                (
+                    response.status() == StatusCode::UNAUTHORIZED,
+                    refreshed.generation,
+                    refreshed.link_generation,
+                )
+            } else {
+                (true, access.generation, access.link_generation)
+            };
+            if confirmed.0 {
+                let req_id = super::auth::request_id(response.headers());
+                let body = tokio::time::timeout(
+                    remaining(),
+                    bounded_bytes(response, TEST_MAX_ERROR_BYTES),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or(Value::Null);
+                let diagnostic =
+                    LlmCallDiagnostic::from_upstream(Some(401), extract_upstream_code(&body));
+                let outcome = diagnostic_outcome(diagnostic);
+                let mut tx = self.store.lock(user).await?;
+                if tx.record.active_generation(confirmed.1) {
+                    tx.record.reason = Some(contracts::gateway::RelinkReason::Terminal);
+                    tx.record.last_call = Some(outcome.clone());
+                    tx.outcome(
+                        "test",
+                        "terminal",
+                        Some(401),
+                        Some("confirmed_unauthorized"),
+                        req_id,
+                    );
+                    tx.save()?;
+                }
+                return Ok(result_with(outcome.at, outcome.status));
+            }
+            (confirmed.1, confirmed.2)
+        } else {
+            (access.generation, access.link_generation)
+        };
+        let _ = generation;
+        let status = response.status();
+        self.capture_limits(user, link_generation, response.headers())
+            .await?;
+        if !status.is_success() {
+            let bytes = match tokio::time::timeout(
+                remaining(),
+                bounded_bytes(response, TEST_MAX_ERROR_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) | Err(_) => Bytes::new(),
+            };
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let diagnostic = LlmCallDiagnostic::from_upstream(
+                Some(status.as_u16()),
+                extract_upstream_code(&value),
+            );
+            let reset = (status == StatusCode::TOO_MANY_REQUESTS
+                || diagnostic.code == LlmErrorCode::QuotaExceeded)
+                .then(|| value.pointer("/error/resets_at").and_then(Value::as_i64));
+            let outcome = self
+                .record_failure(user, link_generation, diagnostic, reset)
+                .await?;
+            return Ok(result_with(outcome.at, outcome.status));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut tap = Tap::default();
+        let mut total_bytes = 0usize;
+        let mut metered = std::collections::BTreeSet::new();
+        let mut completed_at: Option<Timestamp> = None;
+        let mut tail_deadline: Option<Instant> = None;
+        let mut unknown_failure: Option<LlmCallDiagnostic> = None;
+        let fallback_diagnostic = loop {
+            let budget = tail_deadline
+                .unwrap_or(deadline)
+                .saturating_duration_since(Instant::now());
+            if budget.is_zero() {
+                break LlmCallDiagnostic::of(LlmErrorCode::Timeout);
+            }
+            let chunk = match tokio::time::timeout(budget, stream.next()).await {
+                Ok(Some(Ok(bytes))) => bytes,
+                Ok(Some(Err(error))) => break transport_diagnostic(&error),
+                Ok(None) => break LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable),
+                Err(_) => break LlmCallDiagnostic::of(LlmErrorCode::Timeout),
+            };
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > TEST_MAX_STREAM_BYTES {
+                let diagnostic = unknown_failure
+                    .unwrap_or_else(|| LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable));
+                let outcome = self
+                    .record_failure(user, link_generation, diagnostic, None)
+                    .await?;
+                return Ok(result_with(outcome.at, outcome.status));
+            }
+            let Ok(events) = tap.push(&chunk) else {
+                let diagnostic = unknown_failure
+                    .unwrap_or_else(|| LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable));
+                let outcome = self
+                    .record_failure(user, link_generation, diagnostic, None)
+                    .await?;
+                return Ok(result_with(outcome.at, outcome.status));
+            };
+            for event in events {
+                if let Some((diagnostic, resets_at)) = extract_sse_error(&event) {
+                    if diagnostic.code == LlmErrorCode::Unknown {
+                        unknown_failure.get_or_insert(diagnostic);
+                        tail_deadline.get_or_insert_with(|| {
+                            deadline.min(Instant::now() + TEST_POST_COMPLETION_DRAIN)
+                        });
+                        continue;
+                    }
+                    let reset =
+                        (diagnostic.code == LlmErrorCode::QuotaExceeded).then_some(resets_at);
+                    let outcome = self
+                        .record_failure(user, link_generation, diagnostic, reset)
+                        .await?;
+                    return Ok(result_with(outcome.at, outcome.status));
+                }
+                if event.get("type").and_then(Value::as_str) == Some("response.incomplete") {
+                    let diagnostic = unknown_failure.unwrap_or_else(|| {
+                        LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable)
+                    });
+                    let outcome = self
+                        .record_failure(user, link_generation, diagnostic, None)
+                        .await?;
+                    return Ok(result_with(outcome.at, outcome.status));
+                }
+                match valid_test_completion(&event) {
+                    Ok(Some((id, usage))) => {
+                        if !metered.contains(&id) {
+                            if metered.len() >= 256 {
+                                let diagnostic = unknown_failure.unwrap_or_else(|| {
+                                    LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable)
+                                });
+                                let outcome = self
+                                    .record_failure(user, link_generation, diagnostic, None)
+                                    .await?;
+                                return Ok(result_with(outcome.at, outcome.status));
+                            }
+                            self.store
+                                .meter(user, ADMIN_TEST_KEY, &id, usage, link_generation)
+                                .await?;
+                            metered.insert(id);
+                        }
+                        if completed_at.is_none() {
+                            completed_at = Some(super::now_micros());
+                            tail_deadline.get_or_insert_with(|| {
+                                deadline.min(Instant::now() + TEST_POST_COMPLETION_DRAIN)
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let diagnostic = unknown_failure.unwrap_or_else(|| {
+                            LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable)
+                        });
+                        let outcome = self
+                            .record_failure(user, link_generation, diagnostic, None)
+                            .await?;
+                        return Ok(result_with(outcome.at, outcome.status));
+                    }
+                }
+            }
+        };
+        if let Some(diagnostic) = unknown_failure {
+            let outcome = self
+                .record_failure(user, link_generation, diagnostic, None)
+                .await?;
+            return Ok(result_with(outcome.at, outcome.status));
+        }
+        if let Some(at) = completed_at {
+            return Ok(result_with(at, LlmCallStatus::Working));
+        }
+        let outcome = self
+            .record_failure(user, link_generation, fallback_diagnostic, None)
+            .await?;
+        Ok(result_with(outcome.at, outcome.status))
     }
 
     pub(super) async fn proxy(
@@ -256,45 +786,104 @@ impl Gateway {
             None
         };
         let route = if models { "models" } else { "responses" };
-        let mut response = self
+        let mut response = match self
             .send_model(
                 route,
-                query.as_deref(),
                 body.as_ref(),
                 &headers,
                 &access,
-                etag.as_deref(),
+                ModelRequestOptions {
+                    query: query.as_deref(),
+                    etag: etag.as_deref(),
+                    ..Default::default()
+                },
             )
-            .await?;
-        let (generation, link_generation) = if response.status() == StatusCode::UNAUTHORIZED {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let previous_link = access.link_generation;
-            let access = self.access(&user, Some(access.generation)).await?;
-            if previous_link != access.link_generation {
-                return Err(Error::Key);
+            .await
+        {
+            Ok(response) => response,
+            Err(Error::Http(error)) => {
+                if !models {
+                    let _ = self
+                        .record_failure(
+                            &user,
+                            access.link_generation,
+                            transport_diagnostic(&error),
+                            None,
+                        )
+                        .await;
+                }
+                return Err(Error::Http(error));
             }
-            response = self
-                .send_model(
-                    route,
-                    query.as_deref(),
-                    body.as_ref(),
-                    &headers,
-                    &access,
-                    None,
-                )
-                .await?;
-            if response.status() == StatusCode::UNAUTHORIZED {
+            Err(error) => return Err(error),
+        };
+        let (generation, link_generation) = if response.status() == StatusCode::UNAUTHORIZED {
+            let (confirmed, access) = if access.account.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let previous_link = access.link_generation;
+                let access = self.access(&user, Some(access.generation)).await?;
+                if previous_link != access.link_generation {
+                    return Err(Error::Key);
+                }
+                response = match self
+                    .send_model(
+                        route,
+                        body.as_ref(),
+                        &headers,
+                        &access,
+                        ModelRequestOptions {
+                            query: query.as_deref(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(Error::Http(error)) => {
+                        if !models {
+                            let _ = self
+                                .record_failure(
+                                    &user,
+                                    access.link_generation,
+                                    transport_diagnostic(&error),
+                                    None,
+                                )
+                                .await;
+                        }
+                        return Err(Error::Http(error));
+                    }
+                    Err(error) => return Err(error),
+                };
+                (response.status() == StatusCode::UNAUTHORIZED, access)
+            } else {
+                (true, access)
+            };
+            if confirmed {
                 let result = async {
+                    let req_id = super::auth::request_id(response.headers());
+                    let body = tokio::time::timeout(
+                        self.confirmed_401_body_timeout,
+                        bounded_bytes(response, 64 * 1024),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .unwrap_or(Value::Null);
+                    let diagnostic =
+                        LlmCallDiagnostic::from_upstream(Some(401), extract_upstream_code(&body));
                     let mut tx = self.store.lock(&user).await?;
                     // A rejection of an older generation must not poison a newer link/refresh.
                     if tx.record.active_generation(access.generation) {
                         tx.record.reason = Some(contracts::gateway::RelinkReason::Terminal);
+                        if !models {
+                            tx.record.last_call = Some(diagnostic_outcome(diagnostic));
+                        }
                         tx.outcome(
                             "model",
                             "terminal",
                             Some(401),
                             Some("confirmed_unauthorized"),
-                            super::auth::request_id(response.headers()),
+                            req_id,
                         );
                         tx.save()?;
                     }
@@ -360,29 +949,31 @@ impl Gateway {
         }
         if !status.is_success() {
             let result = async {
-                let mut tx = self.store.lock(&user).await?;
-                if tx.record.active_link(link_generation) {
-                    tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
-                        at: contracts::time::Timestamp::now(),
-                        status: contracts::job::result::LlmCallStatus::NotWorking {
-                            message: format!("Model request returned HTTP {}", status.as_u16()),
-                        },
-                    });
-                    tx.save()?;
-                }
-                drop(tx);
-                let bytes = bounded_bytes(response, 4 * 1024 * 1024).await?;
-                if status == StatusCode::TOO_MANY_REQUESTS {
-                    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                    let mut tx = self.store.lock(&user).await?;
-                    if tx.record.active_link(link_generation) {
-                        tx.record.observe_reset(
-                            value.pointer("/error/resets_at").and_then(Value::as_i64),
+                match bounded_bytes(response, 4 * 1024 * 1024).await {
+                    Ok(bytes) => {
+                        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        let diagnostic = LlmCallDiagnostic::from_upstream(
+                            Some(status.as_u16()),
+                            extract_upstream_code(&value),
                         );
-                        tx.save()?;
+                        let reset = (status == StatusCode::TOO_MANY_REQUESTS
+                            || diagnostic.code == LlmErrorCode::QuotaExceeded)
+                            .then(|| value.pointer("/error/resets_at").and_then(Value::as_i64));
+                        self.record_failure(&user, link_generation, diagnostic, reset)
+                            .await?;
+                        Ok::<_, Error>((status, output_headers, bytes).into_response())
+                    }
+                    Err(error) => {
+                        // Preserve the observed HTTP status even when the error body is truncated or oversized.
+                        let diagnostic =
+                            LlmCallDiagnostic::from_upstream(Some(status.as_u16()), None);
+                        let reset = (status == StatusCode::TOO_MANY_REQUESTS).then_some(None);
+                        let _ = self
+                            .record_failure(&user, link_generation, diagnostic, reset)
+                            .await;
+                        Err(error)
                     }
                 }
-                Ok::<_, Error>((status, output_headers, bytes).into_response())
             }
             .await;
             return Ok(upstream_rejection(
@@ -404,6 +995,9 @@ impl Gateway {
             let mut stream = response.bytes_stream();
             let mut tap = Tap::default();
             let mut metered = std::collections::BTreeSet::new();
+            let mut terminal_seen = false;
+            let mut failure_event_seen = false;
+            let mut failure_event_unknown = false;
             let mut rejection_logged = false;
             let mut log_rejection = |reason: &'static str| {
                 if !rejection_logged {
@@ -438,8 +1032,19 @@ impl Gateway {
                 let Some(chunk) = chunk else { break; };
                 let bytes = match chunk {
                     Ok(bytes) => bytes,
-                    Err(_) => {
+                    Err(error) => {
                         log_rejection("upstream_stream_interrupted");
+                        if !terminal_seen {
+                            let _ = record_stream_failure(
+                                &store,
+                                &user,
+                                link_generation,
+                                transport_diagnostic(&error),
+                                None,
+                            )
+                            .await;
+                            terminal_seen = true;
+                        }
                         if let Some(sender) = sender.take() {
                             let _ = sender
                                 .send(Err(std::io::Error::other("model stream interrupted")))
@@ -452,6 +1057,17 @@ impl Gateway {
                     Ok(events) => events,
                     Err(_) => {
                         log_rejection("upstream_event_too_large");
+                        if !terminal_seen {
+                            let _ = record_stream_failure(
+                                &store,
+                                &user,
+                                link_generation,
+                                LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable),
+                                None,
+                            )
+                            .await;
+                            terminal_seen = true;
+                        }
                         if let Some(sender) = sender.take() {
                             let _ = sender
                                 .send(Err(std::io::Error::other(
@@ -463,14 +1079,28 @@ impl Gateway {
                     }
                 };
                 for event in events {
-                    let upstream_failed =
-                        event.get("type").and_then(Value::as_str) == Some("response.failed");
-                    if upstream_failed {
+                    let sse_error = extract_sse_error(&event);
+                    if sse_error.is_some() {
                         log_rejection("upstream_failed_event");
+                    }
+                    let incomplete = event.get("type").and_then(Value::as_str)
+                        == Some("response.incomplete");
+                    if incomplete {
+                        log_rejection("upstream_incomplete_event");
                     }
                     let completed = completion(&event);
                     if completed.is_err() {
                         log_rejection("upstream_usage_malformed");
+                        if !terminal_seen {
+                            let _ = record_stream_failure(
+                                &store,
+                                &user,
+                                link_generation,
+                                LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable),
+                                None,
+                            )
+                            .await;
+                        }
                         if let Some(sender) = sender.take() {
                             let _ = sender
                                 .send(Err(std::io::Error::other("model usage event is malformed")))
@@ -478,32 +1108,40 @@ impl Gateway {
                         }
                         return;
                     }
-                    if upstream_failed && let Ok(mut tx) = store.lock(&user).await && tx.record.active_link(link_generation) {
-                        tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
-                            at: contracts::time::Timestamp::now(),
-                            status: contracts::job::result::LlmCallStatus::NotWorking {
-                                message: "Model request failed".into(),
-                            },
-                        });
-                        let code = event
-                            .pointer("/response/error/code")
-                            .and_then(Value::as_str);
-                        if matches!(
-                            code,
-                            Some(
-                                "usage_limit_reached"
-                                    | "quota_exceeded"
-                                    | "insufficient_quota"
-                                    | "usage_not_included"
-                                    | "credit_balance_exhausted"
-                                    | "spend_limit_exceeded"
-                            )
-                        ) {
-                            tx.record.observe_reset(event.pointer("/response/error/resets_at").and_then(Value::as_i64));
-                        }
-                        if tx.save().is_err() {
+                    if let Some((diagnostic, resets_at)) = sse_error
+                        && (!failure_event_seen
+                            || (failure_event_unknown && diagnostic.code != LlmErrorCode::Unknown))
+                    {
+                        let reset = (diagnostic.code == LlmErrorCode::QuotaExceeded)
+                            .then_some(resets_at);
+                        if !record_stream_failure(
+                            &store,
+                            &user,
+                            link_generation,
+                            diagnostic,
+                            reset,
+                        )
+                        .await
+                        {
                             return;
                         }
+                        terminal_seen = true;
+                        failure_event_seen = true;
+                        failure_event_unknown = diagnostic.code == LlmErrorCode::Unknown;
+                    }
+                    if incomplete && !failure_event_seen {
+                        if !record_stream_failure(
+                            &store,
+                            &user,
+                            link_generation,
+                            LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable),
+                            None,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        terminal_seen = true;
                     }
                     if let Ok(Some((id, usage))) = completed
                         && !metered.contains(&id)
@@ -516,6 +1154,7 @@ impl Gateway {
                             return;
                         }
                         metered.insert(id);
+                        terminal_seen = true;
                     }
                 }
                 if let Some(channel) = sender.as_ref() {
@@ -527,6 +1166,17 @@ impl Gateway {
                         }
                     }
                 }
+            }
+            if !terminal_seen {
+                log_rejection("upstream_stream_without_terminal");
+                let _ = record_stream_failure(
+                    &store,
+                    &user,
+                    link_generation,
+                    LlmCallDiagnostic::of(LlmErrorCode::UpstreamUnavailable),
+                    None,
+                )
+                .await;
             }
         });
         let stream = futures::stream::unfold(receiver, |mut receiver| async move {
@@ -565,6 +1215,26 @@ impl Gateway {
         }
         Ok(())
     }
+}
+
+async fn record_stream_failure(
+    store: &Arc<super::store::Store>,
+    user: &UserId,
+    link_generation: u32,
+    diagnostic: LlmCallDiagnostic,
+    resets_at: Option<Option<i64>>,
+) -> bool {
+    let Ok(mut tx) = store.lock(user).await else {
+        return false;
+    };
+    if !tx.record.active_link(link_generation) {
+        return true;
+    }
+    tx.record.last_call = Some(diagnostic_outcome(diagnostic));
+    if let Some(reset) = resets_at {
+        tx.record.observe_reset(reset);
+    }
+    tx.save().is_ok()
 }
 
 pub(super) async fn bounded_bytes(

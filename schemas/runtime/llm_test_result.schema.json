@@ -1,0 +1,361 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LlmTestResult",
+  "description": "Safe outcome of an on-demand LLM test call; never carries model output, prompts, URLs or secrets.",
+  "type": "object",
+  "properties": {
+    "at": {
+      "description": "When the test finished.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "mode": {
+      "description": "Active provider mode that ran the test.",
+      "$ref": "#/$defs/CredentialMode"
+    },
+    "model": {
+      "description": "Effective model id tested.",
+      "type": "string"
+    },
+    "duration_ms": {
+      "description": "Wall-clock duration of the upstream call in milliseconds.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "status": {
+      "description": "Outcome (`working` or `not_working` with allowlisted typed diagnostic).",
+      "$ref": "#/$defs/LlmCallStatus"
+    }
+  },
+  "required": [
+    "at",
+    "mode",
+    "model",
+    "duration_ms",
+    "status"
+  ],
+  "$defs": {
+    "CredentialMode": {
+      "description": "Active provider. A job never falls back to another provider.",
+      "oneOf": [
+        {
+          "description": "Gateway-run ChatGPT-plan device linking.",
+          "type": "string",
+          "const": "chatgpt_plan"
+        },
+        {
+          "description": "Manual Responses provider. Retain the original wire name for existing clients.",
+          "type": "string",
+          "const": "sub2api"
+        }
+      ]
+    },
+    "LlmCallStatus": {
+      "description": "Whether the LLM worked on its most recent call (brief §4.4).",
+      "oneOf": [
+        {
+          "description": "The call succeeded.",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "working"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "description": "The call failed.",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "not_working"
+            },
+            "message": {
+              "description": "Plain error message.",
+              "type": "string"
+            },
+            "diagnostic": {
+              "description": "Allowlisted typed diagnostic when available; absent on older records.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LlmCallDiagnostic"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "state",
+            "message"
+          ]
+        }
+      ]
+    },
+    "LlmCallDiagnostic": {
+      "description": "Allowlisted typed diagnostic of a failed LLM call; never holds free-form upstream text, URLs or secrets.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Typed failure classification.",
+          "$ref": "#/$defs/LlmErrorCode"
+        },
+        "http_status": {
+          "description": "Upstream HTTP error status observed by the gateway (400..=599).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "upstream_code": {
+          "description": "Allowlisted upstream error code recognized from a structured response or SSE error.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UpstreamErrorCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "LlmErrorCode": {
+      "description": "Safe, allowlisted classification of a failed LLM call; never carries raw upstream bodies, prompts, URLs or secrets.",
+      "oneOf": [
+        {
+          "description": "Selected model is unavailable or not found for the active provider account.",
+          "type": "string",
+          "const": "model_unavailable"
+        },
+        {
+          "description": "Provider rejected authentication or the link needs attention.",
+          "type": "string",
+          "const": "auth_failed"
+        },
+        {
+          "description": "Account or key lacks permission for this request.",
+          "type": "string",
+          "const": "permission_denied"
+        },
+        {
+          "description": "Provider usage limit, quota or credit balance was reached.",
+          "type": "string",
+          "const": "quota_exceeded"
+        },
+        {
+          "description": "Provider rate-limited the request.",
+          "type": "string",
+          "const": "rate_limited"
+        },
+        {
+          "description": "Request exceeded the model's context window.",
+          "type": "string",
+          "const": "context_length_exceeded"
+        },
+        {
+          "description": "Provider rejected the strict output schema.",
+          "type": "string",
+          "const": "invalid_json_schema"
+        },
+        {
+          "description": "Request was rejected by the gateway policy or provider.",
+          "type": "string",
+          "const": "invalid_request"
+        },
+        {
+          "description": "Request or upstream stream timed out.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "Upstream server error or temporary overload.",
+          "type": "string",
+          "const": "upstream_server_error"
+        },
+        {
+          "description": "Upstream could not be reached or the stream ended without a completed response.",
+          "type": "string",
+          "const": "upstream_unavailable"
+        },
+        {
+          "description": "Model answer was not valid JSON.",
+          "type": "string",
+          "const": "output_not_json"
+        },
+        {
+          "description": "Required first-Ask compaction was not confirmed.",
+          "type": "string",
+          "const": "ask_compaction_unconfirmed"
+        },
+        {
+          "description": "Worker container could not start or disconnected.",
+          "type": "string",
+          "const": "worker_unavailable"
+        },
+        {
+          "description": "Server configuration prevented the call.",
+          "type": "string",
+          "const": "configuration"
+        },
+        {
+          "description": "Unclassified upstream or internal failure.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "UpstreamErrorCode": {
+      "description": "Allowlisted upstream error codes recognized from structured provider responses and SSE events.",
+      "oneOf": [
+        {
+          "description": "Model is not available for the account or provider.",
+          "type": "string",
+          "const": "model_unavailable"
+        },
+        {
+          "description": "Model id does not exist upstream.",
+          "type": "string",
+          "const": "model_not_found"
+        },
+        {
+          "description": "Credentials were rejected as invalid or revoked.",
+          "type": "string",
+          "const": "invalid_credentials"
+        },
+        {
+          "description": "Upstream authentication failed.",
+          "type": "string",
+          "const": "authentication_error"
+        },
+        {
+          "description": "Upstream returned unauthorized.",
+          "type": "string",
+          "const": "unauthorized"
+        },
+        {
+          "description": "Upstream account is deactivated.",
+          "type": "string",
+          "const": "account_deactivated"
+        },
+        {
+          "description": "Upstream denied permission.",
+          "type": "string",
+          "const": "permission_denied"
+        },
+        {
+          "description": "Upstream denied access.",
+          "type": "string",
+          "const": "access_denied"
+        },
+        {
+          "description": "Credential lacks required scopes or permissions.",
+          "type": "string",
+          "const": "insufficient_permissions"
+        },
+        {
+          "description": "Plan usage limit was reached.",
+          "type": "string",
+          "const": "usage_limit_reached"
+        },
+        {
+          "description": "Provider quota was exceeded.",
+          "type": "string",
+          "const": "quota_exceeded"
+        },
+        {
+          "description": "Account lacks quota or billing credit.",
+          "type": "string",
+          "const": "insufficient_quota"
+        },
+        {
+          "description": "Usage is not included in the active plan.",
+          "type": "string",
+          "const": "usage_not_included"
+        },
+        {
+          "description": "Prepaid credit balance is exhausted.",
+          "type": "string",
+          "const": "credit_balance_exhausted"
+        },
+        {
+          "description": "Configured spend limit was exceeded.",
+          "type": "string",
+          "const": "spend_limit_exceeded"
+        },
+        {
+          "description": "Hard billing limit was reached.",
+          "type": "string",
+          "const": "billing_hard_limit_reached"
+        },
+        {
+          "description": "Request rate limit was exceeded.",
+          "type": "string",
+          "const": "rate_limit_exceeded"
+        },
+        {
+          "description": "Upstream reported too many requests.",
+          "type": "string",
+          "const": "too_many_requests"
+        },
+        {
+          "description": "Input exceeded the model's context length.",
+          "type": "string",
+          "const": "context_length_exceeded"
+        },
+        {
+          "description": "Strict output JSON schema was rejected.",
+          "type": "string",
+          "const": "invalid_json_schema"
+        },
+        {
+          "description": "Upstream rejected the request parameters.",
+          "type": "string",
+          "const": "invalid_request_error"
+        },
+        {
+          "description": "Upstream rejected an unsupported parameter.",
+          "type": "string",
+          "const": "unsupported_parameter"
+        },
+        {
+          "description": "Upstream reported a server error.",
+          "type": "string",
+          "const": "server_error"
+        },
+        {
+          "description": "Upstream reported an internal error.",
+          "type": "string",
+          "const": "internal_error"
+        },
+        {
+          "description": "Upstream service is unavailable.",
+          "type": "string",
+          "const": "service_unavailable"
+        },
+        {
+          "description": "Upstream service is overloaded.",
+          "type": "string",
+          "const": "overloaded"
+        },
+        {
+          "description": "Upstream reported a timeout.",
+          "type": "string",
+          "const": "timeout"
+        }
+      ]
+    }
+  }
+}

@@ -29,7 +29,7 @@ walked step by step, with LLM analysis (container app-server) clearly separated 
 - CCR10 supports per-payer ChatGPT device linking or a personal Responses API key. Only the dedicated
   session/CSRF PUT accepts a key. The server forwards it to the gateway for encrypted storage.
   Only operator-approved endpoints. No automatic provider fallback or worker access to upstream credentials.
-- CCR11–CCR13 freeze dual-method assessment passes with primary-only effects and atomic 80/day UTC quota.
+- CCR11–CCR13 (amended 2026-12-18): new comment assessments schedule only `prompt_v4` with atomic 80/day UTC quota; persisted/in-flight legacy passes stay readable and completable.
 - Owner decision 2026-11-23: 0030 upgrades the existing DB in place, cleaning analysis/runtime data while
   preserving settings, identity and GitHub auth (table inventory: container contracts). Codex relinking is required.
   Only unmerged 0030 may be edited; applied migrations remain append-only.

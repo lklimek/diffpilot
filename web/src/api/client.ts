@@ -14,6 +14,7 @@ import type {
   AssessmentAdmissionFailure,
   CredentialStatus,
   DeviceLink,
+  LlmTestResult,
   AccessToken,
   AnalysisEvent,
   CarryOverPage,
@@ -627,6 +628,7 @@ export function createApiClient(baseUrl = "") {
         sessionScope,
         query: link_generation === undefined ? undefined : { link_generation },
       }),
+    testLlm: (sessionScope: number) => call<LlmTestResult>("testLlm", { sessionScope }),
     getAssessmentSettings: (sessionScope: number) =>
       call<AssessmentSettings>("getAssessmentSettings", { sessionScope }),
     setAssessmentSettings: (body: AssessmentSettingsUpdate, sessionScope: number) =>

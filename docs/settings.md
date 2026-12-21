@@ -79,10 +79,10 @@ Revoking a token stops it at once. Sign out everywhere revokes every token.
 
 ### LLM status
 
-- **What:** The outcome of the most recent LLM call and its time, and the tokens the provider reported for your use.
-- **When used:** Updated by every LLM call. Read-only.
-- **Empty or default:** Not known yet until the first analysis calls the LLM.
-- **Example:** After a failed call the provider's message stands below the status.
+- **What:** The outcome of the most recent LLM call and its time, the latest provider response when available, and the tokens the provider reported for your use.
+- **When used:** Updated by jobs and by the explicit Test LLM button. Test LLM sends one small, potentially billable call with your saved model and active provider; opening Settings never probes the provider.
+- **Empty or default:** No LLM call yet until a job or Test LLM runs.
+- **Example:** After a failed call a sanitized error summary and timestamp appear below the status (for example HTTP 400, model_unavailable).
 
 ### Token usage
 
@@ -275,6 +275,14 @@ Worked examples: dashpay/platform uses dashpay/stale_prs_are_bad with policies/p
 - **Example:** \*hygiene\*, PR title, PastaClaw review, docs-preview
 
 ## Review loop
+
+### Comment assessment
+
+- **What:** Assesses pull request comments using prompt_v4 and shows your remaining daily pass quota.
+- **When used:** Each manual, automatic, continued or Assess again comment assessment pass runs prompt_v4 and uses one of your 80 daily UTC passes. Automatic retries of an already admitted job keep its slot.
+- **Empty or default:** 80 daily passes per UTC day; the count resets at 00:00 UTC.
+- **Limits:** New passes always use prompt_v4. The read-only assessment report shows your latest pass for a pull request, including when that pass used a legacy method or paired comparison.
+- **Example:** Check remaining passes before requesting assessments across several pull requests.
 
 ### Browser notifications
 

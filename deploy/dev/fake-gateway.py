@@ -4,9 +4,12 @@
 import hmac
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import unquote
+
+MODEL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 class Admin(BaseHTTPRequestHandler):
@@ -38,7 +41,8 @@ class Admin(BaseHTTPRequestHandler):
         user = unquote(parts[3])
         linking = len(parts) == 5 and parts[4] == "link"
         personal = len(parts) == 5 and parts[4] == "sub2api"
-        if len(parts) == 5 and not linking and not personal:
+        testing = len(parts) == 5 and parts[4] == "test"
+        if len(parts) == 5 and not linking and not personal and not testing:
             self.reply(404)
             return
         status = self.states.setdefault(user, {
@@ -59,8 +63,31 @@ class Admin(BaseHTTPRequestHandler):
                 self.reply(409)
                 return
             status.update(mode="sub2api", state="linked", relink_reason=None, label=None, plan=None,
-                          telemetry={"link_generation": generation + 1})
+                          last_call=None, telemetry={"link_generation": generation + 1})
             self.reply(204)
+        elif testing:
+            if (
+                self.command != "POST"
+                or not isinstance(body, dict)
+                or set(body.keys()) != {"model"}
+                or not isinstance(body.get("model"), str)
+                or not MODEL_RE.match(body["model"])
+            ):
+                self.reply(400)
+                return
+            if status["state"] != "linked":
+                self.reply(403, {"error": {"code": "credential_unlinked"}})
+                return
+            at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            call_status = {"state": "working"}
+            status["last_call"] = {"at": at, "status": call_status}
+            self.reply(200, {
+                "at": at,
+                "mode": status["mode"],
+                "model": body["model"],
+                "duration_ms": 1,
+                "status": call_status,
+            })
         elif self.command == "POST" and linking:
             if body != {"mode": "chatgpt_plan"}:
                 self.reply(400)
@@ -71,14 +98,14 @@ class Admin(BaseHTTPRequestHandler):
         elif self.command == "GET":
             if linking and status["state"] == "linking":
                 status.update(mode="chatgpt_plan", state="linked", label="Fake payer", plan="fake",
-                              telemetry={"link_generation": generation + 1})
+                              last_call=None, telemetry={"link_generation": generation + 1})
             self.reply(200, status)
         elif self.command == "DELETE" and not linking and isinstance(body, dict) and body.get("user") == user:
             if body.get("link_generation", generation if status["mode"] == "chatgpt_plan" else None) != generation:
                 self.reply(409)
                 return
             status.update(mode="chatgpt_plan", state="relink_needed", relink_reason="terminal",
-                          label=None, plan=None, telemetry={"link_generation": generation + 1})
+                          label=None, plan=None, last_call=None, telemetry={"link_generation": generation + 1})
             self.reply(204)
         else:
             self.reply(400)

@@ -31,6 +31,7 @@ services:
       SR_GATEWAY_ADMIN_URL: http://${SR_GATEWAY_ADMIN_ADDR:-172.29.71.5}:8091
       SR_GATEWAY_CREDENTIALS_TOKEN_FILE: /run/secrets/gateway-credentials-token
       SR_TRUSTED_PROXIES: ${SR_TRUSTED_PROXIES:-}
+      SR_CLIENT_IP_HEADER: ${SR_CLIENT_IP_HEADER:-}
       SR_DATA_DIR: /var/lib/diffpilot
       # Secrets from .env, or empty there and read from files (compose.secrets.yaml); a missing one stops the
       # service at start, and check-production-config.sh --env-file reports it before.

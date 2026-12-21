@@ -1553,7 +1553,7 @@ impl<'a> Ranking<'a> {
         loop {
             tokio::select! {
                 update = updates.recv() => match update {
-                    Some(Ok(JobUpdate::Finished { result, .. })) => return Ok(Some(result)),
+                    Some(Ok(JobUpdate::Finished { result, .. })) => return Ok(Some(*result)),
                     Some(Ok(_)) => {},
                     Some(Err(error)) => return Err(error.into()),
                     None => return Err(ExecutorError::Closed.into()),

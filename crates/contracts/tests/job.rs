@@ -190,10 +190,58 @@ fn outcome_wire_format_is_internally_tagged() {
     }
     assert_eq!(
         serde_json::to_value(LlmCallStatus::NotWorking {
-            message: "limit".to_owned()
+            message: "limit".to_owned(),
+            diagnostic: None,
         })
         .expect("serialises"),
         json!({"state": "not_working", "message": "limit"})
+    );
+    let diag = contracts::job::result::LlmCallDiagnostic::from_upstream(
+        Some(400),
+        Some("model_unavailable"),
+    );
+    assert_eq!(
+        diag.code,
+        contracts::job::result::LlmErrorCode::ModelUnavailable
+    );
+    assert_eq!(diag.http_status, Some(400));
+    assert_eq!(
+        diag.upstream_code,
+        Some(contracts::job::result::UpstreamErrorCode::ModelUnavailable)
+    );
+    assert_eq!(
+        diag.plain_message(),
+        "The selected model is unavailable for your provider account (HTTP 400, model_unavailable)."
+    );
+    let unknown = contracts::job::result::LlmCallDiagnostic::from_upstream(
+        Some(400),
+        Some("sk-secret-raw-upstream-string"),
+    );
+    assert_eq!(unknown.upstream_code, None);
+    assert!(!unknown.plain_message().contains("sk-secret"));
+    let unrecognized = contracts::job::result::LlmCallDiagnostic::from_upstream(
+        None,
+        Some("sk-secret-raw-upstream-string"),
+    );
+    assert_eq!(
+        unrecognized,
+        contracts::job::result::LlmCallDiagnostic::of(
+            contracts::job::result::LlmErrorCode::Unknown
+        )
+    );
+    assert_eq!(
+        unrecognized.plain_message(),
+        "The LLM provider reported an unrecognized error."
+    );
+    assert!(!unrecognized.plain_message().contains("sk-secret"));
+    assert!(!unrecognized.plain_message().contains("server log"));
+    assert_eq!(
+        serde_json::from_value::<LlmCallStatus>(json!({"state": "not_working", "message": "old"}))
+            .expect("legacy record deserialises"),
+        LlmCallStatus::NotWorking {
+            message: "old".to_owned(),
+            diagnostic: None,
+        }
     );
 }
 

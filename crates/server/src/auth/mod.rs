@@ -21,9 +21,8 @@
 //! ```
 
 use std::borrow::Cow;
-use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, FromRequestParts, OptionalFromRequestParts};
+use axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use axum::http::header::COOKIE;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
@@ -185,11 +184,7 @@ impl BrowserTransport {
         if config.public_url.scheme() == "https" {
             return Self { https: true };
         }
-        let trusted_peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(peer)| peer.ip().to_canonical())
-            .is_some_and(|ip| config.trusted_proxies.iter().any(|net| net.contains(&ip)));
+        let trusted_peer = crate::client_ip::trusted_peer(&parts.extensions, config);
         let forwarded_https = parts
             .headers
             .get("x-forwarded-proto")

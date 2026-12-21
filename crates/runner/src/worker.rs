@@ -667,7 +667,7 @@ fn scrub_result(mut result: JobResult, scrubber: &Scrubber) -> JobResult {
         other => other,
     };
     if let Some(LlmCallOutcome {
-        status: LlmCallStatus::NotWorking { message },
+        status: LlmCallStatus::NotWorking { message, .. },
         ..
     }) = result.llm_call.as_mut()
     {

@@ -6,8 +6,8 @@ import type {
 } from "../api/generated/types";
 
 export const assessmentSettings: AssessmentSettings = {
-  revision: JSON.stringify({ primary_method: "claudius_host", ab_prs: [], ab_until: null }),
-  config: { primary_method: "claudius_host", ab_prs: [], ab_until: null },
+  revision: JSON.stringify({ primary_method: "prompt_v4", ab_prs: [], ab_until: null }),
+  config: { primary_method: "prompt_v4", ab_prs: [], ab_until: null },
   quota: { remaining: 79, resets_at: "2026-11-19T00:00:00Z" },
 };
 export const unlinkedCodex: CredentialStatus = {
@@ -71,7 +71,8 @@ export const assessmentComparison: AssessmentComparison = {
       snapshot_ref: "snapshot",
       model: { model: "gpt-6.1-sol", reasoning_effort: "high" },
     },
-    config: assessmentSettings.config,
+    // Historical paired pass retained for read-only legacy comparison display tests.
+    config: { primary_method: "claudius_host", ab_prs: [], ab_until: null },
     paired: true,
     day_utc: "2026-11-18",
     admitted_at: "2026-11-18T08:30:00Z",

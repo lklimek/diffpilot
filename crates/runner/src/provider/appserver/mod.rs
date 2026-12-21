@@ -1,4 +1,4 @@
-//! Codex 0.171 WebSocket JSON-RPC over the launcher's private relay; no upstream credentials.
+//! Codex app-server WebSocket JSON-RPC over the launcher's private relay; no upstream credentials.
 mod config;
 mod gateway;
 mod rpc;

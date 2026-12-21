@@ -111,7 +111,9 @@ pub(super) fn needs_compaction(
 pub(super) fn model_window(model: &str) -> Result<u64, ProviderError> {
     match model {
         "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => Ok(500_000),
-        "gpt-6.2-astra" | "gpt-6-sol" | "gpt-5.6-sol" | "gpt-6-astra" => Ok(272_000),
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-sol" | "gpt-5.6-sol" | "gpt-6-astra" => {
+            Ok(272_000)
+        }
         _ => Err(fault(
             JobFailureKind::ModelUnavailable,
             "thread/config",

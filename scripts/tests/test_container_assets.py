@@ -156,6 +156,8 @@ class WorkerAssets(unittest.TestCase):
                     self.assertEqual(config["sandbox_mode"], "read-only")
                     self.assertNotIn("mcp_servers", config)
                     self.assertFalse(config["features"]["shell_tool"])
+                    self.assertFalse(config["features"]["unified_exec"])
+                    self.assertFalse(config["features"]["view_image"])
                 else:
                     self.assertEqual(
                         config["mcp_servers"]["memcan"]["http_headers"][
@@ -225,6 +227,15 @@ class WorkerAssets(unittest.TestCase):
                         line,
                         r"^FROM debian:bookworm-slim@sha256:[0-9a-f]{64}( AS [a-z]+)?$",
                     )
+
+    def test_worker_lean_config(self):
+        config = tomllib.loads((ROOT / "deploy/worker/config.toml").read_text())
+        self.assertEqual(config["web_search"], "disabled")
+        self.assertFalse(config["agents"]["enabled"])
+        self.assertFalse(config["skills"]["bundled"]["enabled"])
+        self.assertFalse(config["features"]["hooks"])
+        self.assertFalse(config["features"]["multi_agent_v2"])
+        self.assertNotIn("plugin_discovery_prefetch", config["features"])
 
     def test_warm_reset_preserves_codex_runtime_and_empties_home(self):
         with tempfile.TemporaryDirectory() as temp:

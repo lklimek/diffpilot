@@ -313,22 +313,24 @@ pub(super) async fn assess_recorded_with_owner_decision(
         .into_iter()
         .find(|i| i.stable_key == L2)
         .unwrap();
-    let payer = contracts::ids::UserId("u1".into());
-    w.state
-        .db
-        .assessments()
-        .set_config(
-            DEFAULT_TENANT,
-            &payer,
-            &contracts::assessment::AssessmentConfig {
-                primary_method: contracts::assessment::AssessmentMethod::ClaudiusHost,
-                ..Default::default()
-            },
+    let legacy_config = contracts::assessment::AssessmentConfig {
+        primary_method: contracts::assessment::AssessmentMethod::ClaudiusHost,
+        ab_prs: vec![],
+        ab_until: None,
+    };
+    assert_eq!(
+        crate::review_loop::assess::request_legacy_for_test(
+            &w.state,
+            pr,
+            crate::review_loop::assess::PassReason::Opened,
+            "u1",
+            &legacy_config,
+            false,
         )
         .await
-        .unwrap();
-    let (status, body) = w.post(&format!("{PR}/comments/assess"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        .unwrap(),
+        crate::review_loop::assess::PassQueued::Queued
+    );
     if let Some(owner_decision) = owner_decision {
         w.decide_ok(L2, owner_decision).await;
     }

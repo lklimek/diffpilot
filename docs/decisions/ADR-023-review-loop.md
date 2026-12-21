@@ -22,6 +22,8 @@ server checks. Public replies never describe the assessor. FR-9 forbids automati
 
 This amendment and [ADR-025](ADR-025-container-runtime.md) take precedence over the historical text below.
 
+> **2026-12-18 supersession note:** [ADR-025's 2026-12-18 amendment](ADR-025-container-runtime.md#2026-12-18-amendment-prompt_v4-only-comment-assessment) supersedes method selection and A/B pairing above: new comment assessments schedule only `prompt_v4` (`paired = false`) with no active method selector or PR A/B toggle, while already persisted or in-flight legacy `claudius_host` and paired passes remain readable and completable.
+
 
 > Amended for v1.3 by [ADR-025](ADR-025-container-runtime.md): per-payer containers, app-server,
 > gateway-only real credentials, file-based read-only GitHub tokens and host report 4.2.
@@ -199,7 +201,7 @@ read with tokens (ADR-019).
 
 ## Amendment (2026-11-25, accepted; v1.4 phase B, `docs/v1.4-phase-b-plan.md` §2, §6, §7)
 - **Webhooks no longer rejected.** The alternative "GitHub webhooks for watched PRs" (Alternatives considered) is
-  reversed by [ADR-026](ADR-026-github-webhooks.md): the public endpoint now exists (Cloudflare WAF, atlas tunnel,
+  reversed by [ADR-026](ADR-026-github-webhooks.md): the public endpoint now exists (Cloudflare WAF, Cloudflare tunnel,
   HMAC-verified `POST /webhooks/github`). A webhook event on a watched PR runs the watch probe (at most once a minute);
   watched PRs in live repositories get no periodic probe. The hourly probe covers other watched PRs (owner OQ3,
   2026-11-25).

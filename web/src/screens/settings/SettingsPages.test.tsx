@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, it } from "vitest";
 import { renderRoute, startMockServer } from "../../__tests__/screen";
+import { setChannels } from "../../mocks/review-loop";
 import { SETTINGS } from "../../mocks/scenarios";
 
 const server = startMockServer();
@@ -399,6 +400,163 @@ it("places the browser and push channel headings under Notifications", async () 
   expect(await screen.findByRole("heading", { name: "Notifications", level: 2 })).toBeVisible();
   for (const name of ["Browser", "ntfy", "Webhook (e.g. Home Assistant)"])
     expect(await screen.findByRole("heading", { name, level: 3 })).toBeVisible();
+});
+
+it("saves an unconfigured webhook as off with a blank URL, persists off on reload, and disables Send test", async () => {
+  setChannels({ channels: [] });
+  renderRoute("/settings/review-loop");
+  const webhookCard = () => screen.getByRole("region", { name: "Webhook (e.g. Home Assistant)" });
+  await screen.findByRole("region", { name: "Webhook (e.g. Home Assistant)" });
+  await userEvent.click(within(webhookCard()).getByRole("checkbox", { name: "On" }));
+  await userEvent.click(within(webhookCard()).getByRole("button", { name: "Save channel" }));
+  await waitFor(() => {
+    expect(within(webhookCard()).getByRole("button", { name: "Send test" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+  expect(within(webhookCard()).queryByRole("alert")).toBeNull();
+  expect(within(webhookCard()).getByRole("checkbox", { name: "On" })).not.toBeChecked();
+  expect(within(webhookCard()).getByRole("status")).toHaveTextContent(/save a.*url/i);
+
+  // Navigate away and back with a fresh mount to confirm off persists on reload without dirty prompt.
+  await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
+  expect(await screen.findByRole("region", { name: "Nightly scan" })).toBeVisible();
+  await userEvent.click(screen.getByRole("link", { name: "Review loop" }));
+  await screen.findByRole("region", { name: "Webhook (e.g. Home Assistant)" });
+  expect(within(webhookCard()).getByRole("checkbox", { name: "On" })).not.toBeChecked();
+  expect(within(webhookCard()).getByRole("button", { name: "Send test" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+
+  // Removing a saved blank disabled webhook resets the card to unconfigured without leaving it dirty.
+  await userEvent.click(within(webhookCard()).getByRole("button", { name: "Remove channel" }));
+  await waitFor(() => {
+    expect(within(webhookCard()).queryByRole("button", { name: "Remove channel" })).toBeNull();
+  });
+  expect(within(webhookCard()).getByRole("checkbox", { name: "On" })).toBeChecked();
+  await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
+  expect(await screen.findByRole("region", { name: "Nightly scan" })).toBeVisible();
+});
+
+it("restores a configured webhook URL on blank-off Keep and keeps in-flight URL drafts", async () => {
+  const storedUrl = "https://ha.example/api/webhook/diffpilot";
+  const configured = {
+    kind: "webhook" as const,
+    url: storedUrl,
+    topic: null,
+    secret_last4: "9f2a",
+    events: ["questions_ready" as const],
+    enabled: false,
+    delivery: { last: null, last_error: null, failing_since: null },
+  };
+  setChannels({ channels: [configured] });
+  const router = renderRoute("/settings/review-loop");
+  const webhookCard = () => screen.getByRole("region", { name: "Webhook (e.g. Home Assistant)" });
+  await screen.findByRole("region", { name: "Webhook (e.g. Home Assistant)" });
+
+  const urlInput = () => within(webhookCard()).getByLabelText("URL");
+  await userEvent.clear(urlInput());
+  await userEvent.click(within(webhookCard()).getByRole("button", { name: "Save channel" }));
+  await waitFor(() => {
+    expect(urlInput()).toHaveValue(storedUrl);
+  });
+  expect(within(webhookCard()).getByRole("checkbox", { name: "On" })).not.toBeChecked();
+  expect(within(webhookCard()).getByLabelText("Authorization header (optional)")).toHaveValue("•••• 9f2a");
+  expect(within(webhookCard()).getByRole("button", { name: "Send test" })).not.toHaveAttribute(
+    "aria-disabled",
+  );
+
+  // Form is clean after restoring the server-kept URL: navigating away raises no dirty prompt.
+  await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
+  expect(await screen.findByRole("region", { name: "Nightly scan" })).toBeVisible();
+  await userEvent.click(screen.getByRole("link", { name: "Review loop" }));
+  await screen.findByRole("region", { name: "Webhook (e.g. Home Assistant)" });
+
+  // A newer URL typed while a blank-off save is in flight must not be overwritten on settle.
+  let resolvePut!: () => void;
+  const putStarted = new Promise<void>((resolve) => {
+    server.use(
+      http.put("/api/v1/settings/notifications/channels/webhook", async () => {
+        resolve();
+        await new Promise<void>((done) => {
+          resolvePut = done;
+        });
+        return HttpResponse.json(configured);
+      }),
+    );
+  });
+  await userEvent.clear(urlInput());
+  await userEvent.click(within(webhookCard()).getByRole("button", { name: "Save channel" }));
+  await putStarted;
+  await userEvent.type(urlInput(), "https://next.example/hook");
+  resolvePut();
+  await waitFor(() => {
+    expect(within(webhookCard()).getByRole("button", { name: "Save channel" })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+  });
+  expect(urlInput()).toHaveValue("https://next.example/hook");
+  await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
+  const prompt = within(await screen.findByRole("alertdialog", { name: "Unsaved settings" }));
+  expect(router.state.location.pathname).toBe("/settings/review-loop");
+  await userEvent.click(prompt.getByRole("button", { name: "Stay" }));
+});
+
+it("preserves ntfy edits typed while a save is in flight and keeps the leave guard active", async () => {
+  const initial = {
+    kind: "ntfy" as const,
+    url: "https://ntfy.example.lan",
+    topic: "dp-alice",
+    secret_last4: "9f2a",
+    events: ["questions_ready" as const],
+    enabled: true,
+    delivery: { last: null, last_error: null, failing_since: null },
+  };
+  setChannels({ channels: [initial] });
+  let resolvePut!: () => void;
+  const putStarted = new Promise<void>((resolve) => {
+    server.use(
+      http.put("/api/v1/settings/notifications/channels/ntfy", async ({ request }) => {
+        const body = (await request.json()) as { events: ("questions_ready" | "round_executed")[] };
+        resolve();
+        await new Promise<void>((done) => {
+          resolvePut = done;
+        });
+        const saved = { ...initial, events: body.events };
+        setChannels({ channels: [saved] });
+        return HttpResponse.json(saved);
+      }),
+    );
+  });
+
+  const router = renderRoute("/settings/review-loop");
+  const ntfyCard = () => screen.getByRole("region", { name: "ntfy" });
+  await screen.findByRole("region", { name: "ntfy" });
+
+  await userEvent.click(
+    within(ntfyCard()).getByRole("checkbox", { name: "All decisions of a round executed" }),
+  );
+  await userEvent.click(within(ntfyCard()).getByRole("button", { name: "Save channel" }));
+  await putStarted;
+
+  const topicInput = within(ntfyCard()).getByLabelText("Topic");
+  await userEvent.clear(topicInput);
+  await userEvent.type(topicInput, "dp-draft");
+  resolvePut();
+
+  await waitFor(() => {
+    expect(within(ntfyCard()).getByRole("button", { name: "Save channel" })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+  });
+  expect(within(ntfyCard()).getByLabelText("Topic")).toHaveValue("dp-draft");
+
+  await userEvent.click(screen.getByRole("link", { name: "GitHub sync" }));
+  const prompt = within(await screen.findByRole("alertdialog", { name: "Unsaved settings" }));
+  expect(router.state.location.pathname).toBe("/settings/review-loop");
+  await userEvent.click(prompt.getByRole("button", { name: "Stay" }));
 });
 
 it("shows GitHub webhook losses with the server's counting windows", async () => {

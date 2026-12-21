@@ -9,21 +9,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// An assessment adapter; native outputs retain their own validation contracts.
+/// An assessment adapter; `prompt_v4` is the only active method and `claudius_host` stays for persisted/in-flight passes.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AssessmentMethod {
-    /// Host-supplied claudius 4.2 report.
-    #[default]
+    /// Legacy host-supplied claudius 4.2 report; retained only for persisted and in-flight passes.
     ClaudiusHost,
-    /// Existing strict prompt v4 output.
+    /// Active strict prompt v4 output.
+    #[default]
     PromptV4,
 }
 
 impl AssessmentMethod {
-    /// The other adapter for a paired pass.
+    /// The other adapter of a historical paired pass.
     pub const fn other(self) -> Self {
         match self {
             Self::ClaudiusHost => Self::PromptV4,
@@ -32,28 +32,36 @@ impl AssessmentMethod {
     }
 }
 
-/// Per-user settings; changing them alone never schedules work.
+/// Per-user assessment settings; new passes always use `prompt_v4` without A/B pairing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct AssessmentConfig {
-    /// Only this method can change visible items or effects.
+    /// Active primary assessment method (`prompt_v4`); legacy values remain deserializable for persisted passes.
     #[serde(default)]
     pub primary_method: AssessmentMethod,
-    /// Explicit owner/repo#number selections, empty by default.
+    /// Legacy A/B PR selection list; always empty for active settings.
     #[serde(default)]
     pub ab_prs: Vec<String>,
-    /// Optional UTC deadline, absent by default.
+    /// Legacy A/B UTC deadline; always absent for active settings.
     #[serde(default)]
     pub ab_until: Option<Timestamp>,
 }
 
 impl AssessmentConfig {
-    /// Freeze the pair selection at admission, with an exclusive deadline.
-    pub fn paired(&self, pr: &str, now: Timestamp) -> bool {
-        self.ab_prs
-            .iter()
-            .any(|selected| selected.eq_ignore_ascii_case(pr))
-            || self.ab_until.is_some_and(|until| now < until)
+    /// The only active configuration for new assessment passes.
+    pub fn prompt_v4_only() -> Self {
+        Self {
+            primary_method: AssessmentMethod::PromptV4,
+            ab_prs: Vec::new(),
+            ab_until: None,
+        }
+    }
+
+    /// Whether this configuration complies with the active `prompt_v4`-only policy.
+    pub fn is_prompt_v4_only(&self) -> bool {
+        self.primary_method == AssessmentMethod::PromptV4
+            && self.ab_prs.is_empty()
+            && self.ab_until.is_none()
     }
 }
 

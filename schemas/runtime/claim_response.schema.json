@@ -208,15 +208,15 @@
       "format": "uuid"
     },
     "AssessmentMethod": {
-      "description": "An assessment adapter; native outputs retain their own validation contracts.",
+      "description": "An assessment adapter; `prompt_v4` is the only active method and `claudius_host` stays for persisted/in-flight passes.",
       "oneOf": [
         {
-          "description": "Host-supplied claudius 4.2 report.",
+          "description": "Legacy host-supplied claudius 4.2 report; retained only for persisted and in-flight passes.",
           "type": "string",
           "const": "claudius_host"
         },
         {
-          "description": "Existing strict prompt v4 output.",
+          "description": "Active strict prompt v4 output.",
           "type": "string",
           "const": "prompt_v4"
         }

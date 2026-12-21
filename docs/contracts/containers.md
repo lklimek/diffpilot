@@ -144,7 +144,8 @@ a malformed row is dropped and logged rather than failing the whole pass. W5 enf
 quote grounding and ID reuse, decision authority and target semantics. Severity floats and merge_class are
 not stored or displayed. `report_type` is in metadata; duplicate `merged_into` and relay `on_behalf_of`
 survive decoding. Native `VerifyCommentsInput`/`VerifyCommentsOutput`, strict schema and adapter remain
-available for `prompt_v4`; W5 selects either adapter without weakening its validation contract.
+available for `prompt_v4`; under the 2026-12-18 amendment new passes always select `prompt_v4` while W5 retains
+the host adapter solely for persisted or queued legacy passes, without weakening either validation contract.
 This common contract does not switch the live server pipeline.
 
 The runner's existing exec/credential-report plumbing is removed by W9 after W4/W8 integrate the new runtime.
@@ -164,10 +165,12 @@ Neither bot status nor tenant membership implicitly grants relay authority.
 The server archives non-secret inputs under `data_dir/assessment-snapshots/<pass>.json` with mode 0600.
 The immutable reference and SHA-256 are stored in the pass; recovery checks both before reading the archive.
 The archive contains cleaned source versions, scope, offered IDs, standing decisions, item fingerprints and
-the native v4 input. Both method jobs carry identical `pr_data`, head/base and model/effort. The host brief
+the native v4 input. In historical paired passes, both method jobs carry identical `pr_data`, head/base and
+model/effort; new passes enqueue only the `prompt_v4` job. The host brief
 is `prompts/check_pr_comments.md`; the native v4 prompt and strict schema remain separate.
 
-`admit_review` reserves quota, creates the visible review pass and enqueues its selected method jobs in one
+`admit_review` reserves quota, creates the visible review pass and enqueues its `prompt_v4` method job (or, in
+historical paired passes, both method jobs) in one
 write transaction. Claiming advances the method attempt in that same queue transaction. `finish_with_primary`
 accepts normalized rows and primary projections atomically: secondary runs cannot allocate IDs, consume
 sources, supersede points, carry decisions or create visible assessments. Failed retryable methods retain
@@ -193,14 +196,19 @@ Additional attributed reply/status decisions remain separate `context` compariso
 IDs and `recorded_decision` evidence. They allocate no visible items, consume no source and never score as
 owner truth. The singular decision on a primary card remains the controlling model-reported evidence.
 
-`assessment::AssessmentConfig` defaults to `claudius_host`, no selected PRs and no deadline. Pairing is frozen
-when the PR is in `ab_prs` or admission precedes `ab_until`; settings alone never schedule work. JobSpec and
-JobResult carry `AssessmentRunRef` (logical pass/method), with the enclosing job attempt as the fence.
-`api::assessment` defines Settings and read-only comparison DTOs; HTTP orchestration belongs to W5/W6.
+`assessment::AssessmentConfig` defaults to `prompt_v4`, no selected PRs and no deadline (2026-12-18 amendment
+to CCR11–CCR13). Effective settings normalize any stored legacy `claudius_host`, `ab_prs` or `ab_until` values
+to single-method `prompt_v4`, and `PUT /settings/comment-assessment` rejects non-`prompt_v4` or A/B configurations.
+New passes always schedule a single `prompt_v4` job (`paired = false`); `AssessmentMethod::ClaudiusHost`, the
+persisted `paired` flag, and the host adapter remain solely so already persisted or queued legacy passes can still
+complete, recover and be displayed read-only. JobSpec and JobResult carry `AssessmentRunRef` (logical pass/method),
+with the enclosing job attempt as the fence. `api::assessment` defines Settings and read-only comparison DTOs;
+HTTP orchestration belongs to W5/W6.
 
-`Db::assessments().admit` validates the current usable credential and atomically reserves one of 80 UTC daily
-slots shared across the payer's tenant memberships, freezes the snapshot/configuration and inserts one or two method jobs. Jobs must use the same payer,
-pass, PR, head/base and model, with the primary first. A repeated payer/request key returns the original pass,
+`Db::assessments().admit` (and `admit_review` / `continue_review`) validates the current usable credential and
+atomically reserves one of 80 UTC daily slots shared across the payer's tenant memberships, freezes the
+snapshot/configuration and inserts one `prompt_v4` method job. Jobs must use the same payer,
+pass, PR, head/base and model. A repeated payer/request key returns the original pass,
 even after midnight, config changes or restart. Rejected requests use no slot; admitted failures retain theirs.
 `AssessmentAdmissionFailure::AssessmentDailyLimit { resets_at }` and `AssessmentQuota` expose safe quota status.
 
@@ -295,7 +303,10 @@ Coordinator-approved concurrency amendment: `AssessmentSettings` includes an opa
 `PUT /settings/comment-assessment` accepts `AssessmentSettingsUpdate { config, revision }`. The repository compares
 that content revision with the current config inside the same `write_tx` as the update; stale writes return
 HTTP 409 and change nothing. A same-content revision is valid again if all values returned to that content.
-Clients refresh on conflict and ask the owner to retry; there is no blind automatic retry. Configuration writes
+Clients refresh on conflict and ask the owner to retry; there is no blind automatic retry. Under the 2026-12-18
+amendment, `PUT` accepts only the canonical `prompt_v4`-only configuration (empty `ab_prs`, null `ab_until`) and
+rejects other values with HTTP 400 before checking the revision; active Settings UI is read-only and sends no `PUT`.
+Configuration writes
 never enqueue assessments. The revision is canonical serialized configuration, without credentials or quota.
 
 D13's provider-observed plan percentages are displayed only in the account card's plan-window paragraphs

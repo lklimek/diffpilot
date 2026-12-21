@@ -276,21 +276,22 @@ fn assessment_contracts_include_both_native_formats_and_safe_quota() {
 }
 
 #[test]
-fn assessment_config_defaults_and_deadline_are_frozen_at_admission() {
+fn assessment_config_defaults_to_prompt_v4_and_preserves_legacy_deserialization() {
     use contracts::assessment::{AssessmentAdmissionFailure, AssessmentConfig, AssessmentMethod};
     let config: AssessmentConfig = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(config.primary_method, AssessmentMethod::ClaudiusHost);
+    assert_eq!(config.primary_method, AssessmentMethod::PromptV4);
     assert!(config.ab_prs.is_empty());
     assert!(config.ab_until.is_none());
+    assert!(config.is_prompt_v4_only());
     let at = |s: &str| s.parse::<contracts::time::Timestamp>().unwrap();
-    let config = AssessmentConfig {
-        primary_method: AssessmentMethod::PromptV4,
-        ab_prs: vec!["o/r#1".into()],
-        ab_until: Some(at("2026-11-24T00:00:00Z")),
-    };
-    assert!(config.paired("o/r#1", at("2026-11-25T00:00:00Z")));
-    assert!(config.paired("o/r#2", at("2026-11-23T23:59:59Z")));
-    assert!(!config.paired("o/r#2", at("2026-11-24T00:00:00Z")));
+    let legacy: AssessmentConfig = serde_json::from_value(json!({
+        "primary_method": "claudius_host",
+        "ab_prs": ["o/r#1"],
+        "ab_until": "2026-11-24T00:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!(legacy.primary_method, AssessmentMethod::ClaudiusHost);
+    assert!(!legacy.is_prompt_v4_only());
     assert!(serde_json::from_value::<AssessmentConfig>(json!({"primary_method":"other"})).is_err());
     let failure = AssessmentAdmissionFailure::AssessmentDailyLimit {
         resets_at: at("2026-11-24T00:00:00Z"),
@@ -380,4 +381,64 @@ fn manual_provider_headers_are_bounded_and_write_only() {
         assert!(!command.valid());
         assert!(!format!("{command:?}").contains("private-test"));
     }
+}
+
+#[test]
+fn llm_test_contracts_bound_model_and_diagnostic_values() {
+    use contracts::gateway::{CredentialMode, LlmTestResult, TestLlmRequest};
+    use contracts::job::result::{
+        LlmCallDiagnostic, LlmCallStatus, LlmErrorCode, UpstreamErrorCode,
+    };
+    use contracts::time::Timestamp;
+
+    assert!(
+        TestLlmRequest {
+            model: "gpt-6.2-sol".into()
+        }
+        .valid()
+    );
+    for invalid in ["", "gpt 6.2", "https://evil.example/v1", &"a".repeat(129)] {
+        assert!(
+            !TestLlmRequest {
+                model: invalid.into()
+            }
+            .valid(),
+            "{invalid}"
+        );
+    }
+    assert!(
+        serde_json::from_value::<TestLlmRequest>(
+            json!({"model":"gpt-6.1-sol","base_url":"https://evil.example"})
+        )
+        .is_err()
+    );
+
+    let diag = LlmCallDiagnostic::from_upstream(Some(400), Some("model_unavailable"));
+    assert!(diag.is_valid());
+    assert_eq!(diag.code, LlmErrorCode::ModelUnavailable);
+    assert_eq!(
+        diag.upstream_code,
+        Some(UpstreamErrorCode::ModelUnavailable)
+    );
+    assert!(
+        !LlmCallDiagnostic {
+            code: LlmErrorCode::Unknown,
+            http_status: Some(200),
+            upstream_code: None,
+        }
+        .is_valid()
+    );
+
+    let result = LlmTestResult {
+        at: Timestamp::now(),
+        mode: CredentialMode::Sub2api,
+        model: "gpt-6.2-sol".into(),
+        duration_ms: 420,
+        status: LlmCallStatus::from_diagnostic(diag),
+    };
+    let wire = serde_json::to_value(&result).unwrap();
+    assert_eq!(
+        serde_json::from_value::<LlmTestResult>(wire).unwrap(),
+        result
+    );
 }

@@ -131,7 +131,7 @@ Create the App under the account or organisation that owns the deployment (GitHu
 | Callback URL | exactly `<public-url>/auth/github/callback` (no wildcard; one callback per deployment) |
 | Expire user authorization tokens | on |
 | Request user authorization (OAuth) during installation | off |
-| Webhook | Active after the v1.4 [webhook cutover](runbook.md#upgrade-to-v14-and-enable-github-webhooks). Set the public HTTPS URL (for example, `https://webhooks.manago.cloud/diffpilot/github`) and the same secret as the server. Keep SSL verification enabled. |
+| Webhook | Active after the v1.4 [webhook cutover](runbook.md#upgrade-to-v14-and-enable-github-webhooks). Set the public HTTPS URL (for example, `https://webhooks.example.com/diffpilot/github`) and the same secret as the server. Keep SSL verification enabled. |
 | Repository permissions | Pull requests: read and write. Contents, Checks, Issues, Metadata and Commit statuses: read-only. |
 | Account and organisation permissions | none |
 | Where can this App be installed | as you need (only the owner's account, or any account) |
@@ -207,7 +207,8 @@ Required means compose or the service refuses to start without it. "Secret" valu
 | `SR_GITHUB_CLONE_URL` | no | `https://github.com` | Same. |
 | `SR_PUBLISH_ADDR` | no | `127.0.0.1` | Host address the HTTP port is published on (the reverse proxy's side). |
 | `SR_HTTP_PORT` | no | `3000` | Host port of the server's HTTP listener. |
-| `SR_TRUSTED_PROXIES` | no | empty | Comma-separated addresses or CIDRs whose `X-Forwarded-For` and `X-Forwarded-Proto` are trusted (section 7). |
+| `SR_TRUSTED_PROXIES` | no | empty | Comma-separated addresses or CIDRs of trusted forwarding peers (section 7). |
+| `SR_CLIENT_IP_HEADER` | no | `x-forwarded-for` | Set to `cf-connecting-ip` to prefer a valid `Cf-Connecting-IP` from a trusted peer and fall back to `X-Forwarded-For`. |
 | `SR_MEMCAN_URL` | yes | | MemCan MCP endpoint, full URL (section 9). |
 | `SR_MEMCAN_TOKEN` | yes, secret | | MemCan token (section 9). |
 | `SR_MEMCAN_UI_URL` | no | empty | MemCan web UI base including `/ui`; the dashboard links TODOs to `<base>/tasks/<uuid>`. |
@@ -361,6 +362,11 @@ applies the list at every start, before it serves a request: it adds missing log
 login is bound to its GitHub account at its first sign-in; removing it ends that account's sessions, deletes its
 stored GitHub tokens and revokes its personal access tokens, so listing it again later needs a new sign-in and new
 access tokens. The start log line `sign-in allowlist set from SR_ALLOWED_LOGINS` names the logins added and removed.
+
+To grant access, append the GitHub login to the deployment's `SR_ALLOWED_LOGINS` value and recreate the
+server service so Compose supplies the updated environment. Keep the existing entries for accounts that retain
+access. For a layered deployment, edit the env file that owns the allowlist. GitHub OAuth checks this list for
+every account, including when a separate gateway authenticates the visitor first.
 Changing the list takes a restart of `server` (`dp up -d server`).
 
 The server refuses to start without the variable, and with an entry that is not a GitHub login (letters, digits,
@@ -380,8 +386,18 @@ you run in front of it, for the host name of `SR_PUBLIC_URL`. Requirements:
 - Forward everything under `/` to the server; the server routes `/`, `/api/`, `/auth/` and `/healthz` itself.
 - Append the client address to `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For
   $proxy_add_x_forwarded_for;`) and set `X-Forwarded-Proto` (nginx: `proxy_set_header X-Forwarded-Proto $scheme;`).
-  Failed access-token attempts are limited per client address (30 a minute); without the header all clients share
-  the proxy's address and one limit.
+  Diffpilot reads the forwarded chain from right to left, skips trusted proxy addresses and uses the first
+  untrusted address. If it finds no usable address, it uses the TCP peer. An untrusted TCP peer is always
+  taken directly. Failed access-token attempts are limited per client address (30 a minute, grouped by /64
+  for IPv6).
+- For a Cloudflare tunnel, `SR_CLIENT_IP_HEADER=cf-connecting-ip` gives a single valid Cloudflare address
+  priority on requests from a trusted TCP peer. Clients that can bypass Cloudflare and reach the same proxy
+  can forge that header if the proxy preserves it. Use this mode for logging and failed-attempt throttling.
+  If a policy requires verified Cloudflare provenance, the proxy must strip the header from direct requests and
+  accept it only from known tunnel ingress. Diffpilot authenticates browser accounts through its own GitHub OAuth.
+- To inspect proxy headers during deployment, temporarily set `RUST_LOG=info,server::client_ip=debug` and
+  request `/healthz` through the public hostname. The debug log records the trusted peer, the parsed XFF chain,
+  presence of the Cloudflare IP header and the resulting address. Restore the normal log level after the probe.
 - Set `SR_TRUSTED_PROXIES` to the proxy's address **as the container sees it**: with the proxy on the host and
   Docker's userland proxy (the default), requests come from the `public` network's gateway (`172.29.73.1` with the
   default subnet); with the proxy in a container on the `public` network, its container address.
@@ -394,8 +410,8 @@ For GitHub webhooks, publish port `3002` only on a host address reachable by Tra
 Traefik. After deploying v1.4, configure Traefik to match exactly `/diffpilot/github` and forward it to
 `http://<host>:3002/webhooks/github`. The UI listener on port `3000` returns 404 for `/webhooks/*`. Keep request
 bodies out of both Traefik and cloudflared logs. The server authenticates every processed delivery using
-`X-Hub-Signature-256` over the raw body and the App target headers. Source IPs and WAF rules provide no
-authentication. Follow the [cutover and live checks](runbook.md#upgrade-to-v14-and-enable-github-webhooks).
+`X-Hub-Signature-256` over the raw body and the App target headers. The receiver uses the same client-address
+resolution in its rejected-signature logs. Follow the [cutover and live checks](runbook.md#upgrade-to-v14-and-enable-github-webhooks).
 
 ## 8. First start
 

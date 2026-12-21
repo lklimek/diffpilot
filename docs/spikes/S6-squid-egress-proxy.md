@@ -36,10 +36,13 @@ MemCan; host-name log; hardening; which source address does MemCan see (O5)?
 | P1 | Sol/high run: 7 steps, shell + both MCP servers (33 s); endurance run: 37 sequential commands incl. `sleep 420`, 569 s | **pass**, no reconnect/error events; one model tunnel held 568 s across the 7-min idle | `part2/jobs/f1-full`, `l2-long` |
 | P2 | Agent shell commands inherit the proxy env; curl, `git clone`, `cargo fetch`, MemCan `/health` from the agent | **pass** | `f1-full/stdout.jsonl` |
 | P3 | `github-mcp-server` started by Codex, `pull_request_read` #1040 | **pass** with `env_vars` (below); without proxy vars: `dial tcp: lookup api.github.com … server misbehaving` | `part2/logs/d2-github-mcp.log`, `f1-full` |
-| P4 | Codex streamable-HTTP MCP client → MemCan `/mcp` (bearer via `bearer_token_env_var`), `search` limit 1 | **pass** with `http://agentic.lan:8190/mcp`; `host.docker.internal` → 403 from MemCan | `f1-full`, `part2/logs/d3-memcan-host.log`, `f1-traefik.log` |
+| P4 | Codex streamable-HTTP MCP client → MemCan `/mcp` (bearer via `bearer_token_env_var`), `search` limit 1 | **pass** with `http://memcan.example.test:8190/mcp`; `host.docker.internal` → 403 from MemCan | `f1-full`, `part2/logs/d3-memcan-host.log`, `f1-traefik.log` |
 | P5 | `auth.openai.com` OIDC discovery via CONNECT (no refresh forced) | **pass** (200) | `part2/logs/d1-env-variants.log` |
 
 ## Findings
+
+The addresses and host names below are examples for the recorded test topology.
+
 1. **Tools honour the env** (part 2, D1, each spelling alone): curl/git/cargo use `HTTPS_PROXY` or `https_proxy`
    for https; curl also `ALL_PROXY`; for plain http curl ignores uppercase `HTTP_PROXY` (libcurl httpoxy rule),
    so `http_proxy` is required. A tool that ignores the env fails closed (no DNS, no route).
@@ -52,13 +55,13 @@ MemCan; host-name log; hardening; which source address does MemCan see (O5)?
    TTL-0 rebinding does not flip in between (residual: expiry exactly between them, not reproduced). The MemCan
    exception is resolved address + port. CONNECT only to 443; HTTP to 80, 443, 1025–65535.
 4. **MemCan addressing (revised in part 2).** Squid, not the client, resolves the name. MemCan's DNS-rebinding
-   guard accepts on `/mcp` only loopback or `MEMCAN_ALLOWED_HOSTS` (now `agentic,agentic.lan,10.26.0.69`), so
+   guard accepts on `/mcp` only loopback or `MEMCAN_ALLOWED_HOSTS` (for example, `memcan.example.test,192.0.2.69`), so
    `host.docker.internal`/`172.17.0.1` get 403 there (`/health` passes, which hid it in part 1).
-   Recommendation: `SR_MEMCAN_URL=http://agentic.lan:8190/` (MCP at `/mcp`), no `extra_hosts`; after the move,
+   Recommendation: `SR_MEMCAN_URL=http://memcan.example.test:8190/` (MCP at `/mcp`), no `extra_hosts`; after the move,
    a name listed in the new host's `MEMCAN_ALLOWED_HOSTS`. The entrypoint derives the SSRF exception from the
-   same variable (here `dst agentic.lan` → 10.26.0.69:8190; the bare LAN IP on other ports stays denied).
+   same variable (the MemCan address is allowed only on its configured port).
 5. **Source address (O5).** Traefik: `ClientHost 172.30.7.2` for `/health` and `/mcp` (`RequestHost
-   agentic.lan`) — the proxy's pinned egress address, inside the existing `172.16.0.0/12` entry. MemCan on
+   memcan.example.test`) — the proxy's pinned egress address, inside the existing `172.16.0.0/12` entry. MemCan on
    another host will see the deployment host's LAN IP (masquerade; inferred).
 6. **Log format**: `%ts.%03tu %6tr %>a %Ss/%03>Hs %>st %<st %rm %ru %Sh/%<a "%{User-Agent}>h"` on stdout,
    Docker `local` driver rotation. Tunnels are logged once, at close (a 568 s Codex tunnel appears at its end).
@@ -72,7 +75,7 @@ MemCan; host-name log; hardening; which source address does MemCan see (O5)?
 10. **Stdio MCP servers** get only `HOME LOGNAME PATH SHELL USER LANG LC_ALL TERM TMPDIR TZ` (Codex
    `rmcp-client` `DEFAULT_ENV_VARS`; an env-dump server saw `HOME PATH` + shell vars) plus `env`/`env_vars`.
    Go honours `HTTPS_PROXY` or `https_proxy` (D2, each alone).
-11. **Codex's HTTP MCP client honours the proxy for plain-http URLs** (`POST http://agentic.lan:8190/mcp`
+11. **Codex's HTTP MCP client honours the proxy for plain-http URLs** (`POST http://memcan.example.test:8190/mcp`
    via Squid, `TCP_MISS/200`); a required server that fails aborts the run before any model call.
 12. **Hosts seen** (lean S1a config): `chatgpt.com` (model; plus a ~700 kB download every ~270 s, likely the
    model catalogue), `auth.openai.com` (refresh only; reachable), `api.github.com` (github-mcp-server, curl),
@@ -90,7 +93,7 @@ MemCan; host-name log; hardening; which source address does MemCan see (O5)?
 ## Fallbacks and harness notes
 - No plan fallback triggered (read-only root fs works; every tool, Codex and both MCP servers honour the env).
 - Item 2 used own stream servers (public services cap at 10/15 min). MemCan URL changed from
-  `host.docker.internal` to `agentic.lan` (finding 4).
+  `host.docker.internal` to `memcan.example.test` (finding 4).
 - Harness: curl honours `NO_PROXY` even with `-x` (fixed with `--noproxy ""`); a stream client counted EOF as
   pass once (fixed; outcome unchanged). The first `f1-full` attempt failed on the MemCan Host guard (kept).
 

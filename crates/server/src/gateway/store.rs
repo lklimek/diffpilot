@@ -328,7 +328,7 @@ impl Store {
             );
             if tx.record.active_link(link_generation) {
                 tx.record.last_call = Some(contracts::job::result::LlmCallOutcome {
-                    at: contracts::time::Timestamp::now(),
+                    at: super::now_micros(),
                     status: contracts::job::result::LlmCallStatus::Working,
                 });
             }

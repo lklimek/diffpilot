@@ -1,18 +1,31 @@
 import { useEffect, useState } from "react";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorText } from "./client";
-import type { AssessmentConfig, PrRef } from "./generated/types";
+import { settingsKey } from "./queries";
+import type { PrRef } from "./generated/types";
 
 /** Safe plan status; a read never initiates a device challenge. */
 export function useCodexAccount(now: number, scope: number) {
   const client = useQueryClient();
   const link = useMutation({ mutationFn: () => api.linkCodex(scope), retry: false });
+  const testLlm = useMutation({
+    mutationFn: () => api.testLlm(scope),
+    retry: false,
+    onSettled: async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: settingsKey(scope) }),
+        client.invalidateQueries({ queryKey: ["codex", scope] }),
+        client.invalidateQueries({ queryKey: ["llm-activity"] }),
+      ]);
+    },
+  });
   const [savingKey, setSavingKey] = useState(false);
   // Never put a personal key in mutation variables or query data.
   const connect = async (value: Parameters<typeof api.setSub2Api>[1], generation: number) => {
     setSavingKey(true);
     link.reset();
     unlink.reset();
+    testLlm.reset();
     try {
       await api.setSub2Api(scope, value, generation);
       return undefined;
@@ -21,7 +34,7 @@ export function useCodexAccount(now: number, scope: number) {
     } finally {
       await Promise.all([
         client.invalidateQueries({ queryKey: ["codex", scope] }),
-        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: settingsKey(scope) }),
       ]);
       setSavingKey(false);
     }
@@ -31,9 +44,10 @@ export function useCodexAccount(now: number, scope: number) {
     retry: false,
     onSettled: async () => {
       link.reset();
+      testLlm.reset();
       await Promise.all([
         client.invalidateQueries({ queryKey: ["codex", scope] }),
-        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: settingsKey(scope) }),
       ]);
     },
   });
@@ -53,13 +67,13 @@ export function useCodexAccount(now: number, scope: number) {
     retry: false,
   });
   useEffect(() => {
-    if (status.data?.state === "linked") void client.invalidateQueries({ queryKey: ["settings"] });
-  }, [client, status.data]);
+    if (status.data) void client.invalidateQueries({ queryKey: settingsKey(scope) });
+  }, [client, scope, status.data]);
   const challenge =
     status.data?.state === "linked" || status.data?.state === "relink_needed"
       ? undefined
       : (status.data?.challenge ?? link.data);
-  return { status, challenge, link, unlink, connect, savingKey };
+  return { status, challenge, link, unlink, connect, savingKey, testLlm };
 }
 
 /** User configuration plus the server's current UTC quota. */
@@ -69,17 +83,6 @@ export const useAssessmentSettings = (scope: number | undefined) =>
     queryFn: scope === undefined ? skipToken : () => api.getAssessmentSettings(scope),
     refetchInterval: 30_000,
   });
-
-/** Saving choices does not enqueue a pass. */
-export function useSetAssessmentSettings(scope: number | undefined) {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: ({ config, revision }: { config: AssessmentConfig; revision: string }) =>
-      api.setAssessmentSettings({ config, revision }, api.requireSessionScope(scope)),
-    onError: () => client.invalidateQueries({ queryKey: ["assessment-settings", scope] }),
-    onSuccess: (data) => client.setQueryData(["assessment-settings", scope], data),
-  });
-}
 
 /** Lazy, read-only report; polling observes method completion while expanded. */
 export const useAssessmentComparison = (pr: PrRef, enabled: boolean, scope: number | undefined) =>

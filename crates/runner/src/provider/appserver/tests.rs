@@ -155,6 +155,7 @@ enum Mode {
     MissingUsage,
     InvalidTemplate,
     Oversize,
+    Astra63,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -281,7 +282,11 @@ impl Harness {
                                             let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"id":request["id"],"error":{"code":-32603,"message":"models unavailable"}}).to_string().into())).await;
                                             continue;
                                         }
-                                        result = json!({"data":[{"model":"gpt-6.1-sol"},{"model":"gpt-6-astra"}],"nextCursor":null});
+                                        let mut models = vec![json!({"model":"gpt-6.1-sol"}), json!({"model":"gpt-6-astra"})];
+                                        if mode == Mode::Astra63 {
+                                            models.push(json!({"model":"gpt-6.3-astra"}));
+                                        }
+                                        result = json!({"data":models,"nextCursor":null});
                                     },
                                     "thread/start" | "thread/resume" | "thread/fork" => {
                                         let parent = p["threadId"].as_str().unwrap_or("");
@@ -1695,4 +1700,67 @@ async fn distinct_pr_workers_run_concurrently_and_only_the_orphan_is_fenced() {
         assert!(matches!(task.await.unwrap(), Err(ProviderError::Cancelled)));
     }
     harness.finish().await;
+}
+
+#[test]
+fn model_window_matches_codex_runtime_defaults_including_astra_6_3() {
+    assert_eq!(config::model_window("gpt-6.3-astra").unwrap(), 272_000);
+    assert_eq!(config::model_window("gpt-6.2-astra").unwrap(), 272_000);
+    assert_eq!(config::model_window("gpt-6.2-sol").unwrap(), 500_000);
+    assert!(matches!(
+        config::model_window("unlisted-model"),
+        Err(ProviderError::Runtime {
+            kind: JobFailureKind::ModelUnavailable
+        })
+    ));
+}
+
+#[tokio::test]
+async fn astra_6_3_runs_with_272k_window_when_advertised_and_fails_when_absent() {
+    let mut spec = secret_job(JobKind::Plan);
+    spec.model = contracts::job::spec::ModelChoice {
+        model: "gpt-6.3-astra".into(),
+        reasoning_effort: contracts::job::spec::ReasoningEffort::Medium,
+    };
+
+    let absent = Harness::new(Mode::Normal).await;
+    let (tx, _rx) = mpsc::channel(64);
+    let err = absent
+        .provider
+        .execute_job(&spec, tx)
+        .await
+        .map_err(|e| e.into_parts().0);
+    assert!(
+        matches!(
+            err,
+            Err(ProviderError::Runtime {
+                kind: JobFailureKind::ModelUnavailable
+            })
+        ),
+        "{err:?}"
+    );
+    let seen = absent.finish().await;
+    assert!(!seen.iter().any(|r| r["method"] == "thread/start"));
+
+    let present = Harness::new(Mode::Astra63).await;
+    let (tx, _rx) = mpsc::channel(64);
+    let outcome = present.provider.execute_job(&spec, tx).await.unwrap();
+    assert_eq!(outcome.output, json!({"answer": "[redacted] [redacted]"}));
+    let seen = present.finish().await;
+    let start = seen
+        .iter()
+        .find(|r| r["method"] == "thread/start")
+        .expect("thread/start sent");
+    assert_eq!(start["params"]["model"], "gpt-6.3-astra");
+    assert_eq!(start["params"]["config"]["model_context_window"], 272_000);
+    assert_eq!(
+        start["params"]["config"]["model_auto_compact_token_limit"],
+        244_800
+    );
+    let turn = seen
+        .iter()
+        .find(|r| r["method"] == "turn/start")
+        .expect("turn/start sent");
+    assert_eq!(turn["params"]["model"], "gpt-6.3-astra");
+    assert_eq!(turn["params"]["effort"], "medium");
 }

@@ -30,11 +30,11 @@ test("GitHub App shows the configured webhook URL and copies it", async ({ page,
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/settings/github-sync");
   const app = page.getByRole("region", { name: "GitHub App" });
-  await expect(app).toContainText("https://webhooks.manago.cloud/diffpilot/github");
+  await expect(app).toContainText("https://webhooks.example.com/diffpilot/github");
   await app.getByRole("button", { name: "Copy" }).click();
   await expect(app.getByRole("status")).toHaveText("Copied");
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-    "https://webhooks.manago.cloud/diffpilot/github",
+    "https://webhooks.example.com/diffpilot/github",
   );
 });
 

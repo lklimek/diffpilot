@@ -285,33 +285,48 @@ export const reviewLoopHandlers = [
   route("putNotificationChannel", async ({ params, request }) => {
     const kind = params.kind as ChannelKind;
     const body = (await request.json()) as PutChannelRequest;
-    if (!/^https?:\/\//.test(body.url))
-      return apiError(422, "scheme_not_allowed", "Only http and https addresses are allowed.");
     const current = notificationSettings();
     const old = current.channels.find((c) => c.kind === kind);
-    // notify.rs `check_target`: a kept secret never follows a changed URL origin (scheme, host, port).
-    const origin = (url: string) => {
-      try {
-        return new URL(url).origin;
-      } catch {
-        return null;
-      }
-    };
-    const kept = (body.secret?.action ?? "keep") === "keep";
-    if (old?.secret_last4 && kept && (origin(old.url) === null || origin(old.url) !== origin(body.url)))
-      return apiError(
-        422,
-        "secret_required",
-        "The kind or the URL's scheme, host or port changed: replace or remove the secret, it is not sent to a new destination.",
-      );
+    const trimmedUrl = body.url.trim();
+    const action = body.secret?.action ?? "keep";
+    let url = trimmedUrl;
+    let topic = body.topic;
+    if (kind === "webhook" && !body.enabled && trimmedUrl === "") {
+      if (body.topic?.trim()) return apiError(400, "invalid_request", "a webhook has no topic.");
+      if (action === "replace") return apiError(400, "invalid_request", "the URL is not valid.");
+      url = action === "keep" && old?.url.trim() ? old.url : "";
+      topic = null;
+    } else {
+      if (trimmedUrl === "") return apiError(400, "invalid_request", "the URL is not valid.");
+      if (!/^https?:\/\//.test(trimmedUrl))
+        return apiError(422, "scheme_not_allowed", "Only http and https addresses are allowed.");
+      // notify.rs `check_target`: a kept secret never follows a changed URL origin (scheme, host, port).
+      const origin = (value: string) => {
+        try {
+          return new URL(value).origin;
+        } catch {
+          return null;
+        }
+      };
+      if (
+        old?.secret_last4 &&
+        action === "keep" &&
+        (origin(old.url) === null || origin(old.url) !== origin(trimmedUrl))
+      )
+        return apiError(
+          422,
+          "secret_required",
+          "The kind or the URL's scheme, host or port changed: replace or remove the secret, it is not sent to a new destination.",
+        );
+    }
     const saved: NotificationChannel = {
       kind,
-      url: body.url,
-      topic: body.topic,
+      url,
+      topic,
       secret_last4:
         body.secret?.action === "replace"
           ? body.secret.value.slice(-4)
-          : body.secret?.action === "remove"
+          : action === "remove"
             ? null
             : (old?.secret_last4 ?? null),
       events: body.events,
@@ -326,6 +341,8 @@ export const reviewLoopHandlers = [
     return new HttpResponse(null, { status: 204 });
   }),
   route("testNotificationChannel", ({ params }) => {
+    const channel = notificationSettings().channels.find((c) => c.kind === params.kind);
+    if (!channel || !channel.url.trim()) return apiError(404, "not_found", "Set up this channel first.");
     const ok = params.kind === "ntfy";
     const at = new Date().toISOString();
     setChannels({

@@ -4,7 +4,7 @@ use crate::{
     ids::UserId,
     job::{
         access::Secret,
-        result::{LlmCallOutcome, Usage},
+        result::{LlmCallOutcome, LlmCallStatus, Usage},
     },
     runtime::ContainerId,
     time::Timestamp,
@@ -310,4 +310,40 @@ pub struct PayerUsage {
     pub usage: Usage,
     /// Reset time if usage is limited.
     pub resets_at: Option<Timestamp>,
+}
+
+/// Admin request to run one tiny synthetic generation using the payer's active provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct TestLlmRequest {
+    /// Server-selected effective model id from the deployment catalog.
+    #[schemars(length(min = 1, max = 128), regex(pattern = "^[a-zA-Z0-9._:-]+$"))]
+    pub model: String,
+}
+
+impl TestLlmRequest {
+    /// Bounded model-id syntax check shared by gateway and tests.
+    pub fn valid(&self) -> bool {
+        (1..=128).contains(&self.model.len())
+            && self
+                .model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    }
+}
+
+/// Safe outcome of an on-demand LLM test call; never carries model output, prompts, URLs or secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct LlmTestResult {
+    /// When the test finished.
+    pub at: Timestamp,
+    /// Active provider mode that ran the test.
+    pub mode: CredentialMode,
+    /// Effective model id tested.
+    pub model: String,
+    /// Wall-clock duration of the upstream call in milliseconds.
+    #[ts(type = "number")]
+    pub duration_ms: u64,
+    /// Outcome (`working` or `not_working` with allowlisted typed diagnostic).
+    pub status: LlmCallStatus,
 }

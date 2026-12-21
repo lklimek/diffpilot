@@ -529,22 +529,35 @@ async fn logs_never_contain_body_or_signature() {
 }
 
 #[tokio::test]
-async fn cf_connecting_ip_never_becomes_client_address() {
+async fn webhook_rejection_logs_the_untrusted_peer_address() {
     let hooks = fixture(Some(SECRET)).await;
     let capture = LogCapture::start();
-    let mut invalid = request(&hooks, "ping", Uuid::new_v4(), &ping(), "wrong");
-    invalid
-        .headers_mut()
-        .insert("cf-connecting-ip", "203.0.113.19".parse().unwrap());
-    assert_eq!(send(&hooks, invalid).await.status(), 401);
+    let (addr, stop, server) = listen(webhook_router(hooks.clone())).await;
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{addr}{PATH}"))
+        .header("content-type", "application/json")
+        .header("x-github-event", "ping")
+        .header("x-github-delivery", Uuid::new_v4().to_string())
+        .header("cf-connecting-ip", "203.0.113.19")
+        .header("x-forwarded-for", "198.51.100.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    stop.send(true).unwrap();
+    server.await.unwrap();
     let mut valid = request(&hooks, "ping", Uuid::new_v4(), &ping(), SECRET);
     valid
         .headers_mut()
         .insert("cf-connecting-ip", "arbitrary-header-text".parse().unwrap());
     assert_eq!(send(&hooks, valid).await.status(), 200);
     let logs = capture.text();
-    assert!(logs.contains("cf_ip=203.0.113.19"), "{logs}");
-    assert!(!logs.contains("client_address"), "{logs}");
+    assert!(logs.contains("client_ip=127.0.0.1"), "{logs}");
+    assert!(!logs.contains("203.0.113.19"), "{logs}");
+    assert!(!logs.contains("198.51.100.10"), "{logs}");
     assert!(!logs.contains("arbitrary-header-text"), "{logs}");
 }
 

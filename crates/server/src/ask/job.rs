@@ -329,7 +329,7 @@ async fn follow_record(state: &AppState, record: QuestionRecord) -> Result<(), F
                 Some(QuestionUpdate::Pending)
             }
             JobUpdate::Finished { result, .. } => {
-                let end = finish(state, analysis, &pr, id, result).await?;
+                let end = finish(state, analysis, &pr, id, *result).await?;
                 let question = set(state, analysis, id, &end).await?;
                 if matches!(end, QuestionUpdate::Answered(_)) {
                     assess::answer_landed(state, &question.anchor).await;

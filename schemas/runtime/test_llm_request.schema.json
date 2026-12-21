@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TestLlmRequest",
+  "description": "Admin request to run one tiny synthetic generation using the payer's active provider.",
+  "type": "object",
+  "properties": {
+    "model": {
+      "description": "Server-selected effective model id from the deployment catalog.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-zA-Z0-9._:-]+$"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "model"
+  ]
+}

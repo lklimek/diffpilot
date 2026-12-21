@@ -217,7 +217,7 @@ tooling breaks: penny's 5.9 line, recorded in an ADR). `github-mcp-server`: vers
 - sqlx runtime queries (`query`/`query_as`, as penny; no macros, no offline data); npm with
   `package-lock.json` (as penny and gamiscreen); AES-GCM key from env `SR_SECRET_KEY` (32 bytes, base64,
   created by the runbook; no rotation in v1).
-- Configuration (env): `SR_PUBLIC_URL` (public base URL; the owner's instance `https://review.klimek.ws`,
+- Configuration (env): `SR_PUBLIC_URL` (public base URL; example `https://review.example.com`,
   callback `…/auth/github/callback`); server listens on HTTP port 3000 behind the owner's TLS reverse proxy,
   with a trusted-proxy setting and Secure cookies; no built-in TLS or ACME. GitHub App: `SR_GITHUB_APP_ID`,
   client id and secret, `SR_GITHUB_APP_PRIVATE_KEY_FILE` (.pem, read-only mount). MemCan: `SR_MEMCAN_URL`,
@@ -327,11 +327,11 @@ Time box: one agent session (~3 h); overrun → stop and report what is known.
 | # | Item |
 |---|---|
 | O1 | Push `main` to `lklimek/diffpilot` (public; GitHub Actions enabled). |
-| O2 | The existing GitHub App: App id, client id and secret, private key (.pem); callback URLs `https://review.klimek.ws/auth/github/callback` and a LAN development callback; permissions pull requests read/write, contents, checks, issues and metadata read; installed on `dashpay/dash-evo-tool` and `dashpay/platform`. |
+| O2 | The existing GitHub App: App id, client id and secret, private key (.pem); callback URLs `https://review.example.com/auth/github/callback` and a LAN development callback; permissions pull requests read/write, contents, checks, issues and metadata read; installed on `dashpay/dash-evo-tool` and `dashpay/platform`. |
 | O3 | Codex device login: the owner runs `codex login --device-auth` in the coordinator-prepared spike container, writing to its `CODEX_HOME` volume. **Never mount or copy the host `~/.codex`** (token rotation would break the owner's own login). |
 | O4 | One real login with the App (device or web flow): the user and refresh tokens are stored for spikes and the M3b smoke in `~/.config/diffpilot-dev/github-user-token.json` (0600; never in git or `/data/artifacts`, which is published over HTTP). |
 | O5 | MemCan URL and token (`MEMCAN_API_KEY`) as configuration values (MemCan moves to another host before deployment; only the values change). The owner edits MemCan's `TRAEFIK_IP_ALLOWLIST` himself: he adds the source address the egress-proxy container presents, which S6 determines (compose pins the proxy network's subnet so it stays stable); the coordinator puts that address under "For the owner" and `summon`s. Until it is added, agent jobs use the fake MemCan. |
-| O6 | A reverse-proxy route `review.klimek.ws` → the server's HTTP port on the deployment host, with the owner's free certificate (it may answer 502 until the stack runs). |
+| O6 | A reverse-proxy route `review.example.com` → the server's HTTP port on the deployment host, with the owner's free certificate (it may answer 502 until the stack runs). |
 
 Quota: no cap on the Pro plan; keep every real run purposeful.
 
@@ -512,7 +512,7 @@ Key acceptance tests (in addition to the brief items in §11):
 | WP4-REAL | Codex on P-CAP2, P-REF (mostly refactor), P-LARGE (104 files) and P-XREPO (related repository): runtime, usage, validity, repair rate, session size, refactor labelling, related-repo context; prompt tuning in `prompts/` | developer-bilby, opus | ~300 |
 | WP4-PERF | Synthetic large PR (10k-line diff, 15k-line file, 140k-line generated file): range limits, bounded event log, SQLite WAL under SSE + runner posts | developer-bilby, opus | ~300 |
 | WP4-DOCS | README, runbook (GitHub App, Codex device login into the runner volume, `SR_SECRET_KEY`, proxy log retention, MemCan allowlist entry, later TLS interception and allowlist, backups, upgrade), CLAUDE.md commands | technical-writer-trillian, opus | docs |
-| WP4-DEPLOY | Deploy the compose stack on the deployment host behind the owner's reverse proxy (O6) with `SR_PUBLIC_URL=https://review.klimek.ws`; check login with the real App, cookies, SSE through the proxy | developer-bilby, opus (coordinator grants the slot) | config |
+| WP4-DEPLOY | Deploy the compose stack on the deployment host behind the owner's reverse proxy (O6) with `SR_PUBLIC_URL=https://review.example.com`; check login with the real App, cookies, SSE through the proxy | developer-bilby, opus (coordinator grants the slot) | config |
 | WP4-GUI | Exploratory + scripted GUI testing of the REAL deployed stack in a real browser (`playwright-cli` skill): the whole path on a real analysis of P-CAP (sign in, analyse, progress, Flows view, Ask, feedback, pending comment created and deleted), comparison with `docs/mockups/` and the brief, keyboard map, light and dark theme, wide (21:9) and narrow viewports, error states; findings go back to implementers; report archived | qa-engineer-marvin, opus | review |
 
 Exit (coordinator): acceptance run against §13; WP4-GUI findings fixed or recorded; one **full**
@@ -630,7 +630,7 @@ with a reason under "For the owner".
 
 - All rows of §11 have a passing test; the six mockup states pass in Playwright; visual conformance deviations
   fixed or recorded; WP4-GUI has no open blocking finding.
-- The stack runs at `https://review.klimek.ws`; a real public PR (P-CAP) analysed end to end with Codex Pro
+- The stack runs at its configured public URL; a real public PR (P-CAP) analysed end to end with Codex Pro
   through one analytic PR session; Ask uses a private working fork; pause/resume, cancel, retry, resume, re-analyze work.
 - Comments land in the user's pending review (create, reuse, edit, delete, outside-diff file-level); feedback
   stored locally and in MemCan; Ask answers pinned and labelled.
@@ -711,7 +711,7 @@ WPs), reporting channel. Brief WHAT, not HOW. WPs over ~1,000 lines are split be
 | Codex model | Payer's model and effort in Settings (ADR-025); `select_model` stays a plain Rust function, default Sol/high; catalog from S1a (ADR-002) | §5.2, S1a, WP2-INGEST |
 | Agent sessions | One analytic Codex session per PR; private working fork per PR/user for Ask; automatic compaction at 400k, no forced turn; generation-aware re-fork and own-history context pack on loss (ADR-004) | §5.3, §5.4 T8, S1b, S7, WP3-RUN, WP3-PIPE, WP3-ASK, WP3-PROMPTS |
 | MemCan | Traefik entrypoint (port 8190) with IP allowlist + shared bearer token; `SR_MEMCAN_URL`/`SR_MEMCAN_TOKEN` as pure configuration (MemCan moves before deployment); the token reaches the agent through the per-job config; analytic jobs search and write, Ask jobs search only (ADR-004); server writes fixed feedback values and public calibration facts, never private notes; scope = analysed repository short name; the owner adds the proxy's source address (from S6) to the allowlist himself | §5.2, §5.4 T6, §6.1 O5, WP3-MEMCAN, WP3-RUN |
-| Deployment and URL | `SR_PUBLIC_URL` is configuration; owner's instance `https://review.klimek.ws` (callback `…/auth/github/callback`); TLS at the owner's reverse proxy; server HTTP behind it with trusted-proxy setting and Secure cookies; no built-in TLS/ACME | §5.2, §6.1 O2/O6, WP4-DEPLOY |
+| Deployment and URL | `SR_PUBLIC_URL` is configuration; example `https://review.example.com` (callback `…/auth/github/callback`); TLS at the owner's reverse proxy; server HTTP behind it with trusted-proxy setting and Secure cookies; no built-in TLS/ACME | §5.2, §6.1 O2/O6, WP4-DEPLOY |
 | Quota | No cap on the Pro plan; real runs purposeful | §6.1 |
 | Test targets | `dashpay/dash-evo-tool` and `dashpay/platform` PRs by `lklimek` / `Claudius-Maginificent` (P-CAP, P-CAP2, P-REV, P-REF, P-LARGE, P-XREPO); on real PRs only pending comments, deleted afterwards, never submitted | §6.1, S3, S7, M2, M3b, WP4-REAL, WP4-GUI |
 | Comment outside the diff | File-level comment in the pending review, body links to the line (S3 confirms) | S3, WP3-REVIEW, WP3-INSPECTOR |
@@ -720,7 +720,7 @@ WPs), reporting channel. Brief WHAT, not HOW. WPs over ~1,000 lines are split be
 | Failure before any flow | Failed state with a plain description and Retry | WP3-PIPE, WP3-SCREENS |
 | Cancel | Partial results discarded; Home shows "Analysis cancelled — analyze again" | WP3-PIPE, WP3-SCREENS |
 | First Codex login | Manual one-time command in the runner container (runbook); no UI | §6.1 O3, WP4-DOCS |
-| "LLM working" in Settings | Outcome of the most recent LLM call (time; plain message on error); no on-demand check | §5.3, WP2-JOBS, WP3-STATE |
+| "LLM working" in Settings | Outcome of the most recent LLM call (time; plain message on error); reading Settings never probes the provider, while an explicit bounded Test LLM check is available on demand | §5.3, WP2-JOBS, WP3-STATE |
 | LLM status of threads | From `analyse_flow` for threads located in its steps; other threads have no status | WP3-PIPE, WP3-PROMPTS |
 | Ask during re-analysis | Claimed before every other queued job (dashboard ranking, then batch); a running job is not pre-empted | WP3-ASK |
 | Numbers like "80% likely" | Forbidden in the prompt; no hard rejection | WP3-PROMPTS, WP3-VERIFY |

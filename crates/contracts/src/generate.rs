@@ -252,6 +252,14 @@ pub fn generated_files() -> Result<Vec<GeneratedFile>, GenerateError> {
     }
     for (name, schema) in [
         ("sub2api_key", schema_of::<crate::gateway::Sub2ApiKey>()),
+        (
+            "test_llm_request",
+            schema_of::<crate::gateway::TestLlmRequest>(),
+        ),
+        (
+            "llm_test_result",
+            schema_of::<crate::gateway::LlmTestResult>(),
+        ),
         ("device_link", schema_of::<crate::gateway::DeviceLink>()),
         (
             "link_credential",
@@ -369,6 +377,8 @@ fn typescript_types() -> Result<String, GenerateError> {
     collector.visit::<crate::gateway::CredentialStatus>();
     collector.visit::<crate::gateway::LinkCredential>();
     collector.visit::<crate::gateway::Sub2ApiKey>();
+    collector.visit::<crate::gateway::TestLlmRequest>();
+    collector.visit::<crate::gateway::LlmTestResult>();
     collector.visit::<crate::gateway::DeviceLink>();
     collector.visit::<crate::api::assessment::AssessmentSettings>();
     collector.visit::<crate::api::assessment::AssessmentSettingsUpdate>();

@@ -31,8 +31,8 @@ pub enum AssessmentApiError {
     /// Invalid cutoff.
     #[error(transparent)]
     Query(#[from] QueryRejection),
-    /// Invalid selection.
-    #[error("select at most 100 distinct owner/repo#number pull requests")]
+    /// Invalid configuration (only `prompt_v4` without A/B is supported).
+    #[error("only prompt_v4 comment assessment without A/B comparison is supported")]
     InvalidConfig,
     /// Storage failed.
     #[error(transparent)]
@@ -61,9 +61,9 @@ impl ApiErrorSource for AssessmentApiError {
             Self::Query(e) => e.public_message(),
             Self::Db(e) => e.public_message(),
             Self::Loop(_) => Cow::Borrowed("The pull request was not found."),
-            Self::InvalidConfig => {
-                Cow::Borrowed("Select at most 100 distinct pull requests as owner/repo#number.")
-            }
+            Self::InvalidConfig => Cow::Borrowed(
+                "Only prompt_v4 comment assessment without A/B comparison is supported.",
+            ),
         }
     }
 }
@@ -119,22 +119,7 @@ async fn set_settings(
 ) -> Result<Json<AssessmentSettings>> {
     let Json(update) = body.map_err(fail)?;
     let config = update.config;
-    let mut seen = std::collections::HashSet::new();
-    if config.ab_prs.len() > 100
-        || config.ab_prs.iter().any(|pr| {
-            let Some((repo, number)) = pr.rsplit_once('#') else {
-                return true;
-            };
-            let Some((owner, name)) = repo.split_once('/') else {
-                return true;
-            };
-            !crate::github::rest::is_valid_repo(&RepoRef {
-                owner: owner.into(),
-                name: name.into(),
-            }) || number.parse::<u32>().ok().filter(|n| *n > 0).is_none()
-                || !seen.insert(pr.to_lowercase())
-        })
-    {
+    if !config.is_prompt_v4_only() {
         return Err(fail(AssessmentApiError::InvalidConfig));
     }
     state

@@ -32,8 +32,10 @@ interface NotificationChannelCardProps {
   onDirtyChange?: (dirty: boolean) => void;
   onRemove: () => void;
   onTest: () => void;
-  /** The last test's answer, shown until the next. */
+  /** The last test's answer, shown until the next test, a save without a URL, or channel removal. */
   testResult: ChannelTestResult | null;
+  /** Server-returned URL from the latest save when it differs from the submitted value. */
+  syncedUrl?: { seq: number; submitted: string; stored: string };
   busy: boolean;
   error: string | null;
   /** The save was refused because the stored secret would go to another destination: `error` shows at the secret. */
@@ -64,10 +66,15 @@ function Delivery({ channel, now }: { channel: NotificationChannel; now: Date })
 
 /** Review loop › Notifications: one push channel (ntfy or webhook) with its events, Send test and delivery state. */
 export function NotificationChannelCard(props: NotificationChannelCardProps) {
-  const { kind, channel, now, onDirtyChange } = props;
+  const { kind, channel, now, onDirtyChange, syncedUrl } = props;
   const id = useId();
   const ntfy = kind === "ntfy";
   const [url, setUrl] = useState(channel?.url ?? (ntfy ? "https://ntfy.sh" : ""));
+  const [appliedSync, setAppliedSync] = useState(syncedUrl?.seq ?? 0);
+  if (syncedUrl && syncedUrl.seq !== appliedSync) {
+    setAppliedSync(syncedUrl.seq);
+    if (url.trim() === syncedUrl.submitted) setUrl(syncedUrl.stored);
+  }
   const [topic, setTopic] = useState(channel?.topic ?? "");
   const [secret, setSecret] = useState<SecretChange>({ action: "keep" });
   const [events, setEvents] = useState<UserEventKind[]>(
@@ -87,6 +94,11 @@ export function NotificationChannelCard(props: NotificationChannelCardProps) {
   const secretName = ntfy ? "Access token (optional)" : "Authorization header (optional)";
   const secretError = props.secretRequired && props.error ? props.error : null;
   const secretDescription = `${id}-secret-d${secretError ? ` ${id}-secret-e` : ""}`;
+  const hasStoredUrl = Boolean(channel?.url.trim());
+  const testDisabled = props.busy || !hasStoredUrl;
+  const testTip = hasStoredUrl
+    ? "Sends one test message now (one attempt, no retry)."
+    : "Save a webhook URL first to send a test message.";
   const save = (event: FormEvent) => {
     event.preventDefault();
     if (props.busy) return;
@@ -246,11 +258,11 @@ export function NotificationChannelCard(props: NotificationChannelCardProps) {
                   Remove channel
                 </button>
               </Tooltip>
-              <Tooltip tip="Sends one test message now (one attempt, no retry).">
+              <Tooltip tip={testTip}>
                 <button
                   type="button"
-                  aria-disabled={props.busy || undefined}
-                  onClick={() => !props.busy && props.onTest()}
+                  aria-disabled={testDisabled || undefined}
+                  onClick={() => !testDisabled && props.onTest()}
                   className={buttonClass("plain", true)}
                 >
                   Send test
@@ -275,7 +287,11 @@ export function NotificationChannelCard(props: NotificationChannelCardProps) {
                 ? `Test delivered${props.testResult.http_status ? ` · HTTP ${props.testResult.http_status}` : ""}.`
                 : `Test failed: ${props.testResult.error ?? "no answer"}; one attempt, no retry.`
               : null}{" "}
-            <Delivery channel={channel} now={now} />
+            {hasStoredUrl ? (
+              <Delivery channel={channel} now={now} />
+            ) : (
+              <span className="text-muted">Off — save a webhook URL to send a test message.</span>
+            )}
           </p>
         )}
       </form>
