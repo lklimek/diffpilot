@@ -314,6 +314,10 @@ clicking anywhere on the strip restores it.
 - Top: the flow diagram, hidden by default ("Show flow" toggle). Numbered steps, decisions with labelled
   branches, loops, error exits. Added, changed and unchanged-context nodes differ by colour AND a second
   signal (border style or marker). When shown, the current step is marked; clicking a node goes to that step.
+  When the analysis decomposes the flow, primary steps run down the left column. A step can reveal a
+  child lane to its right, growing its row to fit. This repeats for deeper steps. Collapsing a step hides
+  its child lane, and opening a step from elsewhere reveals its ancestors. Hover a step for its file and
+  lines, or a truncated transition label for its full text. Flows without decomposition use the flat graph.
 - Bottom: ONE block, never two side by side, at any width. Under it: Previous / Next.
   - *PR context block*: contents as in §3, plus what the change gives and why it is needed.
   - *Flow introduction block*: title, flow risk, Problem (before this PR), Change (what this PR does),

@@ -136,6 +136,14 @@ pub(super) fn flow(
     let mut local: HashMap<&str, usize> = HashMap::new();
     for (index, step) in output.steps.iter().enumerate() {
         let at = format!("steps[{index}] \"{}\"", step.id);
+        if let Some(parent) = step.parent_step.as_deref()
+            && !local.contains_key(parent)
+        {
+            issues.push(
+                VerifyIssueKind::UnknownReference,
+                format!("{at}.parent_step: {parent} must name an earlier step in this flow"),
+            );
+        }
         if step.id.trim().is_empty() {
             issues.push(VerifyIssueKind::EmptyText, format!("{at}.id is empty"));
         } else if local.insert(&step.id, index).is_some() {
@@ -847,6 +855,10 @@ fn verified(
         .zip(1u32..)
         .map(|((step, id), number)| GraphNode {
             step_id: id.clone(),
+            parent_step_id: step
+                .parent_step
+                .as_deref()
+                .and_then(|parent| server_ids.get(parent).map(|id| (*id).clone())),
             number,
             kind: step.kind.into(),
             label: step.title.clone(),
@@ -1154,6 +1166,7 @@ mod tests {
     ) -> AgentStep {
         AgentStep {
             id: id.to_owned(),
+            parent_step: None,
             title: format!("Step {id}"),
             file: file.to_owned(),
             side,
@@ -1335,6 +1348,34 @@ mod tests {
 
     fn kinds(issues: &[VerifyIssue]) -> Vec<VerifyIssueKind> {
         issues.iter().map(|issue| issue.kind).collect()
+    }
+
+    #[test]
+    fn step_parents_must_precede_children_and_project_to_stable_step_ids() {
+        let setup = Setup::new();
+        let mut document = output();
+        document.steps[1].parent_step = Some("s1".into());
+        document.steps[2].parent_step = Some("s2".into());
+        let verified = setup.run(&document).unwrap();
+        assert_eq!(verified.graph.nodes[0].parent_step_id, None);
+        assert_eq!(
+            verified.graph.nodes[1].parent_step_id.as_ref(),
+            Some(&verified.step_ids[0])
+        );
+        assert_eq!(
+            verified.graph.nodes[2].parent_step_id.as_ref(),
+            Some(&verified.step_ids[1])
+        );
+        assert_eq!(verified.graph.edges[1].from, verified.step_ids[1]);
+        assert_eq!(verified.graph.edges[1].to, verified.step_ids[2]);
+
+        for parent in ["missing", "s2", "s3"] {
+            document.steps[1].parent_step = Some(parent.into());
+            assert_eq!(
+                kinds(&setup.issues(&document)),
+                [VerifyIssueKind::UnknownReference]
+            );
+        }
     }
 
     fn flagged(level: FlagLevel) -> FlowAnalysisOutput {

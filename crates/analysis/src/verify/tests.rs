@@ -759,6 +759,7 @@ fn covering_output(id: &FlowId, lines: &[FileRanges]) -> FlowAnalysisOutput {
         for range in &ranges.ranges {
             steps.push(contracts::agent::analyse_flow::AgentStep {
                 id: format!("s{}", steps.len() + 1),
+                parent_step: None,
                 title: text(),
                 file: ranges.file.clone(),
                 side: ranges.side,

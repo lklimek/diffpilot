@@ -198,8 +198,18 @@ export function DiagramPane({
           <LoadBoundary key={diagram.attempt} fallback={failed}>
             <Suspense fallback={<StatusMessage kind="loading">Loading the diagram…</StatusMessage>}>
               <Diagram
+                key={flow.id}
                 graph={flow.graph}
                 decisions={Object.fromEntries(flow.steps.map((s) => [s.id, s.llm.decides]))}
+                locations={Object.fromEntries(
+                  flow.steps.map(({ id, facts: { file, range, side } }) => {
+                    const lines =
+                      range.start_line === range.end_line
+                        ? range.start_line
+                        : `${range.start_line}–${range.end_line}`;
+                    return [id, `${file}:${lines}${side === "base" ? " (base)" : ""}`];
+                  }),
+                )}
                 title={flow.llm.title}
                 currentStepId={currentStepId}
                 onSelectStep={onSelectStep}

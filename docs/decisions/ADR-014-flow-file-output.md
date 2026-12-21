@@ -97,3 +97,10 @@ are deterministic: a behaviour change cannot leave the walk-through under one se
 issue (`incidental_too_large`). A flow still needs a step. `FlowAnalysisOutput` gains `incidentals` (empty when absent, so
 stored flows read unchanged); the Files contract gains the owner `incidental` with the flow and the sentence. The
 context version is 3: server and runner images are rebuilt together.
+
+## Addendum: step decomposition (format version 4)
+
+A step may carry `parent_step`, the ID of an earlier step in the same flow. This keeps the hierarchy
+acyclic and lets old documents omit the field. Edges continue to describe execution independently.
+The Tour projects the parent to `graph.nodes[].parent_step_id`, using the same stable step IDs as edges
+and navigation. The context version is 4, so the server and worker checker are rebuilt together.

@@ -53,12 +53,32 @@ describe("FlowDiagram structure", () => {
 
   it("draws every branch label", () => {
     renderDiagram();
-    const labels = [...diagram().querySelectorAll("[data-edge-label]")].map((l) =>
+    const labels = [...diagram().querySelectorAll("[data-edge-label] > text")].map((l) =>
       l.textContent?.replace(/\s+/g, " ").trim(),
     );
     const expected = flow1.edges.flatMap((e) => (e.label ? [e.label] : []));
     expect(labels.sort()).toEqual(expected.sort());
     expect(diagram().querySelectorAll("[data-edge]")).toHaveLength(flow1.edges.length);
+  });
+
+  it("exposes the full transition label and source location in the flat diagram", () => {
+    const label = "Continue only when all required changes have been stored. ".repeat(20).trim();
+    const edge = flow1.edges.find((candidate) => candidate.label)!;
+    const graph = { ...flow1, edges: [{ ...edge, label }] };
+    render(
+      <FlowDiagram
+        graph={graph}
+        title="Retry"
+        currentStepId={null}
+        onSelectStep={vi.fn()}
+        locations={{ [edge.from]: "src/retry.rs:10–19" }}
+      />,
+    );
+    expect(diagram().querySelector("[data-edge-label] > title")).toHaveTextContent(label);
+    expect(diagram().querySelector("[data-edge-label] > text")).not.toHaveTextContent(label);
+    expect(diagram().querySelector(`[data-step="${edge.from}"] > title`)).toHaveTextContent(
+      "src/retry.rs:10–19",
+    );
   });
 
   it("encodes the kind by colour AND by border style and marker glyph", () => {

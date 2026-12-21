@@ -4515,6 +4515,10 @@ export type GraphNode = {
  */
 step_id: StepId,
 /**
+ * Parent in the LLM's decomposition, independent of execution edges.
+ */
+parent_step_id?: StepId,
+/**
  * Step number.
  */
 number: number,

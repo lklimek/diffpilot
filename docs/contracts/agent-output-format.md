@@ -1,4 +1,4 @@
-# Flow file format, version 3
+# Flow file format, version 4
 
 Write `out/flow.md` relative to the job directory (the parent of `repo`). Run
 `sr-check flow out/flow.md`, edit the file to fix every reported problem, and finish
@@ -35,6 +35,9 @@ at most 80 bytes. Violations are reported with their line.
   hunk, use `## step <id> <file-id>:<head|base>:<first>-<last> <kind>`.
   Required: `title`, `decides`, `why`.
   Optional: `called_by`, `next`, `symbol`, `moved_from: <file-id>:base:<first>-<last>`.
+  `parent_step: <earlier step id>` places this step under a step whose side path or complex
+  operation it explains. Omit it on the primary path. A child can itself be a parent.
+  Keep steps in control-flow reading order and encode the actual execution in the edges.
   Write `called_by` / `next` only for information absent from the graph (an external
   caller, an external destination or an additional condition). Omitted values are
   derived from incoming/outgoing edges, including step numbers and edge labels;

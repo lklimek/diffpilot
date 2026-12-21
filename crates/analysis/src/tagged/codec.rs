@@ -321,6 +321,10 @@ pub fn parse(text: &str, catalog: &Catalog) -> Result<FlowAnalysisOutput, Proble
                 }
                 value["id"] = json!(section.words[1]);
                 value["annotations"] = json!([]);
+                if let Some((line, parent)) = section.fields.remove("parent_step") {
+                    plain_id("parent step id", &parent, line)?;
+                    value["parent_step"] = json!(parent);
+                }
                 if let Some(moved) = section.field("moved_from") {
                     let loc = location(&moved, &files, line)?;
                     if loc["side"] != "base" {
@@ -611,7 +615,15 @@ pub fn encode(document: &FlowAnalysisOutput, catalog: &Catalog) -> Result<String
             step["id"].as_str().unwrap_or("")
         ));
         let derived = connections.get(step["id"].as_str().unwrap_or(""));
-        for key in ["title", "symbol", "called_by", "decides", "next", "why"] {
+        for key in [
+            "title",
+            "parent_step",
+            "symbol",
+            "called_by",
+            "decides",
+            "next",
+            "why",
+        ] {
             let derived = derived.and_then(|(called_by, next)| match key {
                 "called_by" => Some(called_by),
                 "next" => Some(next),

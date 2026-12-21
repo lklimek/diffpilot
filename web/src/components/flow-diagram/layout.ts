@@ -248,7 +248,7 @@ export function layoutFlow(
       key: String(i),
       lines,
       size,
-      label: edge.label === null ? null : boundText(edge.label, TEXT_MAX_CHARS),
+      label: edge.label,
     };
   });
   // Self-loops are drawn here, not by dagre (3.1.3 returns them detached from the node): the node's layout

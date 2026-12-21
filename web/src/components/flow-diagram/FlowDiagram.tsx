@@ -18,11 +18,14 @@ import {
   type Direction,
 } from "./layout";
 import { canvasMeasure, estimateWidth } from "./measure";
+import { KIND } from "./kinds";
+import { NestedFlowDiagram } from "./NestedFlowDiagram";
 
-interface FlowDiagramProps {
+export interface FlowDiagramProps {
   /** The flow graph (one node per step). */
   graph: FlowGraph;
   decisions?: Readonly<Record<StepId, string>>;
+  locations?: Readonly<Record<StepId, string>>;
   /** Flow title, used in the accessible name. */
   title: string;
   /** The step shown in the centre; null when the current block is not a step of this flow. */
@@ -31,17 +34,6 @@ interface FlowDiagramProps {
   onSelectStep: (stepId: StepId) => void;
 }
 
-// Kind = colour AND border style AND glyph (brief §4.3: never colour alone).
-const KIND: Record<NodeKind, { glyph: string; word: string; look: string; dash?: string }> = {
-  added: { glyph: "+", word: "added", look: "fill-add-bg stroke-add-bd stroke-[2.5]" },
-  changed: { glyph: "~", word: "changed", look: "fill-chg-bg stroke-chg-bd stroke-2", dash: "7 3" },
-  unchanged: {
-    glyph: "=",
-    word: "unchanged context",
-    look: "fill-surface-2 stroke-mv-bd stroke-2",
-    dash: "2 3",
-  },
-};
 const FOCUS_LOOK =
   "group-hover:stroke-accent group-focus-visible:stroke-accent group-focus-visible:stroke-[3.5]";
 
@@ -68,8 +60,22 @@ const lineSpans = (lines: string[], x: number, lineHeight: number) =>
     </tspan>
   ));
 
-/** Flow diagram: numbered steps, branch labels, current step; click or Enter on a node selects its step. */
-export function FlowDiagram({ graph, title, currentStepId, onSelectStep, decisions = {} }: FlowDiagramProps) {
+/** Shows the LLM's decomposition when available, or the execution graph of a flat flow. */
+export function FlowDiagram(props: FlowDiagramProps) {
+  if (drawable(props.graph) && props.graph.nodes.some((node) => node.parent_step_id)) {
+    return <NestedFlowDiagram {...props} />;
+  }
+  return <FlatFlowDiagram {...props} />;
+}
+
+function FlatFlowDiagram({
+  graph,
+  title,
+  currentStepId,
+  onSelectStep,
+  decisions = {},
+  locations = {},
+}: FlowDiagramProps) {
   const arrowId = `flow-arrow-${useId().replace(/[^\w-]/g, "")}`;
   const scroller = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef(new Map<StepId, SVGGElement>());
@@ -228,6 +234,7 @@ export function FlowDiagram({ graph, title, currentStepId, onSelectStep, decisio
                   onMouseEnter={() => setHotEdge(edge.key)}
                   onMouseLeave={() => setHotEdge((k) => (k === edge.key ? null : k))}
                 >
+                  {edge.label && <title>{edge.label}</title>}
                   {/* A wider invisible stroke makes the thin line easy to hover. */}
                   <path d={d} className="fill-none stroke-transparent stroke-[8]" />
                   <path
@@ -260,6 +267,7 @@ export function FlowDiagram({ graph, title, currentStepId, onSelectStep, decisio
                   onMouseEnter={() => setHotEdge(edge.key)}
                   onMouseLeave={() => setHotEdge((k) => (k === edge.key ? null : k))}
                 >
+                  {edge.label && <title>{edge.label}</title>}
                   <rect {...box} rx={3} className={`fill-surface opacity-90 ${hot ? "stroke-text" : ""}`} />
                   <text
                     x={box.x + box.width / 2}
@@ -278,6 +286,7 @@ export function FlowDiagram({ graph, title, currentStepId, onSelectStep, decisio
               const textX = node.x + NODE_PADDING.x + (node.branching ? BRANCH_INSET : 0);
               const baseline = node.y + NODE_PADDING.y + 12;
               const shape = `${kind.look} ${FOCUS_LOOK}`;
+              const description = [locations[node.stepId], decisions[node.stepId]].filter(Boolean).join("\n");
               return (
                 <g
                   key={node.stepId}
@@ -288,7 +297,7 @@ export function FlowDiagram({ graph, title, currentStepId, onSelectStep, decisio
                   role="button"
                   tabIndex={node.stepId === tabStop ? 0 : -1}
                   aria-label={nodeName(node)}
-                  aria-description={decisions[node.stepId]}
+                  aria-description={description || undefined}
                   aria-current={current ? "step" : undefined}
                   data-step={node.stepId}
                   data-kind={node.kind}
@@ -301,7 +310,7 @@ export function FlowDiagram({ graph, title, currentStepId, onSelectStep, decisio
                   onBlur={() => setHotStep((id) => (id === node.stepId ? null : id))}
                   onKeyDown={(event) => onKeyDown(event, index)}
                 >
-                  {decisions[node.stepId] && <title>{decisions[node.stepId]}</title>}
+                  {description && <title>{description}</title>}
                   {current && (
                     <rect
                       data-current-outline
