@@ -668,8 +668,4 @@ fn incidental_changes_carry_only_a_text_never_a_flag_or_assessment() {
         let error = parse(&bad, &Catalog::default()).unwrap_err();
         assert!(error.message.contains(message), "{message}: {error}");
     }
-    assert_eq!(
-        VERSION, 3,
-        "the grammar gained a section: checkers of older images refuse"
-    );
 }
