@@ -279,8 +279,8 @@ GitHub API client. Codex protocol ownership is split between `runner::provider` 
 `runner::launcher` owns the worker environment and proxy command (container contracts). Gateway may use config/secrets/
 contracts, never db. CI checks the Rust source for direct gateway database access and Docker access outside the launcher.
 Database access remains through `db::repo::{write_tx,read_tx}`. JobSpec, select_model,
-fake provider and configured MemCan remain the existing seams. Server and worker checker format v3 are rebuilt
-together. The [container contracts](contracts/containers.md) define CCR1–CCR13; the
+fake provider and configured MemCan remain the existing seams. Rebuild the server and worker together for the
+[shared checker format](contracts/agent-output-format.md). The [container contracts](contracts/containers.md) define CCR1–CCR13; the
 [threat model](contracts/threat-model.md) carries acceptance evidence and residual risks.
 
 | ID | Rule |

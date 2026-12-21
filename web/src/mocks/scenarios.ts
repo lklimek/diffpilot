@@ -408,6 +408,25 @@ const SCENARIOS = {
       return tour;
     },
   },
+  "nested-diagram": {
+    tour: (seed) => {
+      const tour = structuredClone(seed);
+      const graph = tour.flows[0]!.graph;
+      const parents = new Map([
+        ["f1.5", "f1.3"],
+        ["f1.6", "f1.5"],
+        ["f1.7", "f1.5"],
+      ]);
+      for (const node of graph.nodes) {
+        const parent = parents.get(node.step_id);
+        if (parent) node.parent_step_id = parent;
+      }
+      const retry = graph.edges.find((edge) => edge.from === "f1.5" && edge.to === "f1.6")!;
+      retry.label =
+        "Retry only when the configured attempt limit and the remaining request deadline both allow another attempt";
+      return tour;
+    },
+  },
   "lazy-flows": { lazy: true, analysis: { state: "running", done: 1, total: 5, idle: true } },
   // Work longer than the tab title's threshold: a requested flow (70 s) and a slow answer.
   // The Ask conversation: questions on several steps, the newest still being answered.

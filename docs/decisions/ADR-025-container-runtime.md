@@ -87,7 +87,8 @@ This supersedes ADR-013 and the unmerged ADR-024 design. It amends ADR-002/003/0
 directories and attaches the fixed `codex app-server proxy` command to the worker socket. `server::gateway`
 owns upstream authentication and transport and may use secrets/config/contracts but not db.
 Runner gains launcher mode and gateway admin access, with no DB or GitHub API client. JobSpec remains
-self-contained, model selection and fake provider remain, and server/worker checker format v3 is rebuilt together.
+self-contained and model selection and the fake provider remain. The server and worker are rebuilt together for
+the [shared checker format](../contracts/agent-output-format.md).
 
 See [container contracts](../contracts/containers.md) for types and persistence, the
 [threat model](../contracts/threat-model.md) for SG1–SG16 and accepted risks, and the

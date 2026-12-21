@@ -2383,6 +2383,17 @@
           "description": "The step.",
           "$ref": "#/$defs/StepId"
         },
+        "parent_step_id": {
+          "description": "Parent in the LLM's decomposition, independent of execution edges.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "number": {
           "description": "Step number.",
           "type": "integer",

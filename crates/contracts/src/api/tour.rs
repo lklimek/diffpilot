@@ -307,6 +307,10 @@ pub struct FlowGraph {
 pub struct GraphNode {
     /// The step.
     pub step_id: StepId,
+    /// Parent in the LLM's decomposition, independent of execution edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_step_id: Option<StepId>,
     /// Step number.
     pub number: u32,
     /// Node kind.

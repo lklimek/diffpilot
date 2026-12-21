@@ -314,6 +314,10 @@ clicking anywhere on the strip restores it.
 - Top: the flow diagram, hidden by default ("Show flow" toggle). Numbered steps, decisions with labelled
   branches, loops, error exits. Added, changed and unchanged-context nodes differ by colour AND a second
   signal (border style or marker). When shown, the current step is marked; clicking a node goes to that step.
+  When the analysis decomposes the flow, primary steps run down the left column. A step can reveal a
+  child lane to its right, growing its row to fit. This repeats for deeper steps. Collapsing a step hides
+  its child lane, and opening a step from elsewhere reveals its ancestors. Hover a step for its file and
+  lines, or a truncated transition label for its full text. Flows without decomposition use the flat graph.
 - Bottom: ONE block, never two side by side, at any width. Under it: Previous / Next.
   - *PR context block*: contents as in §3, plus what the change gives and why it is needed.
   - *Flow introduction block*: title, flow risk, Problem (before this PR), Change (what this PR does),
@@ -682,7 +686,7 @@ Outside the repository, in `/data/artifacts/diffpilot/2026-11-16/`:
 
 ### Owner-approved amendment — 2026-11-17: show less in the Flows view
 
-Empty explanatory sections are hidden, without implying safety. Unavailable deterministic checks retain one factual line. The navigation owns the step list and kind icons; the Inspector owns step facts, caller/next descriptions and the collapsed assessment. The decision sentence belongs under the step title and in the diagram node's accessible description. Evidence remains attached to each statement, collapsed beneath it behind “Evidence · N places”; opening it exposes short in-app line links. The code occupies the full centre width. The diagram uses the persisted step order from top to bottom, independent of viewport width, so navigation, diagram, Previous/Next and deep links agree. Replacements pair old and new lines under one label; pure deletions remain distinct.
+Empty explanatory sections are hidden, without implying safety. Unavailable deterministic checks retain one factual line. The navigation owns the step list and kind icons; the Inspector owns step facts, caller/next descriptions and the collapsed assessment. The decision sentence belongs under the step title and in the diagram node's accessible description. Evidence remains attached to each statement, collapsed beneath it behind “Evidence · N places”; opening it exposes short in-app line links. The code occupies the full centre width. The diagram preserves the persisted step numbers and their order within each lane. Navigation, Previous/Next and deep links still use the full persisted walk. Replacements pair old and new lines under one label; pure deletions remain distinct.
 
 Test files, fixtures, mocks, benches and test helpers recognised by deterministic path rules are outside LLM planning, flow analysis and coverage. They appear in Tests once with file and added/removed-line counts and access to the diff. Test code may be read as evidence for a production step and mentioned in one clause; never create a test-subject flow. Inline Rust test modules/functions are not yet delimited by the generic plugin; a Rust syntax plugin is required before excluding these ranges deterministically.
 

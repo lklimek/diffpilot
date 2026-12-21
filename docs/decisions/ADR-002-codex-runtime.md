@@ -6,7 +6,8 @@ App-server over the launcher's attach relay replaces `codex exec`. CS1 uses `/wo
 `/work/codex` thread state and tmpfs-only job keys. Both `/work` and `/work/repo` stay untrusted; full fixed
 kind configuration is sent on start/fork/resume. The curated claudius tree is image-owned and read-only,
 including sibling skills and `CLAUDE_PLUGIN_ROOT`. The integrated pin is 13.7.0 `71096d7`, replacing design
-v3.3's 13.5.0 pin (W5 handoff). Server and worker checker format v3 are rebuilt together. Sub-agents and hosted
+v3.3's 13.5.0 pin (W5 handoff). The server and worker are rebuilt together for the
+[shared checker format](../contracts/agent-output-format.md). Sub-agents and hosted
 web search remain disabled. CS2 uses filesystem RPCs only; any judge model tool item fails the job.
 
 This amendment and [ADR-025](ADR-025-container-runtime.md) take precedence over the historical text below.

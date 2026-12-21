@@ -136,6 +136,7 @@ fn tour() -> Tour {
             graph: FlowGraph {
                 nodes: vec![GraphNode {
                     step_id: step_id.clone(),
+                    parent_step_id: None,
                     number: 1,
                     kind: NodeKind::Added,
                     label: "Retry allowed?".to_owned(),

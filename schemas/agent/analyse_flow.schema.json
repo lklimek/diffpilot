@@ -40,6 +40,13 @@
             "description": "Step id, unique within this output; used by edges and references.",
             "type": "string"
           },
+          "parent_step": {
+            "description": "Earlier step whose side path or detailed operation this step explains, or null on the primary path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "title": {
             "description": "Short title, also the diagram label.",
             "type": "string"
@@ -381,6 +388,7 @@
         },
         "required": [
           "id",
+          "parent_step",
           "title",
           "file",
           "side",

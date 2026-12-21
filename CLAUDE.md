@@ -24,7 +24,7 @@ walked step by step, with LLM analysis (container app-server) clearly separated 
   `runner::launcher` owns the worker environment and fixed app-server proxy command. Runner has a gateway admin client,
   still no DB or GitHub API client. Gateway may use secrets/config/contracts, never db.
 - Full fixed thread config on start/fork/resume; existing threads attach/resume before operations; CS1 cwd `/work`.
-- Server and worker checker format v3 are rebuilt together. JobSpec stays self-contained; model selection,
+- Server and worker checker format v4 are rebuilt together. JobSpec stays self-contained; model selection,
   fake provider and configured MemCan stay. Auth tests are fake-only; gateway lifecycle follows ADR-025.
 - CCR10 supports per-payer ChatGPT device linking or a personal Responses API key. Only the dedicated
   session/CSRF PUT accepts a key. The server forwards it to the gateway for encrypted storage.
@@ -48,7 +48,7 @@ walked step by step, with LLM analysis (container app-server) clearly separated 
   Claim counts the payer's occupied job slots under the same transaction as the lease. Each (PR, payer)
   volume still serves one job at a time. The launcher enforces the deployment's worker limit.
 - Flow jobs write tagged `out/flow.md` and run `sr-check`; server and checker share `analysis::tagged` (ADR-014).
-  Format version 3 (incidental changes): server and worker images are rebuilt together. Plan, PR context and Ask keep JSON.
+  Format version 4 (step decomposition): server and worker images are rebuilt together. Plan, PR context and Ask keep JSON.
 - Only `analysis::tech` (TechPlugin) knows path/line rules and call hierarchy
   (`generic` returns `None` in v1).
 - Every UI block is a self-contained component in `web/src/components/`: props in, callbacks out, no fetching,

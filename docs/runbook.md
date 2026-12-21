@@ -711,7 +711,7 @@ only removes the four named legacy volumes, never reads them, and never revokes 
 ### Codex CLI upgrade (maintainers)
 
 Update Codex package/checksum/notices in `deploy/worker/Dockerfile`, lean presets and app-server tests together.
-The runner image contains no Codex binary. Rebuild server/worker together for checker ABI/format v3. Validate
+The runner image contains no Codex binary. Rebuild server/worker together for checker ABI/format v4. Validate
 with offline worker/launcher image tests, CS3-through-Squid, isolated fake-gateway networking, schema smoke and
 both Playwright suites; auth fixtures are fake-only. Do not restore the removed real-login smoke harness.
 

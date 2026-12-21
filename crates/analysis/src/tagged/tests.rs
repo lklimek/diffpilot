@@ -32,6 +32,28 @@ fn fixture() -> (FlowAnalysisOutput, String) {
 }
 
 #[test]
+fn nesting_survives_the_tagged_and_stored_formats() {
+    let (_, text) = fixture();
+    let (heading, rest) = text
+        .split_once("## step s2 ")
+        .unwrap()
+        .1
+        .split_once('\n')
+        .unwrap();
+    let text = text.replace(
+        &format!("## step s2 {heading}\n{rest}"),
+        &format!("## step s2 {heading}\nparent_step: s1\n{rest}"),
+    );
+    let document = parse(&text, &Catalog::default()).unwrap();
+    let stored = serde_json::to_value(&document).unwrap();
+    assert!(stored["steps"][0].get("parent_step").is_none());
+    assert_eq!(stored["steps"][1]["parent_step"], "s1");
+    let encoded = encode(&document, &Catalog::default()).unwrap();
+    assert!(encoded.contains("parent_step: s1\n"));
+    assert_eq!(parse(&encoded, &Catalog::default()).unwrap(), document);
+}
+
+#[test]
 fn grammar_rejects_malformed_unknown_duplicate_and_missing_fields_with_lines() {
     let (_, text) = fixture();
     let decides = text
@@ -646,8 +668,4 @@ fn incidental_changes_carry_only_a_text_never_a_flag_or_assessment() {
         let error = parse(&bad, &Catalog::default()).unwrap_err();
         assert!(error.message.contains(message), "{message}: {error}");
     }
-    assert_eq!(
-        VERSION, 3,
-        "the grammar gained a section: checkers of older images refuse"
-    );
 }

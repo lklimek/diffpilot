@@ -299,7 +299,7 @@ fn samples() -> Vec<(JobKind, Value)> {
                 "introduction": {"problem_before": "A timeout ended the call.", "change": "Retry up to 3 times.",
                                  "example_before_after": "Before: Timeout. After: Ok on attempt 2."},
                 "steps": [
-                    {"id": "s1", "title": "Retry allowed?", "file": "src/rpc/client.rs", "side": "head", "start_line": 99, "end_line": 99,
+                    {"id": "s1", "parent_step": null, "title": "Retry allowed?", "file": "src/rpc/client.rs", "side": "head", "start_line": 99, "end_line": 99,
                      "symbol": "RpcClient::send", "kind": "added", "moved_from": null,
                      "called_by": "step s2", "decides": "Retry or give up.", "next": "s2", "why": "Stops the loop.",
                      "annotations": [{"type": "flag", "basis": "inference", "start_line": 99, "end_line": 99,
@@ -313,11 +313,11 @@ fn samples() -> Vec<(JobKind, Value)> {
                      "assessment": {"headline": "A payment may be broadcast twice.", "risk": "high", "reason": "Value-moving.",
                                     "basis_note": "Read: 2 files", "not_checked": "node deduplication",
                                     "origin": "introduced", "blocking": "blocks_this_pr", "smallest_correction": null}},
-                    {"id": "s2", "title": "Wait", "file": "src/rpc/client.rs", "side": "head", "start_line": 100, "end_line": 103,
+                    {"id": "s2", "parent_step": "s1", "title": "Wait", "file": "src/rpc/client.rs", "side": "head", "start_line": 100, "end_line": 103,
                      "symbol": null, "kind": "moved", "moved_from": {"file": "src/rpc/old.rs", "base_start": 1, "base_end": 4},
                      "called_by": "s1", "decides": "Sleeps.", "next": "s1", "why": "Backoff.",
                      "annotations": [], "assessment": {"headline": "The bounded wait may delay a response.", "risk": "low", "reason": "The wait is confined to a single request.", "basis_note": "Read: the wait and callers.", "not_checked": "Runtime timing.", "origin": "introduced", "blocking": "no_action_proposed", "smallest_correction": null}},
-                    {"id": "s3", "title": "Single-attempt API removed", "file": "src/rpc/old.rs", "side": "base",
+                    {"id": "s3", "parent_step": null, "title": "Single-attempt API removed", "file": "src/rpc/old.rs", "side": "base",
                      "start_line": 1, "end_line": 40, "symbol": "send_once", "kind": "deleted_site", "moved_from": null,
                      "called_by": "mempool before this PR", "decides": "Nothing; removed.", "next": "none",
                      "why": "Callers move to the retrying send.",
@@ -384,7 +384,7 @@ fn validator(kind: JobKind) -> jsonschema::Validator {
 
 #[test]
 fn samples_validate_and_round_trip() {
-    for (kind, sample) in samples() {
+    for (kind, mut sample) in samples() {
         let validator = validator(kind);
         let errors: Vec<String> = validator
             .iter_errors(&sample)
@@ -425,6 +425,16 @@ fn samples_validate_and_round_trip() {
             ),
         }
         .expect("serialises");
+        if kind == JobKind::AnalyseFlow {
+            // Strict JSON requires nulls, but the canonical stored flow omits absent parents.
+            for step in sample["steps"].as_array_mut().expect("flow steps") {
+                if step["parent_step"].is_null() {
+                    step.as_object_mut()
+                        .expect("step object")
+                        .remove("parent_step");
+                }
+            }
+        }
         assert_eq!(round_trip, sample, "{kind:?}");
     }
 }
@@ -662,13 +672,17 @@ fn plan_schema_and_decoder_exclude_test_classification() {
 }
 
 #[test]
-fn flows_stored_before_incidental_changes_read_with_none() {
+fn stored_flows_without_incidentals_or_decomposition_still_decode() {
     let (_, mut flow) = samples()
         .into_iter()
         .find(|(kind, _)| *kind == JobKind::AnalyseFlow)
         .expect("flow");
     flow.as_object_mut().expect("object").remove("incidentals");
+    for step in flow["steps"].as_array_mut().expect("steps") {
+        step.as_object_mut().expect("step").remove("parent_step");
+    }
     let stored: contracts::agent::analyse_flow::FlowAnalysisOutput =
         serde_json::from_value(flow).expect("a stored flow without incidentals");
     assert!(stored.incidentals.is_empty());
+    assert!(stored.steps.iter().all(|step| step.parent_step.is_none()));
 }
