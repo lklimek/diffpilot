@@ -68,24 +68,25 @@ const CHIP =
 
 function TransitionLabel({
   transition,
-  showTarget = false,
+  endpoint,
   onSelect,
 }: {
   transition: Transition;
-  showTarget?: boolean;
+  endpoint?: "source" | "target";
   onSelect: (id: StepId) => void;
 }) {
   const { edge, source, target } = transition;
   const from = source.node.number;
   const to = target.node.number;
   const description = `Step ${from} to step ${to}${edge.label ? `: ${edge.label}` : ""}`;
-  if (!showTarget && !edge.label) return <span className="sr-only">{description}</span>;
+  if (!endpoint && !edge.label) return <span className="sr-only">{description}</span>;
+  const step = endpoint === "source" ? `From step ${from}` : `→ Step ${to}`;
   return (
-    <Tooltip tip={<span className="break-words">{description}</span>} className="block min-w-0">
+    <Tooltip tip={<span className="break-words">{description}</span>} className="block min-w-0" scrollable>
       <button type="button" className={CHIP} onClick={() => onSelect(edge.to)}>
-        {showTarget && (
+        {endpoint && (
           <span>
-            → Step {to}
+            {step}
             {edge.label ? " · " : ""}
           </span>
         )}
@@ -174,6 +175,7 @@ export function NestedFlowDiagram({
                 >
                   <Tooltip
                     className="block min-w-0 flex-1"
+                    scrollable
                     tip={
                       <>
                         {location && <code className="block break-all">{location}</code>}
@@ -226,7 +228,7 @@ export function NestedFlowDiagram({
                         key={transition.index}
                         transition={transition}
                         onSelect={onSelectStep}
-                        showTarget
+                        endpoint="target"
                       />
                     ))}
                   </div>
@@ -237,6 +239,7 @@ export function NestedFlowDiagram({
                       <TransitionLabel
                         key={transition.index}
                         transition={transition}
+                        endpoint={transition.source === step ? undefined : "source"}
                         onSelect={onSelectStep}
                       />
                     ))}

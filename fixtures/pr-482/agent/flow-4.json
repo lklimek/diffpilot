@@ -8,7 +8,6 @@
   "steps": [
     {
       "id": "s1",
-      "parent_step": null,
       "title": "send_once() removed",
       "file": "src/rpc/client.rs",
       "side": "base",

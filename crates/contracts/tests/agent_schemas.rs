@@ -384,7 +384,7 @@ fn validator(kind: JobKind) -> jsonschema::Validator {
 
 #[test]
 fn samples_validate_and_round_trip() {
-    for (kind, sample) in samples() {
+    for (kind, mut sample) in samples() {
         let validator = validator(kind);
         let errors: Vec<String> = validator
             .iter_errors(&sample)
@@ -425,6 +425,16 @@ fn samples_validate_and_round_trip() {
             ),
         }
         .expect("serialises");
+        if kind == JobKind::AnalyseFlow {
+            // Strict JSON requires nulls, but the canonical stored flow omits absent parents.
+            for step in sample["steps"].as_array_mut().expect("flow steps") {
+                if step["parent_step"].is_null() {
+                    step.as_object_mut()
+                        .expect("step object")
+                        .remove("parent_step");
+                }
+            }
+        }
         assert_eq!(round_trip, sample, "{kind:?}");
     }
 }

@@ -8,7 +8,6 @@
   "steps": [
     {
       "id": "s1",
-      "parent_step": null,
       "title": "New error variant RpcError::Exhausted",
       "file": "src/rpc/error.rs",
       "side": "head",
@@ -99,7 +98,6 @@
     },
     {
       "id": "s2",
-      "parent_step": null,
       "title": "Affected code: wildcard match on send()",
       "file": "src/wallet/mod.rs",
       "side": "head",

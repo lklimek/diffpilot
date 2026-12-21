@@ -68,3 +68,15 @@ it("reveals the ancestor lanes when a step is selected from outside the diagram"
   expect(toggle("Collapse", 1)).toHaveAttribute("aria-expanded", "true");
   expect(toggle("Collapse", 2)).toHaveAttribute("aria-expanded", "true");
 });
+
+it("identifies which step exits a collapsed subpath even when its edge has no label", async () => {
+  const user = userEvent.setup();
+  const edges = graph.edges.map((edge) => (edge.to === "d" ? { ...edge, label: null } : edge));
+  render(
+    <FlowDiagram graph={{ ...graph, edges }} title="Preview" currentStepId={null} onSelectStep={vi.fn()} />,
+  );
+  expect(step("From step 3")).toBeVisible();
+  await user.click(toggle("Expand", 1));
+  await user.click(toggle("Expand", 2));
+  expect(step("From step 3")).toBeVisible();
+});
