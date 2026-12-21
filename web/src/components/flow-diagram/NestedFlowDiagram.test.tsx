@@ -46,6 +46,8 @@ it("discloses each nested lane and retains the selection and transition targets"
   await user.keyboard("{Enter}");
   const detail = screen.getByRole("list", { name: "Substeps of step 2" });
   expect(firstLane).toContainElement(detail);
+  expect(step("From step 3")).toHaveTextContent(caption);
+  expect(step("→ Step 4")).toHaveTextContent(caption);
   const filter = step("Filter files");
   await user.hover(filter);
   expect(screen.getByRole("tooltip", { name: /src\/preview\/filter\.ts:47–58/ })).toBeVisible();
@@ -79,4 +81,5 @@ it("identifies which step exits a collapsed subpath even when its edge has no la
   await user.click(toggle("Expand", 1));
   await user.click(toggle("Expand", 2));
   expect(step("From step 3")).toBeVisible();
+  expect(step("→ Step 4")).toBeVisible();
 });

@@ -24,7 +24,7 @@ walked step by step, with LLM analysis (container app-server) clearly separated 
   `runner::launcher` owns the worker environment and fixed app-server proxy command. Runner has a gateway admin client,
   still no DB or GitHub API client. Gateway may use secrets/config/contracts, never db.
 - Full fixed thread config on start/fork/resume; existing threads attach/resume before operations; CS1 cwd `/work`.
-- Server and worker checker format v3 are rebuilt together. JobSpec stays self-contained; model selection,
+- Server and worker checker format v4 are rebuilt together. JobSpec stays self-contained; model selection,
   fake provider and configured MemCan stay. Auth tests are fake-only; gateway lifecycle follows ADR-025.
 - CCR10 supports per-payer ChatGPT device linking or a personal Responses API key. Only the dedicated
   session/CSRF PUT accepts a key. The server forwards it to the gateway for encrypted storage.

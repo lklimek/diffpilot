@@ -48,6 +48,7 @@ function buildDiagram(graph: FlowGraph) {
     for (let laneStep: DiagramStep | undefined = source; laneStep; laneStep = laneStep.parent) {
       if (laneStep.next === target) {
         laneStep.forward.push(transition);
+        if (laneStep !== source) source.links.push(transition);
         return;
       }
     }
@@ -178,8 +179,9 @@ export function NestedFlowDiagram({
                     scrollable
                     tip={
                       <>
+                        <span className="block break-words font-semibold">{node.label}</span>
                         {location && <code className="block break-all">{location}</code>}
-                        <span className="block break-words">{decision || node.label}</span>
+                        {decision && <span className="block break-words">{decision}</span>}
                       </>
                     }
                   >
