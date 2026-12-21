@@ -531,7 +531,8 @@ export function usePrAnalysisWork(pr: PrRef, checkUrl: string) {
 }
 
 const settingsSessionPrefix = ["settings", "session"] as const;
-const settingsKey = (sessionScope: number | undefined) => [...settingsSessionPrefix, sessionScope];
+/** The settings document for one browser session. */
+export const settingsKey = (sessionScope: number | undefined) => [...settingsSessionPrefix, sessionScope];
 
 const sessionRejected = (error: unknown) =>
   error instanceof ApiError && (error.code === "csrf_rejected" || error.code === "unauthenticated");

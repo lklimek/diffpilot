@@ -968,16 +968,22 @@ async fn disabling_configured_webhook_with_blank_url_preserves_target_and_secret
 
     // Switching off with blank/whitespace URL and Keep preserves stored target and secret safely.
     let (status, disabled) = put_channel(&w, "webhook", body("   ", "keep", false)).await;
-    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["url"], hook_url);
-    assert_eq!(disabled["secret_last4"], expected_last4);
+    assert!(
+        disabled["secret_last4"] == expected_last4,
+        "disabled channel should retain the authorization suffix"
+    );
 
     // Reload shows off with stored target and secret intact.
     let settings = w.get("/api/v1/settings/notifications").await;
     assert_eq!(settings["channels"][0]["enabled"], false);
     assert_eq!(settings["channels"][0]["url"], hook_url);
-    assert_eq!(settings["channels"][0]["secret_last4"], expected_last4);
+    assert!(
+        settings["channels"][0]["secret_last4"] == expected_last4,
+        "reloading should retain the authorization suffix"
+    );
 
     // Events do not queue or deliver while off.
     questions_ready(&w).await;
@@ -1004,11 +1010,14 @@ async fn disabling_configured_webhook_with_blank_url_preserves_target_and_secret
     let (status, result) = w
         .post(&format!("{CHANNELS}/webhook/test"), json!(null))
         .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(result["outcome"], "delivered");
     let received = server.received_requests().await.expect("recorded");
     assert_eq!(received.len(), 1);
-    assert_eq!(received[0].headers["authorization"], auth_header.as_str());
+    assert!(
+        received[0].headers["authorization"] == auth_header.as_str(),
+        "test delivery should use the stored authorization header"
+    );
 
     // Re-enabling against a different origin with Keep is still refused (secret origin fence).
     let (status, error) = put_channel(
@@ -1025,16 +1034,19 @@ async fn disabling_configured_webhook_with_blank_url_preserves_target_and_secret
 
     // Re-enabling against the same origin with Keep works and retains the secret.
     let (status, reenabled) = put_channel(&w, "webhook", body(&hook_url, "keep", true)).await;
-    assert_eq!(status, StatusCode::OK, "{reenabled}");
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(reenabled["enabled"], true);
-    assert_eq!(reenabled["secret_last4"], expected_last4);
+    assert!(
+        reenabled["secret_last4"] == expected_last4,
+        "re-enabled channel should retain the authorization suffix"
+    );
 
     // Explicit secret removal while switching off with a blank URL clears both secret and URL.
     let (status, cleared) = put_channel(&w, "webhook", body("", "remove", false)).await;
-    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(cleared["enabled"], false);
     assert_eq!(cleared["url"], "");
-    assert_eq!(cleared["secret_last4"], Value::Null);
+    assert!(cleared["secret_last4"].is_null());
     let (status, _) = w
         .post(&format!("{CHANNELS}/webhook/test"), json!(null))
         .await;
@@ -1049,10 +1061,10 @@ async fn disabling_configured_webhook_with_blank_url_preserves_target_and_secret
         json!({"url": "", "topic": null, "events": ["questions_ready"], "enabled": false}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{off_no_secret}");
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(off_no_secret["enabled"], false);
     assert_eq!(off_no_secret["url"], hook_url);
-    assert_eq!(off_no_secret["secret_last4"], Value::Null);
+    assert!(off_no_secret["secret_last4"].is_null());
     let (status, _) = w.call("DELETE", &format!("{CHANNELS}/webhook"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let settings = w.get("/api/v1/settings/notifications").await;

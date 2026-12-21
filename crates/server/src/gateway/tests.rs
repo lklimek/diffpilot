@@ -4149,7 +4149,10 @@ async fn test_llm_observes_late_sse_failures_preserves_metering_and_bounds_tail_
         serde_json::to_string(&status).unwrap()
     );
     for secret in ["raw secret", "internal.invalid", "sk-secret-tail"] {
-        assert!(!serialized.contains(secret), "leaked {secret}");
+        assert!(
+            !serialized.contains(secret),
+            "same-chunk quota failure exposed raw provider data"
+        );
     }
 
     // Case 1: Split-chunk duplicate completed + late response.failed deduplicates usage and records failure.
@@ -4259,7 +4262,10 @@ async fn test_llm_observes_late_sse_failures_preserves_metering_and_bounds_tail_
         "sk-secret-unknown",
         "server log",
     ] {
-        assert!(!serialized.contains(secret), "leaked {secret}");
+        assert!(
+            !serialized.contains(secret),
+            "unknown failure exposed raw provider data"
+        );
     }
 
     // Case 4: Unrecognized response.failed deferred in the tail window lets a later quota error win and pause.
@@ -4299,7 +4305,10 @@ async fn test_llm_observes_late_sse_failures_preserves_metering_and_bounds_tail_
         "raw transient secret",
         "raw late quota secret",
     ] {
-        assert!(!serialized.contains(secret), "leaked {secret}");
+        assert!(
+            !serialized.contains(secret),
+            "late quota failure exposed raw provider data"
+        );
     }
 
     server.abort();

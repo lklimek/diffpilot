@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorText } from "./client";
+import { settingsKey } from "./queries";
 import type { PrRef } from "./generated/types";
 
 /** Safe plan status; a read never initiates a device challenge. */
@@ -12,7 +13,7 @@ export function useCodexAccount(now: number, scope: number) {
     retry: false,
     onSettled: async () => {
       await Promise.all([
-        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: settingsKey(scope) }),
         client.invalidateQueries({ queryKey: ["codex", scope] }),
         client.invalidateQueries({ queryKey: ["llm-activity"] }),
       ]);
@@ -33,7 +34,7 @@ export function useCodexAccount(now: number, scope: number) {
     } finally {
       await Promise.all([
         client.invalidateQueries({ queryKey: ["codex", scope] }),
-        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: settingsKey(scope) }),
       ]);
       setSavingKey(false);
     }
@@ -46,7 +47,7 @@ export function useCodexAccount(now: number, scope: number) {
       testLlm.reset();
       await Promise.all([
         client.invalidateQueries({ queryKey: ["codex", scope] }),
-        client.invalidateQueries({ queryKey: ["settings"] }),
+        client.invalidateQueries({ queryKey: settingsKey(scope) }),
       ]);
     },
   });
@@ -66,8 +67,8 @@ export function useCodexAccount(now: number, scope: number) {
     retry: false,
   });
   useEffect(() => {
-    if (status.data) void client.invalidateQueries({ queryKey: ["settings"] });
-  }, [client, status.data]);
+    if (status.data) void client.invalidateQueries({ queryKey: settingsKey(scope) });
+  }, [client, scope, status.data]);
   const challenge =
     status.data?.state === "linked" || status.data?.state === "relink_needed"
       ? undefined
