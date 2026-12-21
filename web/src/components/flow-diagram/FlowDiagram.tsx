@@ -106,7 +106,6 @@ function FlatFlowDiagram({
     [layout],
   );
   const steps = useMemo(() => describeSteps(graph), [graph]);
-  const titles = useMemo(() => new Map(graph.nodes.map((node) => [node.step_id, node.label])), [graph]);
 
   // Roving tab stop: follows the current step, then the user's arrow keys.
   const [focusedId, setFocusedId] = useState(currentStepId);
@@ -311,7 +310,7 @@ function FlatFlowDiagram({
                   onBlur={() => setHotStep((id) => (id === node.stepId ? null : id))}
                   onKeyDown={(event) => onKeyDown(event, index)}
                 >
-                  <title>{[titles.get(node.stepId), description].filter(Boolean).join("\n")}</title>
+                  <title>{[node.label, description].filter(Boolean).join("\n")}</title>
                   {current && (
                     <rect
                       data-current-outline

@@ -35,8 +35,9 @@ describe("FlowDiagram structure", () => {
     for (const [i, node] of flow1.nodes.entries()) {
       const drawn = nodes()[i]!;
       expect(drawn).toHaveAttribute("data-step", node.step_id);
-      expect(drawn).toHaveTextContent(String(node.number));
-      expect(drawn.textContent?.replace(/\s+/g, " ")).toContain(node.label);
+      const text = [...drawn.querySelectorAll("text")].map((element) => element.textContent).join(" ");
+      expect(text).toContain(String(node.number));
+      expect(text.replace(/\s+/g, " ")).toContain(node.label);
     }
   });
 
@@ -64,7 +65,13 @@ describe("FlowDiagram structure", () => {
   it("exposes the full transition label and source location in the flat diagram", () => {
     const label = "Continue only when all required changes have been stored. ".repeat(20).trim();
     const edge = flow1.edges.find((candidate) => candidate.label)!;
-    const graph = { ...flow1, edges: [{ ...edge, label }] };
+    const title = "This step checks the most recent response before selecting the next action. "
+      .repeat(4)
+      .trim();
+    const graph = {
+      nodes: flow1.nodes.map((node) => (node.step_id === edge.from ? { ...node, label: title } : node)),
+      edges: [{ ...edge, label }],
+    };
     render(
       <FlowDiagram
         graph={graph}
@@ -79,6 +86,7 @@ describe("FlowDiagram structure", () => {
     expect(diagram().querySelector(`[data-step="${edge.from}"] > title`)).toHaveTextContent(
       "src/retry.rs:10–19",
     );
+    expect(diagram().querySelector(`[data-step="${edge.from}"] > title`)).toHaveTextContent(title);
   });
 
   it("encodes the kind by colour AND by border style and marker glyph", () => {
@@ -292,8 +300,10 @@ describe("FlowDiagram limits", () => {
     const label = "x".repeat(3_200_000);
     renderDiagram({ nodes: [{ step_id: "a", number: 1, kind: "added", label }], edges: [] }, "a");
     const node = nodes()[0]!;
-    expect(node.textContent).toContain("…");
-    expect(node.textContent!.length).toBeLessThan(LABEL_MAX_CHARS + 20);
+    const drawn = [...node.querySelectorAll("text")].map((element) => element.textContent).join("");
+    expect(drawn).toContain("…");
+    expect(drawn.length).toBeLessThan(LABEL_MAX_CHARS + 20);
+    expect(node.querySelector("title")?.textContent?.length).toBeLessThanOrEqual(TEXT_MAX_CHARS + 1);
     expect(node.getAttribute("aria-label")!.length).toBeLessThan(TEXT_MAX_CHARS + 40);
     const item = within(screen.getByRole("list", { name: "Flow steps and edges" })).getByRole("listitem");
     expect(item.textContent).toContain("…");
